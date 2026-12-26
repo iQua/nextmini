@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+name=nextmini-testbedt1
+image=$name-env
+volume=$name-target:/target
+mode=${1:-e2e}
+if (( $# )); then shift; fi
+mounts=(-v "$PWD/testbed:/src/testbed:ro" -v "$volume:ro")
+case $mode in
+    e2e) args=(-m pytest -p no:cacheprovider -ra testbed/e2e) ;;
+    bench)
+        out=${TESTBED_OUTPUT:-$PWD/testbed/artifacts}
+        mkdir -p "$out"
+        mounts+=(-v "$(cd "$out" && pwd):/results")
+        args=(-m testbed.bench --output /results)
+        ;;
+    *) echo "Usage: testbed/run [e2e|bench] [options...]" >&2; exit 2 ;;
+esac
+
+docker build -t "$image" - < testbed/Dockerfile
+docker run --rm --name "$name-build" -v "$PWD:/src" -v "$volume" "$image" \
+    cargo build --release -p controller -p nextmini -p cert-gen
+
+# Only the build has network access. Never mount a host socket or state directory.
+commit=$(git rev-parse HEAD)
+if [[ -n $(git status --porcelain -- testbed Cargo.toml controller dataplane messages cert-gen) ]]; then
+    commit+=-dirty
+fi
+exec docker run --rm --name "$name-$mode" --privileged --init --network none \
+    "${mounts[@]}" \
+    -e TESTBED_COMMIT="$commit" "$image" python3 "${args[@]}" "$@"
