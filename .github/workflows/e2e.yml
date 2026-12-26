@@ -1,0 +1,26 @@
+name: End-to-end tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Show runner kernel and networking modules
+        run: |
+          uname -srm
+          for module in tun bridge veth sch_netem sch_tbf nf_nat nf_tables wireguard; do
+            echo "$module $(modinfo -F filename "$module" || echo unavailable)"
+          done
+      - name: Run end-to-end and benchmark calculation tests
+        run: ./testbed/run e2e -v
