@@ -228,7 +228,7 @@ pub fn build_routes_from_topology(
 
             let (node_ids, _node_map, graph) = create_graph_with_mapping(&bidirectional_edges);
 
-            let mut shortest_path = routing::ShortestPath::new(graph.clone());
+            let shortest_path = routing::ShortestPath::new(graph.clone());
             let mut routes: RouteCollection = Vec::new();
 
             // generates shortest path for every node pair
@@ -238,8 +238,7 @@ pub fn build_routes_from_topology(
                         continue;
                     }
 
-                    let path = shortest_path.compute_route(src_idx, dst_idx);
-                    if path.len() >= 2 {
+                    if let Some(path) = shortest_path.compute_route(src_idx, dst_idx) {
                         // uses node_idx.index() directly as array index
                         let path_edges = path
                             .windows(2)
@@ -837,6 +836,21 @@ mod tests {
         };
 
         assert!(route_has_multiple_destinations(&route));
+    }
+
+    #[test]
+    fn shortest_path_skips_unreachable_pairs() {
+        let protocol = Some(config::RoutingProtocol::ShortestPath);
+        let routes = build_routes_from_topology(&[(1, 2), (3, 4)], &protocol);
+        assert_eq!(
+            routes,
+            vec![
+                (1, 2, vec![(1, 2)]),
+                (2, 1, vec![(2, 1)]),
+                (3, 4, vec![(3, 4)]),
+                (4, 3, vec![(4, 3)]),
+            ]
+        );
     }
 
     #[test]
