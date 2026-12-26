@@ -5,10 +5,9 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
+use smoltcp::wire::IpAddress;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
@@ -16,7 +15,7 @@ use nextmini_messages::{Flow, FlowSpec};
 
 use crate::node::config::LocalConfig;
 use crate::node::flow::device::VirtualDevice;
-use crate::node::flow::{SOCKET_BUFFER_SIZE, UserSpaceSender};
+use crate::node::flow::{UserSpaceSender, tcp_endpoint};
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 use crate::node::{FlowId, FlowIdExt, NodeIdExt};
@@ -135,26 +134,7 @@ impl UserSpaceServer {
             sender: self.processors.clone(),
         };
 
-        // sets up Layer 3 using the provided IP address, without needing a hardware address
-        let config = Config::new(HardwareAddress::Ip);
-        let ip_addr = self
-            .config
-            .node_id
-            .ip_addr(self.config.user_space_base_addr, self.config.local_netmask);
-
-        let mut iface = Interface::new(config, &mut device, Instant::now());
-        iface.update_ip_addrs(|addrs| {
-            addrs
-                .push(IpCidr::new(IpAddress::from(ip_addr), 24))
-                .unwrap();
-        });
-
-        let mut sockets = SocketSet::new(vec![]);
-
-        let rx_buffer = tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER_SIZE]);
-        let tx_buffer = tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER_SIZE]);
-        let socket = tcp::Socket::new(rx_buffer, tx_buffer);
-        let socket_handle = sockets.add(socket);
+        let (mut iface, mut sockets, socket_handle) = tcp_endpoint(&mut device, Instant::now());
 
         let socket = sockets.get_mut::<tcp::Socket>(socket_handle);
 

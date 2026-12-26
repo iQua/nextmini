@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: smoltcp
+        versions: ["0.14.*"]
     groups:
       cargo:
         patterns: ["*"]
