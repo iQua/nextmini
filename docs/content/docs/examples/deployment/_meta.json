@@ -5,7 +5,6 @@
     "public-network",
     "sba-compose",
     "flyio",
-    "localserver-flyio",
-    "arbutus"
+    "localserver-flyio"
   ]
 }
