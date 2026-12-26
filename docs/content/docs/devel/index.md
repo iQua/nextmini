@@ -35,6 +35,8 @@ cargo deny --locked check advisories licenses sources
 
 The default suite runs without PostgreSQL. CI runs it on macOS and includes the database tests on Ubuntu. The workflow also runs weekly to check for new advisories.
 
+CI builds `controller/Dockerfile` and `dataplane/Dockerfile` with Docker Buildx from the repository root. It loads each image on the runner without publishing it. The dataplane must print its help text. The controller has no help flag, so CI starts it with disposable PostgreSQL and waits up to 30 seconds for its listener.
+
 ### Include PostgreSQL tests
 
 The controller's `postgres-tests` feature enables tests for metric timestamps and group membership. SQLx creates a separate database for each test. Use a disposable PostgreSQL server and a role with permission to create databases.

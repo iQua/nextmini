@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, foundation-t1]
   schedule:
     - cron: "17 6 * * 1"
 
@@ -44,7 +44,7 @@ jobs:
             args: ""
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    services:
+    services: &postgres-service
       postgres:
         image: ${{ matrix.postgres }}
         env:
@@ -63,6 +63,52 @@ jobs:
       - run: cargo nextest run --locked --workspace ${{ matrix.args }}
         env:
           DATABASE_URL: ${{ matrix.postgres && format('postgres://postgres@127.0.0.1:{0}/postgres', job.services.postgres.ports['5432']) || '' }}
+
+  images:
+    name: images (${{ matrix.component }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: controller
+            postgres: postgres:17
+          - component: dataplane
+            postgres: ""
+    services: *postgres-service
+    steps:
+      - *checkout
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.component }}/Dockerfile
+          tags: nextmini-${{ matrix.component }}:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,scope=${{ matrix.component }},mode=max
+      - name: Check dataplane help
+        if: matrix.component == 'dataplane'
+        run: docker run --rm --network none --name nextmini-ci-dataplane nextmini-dataplane:ci /var/nextmini/nextmini --help
+      - name: Wait for the controller to listen
+        if: matrix.component == 'controller'
+        # The controller has no --help and opens its listener after database setup.
+        run: |
+          docker run --rm -i --name nextmini-ci-controller --network "${{ job.services.postgres.network }}" \
+            nextmini-controller:ci bash -ec '
+              cat > config.toml
+              timeout 30 grep -m1 "The controller is now listening" < <(/var/nextmini/controller)
+            ' <<'TOML'
+          port = 0
+          [db]
+          user = "postgres"
+          password = ""
+          host = "postgres"
+          database = "postgres"
+          port = "5432"
+          TOML
 
   python:
     runs-on: ubuntu-latest
