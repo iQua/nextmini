@@ -19,6 +19,13 @@ privileged container with Docker networking disabled. Run only code you trust.
 Each host has a fresh network namespace. The switch has no uplink. No host
 routes, DNS settings, TUN devices or Tailscale state are needed.
 
+The image, containers and build volume use the prefix `nextmini-testbed`.
+Give a second checkout its own prefix to run the two suites side by side.
+
+```bash
+TESTBED_NAME=nextmini-testbed-second ./testbed/run e2e
+```
+
 The Nextmini tests run TCP, UDP and QUIC between two nodes and across a
 three-node chain. Firewall rules prevent the chain endpoints from bypassing
 the middle node. The tests use real TUN interfaces, a private Postgres cluster

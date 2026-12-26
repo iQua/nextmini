@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-name=nextmini-testbedt1
+name=${TESTBED_NAME:-nextmini-testbed}
 image=$name-env
 volume=$name-target:/target
 mode=${1:-e2e}
