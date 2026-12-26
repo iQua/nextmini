@@ -61,7 +61,11 @@ def test_segment_applies_mtu_rate_delay_and_loss():
         net = lab.segment("lan")
         host = lab.host("shaped")
         dev = host.connect(net, "192.0.2.1/24", mtu=1350, rate_mbit=10, delay_ms=20, loss_pct=100)
-        lab.host("peer").connect(net, "192.0.2.2/24")
+        peer = lab.host("peer")
+        other = peer.connect(net, "192.0.2.2/24")
+        # Drop ICMP itself. Losing ARP would leave an outstanding retry after qdisc removal.
+        mac = json.loads(peer.run("ip", "-j", "link", "show", other))[0]["address"]
+        host.run("ip", "neigh", "add", "192.0.2.2", "lladdr", mac, "nud", "permanent", "dev", dev)
         assert json.loads(host.run("ip", "-j", "link", "show", dev))[0]["mtu"] == 1350
         qdiscs = json.loads(host.run("tc", "-j", "qdisc", "show", "dev", dev))
         opts = {q["kind"]: q["options"] for q in qdiscs}
@@ -69,6 +73,8 @@ def test_segment_applies_mtu_rate_delay_and_loss():
         assert opts["netem"]["delay"]["delay"] == pytest.approx(0.020)
         assert opts["netem"]["loss-random"]["loss"] == 1
         assert not host.ping("192.0.2.2")
+        stats = json.loads(host.run("tc", "-j", "-s", "qdisc", "show", "dev", dev))
+        assert any(q["kind"] == "netem" and q["drops"] > 0 for q in stats)
         host.run("tc", "qdisc", "del", "dev", dev, "root")
         assert host.ping("192.0.2.2")
 
