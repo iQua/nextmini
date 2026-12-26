@@ -3,7 +3,7 @@ name: End-to-end tests
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, testbed-t1]
 
 permissions:
   contents: read
@@ -16,5 +16,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Show runner kernel and networking modules
+        run: |
+          uname -srm
+          for module in tun bridge veth sch_netem sch_tbf nf_nat nf_tables wireguard; do
+            echo "$module $(modinfo -F filename "$module" || echo unavailable)"
+          done
       - name: Run the isolated Linux testbed
-        run: ./testbed/run e2e
+        run: ./testbed/run e2e -v
