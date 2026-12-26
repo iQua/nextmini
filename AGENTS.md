@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-- The workspace root (`Cargo.toml`) ties together the Rust crates in `messages/`, `dataplane/`, `controller/`, and `cert-gen/`; run commands from the root unless you are iterating on a single crate.
+- The workspace includes `messages/`, `dataplane/`, `controller/`, `cert-gen/`, and `python-api/`. Run commands from the root. Declare shared dependencies in the root `Cargo.toml` and commit updates to the root `Cargo.lock`.
 - Control-plane logic and database integration live under `controller/src`, while dataplane actors, flow handling, and smoltcp code live in `dataplane/src`.
 - Shared message formats sit in `messages/src`, and TLS helper tooling is in `cert-gen/`.
 - The `python-api/` crate builds the `nextmini_py` PyO3 extension that embeds the dataplane; Python drivers in `examples/**` and `tools/**` assume the bindings are installed before they run.
@@ -11,13 +11,12 @@
 
 ## Build, Test, and Development Commands
 
-- `cargo build --workspace` compiles every crate and is the best pre-push smoke check.
-- `cargo check` gives the fastest edit/compile loop; prefer it while iterating on dataplane logic.
-- `cargo fmt --all` and `cargo clippy --workspace -- -D warnings` enforce formatting and linting; run both before publishing a branch.
-- `cargo test --workspace` executes unit and integration tests. The controller tests expect a Postgres instance—boot one locally with `./start-database.sh` before running the suite.
-- Use `RUST_LOG=info cargo run -p controller` and `cargo run -p dataplane` to launch the control and data components in dev mode; logs are critical for diagnosing flow-state issues.
-- Build the Python bindings with `pip install maturin` followed by `maturin build --release -m python-api/Cargo.toml` (or `maturin develop --release -m python-api/Cargo.toml` when iterating); install the produced `nextmini_py` wheel so Python-side tooling can import it.
-- Python projects in `examples/`, `tools/`, and `docs/` pin to CPython 3.13 via `pyproject.toml`; create virtualenvs with `uv venv` and install deps via `uv pip install ...` to stay consistent with the checked-in metadata.
+- Use Rust 1.100 or newer and CPython 3.13. See `docs/content/docs/devel/index.md` for setup.
+- Use `cargo check --locked -p nextmini` while iterating and `cargo build --locked --workspace` for all five crates.
+- Before pushing, run `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --locked --workspace` and `cargo deny --locked check advisories licenses sources`.
+- On macOS, use `utils/linux-dev.sh` in place of `cargo` to check Linux code in a privileged Docker container. For example, run `utils/linux-dev.sh nextest run --locked -p nextmini`.
+- The development database helper is `./utils/start-database.sh`. The controller reads `[db]` from `config.toml` and resets its tables by default. Use a disposable database.
+- Start the controller with `RUST_LOG=info cargo run --locked -p controller`. The dataplane package is `nextmini`. Run it in Linux for TUN or network namespaces.
 
 ## Coding Style & Naming Conventions
 
@@ -30,18 +29,18 @@
 - Co-locate tests in the owning module with `#[cfg(test)] mod tests` and use `#[tokio::test]` for async paths such as controller I/O.
 - Name tests after the behavior under test (e.g., `reports_flow_finished_for_user_space`) and mirror the crate path when adding files in `tests/`.
 - Keep fast-running unit tests in-tree; integration tests that require Postgres or network setup should document prerequisites in comments or the `docs/` tree.
-- The command to run all tests is: `cargo nextest run`
+- The default suite needs no database. To include SQLx integration tests, point `DATABASE_URL` at disposable PostgreSQL with permission to create databases and run `cargo nextest run --locked --workspace --features controller/postgres-tests`.
 
 ## Python Bindings & Tooling
 
-- The `python-api/src` crate exposes `nextmini_py::Dataplane`, `PacketReceiver`, and frozen buffer helpers so Python workloads can inject or tap flows in-process. Follow `docs/content/docs/examples/pytorch_python_api.md` for end-to-end guidance.
-- Wheels are compiled with `pyo3`'s `abi3-py313` feature, so ensure CPython 3.13.* is active when running the `maturin build --release -m python-api/Cargo.toml` or `maturin develop --release -m python-api/Cargo.toml` commands listed above.
+- The `python-api/` crate exposes `nextmini_py.Dataplane`, `PacketReceiver`, and frozen buffer helpers. See `docs/content/docs/python-api.md`.
+- With CPython 3.13 active, use `uv pip install maturin` and `maturin build --locked --release -m python-api/Cargo.toml`. Install the resulting `abi3-py313` wheel and run `python python-api/tests/smoke.py`. Use `maturin develop --locked --release -m python-api/Cargo.toml` for local iteration.
 - Most automation (`examples/pytorch`, `examples/multicast-*`, `tools/monitor`, routing utilities) dynamically imports the module and expects a valid node config path; keep those hooks intact when extending the scripts.
 - When writing new Python helpers, reuse the buffer adapters in `python-api/src/buffer.rs` and register flows via `Dataplane::register_receiver_*` instead of rolling bespoke socket glue—this keeps behavior aligned with the Rust dataplane.
 
 ## Documentation Tooling
 
-- `docs/` hosts the Fuma docs app. Bootstrap tooling in `docs/` (`bun`, `bun run`, and dependencies in `docs/package.json`) before editing.
+- `docs/` hosts the Fuma docs app. Run `bun install --frozen-lockfile` from `docs/` before editing.
 - Run `cd docs && bun dev` for a live docs preview; run `bun run types:check` before publishing documentation updates.
 
 ## Commit & Pull Request Guidelines

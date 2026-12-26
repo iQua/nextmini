@@ -1,113 +1,112 @@
 ---
 title: "Build and Test Guide"
-description: "Complete local workflow for building, running, and testing Nextmini."
+description: "Build the Rust workspace, run the CI checks, and test the Python wheel."
 ---
 
-This page is the canonical development workflow for Nextmini. Start here when setting up a fresh environment, validating a change before a pull request, or debugging a failing test.
+Run commands from the repository root. The five Rust crates share `Cargo.lock`. Commit that file when dependencies change. Standalone examples keep their own lockfiles locally.
 
-## Prepare your environment
+## Prepare the toolchain
 
-Work from the repository root (`nextmini/`) unless you are intentionally iterating on a single crate.
-
-For Rust development, install a current Rust toolchain and ensure `cargo` is available on your path.
-
-For Python-related paths (`python-api/`, `examples/`, `tools/`, and `docs/`), use CPython `3.13.x`.
-
-If you are planning to run controller integration tests, make sure Postgres is available locally.
-
-## Fast compile loop while iterating
-
-Use `cargo check` for the fastest compile feedback:
+Use Rust 1.100 or newer, a C compiler, CMake and CPython 3.13. The workspace tests link to Python, so Linux distributions that split out development headers also need the Python development package.
 
 ```bash
-cargo check
+rustup component add rustfmt clippy
+cargo install --locked cargo-nextest cargo-deny
+uv venv --python 3.13
+source .venv/bin/activate
+export PYO3_PYTHON="$(command -v python)"
 ```
 
-When you need a full workspace compile, run:
+Use the package name `nextmini` for the dataplane. To check it quickly or build the whole workspace, run one of the following commands.
 
 ```bash
-cargo build --workspace
+cargo check --locked -p nextmini
+cargo build --locked --workspace
 ```
 
-## Quality gates before committing changes
-
-Run formatting and linting before opening or updating a PR:
+## Run the checks
 
 ```bash
-cargo fmt --all
-cargo clippy --workspace -- -D warnings
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --locked --workspace
+cargo deny --locked check advisories licenses sources
 ```
 
-## Build Python bindings (`nextmini_py`)
+The default suite runs without PostgreSQL. CI runs it on macOS and includes the database tests on Ubuntu. The workflow also runs weekly to check for new advisories.
 
-If your change touches the Python API or any Python-driven examples, build the extension module:
+### Include PostgreSQL tests
+
+The controller's `postgres-tests` feature enables tests for metric timestamps and group membership. SQLx creates a separate database for each test. Use a disposable PostgreSQL server and a role with permission to create databases.
+
+For a local Docker run, bind PostgreSQL to an ephemeral loopback port.
 
 ```bash
-pip install maturin
-maturin develop --release -m python-api/Cargo.toml
+docker run --rm -d --name nextmini-dev-db -p 127.0.0.1::5432 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust -e TZ=UTC postgres:17
+docker exec nextmini-dev-db pg_isready -h 127.0.0.1 -U postgres
 ```
 
-For wheel-based workflows, use:
+Once `pg_isready` reports that PostgreSQL accepts connections, run the suite and stop the container.
 
 ```bash
-maturin build --release -m python-api/Cargo.toml
+port=$(docker port nextmini-dev-db 5432/tcp | cut -d: -f2)
+DATABASE_URL="postgres://postgres@127.0.0.1:$port/postgres" \
+  cargo nextest run --locked --workspace --features controller/postgres-tests
+docker stop nextmini-dev-db
 ```
 
-## Run the system locally
+For an existing development database, set `DATABASE_URL` in your shell before running the same test command. The repository's development helper, `./utils/start-database.sh`, reads `.env` and may update its password.
 
-Use separate terminals for controller and dataplane:
+### Check Linux code from macOS
+
+With Docker running, use `utils/linux-dev.sh` in place of `cargo`. It mounts the checkout in a privileged Linux container and caches the Linux target directory and Cargo downloads in a branch-specific Docker volume. Only use it with a trusted checkout.
 
 ```bash
-RUST_LOG=info cargo run -p controller
+utils/linux-dev.sh build --locked --workspace
+utils/linux-dev.sh fmt --all --check
+utils/linux-dev.sh clippy --locked --workspace --all-targets --all-features -- -D warnings
+utils/linux-dev.sh nextest run --locked -p nextmini
+utils/linux-dev.sh nextest run --locked --workspace
 ```
+
+The script forwards `DATABASE_URL` when set. For the database above, use `host.docker.internal` in place of `127.0.0.1` before stopping the database container.
+
+## Build and test the Python wheel
+
+In the activated Python 3.13 environment, build the wheel and test the installed module.
 
 ```bash
-cargo run -p dataplane
+uv pip install maturin
+maturin build --locked --release -m python-api/Cargo.toml
+uv pip install --reinstall target/wheels/nextmini_py-*.whl
+python python-api/tests/smoke.py
 ```
 
-`RUST_LOG=info` is recommended so runtime state transitions are visible while debugging.
+The smoke test imports `nextmini_py`, writes and freezes a packet, and checks the read-only buffer. For local iteration, use `maturin develop --locked --release -m python-api/Cargo.toml`. See the [Python API](/docs/python-api) for usage.
 
-## Run tests
+## Run the controller and dataplane
 
-If controller tests are part of your run, start Postgres first:
+Prepare a [controller configuration](/docs/config/controller) named `config.toml`. The controller reads `[db]` from this file and resets its tables by default. Point it at a disposable database. Set `CONTROLLER_RESET_DB=false` to keep existing tables.
 
 ```bash
-bash utils/start-database.sh
+RUST_LOG=info cargo run --locked -p controller
 ```
 
-Then run workspace tests:
+In a separate terminal, use a [dataplane configuration](/docs/config/dataplane) with the controller address and network interfaces for your environment. Run TUN and namespace workloads inside a privileged Linux container.
 
 ```bash
-cargo test --workspace
+cargo run --locked -p nextmini -- --config-path dataplane/config.toml 127.0.0.1:3000
 ```
 
-For the full development suite used in this repo, run:
+See [Testing Multicast and Membership Churn](/docs/devel/multicast) for an end-to-end Docker scenario.
 
-```bash
-cargo nextest run
-```
-
-If the Python extension is required for your environment, set `PYO3_PYTHON` to a Python 3.13 binary before running test commands. On macOS, a common example is:
-
-```bash
-export PYO3_PYTHON=/opt/homebrew/opt/python@3.13/bin/python3.13
-```
-
-## Validate docs changes
-
-When documentation is part of your change:
+## Check documentation
 
 ```bash
 cd docs
-bun dev
-```
-
-In a separate run, execute:
-
-```bash
+bun install --frozen-lockfile
 bun run types:check
 ```
 
-## Additional notes
-
-Use [Testing Multicast and Membership Churn](/docs/devel/multicast) for end-to-end multicast validation with the Docker harness.
+Use `bun dev` to preview changes. The separate `bun run lint` command runs Biome.
