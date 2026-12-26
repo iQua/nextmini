@@ -33,6 +33,7 @@
 
 ## Python Bindings & Tooling
 
+- In `examples/` and `tools/`, create Python environments with `uv venv` and install dependencies with `uv pip install`. Use `uv venv --python 3.13` where `pyproject.toml` pins CPython 3.13.
 - The `python-api/` crate exposes `nextmini_py.Dataplane`, `PacketReceiver`, and frozen buffer helpers. See `docs/content/docs/python-api.md`.
 - With CPython 3.13 active, use `uv pip install maturin` and `maturin build --locked --release -m python-api/Cargo.toml`. Install the resulting `abi3-py313` wheel and run `python python-api/tests/smoke.py`. Use `maturin develop --locked --release -m python-api/Cargo.toml` for local iteration.
 - Most automation (`examples/pytorch`, `examples/multicast-*`, `tools/monitor`, routing utilities) dynamically imports the module and expects a valid node config path; keep those hooks intact when extending the scripts.
