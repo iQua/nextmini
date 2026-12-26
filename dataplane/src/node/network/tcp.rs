@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ahash::AHashMap;
+use tokio::io::AsyncWriteExt;
 use tokio::io::Result;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -12,17 +13,13 @@ use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::PROBE_FLOW_ID;
 use crate::node::network::framing;
-use crate::node::network::interface::{NetworkInterfaceHandle, NetworkStream};
+use crate::node::network::interface::NetworkStream;
+use crate::node::network::listener::{IncomingLinks, serve_tcp};
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
-use crate::node::scheduler::sched::SchedulerHandle;
 
-pub struct TcpServer {
-    config: LocalConfig,
-    processors: ProcessorHandle,
-    reporter: ControllerReporterHandle,
-}
+pub struct TcpServer(Arc<IncomingLinks>);
 
 impl TcpServer {
     pub fn new(
@@ -30,11 +27,7 @@ impl TcpServer {
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
     ) -> Self {
-        Self {
-            config,
-            processors,
-            reporter,
-        }
+        Self(IncomingLinks::new(config, processors, reporter))
     }
 
     pub async fn start_listening(&mut self, addr: &str) {
@@ -46,68 +39,14 @@ impl TcpServer {
             }
         };
 
-        let mut handshake_buf = [0u8; TransportScope::ENCODED_LEN];
+        self.serve(listener).await;
+    }
 
-        loop {
-            let mut stream = match listener.accept().await {
-                Ok((stream, socket_addr)) => {
-                    info!("Connection accepted from {:?}.", socket_addr);
-                    stream
-                }
-                Err(e) => {
-                    error!("Failed to accept TCP connection: {}", e);
-                    continue;
-                }
-            };
-
-            // disables Nagle's algorithm to reduce extra latency in the outer TCP
-            if let Err(e) = stream.set_nodelay(true) {
-                warn!("Failed to set TCP_NODELAY on accepted stream: {}", e);
-            }
-
-            if let Err(e) = stream.read_exact(&mut handshake_buf).await {
-                error!("Failed to read scoped transport handshake: {}", e);
-                continue;
-            }
-
-            let Some((remote_node_id, scope)) = TransportScope::decode_handshake(&handshake_buf)
-            else {
-                warn!("Failed to decode scoped transport handshake.");
-                continue;
-            };
-
-            info!(
-                "Incoming {:?} transport connection from node {}...",
-                scope, remote_node_id
-            );
-
-            // handles an inbound connection from a new client
-            let network_interface = NetworkInterfaceHandle::new(
-                self.config.clone(),
-                NetworkStream::Tcp(stream),
-                self.processors.clone(),
-                self.reporter.clone(),
-                remote_node_id,
-                scope,
-            )
-            .await;
-
-            // creates the scheduler handle
-            let scheduler = SchedulerHandle::new(self.config.clone(), network_interface);
-
-            // adds the scheduler to send packets to the new node
-            if let Err(e) = self.processors.add_node(remote_node_id, scope, scheduler) {
-                error!(
-                    "Failed to add node {} with address {}: {}",
-                    remote_node_id,
-                    listener.local_addr().unwrap(),
-                    e
-                );
-                continue;
-            }
-
-            info!("Connected to node {}.", remote_node_id);
-        }
+    pub(super) async fn serve(&self, listener: TcpListener) {
+        serve_tcp(listener, |stream| {
+            self.0.clone().handshake(stream, NetworkStream::Tcp)
+        })
+        .await;
     }
 }
 

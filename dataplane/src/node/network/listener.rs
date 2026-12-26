@@ -1,0 +1,119 @@
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
+use tracing::{error, info, warn};
+
+use super::interface::{NetworkInterfaceHandle, NetworkStream};
+use super::scope::TransportScope;
+use crate::node::config::LocalConfig;
+use crate::node::controller::reporter::ControllerReporterHandle;
+use crate::node::processor::ProcessorHandle;
+use crate::node::scheduler::sched::SchedulerHandle;
+
+pub(super) const MAX_PENDING_HANDSHAKES: usize = 64;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Each listening socket has its own budget. Reject excess peers immediately
+/// so a full set of silent connections cannot block the accept loop.
+#[derive(Default)]
+pub(super) struct Handshakes(JoinSet<()>);
+
+impl Handshakes {
+    pub(super) fn spawn(
+        &mut self,
+        peer: SocketAddr,
+        handshake: impl Future<Output = io::Result<()>> + Send + 'static,
+    ) {
+        while let Some(result) = self.0.try_join_next() {
+            if let Err(error) = result {
+                error!(%error, "Handshake task failed");
+            }
+        }
+        if self.0.len() >= MAX_PENDING_HANDSHAKES {
+            warn!(%peer, "Too many pending handshakes, closing connection");
+            return;
+        }
+
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        self.0.spawn(async move {
+            match timeout_at(deadline, handshake).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(%peer, %error, "Incoming handshake failed"),
+                Err(_) => warn!(%peer, "Incoming handshake timed out"),
+            }
+        });
+    }
+}
+
+pub(super) async fn serve_tcp<F>(listener: TcpListener, handshake: impl Fn(TcpStream) -> F)
+where
+    F: Future<Output = io::Result<()>> + Send + 'static,
+{
+    let mut pending = Handshakes::default();
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                error!(%error, "Failed to accept TCP connection");
+                continue;
+            }
+        };
+        if let Err(error) = stream.set_nodelay(true) {
+            warn!(%peer, %error, "Failed to set TCP_NODELAY on accepted stream");
+        }
+        pending.spawn(peer, handshake(stream));
+    }
+}
+
+pub(super) struct IncomingLinks {
+    pub(super) config: LocalConfig,
+    processors: ProcessorHandle,
+    reporter: ControllerReporterHandle,
+}
+
+impl IncomingLinks {
+    pub(super) fn new(
+        config: LocalConfig,
+        processors: ProcessorHandle,
+        reporter: ControllerReporterHandle,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            processors,
+            reporter,
+        })
+    }
+
+    pub(super) async fn handshake<S: AsyncRead + Unpin>(
+        self: Arc<Self>,
+        mut stream: S,
+        wrap: fn(S) -> NetworkStream,
+    ) -> io::Result<()> {
+        let mut buf = [0; TransportScope::ENCODED_LEN];
+        stream.read_exact(&mut buf).await?;
+        let (remote_node_id, scope) = TransportScope::decode_handshake(&buf)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid transport scope"))?;
+
+        let interface = NetworkInterfaceHandle::new(
+            self.config.clone(),
+            wrap(stream),
+            self.processors.clone(),
+            self.reporter.clone(),
+            remote_node_id,
+            scope,
+        )
+        .await;
+        let scheduler = SchedulerHandle::new(self.config.clone(), interface);
+        self.processors
+            .add_node(remote_node_id, scope, scheduler)
+            .map_err(|_| io::Error::other(format!("failed to add node {remote_node_id}")))?;
+        info!(remote_node_id, ?scope, "Accepted incoming link");
+        Ok(())
+    }
+}
