@@ -3,8 +3,8 @@ use std::net::Ipv4Addr;
 #[cfg(feature = "python-extension")]
 use std::sync::Arc;
 
-use futures::stream::{SplitSink, SplitStream};
-use futures::{SinkExt, StreamExt};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 #[cfg(feature = "python-extension")]
 use tokio::sync::Mutex;
@@ -1057,7 +1057,7 @@ mod tests {
     use std::future::pending;
 
     use bytes::Bytes;
-    use futures::StreamExt;
+    use futures_util::StreamExt;
     use nextmini_messages::lossless_session::{self, LosslessSessionControl};
     use nextmini_messages::{GroupDirectoryEntry, MULTITREE_STRIDE};
     use tokio::net::TcpListener;

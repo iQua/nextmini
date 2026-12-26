@@ -1,8 +1,9 @@
 [package]
 name = "cert-gen"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-rcgen = { version = "0.14", features = ["pem"] }
+rcgen = { version = "0.14.12", features = ["pem"] }

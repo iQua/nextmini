@@ -6,12 +6,11 @@ use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use once_cell::sync::OnceCell;
 use pyo3::conversion::IntoPyObject;
 use pyo3::exceptions::{PyKeyError, PyRuntimeError};
 use pyo3::prelude::PyModuleMethods;
@@ -42,8 +41,8 @@ use nextmini_messages::DataplaneToController;
 
 pub use crate::buffer::{PacketBuilder, PacketView};
 
-static RUNTIME: OnceCell<tokio::runtime::Runtime> = OnceCell::new();
-static TRACING: OnceCell<()> = OnceCell::new();
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static TRACING: OnceLock<()> = OnceLock::new();
 
 #[cfg(feature = "python-extension")]
 type BufferRegistry = Arc<Mutex<HashMap<u64, Arc<Mutex<Vec<u8>>>>>>;

@@ -3,7 +3,7 @@ use sqlx::{Pool, Postgres};
 use tracing::{info, warn};
 
 pub(super) async fn apply_schema(pool: &Pool<Postgres>) -> AnyResult<()> {
-    for statement in SCHEMA_BOOTSTRAP {
+    for &statement in SCHEMA_BOOTSTRAP {
         sqlx::query(statement).execute(pool).await?;
     }
 
@@ -249,3 +249,43 @@ FOR EACH ROW
 EXECUTE FUNCTION notify_flow_trigger_function()
 "#,
 ];
+
+#[cfg(all(test, feature = "postgres-tests"))]
+mod tests {
+    use super::apply_schema;
+    use crate::db::{add_group_member, create_group, load_group_members, remove_group_member};
+    use sqlx::PgPool;
+    use sqlx::types::time::OffsetDateTime;
+
+    // SQLx creates a separate database per test using DATABASE_URL.
+    #[sqlx::test]
+    async fn metric_timestamp_preserves_microseconds(pool: PgPool) -> anyhow::Result<()> {
+        apply_schema(&pool).await?;
+        let timestamp = OffsetDateTime::from_unix_timestamp_nanos(1_234_567_000)?;
+        let stored: OffsetDateTime = sqlx::query_scalar(
+            "INSERT INTO metrics (flow_id, local_node_id, remote_node_id, bytes, time_read)
+             VALUES ($1, 1, 2, 64, $2) RETURNING time_read",
+        )
+        .bind(&[0u8; 16][..])
+        .bind(timestamp)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stored, timestamp);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn group_membership_round_trips_through_postgres(pool: PgPool) -> anyhow::Result<()> {
+        apply_schema(&pool).await?;
+        let group =
+            create_group(&pool, "test", 1, "239.0.0.0".parse()?, "255.0.0.0".parse()?).await?;
+        add_group_member(&pool, group.id, 2).await?;
+        let members = load_group_members(&pool, group.id).await?;
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].node_id, 2);
+
+        remove_group_member(&pool, group.id, 2).await?;
+        assert!(load_group_members(&pool, group.id).await?.is_empty());
+        Ok(())
+    }
+}

@@ -1,6 +1,5 @@
 use ahash::AHashMap;
-use chrono::Utc;
-
+use time::OffsetDateTime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Duration, interval};
 use tracing::error;
@@ -131,7 +130,7 @@ impl ControllerReporter {
                 // timer tick: calculates flow rates and transmits to the controller
                 _ = metrics_tick.tick() => {
                     if !self.flow_metrics.is_empty() {
-                        let now = Utc::now();
+                        let now = OffsetDateTime::now_utc();
                         let mut metrics_array = Vec::new();
 
                         for flow_metric in self.flow_metrics.values() {
