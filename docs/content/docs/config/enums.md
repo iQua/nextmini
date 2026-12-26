@@ -33,12 +33,12 @@ Scheduler discipline for packet queues.
 
 ## DropStrategy
 
-Drop strategy when queues are full.
+Use the TOML spelling for `scheduler_drop_strategy` and the CLI spelling for `--scheduler-drop-strategy`.
 
-| Value | Description |
-|-------|-------------|
-| `taildrop` | Drop newest packets when queue is full (default). |
-| `red` | Random Early Detection - probabilistic dropping before queue fills. |
+| TOML | CLI | Description |
+|------|-----|-------------|
+| `TailDrop` | `tail-drop` | Drop the incoming packet when the queue is full (default). |
+| `Red` | `red` | Random Early Detection can drop packets before the queue fills. |
 
 ## Feature
 
