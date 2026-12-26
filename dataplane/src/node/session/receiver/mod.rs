@@ -701,7 +701,8 @@ impl ReceiverShared {
 
         let mut ranges = Vec::new();
         let mut next_missing = 0u64;
-        while next_missing < total_blocks {
+        // Recompute from completed blocks next round so any remaining gaps are reported then.
+        while next_missing < total_blocks && ranges.len() < lossless_session::MAX_NEED_RANGES {
             if self.complete_blocks.contains(&next_missing) {
                 next_missing += 1;
                 continue;
@@ -1267,6 +1268,61 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn plain_receiver_reports_scattered_losses_over_multiple_rounds() {
+        let limit = lossless_session::MAX_NEED_RANGES as u64;
+        let total = 2 * (limit + 1);
+        let (mut receiver, mut packets) =
+            plain_test_receiver(total, (0..total).step_by(2).collect()).await;
+        for (round_id, missing) in [(0, 1..2 * limit), (1, 2 * limit + 1..total), (2, 0..0)] {
+            receiver
+                .handle_frame(InboundFrame {
+                    bytes: lossless_session::encode_control(
+                        8,
+                        &LosslessSessionControl::SourceDone { round_id },
+                    )
+                    .into(),
+                    peer_id: Some(SOURCE_NODE_ID),
+                })
+                .await
+                .unwrap();
+            let report = recv_plain_need(&mut packets).await;
+            if missing.is_empty() {
+                assert_eq!(report, NeedReport::Complete);
+                assert!(receiver.is_complete());
+                break;
+            }
+            let ranges = missing
+                .step_by(2)
+                .map(|id| MissingBlockRange {
+                    start_block_id: id,
+                    end_block_id: id + 1,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                report,
+                NeedReport::Plain {
+                    ranges: ranges.clone()
+                }
+            );
+            assert!(!receiver.is_complete());
+            for range in ranges {
+                receiver
+                    .handle_frame(InboundFrame {
+                        bytes: lossless_session::encode_block_data(
+                            8,
+                            range.start_block_id,
+                            &[1; 8],
+                        )
+                        .into(),
+                        peer_id: Some(SOURCE_NODE_ID),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
     }
 
     #[tokio::test]
