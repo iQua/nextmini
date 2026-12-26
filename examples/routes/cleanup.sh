@@ -36,7 +36,7 @@ echo "- session: $SESSION_NAME"
 echo "- project: $PROJECT_NAME"
 
 if command -v tmux >/dev/null 2>&1; then
-  if [[ $(tmux show-options -qv -t "=$SESSION_NAME" @nextmini_routes 2>/dev/null) == "$ROOT_DIR" ]]; then
+  if [[ $(tmux show-options -qv -t "=$SESSION_NAME:" @nextmini_routes 2>/dev/null) == "$ROOT_DIR" ]]; then
     tmux kill-session -t "=$SESSION_NAME"
   fi
 fi

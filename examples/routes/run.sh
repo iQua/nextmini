@@ -467,12 +467,12 @@ ensure_tmux_session() {
       tmux new-session -d -s "$session" -n routes
       tmux send-keys -t "$session:0.0" "cd \"$ROOT_DIR\"" C-m
     fi
-    tmux set-option -t "=$session" @nextmini_routes "$ROOT_DIR"
+    tmux set-option -t "=$session:" @nextmini_routes "$ROOT_DIR"
     tmux split-window -h -c "$ROOT_DIR" -t "$session:0.0"
     tmux split-window -v -c "$ROOT_DIR" -t "$session:0.0"
     tmux split-window -v -c "$ROOT_DIR" -t "$session:0.1"
     tmux select-layout -t "${session}:0" tiled
-  elif [[ $(tmux show-options -qv -t "=$session" @nextmini_routes) != "$ROOT_DIR" ]]; then
+  elif [[ $(tmux show-options -qv -t "=$session:" @nextmini_routes) != "$ROOT_DIR" ]]; then
     echo "Session $session is not owned by this routes example." >&2
     exit 1
   fi
@@ -840,7 +840,7 @@ else
 fi
 
 if [[ "$KEEP_TMUX" != "true" ]]; then
-  if [[ $(tmux show-options -qv -t "=$SESSION_NAME" @nextmini_routes) == "$ROOT_DIR" ]]; then
+  if [[ $(tmux show-options -qv -t "=$SESSION_NAME:" @nextmini_routes) == "$ROOT_DIR" ]]; then
     tmux kill-session -t "=$SESSION_NAME"
   fi
 fi
