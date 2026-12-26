@@ -79,8 +79,11 @@ def test_failure_reaps_children_and_removes_networks():
         lan = lab.segment("lan")
         host = lab.host("sender")
         host.connect(lan, "192.0.2.1/24")
-        child = host.start("server", "iperf3", "-s", "-p", "0")
-        assert child.process.poll() is None
+        port = str(host.port())
+        child = host.start("server", "iperf3", "-s", "-p", port)
+        child.wait_for(
+            lambda: host.run("ss", "-Hlnt", "sport", "=", f":{port}"), "server listening"
+        )
         raise RuntimeError("intentional")
     assert child.process.poll() is not None
     assert not os.path.exists(f"/proc/{child.process.pid}")
