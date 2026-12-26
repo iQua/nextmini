@@ -626,22 +626,12 @@ async fn handle_connection(
                                     continue;
                                 }
 
-                                // Direct mapping to database schema that matches Metric struct
-                                match sqlx::query(
-                                    r#"
-                                    INSERT INTO metrics (flow_id, local_node_id, remote_node_id, bytes, time_read)
-                                    VALUES ($1, $2, $3, $4, $5)
-                                    "#
-                                )
-                                .bind(metric.flow_id.as_ref())
-                                .bind(metric.local_node_id as i32)
-                                .bind(metric.remote_node_id as i32)
-                                .bind(metric.bytes as i32)
-                                .bind(metric.time_read)
-                                .execute(&*db_pool)
-                                .await {
-                                    Ok(_) => {},
-                                    Err(e) => error!("Failed to insert metric: {}", e)
+                                if let Err(e) = db::insert_metric(&db_pool, &metric).await {
+                                    error!(
+                                        node_id = metric.local_node_id,
+                                        flow_id = ?metric.flow_id,
+                                        "Failed to insert metric: {e}"
+                                    );
                                 }
                             }
                         } else {
