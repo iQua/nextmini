@@ -447,7 +447,7 @@ impl LosslessRuntime {
         } else {
             fec_policy::derive_sender_policy(&self.config)?
         };
-        let block_size = fec_policy::validate_block_size(session.block_size)?;
+        let block_size = fec_policy::validate_block_size(session.block_size, &policy.mode)?;
         let plan = BlockPlan::new(req.total_bytes, session.block_size).map_err(|_| {
             PreflightError::InvalidBlockSize {
                 value: session.block_size,

@@ -190,8 +190,9 @@ impl SessionSender {
     /// Build sender state from the validated runtime configuration.
     fn new(cfg: SenderConfig, processors: ProcessorHandle) -> Result<Self, &'static str> {
         let manifest = cfg.manifest;
-        let block_size =
-            usize::try_from(manifest.block_size).map_err(|_| "invalid block size in manifest")?;
+        let block_size = manifest.block_size as usize;
+        super::fec_policy::validate_block_size(block_size, &manifest.mode)
+            .map_err(|_| "invalid block size or symbol count in manifest")?;
         let plan = BlockPlan::new(manifest.total_bytes, block_size)
             .map_err(|_| "invalid block plan for sender")?;
         let pacer = cfg.pacing.map(TokenBucket::new);
