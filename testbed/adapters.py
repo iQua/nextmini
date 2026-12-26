@@ -180,7 +180,6 @@ private_network_port = "{port}"
 public_network_port = "{port}"
 enable_local_interface = true
 tun_interface_name = "nm0"
-restart_on_disconnect = true
 """)
         child = host.start(f"node{i + 1}", "nextmini", "--config-path", cfg)
         # A UDP handshake sent before the previous node binds its socket is lost.

@@ -12,8 +12,8 @@ use serde::de::Deserializer;
 use tracing::{error, info, warn};
 
 use nextmini_messages::{
-    ControllerToDataplane, Flow, FlowLen, FlowSpec, FlowTransport, INVALID, OperatingMode,
-    Protocol, SchedulingDiscipline, TokenBucketSpec,
+    ControllerToDataplane, INVALID, OperatingMode, Protocol, SchedulingDiscipline, TokenBucketSpec,
+    config_diagnostic,
 };
 
 use crate::node::scheduler::drop::DropStrategy;
@@ -58,6 +58,34 @@ impl LosslessRuntimeSessionMode {
     }
 }
 
+fn normalized_address(value: &str) -> String {
+    let address = value.trim();
+    if address.is_empty() || address.contains("://") {
+        address.to_owned()
+    } else {
+        format!("ws://{address}")
+    }
+}
+
+fn controller_address(value: &str) -> Result<String, String> {
+    let url = normalized_address(value);
+    let parsed = url::Url::parse(&url).map_err(|e| format!("invalid controller_addr: {e}"))?;
+    match parsed.scheme() {
+        "ws" => Ok(url),
+        "wss" => Err("wss:// requires TLS, which the controller does not support. Use ws:// on a trusted network.".into()),
+        _ => Err("controller_addr must use ws:// or host:port".into()),
+    }
+}
+
+// ClapSerde wraps file settings in Option, while LocalConfig keeps the resolved string.
+fn deserialize_controller_address<'de, D: Deserializer<'de>, T: From<String>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    controller_address(&String::deserialize(deserializer)?)
+        .map(T::from)
+        .map_err(serde::de::Error::custom)
+}
+
 #[derive(Parser)]
 #[command(author, version, about)]
 pub struct Args {
@@ -66,8 +94,12 @@ pub struct Args {
     pub controller_addr_override: Option<String>,
 
     /// The path to the configuration file.
-    #[arg(short, long, default_value = "config.toml")]
-    pub config_path: String,
+    #[arg(
+        short,
+        long,
+        help = "Configuration file (defaults to config.toml if present)"
+    )]
+    pub config_path: Option<String>,
 
     /// All other configuration options for the dataplane node.
     #[clap(flatten)]
@@ -76,10 +108,12 @@ pub struct Args {
 
 /// Configuration options for the dataplane, read from a configuration file or from the command-line.
 #[derive(ClapSerde, Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LocalConfig {
     /// The server address.
     #[default("".to_string())]
     #[arg(long)]
+    #[serde(deserialize_with = "deserialize_controller_address")]
     pub controller_addr: String,
 
     /// Timeout (ms) for establishing the initial WebSocket connection to the controller.
@@ -124,6 +158,7 @@ pub struct LocalConfig {
     /// The port for the connection-on-demand TCP server operating in both normal and max mode to listen on
     #[default(8081)]
     #[arg(skip)]
+    #[serde(skip)]
     pub max_server_port: u16,
 
     #[default(0)]
@@ -155,7 +190,6 @@ pub struct LocalConfig {
     #[arg(long)]
     pub enable_local_interface: bool,
 
-    /// This is not used in metrics collector.
     /// The interval at which metrics are collected and sent to the controller.
     #[default(5)]
     #[arg(long)]
@@ -213,11 +247,6 @@ pub struct LocalConfig {
     #[arg(long)]
     pub mtu: i32,
 
-    /// Set if the node should restart when the connection to the server is lost.
-    #[default(false)]
-    #[arg(long)]
-    pub restart_on_disconnect: bool,
-
     /// Maximum microseconds to hold a flow waiting for a missing TCP segment before emitting newer data.
     #[default(500)]
     #[arg(long)]
@@ -242,27 +271,26 @@ pub struct LocalConfig {
     /// The local network address.
     #[default(default_local_address())]
     #[arg(skip)]
+    #[serde(skip)]
     pub local_address: Ipv4Addr,
 
     /// The tun virtual base network address from the controller.
     #[default(default_virtual_base_addr())]
     #[arg(skip)]
+    #[serde(skip)]
     pub virtual_base_addr: Ipv4Addr,
 
     /// The user-space network address.
     #[default(default_user_space_address())]
     #[arg(skip)]
+    #[serde(skip)]
     pub user_space_address: Ipv4Addr,
 
     /// The user-space base network address.
     #[default(default_user_space_base_addr())]
     #[arg(skip)]
+    #[serde(skip)]
     pub user_space_base_addr: Ipv4Addr,
-
-    /// The external network address.
-    #[default(default_external_base_address())]
-    #[arg(skip)]
-    pub external_base_address: Ipv4Addr,
 
     /// The external base network address.
     #[default(default_external_base_addr())]
@@ -276,12 +304,14 @@ pub struct LocalConfig {
 
     /// The transport protocol: TCP or QUIC.
     #[default(Protocol::Tcp)]
-    #[arg(long, value_enum)]
+    #[arg(skip)]
+    #[serde(skip)]
     pub protocol: Protocol,
 
     /// The scheduling discipline.
     #[default(SchedulingDiscipline::Fifo)]
-    #[arg(long, value_enum)]
+    #[arg(skip)]
+    #[serde(skip)]
     pub scheduler_type: SchedulingDiscipline,
 
     /// The capacity of each scheduler queue.
@@ -302,6 +332,7 @@ pub struct LocalConfig {
     /// The operating mode.
     #[default(OperatingMode::Normal)]
     #[arg(skip)]
+    #[serde(skip)]
     pub operating_mode: OperatingMode,
 
     /// If true, dataplane packet channels apply backpressure instead of
@@ -309,22 +340,6 @@ pub struct LocalConfig {
     #[default(false)]
     #[arg(long)]
     pub channel_backpressure: bool,
-
-    /// The flow config received from the controller.
-    #[default(vec![Flow {
-        controller_id: None,
-        src_node_id: 0,
-        dst_node_id: 0,
-        route_id: None,
-        flow_spec: FlowSpec {
-            flow_len: FlowLen::Bytes(1_000_000_000),
-            flow_rate: None,
-            flow_weight: None,
-            transport: FlowTransport::Tcp,
-        },
-    }])]
-    #[arg(skip)]
-    pub flow: Vec<Flow>,
 
     /// The user space client port automatically assigned by dataplane.
     #[default(45535)]
@@ -388,12 +403,19 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
-    /// Creates a `LocalConfig` from a TOML string while applying ClapSerde defaults.
+    fn parse_file(input: &str) -> Result<Self, String> {
+        toml::from_str::<<Self as ClapSerde>::Opt>(input)
+            .map(Self::from)
+            .map_err(|e| config_diagnostic(input, e.span(), e.message()))
+    }
+
     #[cfg(feature = "python-extension")]
     #[allow(dead_code)]
-    pub fn from_toml_str(toml_str: &str) -> Result<LocalConfig, toml::de::Error> {
-        let mut opt: <LocalConfig as ClapSerde>::Opt = toml::from_str(toml_str)?;
-        let mut config = LocalConfig::from(&mut opt);
+    pub fn from_toml_str(toml_str: &str) -> Result<Self, String> {
+        let mut config = Self::parse_file(toml_str)?;
+        if config.controller_addr.is_empty() {
+            return Err("missing controller_addr".into());
+        }
         config.normalize();
         Ok(config)
     }
@@ -459,48 +481,45 @@ impl LocalConfig {
         (enforce, gap_timeout, backlog)
     }
 
-    /// Parses config file from config.toml.
-    fn from_file_and_args() -> (LocalConfig, Option<String>) {
-        let mut args = Args::parse();
-
-        let mut cfgs = match std::fs::read_to_string(&args.config_path) {
-            Ok(content) => match toml::from_str::<<LocalConfig as ClapSerde>::Opt>(&content) {
-                Ok(cfgs) => LocalConfig::from(cfgs).merge(&mut args.args),
-                Err(e) => {
-                    info!("Failed to parse config file (with error: {e}), using default values.");
-                    LocalConfig::from(&mut args.args)
-                }
-            },
-            Err(e) => {
-                let fname = &args.config_path.clone();
-                info!(
-                    "Failed to read the config file '{fname}' (with error: {e}), using default values."
-                );
-                LocalConfig::from(&mut args.args)
+    fn from_args(mut args: Args) -> Result<Self, String> {
+        // Clap includes the original value in parser errors. Addresses may contain credentials.
+        let positional = args
+            .controller_addr_override
+            .as_deref()
+            .map(controller_address)
+            .transpose()?;
+        if let Some(addr) = &mut args.args.controller_addr {
+            *addr = controller_address(addr)?;
+        }
+        let path = args.config_path.as_deref().unwrap_or("config.toml");
+        let mut config = match std::fs::read_to_string(path) {
+            Ok(content) => Self::parse_file(&content).map_err(|e| format!("{path}: {e}"))?,
+            Err(e) if args.config_path.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+                Self::default()
             }
+            Err(e) => return Err(format!("Cannot read configuration file {path}: {e}")),
         };
-
-        let controller_addr_args = args.controller_addr_override;
-
-        // remembers which config file produced this configuration so namespace children can reuse it
-        cfgs.config_path = args.config_path.clone();
-
-        (cfgs, controller_addr_args)
+        config = config.merge(&mut args.args);
+        if let Some(addr) = positional {
+            config.controller_addr = addr;
+        }
+        if config.controller_addr.is_empty() {
+            return Err(format!(
+                "{path}: missing controller_addr. Supply a controller address in the file or on the command line."
+            ));
+        }
+        config.config_path = path.to_owned();
+        config.normalize();
+        Ok(config)
     }
 
     /// Creates a new instance of LocalConfig.
     pub fn new() -> LocalConfig {
-        let (mut cfgs, controller_addr_args) = Self::from_file_and_args();
-
-        // overrides controller_addr from command line if provided
-        if let Some(addr) = controller_addr_args {
-            cfgs.controller_addr = addr;
-        }
-
-        cfgs.normalize();
-        cfgs.populate_runtime_defaults();
-
-        cfgs
+        let mut config = Self::from_args(Args::parse()).unwrap_or_else(|message| {
+            clap::Error::raw(clap::error::ErrorKind::ValueValidation, message).exit()
+        });
+        config.populate_runtime_defaults();
+        config
     }
 
     /// Normalizes user-provided values that have runtime validity constraints.
@@ -510,18 +529,7 @@ impl LocalConfig {
     }
 
     fn normalize_controller_addr(&mut self) {
-        let trimmed = self.controller_addr.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-
-        // Allow controller_addr to be specified as either a full websocket URL (ws:// / wss://)
-        // or as a host:port pair (e.g., 127.0.0.1:3000).
-        if trimmed.contains("://") {
-            self.controller_addr = trimmed.to_string();
-        } else {
-            self.controller_addr = format!("ws://{trimmed}");
-        }
+        self.controller_addr = normalized_address(&self.controller_addr);
     }
 
     /// Populates runtime-derived defaults such as interface addresses when they are missing.
@@ -673,15 +681,9 @@ impl LocalConfig {
                         // calculates the local, user space and external addresses for the node
                         self.local_address = node_id.ip_addr(virtual_base_addr, net_mask);
                         self.user_space_address = node_id.ip_addr(user_space_base_addr, net_mask);
-                        // self.external_address = node_id.ip_addr(external_base_addr, net_mask);
                         self.max_server_port = max_server_port;
                         self.scheduler_type = scheduler_type;
                         self.operating_mode = node_spec.operating_mode;
-                    }
-
-                    // Adds flows message.
-                    ControllerToDataplane::AddFlows { flows } => {
-                        self.flow = flows;
                     }
 
                     _ => {
@@ -703,47 +705,39 @@ impl LocalConfig {
 
 /// Lossless session configuration knobs (consumed when the lossless subsystem is enabled).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LosslessConfig {
     /// Default data block size in bytes.
     pub default_block_size: usize,
 
     /// Local lossless runtime mode. `cloudcast` uses plain block payloads striped across tree scopes.
-    #[serde(default)]
     pub session_mode: LosslessRuntimeSessionMode,
 
     /// Optional token-bucket for data pacing (bytes/sec, bucket size bytes).
     pub data_bucket: Option<TokenBucketSpec>,
 
     /// Grace period (ms) to wait for receiver READY during session start.
-    #[serde(default = "default_ready_grace_ms")]
     pub ready_grace_ms: u64,
 
     /// Maximum time to wait for post-`SourceDone` receiver feedback before aborting.
-    #[serde(default = "default_peer_report_timeout_ms")]
     pub peer_report_timeout_ms: u64,
 
     /// Global kill-switch for FEC sessions. When false, all FEC session requests are rejected.
-    #[serde(default = "default_fec_enabled")]
     pub fec_enabled: bool,
 
     /// Default `symbols_per_block` used when runtime derives sender manifests internally.
-    #[serde(default = "default_fec_default_symbols_per_block")]
     pub fec_default_symbols_per_block: u32,
 
     /// Tree IDs used for FEC symbol striping.
-    #[serde(default = "default_fec_default_tree_ids")]
     pub fec_default_tree_ids: Vec<u16>,
 
     /// Optional tree weights used by tree-scoped Cloudcast striping.
-    #[serde(default)]
     pub fec_default_tree_weights: Vec<f64>,
 
     /// Number of Cloudcast stripes/partitions used to quantize tree weights.
-    #[serde(default)]
     pub cloudcast_stripes: usize,
 
     /// Explicit Cloudcast stripe-to-tree table. Entry `i` is the tree used by stripe `i`.
-    #[serde(default)]
     pub cloudcast_stripe_tree_ids: Vec<u16>,
 
     /// Capacity of the runtime actor mailbox that forwards inbound lossless
@@ -783,28 +777,9 @@ impl Default for LosslessConfig {
     }
 }
 
-const fn default_ready_grace_ms() -> u64 {
-    1500
-}
-
-const fn default_peer_report_timeout_ms() -> u64 {
-    15_000
-}
-
-const fn default_fec_enabled() -> bool {
-    false
-}
-
-const fn default_fec_default_symbols_per_block() -> u32 {
-    32
-}
-
-fn default_fec_default_tree_ids() -> Vec<u16> {
-    vec![0]
-}
-
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IntegrationTreeConfig {
     pub tree_id: usize,
     #[serde(deserialize_with = "deserialize_edge_pairs")]
@@ -813,6 +788,7 @@ pub struct IntegrationTreeConfig {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IntegrationTestConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -955,12 +931,6 @@ fn default_user_space_base_addr() -> Ipv4Addr {
     Ipv4Addr::new(192, 168, 0, 0)
 }
 
-// The external base address for default external client.
-fn default_external_base_address() -> Ipv4Addr {
-    Ipv4Addr::new(172, 16, 8, 3)
-}
-
-// The external base address for external traffic.
 fn default_external_base_addr() -> Ipv4Addr {
     Ipv4Addr::new(172, 16, 8, 3)
 }
@@ -971,13 +941,132 @@ fn default_netmask() -> Ipv4Addr {
 
 #[cfg(test)]
 mod tests {
+    use super::Args;
     use super::{
         IntegrationNodeRole, IntegrationTestConfig, LocalConfig, LosslessConfig,
         LosslessRuntimeSessionMode, deserialize_edge_pairs,
     };
+    use clap::Parser;
+    use clap_serde_derive::ClapSerde;
     use serde::Deserialize;
     use std::net::Ipv4Addr;
     use std::time::Duration;
+
+    #[test]
+    fn rejects_unknown_dataplane_settings_at_every_level() {
+        for input in [
+            "mtuu = 9000",
+            "[integration_test]\nreceived_ids = [1]",
+            "[[integration_test.trees]]\ntree_id = 0\nedges = [1, 2]\ntypo = 1",
+            "[lossless_runtime_config]\ndefault_block_size = 8500\nfec_enable = true",
+            "[lossless_runtime_config]\ndefault_block_size = 8500\ndata_bucket = { rate = 5, bucket_size = 4, typo = 1 }",
+        ] {
+            assert!(
+                toml::from_str::<<LocalConfig as ClapSerde>::Opt>(input).is_err(),
+                "accepted {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ineffective_dataplane_settings() {
+        for input in [
+            "protocol = 'quic'",
+            "scheduler_type = 'wrr'",
+            "restart_on_disconnect = true",
+            "operating_mode = 'max'",
+            "max_server_port = 0",
+            "flow = []",
+            "local_address = '10.0.0.1'",
+            "virtual_base_addr = '10.0.0.0'",
+            "user_space_address = '192.168.0.1'",
+            "user_space_base_addr = '192.168.0.0'",
+            "external_base_address = '172.16.8.3'",
+        ] {
+            assert!(
+                toml::from_str::<<LocalConfig as ClapSerde>::Opt>(input).is_err(),
+                "accepted {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ineffective_dataplane_flags() {
+        for (flag, value) in [
+            ("--protocol", "quic"),
+            ("--scheduler-type", "wrr"),
+            ("--restart-on-disconnect", "true"),
+        ] {
+            assert!(
+                Args::try_parse_from(["nextmini", flag, value]).is_err(),
+                "accepted {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_controller_schemes_fail_for_both_address_flags() {
+        for args in [
+            vec!["nextmini", "wss://controller.example"],
+            vec!["nextmini", "--controller-addr", "wss://controller.example"],
+        ] {
+            let parsed = Args::try_parse_from(args).unwrap();
+            let error = LocalConfig::from_args(parsed).unwrap_err();
+            assert!(error.contains("wss://") && error.contains("TLS"), "{error}");
+            assert!(!error.contains("controller.example"));
+        }
+    }
+
+    #[test]
+    fn explicit_config_path_is_required_even_with_an_address_override() {
+        let path =
+            std::env::temp_dir().join(format!("missing-nextmini-{}.toml", std::process::id()));
+        let file = path.to_str().unwrap();
+        let args = Args::try_parse_from(["nextmini", "--config-path", file, "localhost"]).unwrap();
+        let error = LocalConfig::from_args(args).unwrap_err();
+        assert!(error.contains(file), "{error}");
+    }
+
+    #[test]
+    fn reports_the_file_line_and_unknown_dataplane_key() {
+        let path =
+            std::env::temp_dir().join(format!("invalid-nextmini-{}.toml", std::process::id()));
+        let file = path.to_str().unwrap();
+        std::fs::write(
+            &path,
+            "node_id = 1\n[lossless_runtime_config]\nfec_enable = true",
+        )
+        .unwrap();
+        let args = Args::try_parse_from(["nextmini", "--config-path", file, "localhost"]).unwrap();
+        let result = LocalConfig::from_args(args);
+        std::fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.contains(file) && error.contains("line 3") && error.contains("fec_enable"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn partial_lossless_config_inherits_field_defaults() {
+        let config: <LocalConfig as ClapSerde>::Opt =
+            toml::from_str("[lossless_runtime_config]\nfec_enabled = true").unwrap();
+        let lossless = LocalConfig::from(config).lossless_runtime_config;
+        assert!(lossless.fec_enabled);
+        assert_eq!(
+            lossless.default_block_size,
+            LosslessConfig::default().default_block_size
+        );
+    }
+
+    #[cfg(feature = "python-extension")]
+    #[test]
+    fn refuses_wss_instead_of_retrying_without_tls_support() {
+        let error = LocalConfig::from_toml_str("controller_addr = 'wss://controller.example'")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("wss://") && error.contains("TLS"), "{error}");
+    }
 
     #[test]
     fn default_reorder_tolerances_match_defaults() {
