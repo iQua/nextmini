@@ -146,13 +146,21 @@ derp:
             if set(regions) != {"999"} or regions["999"]["Nodes"][0]["HostName"] != "control.test":
                 raise RuntimeError("Unexpected DERP map")
         self.cli(0, "ping", "--until-direct", "--timeout=1s", "-c", "6", self.address(1))
+        # A discovery pong can precede the first usable encrypted IP path.
+        for i, node in enumerate(self.nodes):
+            node.wait_for(
+                lambda i=i: self.hosts[i].ping(self.address(1 - i)), "kernel ICMP over tailscale0"
+            )
         self.check_direct()
 
     def check_direct(self):
-        status = json.loads(self.cli(0, "status", "--json"))
-        (peer,) = status["Peer"].values()
-        if not peer.get("CurAddr"):
-            raise RuntimeError("No direct Tailscale path")
+        for i, node in enumerate(self.nodes):
+            status = json.loads(self.cli(i, "status", "--json"))
+            (peer,) = status["Peer"].values()
+            if not peer.get("CurAddr", "").startswith(self.underlay[1 - i] + ":"):
+                raise RuntimeError("No direct Tailscale path")
+            if "trying bootstrapDNS" in node.log.read_text():
+                raise RuntimeError("tailscaled attempted public bootstrap DNS")
 
     def address(self, i):
         return self.ips[i]

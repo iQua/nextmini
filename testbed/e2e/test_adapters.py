@@ -24,9 +24,6 @@ def test_pair_routes_between_isolated_endpoints(name):
                 assert not host.run("ip", "route", "show", "default")
                 assert host.ping(net.address(1 - i)), net.logs()
             if name == "tailscale":
-                for node in net.nodes:
-                    if "trying bootstrapDNS" in node.log.read_text():
-                        pytest.fail("tailscaled attempted public bootstrap DNS")
                 net.check_derp()
     except WireGuardUnavailable as error:
         pytest.skip(str(error))
