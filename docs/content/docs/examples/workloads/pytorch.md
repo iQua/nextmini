@@ -23,7 +23,7 @@ SSH keys shipped in older checkouts are public. Remove any authorization for tho
 In another terminal, run the following from `examples/pytorch` after all four nodes have registered.
 
 ```bash
-docker compose exec node1 ping -I utun -c 3 10.0.0.4
+docker compose exec node1 ping -c 3 10.0.0.4
 docker compose exec node1 sh run-test.sh
 docker compose exec node1 sh train_lenet5.sh
 ```

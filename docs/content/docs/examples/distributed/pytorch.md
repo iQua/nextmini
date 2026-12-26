@@ -44,7 +44,7 @@ On the swarm manager, locate node 1 by its service label and run the MPI test af
 
 ```bash
 node=$(docker ps -q --filter label=com.docker.swarm.service.name=nextmini-pytorch_node1)
-docker exec "$node" ping -I utun -c 3 10.0.0.4
+docker exec "$node" ping -c 3 10.0.0.4
 docker exec "$node" sh run-test.sh
 docker exec "$node" sh train_lenet5.sh
 ```
