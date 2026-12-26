@@ -8,7 +8,8 @@ use nextmini_messages::lossless_session::{
 
 use crate::node::config::LosslessConfig;
 
-/// Errors reported before a sender session is started.
+/// Errors reported before a sender session is started. `Tbp` carries the reason a TBP sender
+/// preflight (spec, topology, manifest, or controller validation) failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightError {
     InvalidBlockSize { value: usize },
@@ -17,6 +18,7 @@ pub enum PreflightError {
     MissingTreeIds,
     TreeIdsMustBeSortedUnique { tree_ids: Vec<u16> },
     TooManyTreeIds { configured: usize, max: usize },
+    Tbp { reason: String },
 }
 
 /// Runtime-derived sender policy after local validation succeeds.
@@ -111,6 +113,7 @@ impl Display for PreflightError {
                 f,
                 "configured fec tree_ids length {configured} exceeds wire manifest capacity {max}"
             ),
+            Self::Tbp { reason } => write!(f, "TBP sender preflight failed: {reason}"),
         }
     }
 }

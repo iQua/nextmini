@@ -97,6 +97,7 @@ fn manifest(total_bytes: u64) -> LosslessSessionManifest {
         total_bytes,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![0, 1])),
+        tbp: None,
     }
 }
 
@@ -161,7 +162,10 @@ async fn receiver_reports_complete_after_source_done_and_writes_sink() {
         &harness.tx,
         lossless_session::encode_control(
             SESSION_ID,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         ),
     )
     .await;
@@ -218,7 +222,10 @@ async fn receiver_replies_complete_on_later_source_done_after_local_completion()
         &harness.tx,
         lossless_session::encode_control(
             SESSION_ID,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         ),
     )
     .await;
@@ -242,7 +249,10 @@ async fn receiver_replies_complete_on_later_source_done_after_local_completion()
         &harness.tx,
         lossless_session::encode_control(
             SESSION_ID,
-            &LosslessSessionControl::SourceDone { round_id: 1 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 1,
+                per_tree_sent: Vec::new(),
+            },
         ),
     )
     .await;
@@ -286,7 +296,10 @@ async fn receiver_reports_missing_blocks_after_source_done_for_incomplete_block(
         &harness.tx,
         lossless_session::encode_control(
             SESSION_ID,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         ),
     )
     .await;
@@ -339,7 +352,10 @@ async fn receiver_replays_same_missing_status_on_repeated_source_done() {
 
     let source_done = lossless_session::encode_control(
         SESSION_ID,
-        &LosslessSessionControl::SourceDone { round_id: 0 },
+        &LosslessSessionControl::SourceDone {
+            round_id: 0,
+            per_tree_sent: Vec::new(),
+        },
     );
     send_frame(&harness.tx, source_done.clone()).await;
     let (_, first) = recv_control(&mut harness.packet_rx).await;

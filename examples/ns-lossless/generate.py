@@ -4,12 +4,20 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import re
 import sys
+import tomllib
 from typing import Any
 
 
 SOURCE_NODE_ID = 1
 IMPORTED_TOPOLOGY: dict[str, Any] | None = None
+LOSSLESS_MODES = ("fec", "tbp-family", "tbp-generated", "tbp-static-equal", "tbp-static-lp")
+# Static baselines run the TBP data plane over the planner's trees with fixed windows and no
+# prices: an equal split, or a split in proportion to the planner's tree rates (`weight`).
+STATIC_DISPATCH = {"tbp-static-equal": "static-equal", "tbp-static-lp": "static-weighted"}
+TBP_PARAM_RE = re.compile(r"^[a-z_][a-z0-9_]*=.+$")
+CONGESTION_CONTROLS = ("bbr", "cubic", "default")
 
 
 def parse_args() -> argparse.Namespace:
@@ -18,6 +26,52 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--case-name", required=True)
     parser.add_argument("--mode", choices=("plain", "fec"), required=True)
+    parser.add_argument(
+        "--lossless-mode",
+        choices=LOSSLESS_MODES,
+        default="fec",
+        help="fec = legacy round-robin RaptorQ sender; tbp-* = tree backpressure "
+        "(requires --mode fec, which keeps the FEC block geometry).",
+    )
+    parser.add_argument(
+        "--congestion-control",
+        choices=CONGESTION_CONTROLS,
+        default=None,
+        help="TCP congestion control of the shared TBP data sockets "
+        "(cubic with the v5 profile, otherwise bbr). Use 'default' for the kernel default.",
+    )
+    parser.add_argument(
+        "--require-congestion-control",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Fail at startup when the kernel does not accept the congestion control "
+        "(default: true for tbp-* modes).",
+    )
+    parser.add_argument(
+        "--tbp-v",
+        type=float,
+        default=None,
+        help="TBP price target V in symbols (default: the dataplane default).",
+    )
+    parser.add_argument(
+        "--tbp-v-bytes",
+        type=int,
+        default=None,
+        help="TBP price target in bytes; overrides --tbp-v as v_bytes / symbol_size.",
+    )
+    parser.add_argument(
+        "--tbp-profile",
+        choices=("v5",),
+        help="Load the v5 TBP controller settings before applying --tbp-param overrides.",
+    )
+    parser.add_argument(
+        "--tbp-param",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="Extra [lossless_runtime_config.tbp.params] entry with a TOML value, e.g. "
+        "inbound_backlog=false (repeatable).",
+    )
     parser.add_argument("--receivers", type=int, required=True)
     parser.add_argument("--trees", type=int, required=True)
     parser.add_argument(
@@ -90,6 +144,38 @@ def validate_args(args: argparse.Namespace) -> None:
             raise SystemExit("--solution-json is only supported for FEC runs.")
         if not args.solution_json.exists():
             raise SystemExit(f"--solution-json not found: {args.solution_json}")
+    validate_tbp_args(args)
+
+
+def is_tbp(args: argparse.Namespace) -> bool:
+    return args.lossless_mode.startswith("tbp-")
+
+
+def validate_tbp_args(args: argparse.Namespace) -> None:
+    if is_tbp(args):
+        if args.mode != "fec":
+            raise SystemExit(f"--lossless-mode {args.lossless_mode} requires --mode fec.")
+        if args.tbp_v is not None and not args.tbp_v > 0:
+            raise SystemExit("--tbp-v must be positive.")
+        if args.tbp_v_bytes is not None and args.tbp_v_bytes <= 0:
+            raise SystemExit("--tbp-v-bytes must be positive.")
+        for param in getattr(args, "tbp_param", None) or []:
+            if not TBP_PARAM_RE.match(param):
+                raise SystemExit(f"--tbp-param must be KEY=VALUE with a lowercase key: {param!r}")
+        if args.lossless_mode == "tbp-static-lp" and getattr(args, "solution_json", None) is None:
+            raise SystemExit("--lossless-mode tbp-static-lp needs --solution-json (tree weights).")
+        return
+    tbp_only = {
+        "--congestion-control": args.congestion_control,
+        "--require-congestion-control": args.require_congestion_control,
+        "--tbp-v": args.tbp_v,
+        "--tbp-v-bytes": args.tbp_v_bytes,
+        "--tbp-profile": args.tbp_profile,
+        "--tbp-param": getattr(args, "tbp_param", None),
+    }
+    given = [flag for flag, value in tbp_only.items() if value is not None]
+    if given:
+        raise SystemExit(f"{', '.join(given)} only apply to --lossless-mode tbp-*.")
 
 
 def load_imported_topology(path: pathlib.Path) -> dict[str, Any]:
@@ -107,6 +193,7 @@ def load_imported_topology(path: pathlib.Path) -> dict[str, Any]:
 
     raw_trees = data.get("trees") or []
     trees: list[tuple[int, list[tuple[int, int]]]] = []
+    weights: list[float] = []
     seen_tree_ids: set[int] = set()
     tree_id_mapping: list[dict[str, int]] = []
     for runtime_tree_id, raw_tree in enumerate(raw_trees):
@@ -116,6 +203,7 @@ def load_imported_topology(path: pathlib.Path) -> dict[str, Any]:
         seen_tree_ids.add(solver_tree_id)
         edges = [(int(src), int(dst)) for src, dst in raw_tree["edges"]]
         trees.append((runtime_tree_id, edges))
+        weights.append(float(raw_tree.get("weight", 0.0)))
         tree_id_mapping.append(
             {
                 "solver_tree_id": solver_tree_id,
@@ -142,6 +230,7 @@ def load_imported_topology(path: pathlib.Path) -> dict[str, Any]:
     return {
         "receivers": receivers,
         "trees": trees,
+        "weights": weights,
         "topology_edges": sorted(set(scenario_edges)),
         "n_nodes": max(ordered_nodes),
         "tree_id_mapping": tree_id_mapping,
@@ -259,6 +348,67 @@ def render_tree_blocks(args: argparse.Namespace) -> str:
     return "\n\n".join(blocks)
 
 
+def render_tbp_blocks(args: argparse.Namespace) -> str:
+    """TBP tables: empty for the legacy FEC sender."""
+    if not is_tbp(args):
+        return ""
+    dispatch = STATIC_DISPATCH.get(args.lossless_mode)
+    tree_mode = "family" if dispatch else args.lossless_mode.removeprefix("tbp-")
+    directed_edges = ", ".join(
+        f"[{src}, {dst}]" for src, dst in topology_edges(args.trees, args.receivers)
+    )
+    blocks = [
+        "\n".join(
+            [
+                "[lossless_runtime_config.tbp]",
+                "enabled = true",
+                f'tree_mode = "{tree_mode}"',
+                f"directed_edges = [{directed_edges}]",
+            ]
+        )
+    ]
+    # Keep TOML values as tokens so a repeated override only emits one entry per key.
+    params: dict[str, str] = {}
+    if args.tbp_profile == "v5":
+        profile = pathlib.Path(__file__).with_name("tbp-v5.toml")
+        with profile.open("rb") as f:
+            params = {key: json.dumps(value) for key, value in tomllib.load(f).items()}
+    if args.tbp_v is not None:
+        params["v"] = repr(float(args.tbp_v))
+    if args.tbp_v_bytes is not None:
+        params["v_bytes"] = str(args.tbp_v_bytes)
+    if dispatch:
+        params["dispatch"] = json.dumps(dispatch)
+    if dispatch == "static-weighted":
+        weights = (IMPORTED_TOPOLOGY or {}).get("weights") or []
+        if not weights or not any(w > 0 for w in weights):
+            raise SystemExit("tbp-static-lp needs positive tree weights in the solution JSON.")
+        params["static_weights"] = json.dumps([float(w) for w in weights])
+    for param in args.tbp_param or []:
+        key, value = param.split("=", 1)
+        if key in {"dispatch", "static_weights"} and dispatch:
+            raise SystemExit(f"--tbp-param {key} conflicts with {args.lossless_mode}.")
+        params[key] = value
+    if params:
+        entries = [f"{key} = {value}" for key, value in params.items()]
+        blocks.append("\n".join(["[lossless_runtime_config.tbp.params]", *entries]))
+    congestion_control = args.congestion_control or ("cubic" if args.tbp_profile else "bbr")
+    require = (
+        True if args.require_congestion_control is None else args.require_congestion_control
+    )
+    requested = "" if congestion_control == "default" else congestion_control
+    blocks.append(
+        "\n".join(
+            [
+                "[tcp_edge_tuning]",
+                f'congestion_control = "{requested}"',
+                f"require_congestion_control = {str(require).lower()}",
+            ]
+        )
+    )
+    return "\n\n".join(blocks) + "\n\n"
+
+
 def render_dataplane_config(args: argparse.Namespace, payload_path: pathlib.Path, artifact_dir: pathlib.Path) -> str:
     receivers = ", ".join(
         str(node_id) for node_id in receiver_ids(args.trees, args.receivers)
@@ -292,7 +442,7 @@ fec_enabled = {fec_enabled}
 fec_default_symbols_per_block = {args.symbols_per_block}
 fec_default_tree_ids = [{tree_ids}]
 
-[integration_test]
+{render_tbp_blocks(args)}[integration_test]
 enabled = true
 case_name = "{args.case_name}"
 group_label = "ns-it-{args.case_name}"

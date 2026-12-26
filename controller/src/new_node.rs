@@ -30,7 +30,128 @@ pub struct NodeConnectedEvent {
 #[derive(Debug, Clone)]
 pub enum TopologyEvent {
     NodeConnected(NodeConnectedEvent),
-    NodeLocallyReady { node_id: usize },
+    /// A node is (re-)registering: forget its dial assignments and readiness reports. Emitted
+    /// before the node becomes discoverable by its neighbors.
+    NodeReset {
+        node_id: usize,
+    },
+    /// `dialer_id` has been told (via `AddNode`) to dial `acceptor_id`. Emitted before the
+    /// `AddNode` message is sent so that any readiness report covering the dial arrives later.
+    DialAssigned {
+        dialer_id: usize,
+        acceptor_id: usize,
+    },
+    NodeLocallyReady {
+        node_id: usize,
+        dialed_neighbors: Vec<usize>,
+    },
+}
+
+/// Tracks local topology readiness per node. A node is locally ready once it has reported
+/// `NodeTopologyReady` and its latest reports list every neighbor it was assigned to dial. This
+/// keeps the global gate correct when a lower-ID node is assigned a dial after it already
+/// reported readiness (its stale report does not cover the new dial).
+#[derive(Debug, Default)]
+struct LocalReadiness {
+    assigned_dials: HashMap<usize, HashSet<usize>>,
+    reported_dials: HashMap<usize, HashSet<usize>>,
+}
+
+impl LocalReadiness {
+    /// Forgets every assignment and report involving a (re-)registering node.
+    fn reset_node(&mut self, node_id: usize) {
+        self.assigned_dials.remove(&node_id);
+        self.reported_dials.remove(&node_id);
+        for dials in self
+            .assigned_dials
+            .values_mut()
+            .chain(self.reported_dials.values_mut())
+        {
+            dials.remove(&node_id);
+        }
+    }
+
+    fn assign_dial(&mut self, dialer_id: usize, acceptor_id: usize) {
+        self.assigned_dials
+            .entry(dialer_id)
+            .or_default()
+            .insert(acceptor_id);
+    }
+
+    fn record_report(&mut self, node_id: usize, dialed_neighbors: Vec<usize>) {
+        self.reported_dials
+            .entry(node_id)
+            .or_default()
+            .extend(dialed_neighbors);
+    }
+
+    /// Assigned dials not yet confirmed by a readiness report.
+    fn missing_dials(&self, node_id: usize) -> Vec<usize> {
+        let reported = self.reported_dials.get(&node_id);
+        let mut missing: Vec<usize> = self
+            .assigned_dials
+            .get(&node_id)
+            .into_iter()
+            .flatten()
+            .filter(|acceptor_id| reported.is_none_or(|dialed| !dialed.contains(acceptor_id)))
+            .copied()
+            .collect();
+        missing.sort_unstable();
+        missing
+    }
+
+    fn is_ready(&self, node_id: usize) -> bool {
+        self.reported_dials.contains_key(&node_id) && self.missing_dials(node_id).is_empty()
+    }
+
+    fn ready_count(&self) -> usize {
+        self.reported_dials
+            .keys()
+            .filter(|&&node_id| self.is_ready(node_id))
+            .count()
+    }
+}
+
+/// Which nodes received `TopologyReady` since they last (re-)registered. Level-triggered: once
+/// every expected node is connected and locally ready, every connected node that has not been
+/// told yet is told, so a node that restarts after the first broadcast gets `TopologyReady`
+/// again (and the others get no duplicate).
+#[derive(Debug, Default)]
+struct TopologyReadyNotifier {
+    notified: HashSet<usize>,
+}
+
+impl TopologyReadyNotifier {
+    /// A (re-)registering node must be told again.
+    fn reset_node(&mut self, node_id: usize) {
+        self.notified.remove(&node_id);
+    }
+
+    /// Connected nodes owed `TopologyReady` (sorted); empty until every expected node is
+    /// connected and locally ready.
+    fn pending(
+        &self,
+        expected_node_count: usize,
+        connected_nodes: &HashSet<usize>,
+        local_readiness: &LocalReadiness,
+    ) -> Vec<usize> {
+        if connected_nodes.len() != expected_node_count
+            || local_readiness.ready_count() != expected_node_count
+        {
+            return Vec::new();
+        }
+        let mut pending: Vec<usize> = connected_nodes
+            .iter()
+            .filter(|node_id| !self.notified.contains(node_id))
+            .copied()
+            .collect();
+        pending.sort_unstable();
+        pending
+    }
+
+    fn mark_notified(&mut self, node_id: usize) {
+        self.notified.insert(node_id);
+    }
 }
 
 /// A background task that checks if all the expected nodes have connected, and performs additional
@@ -42,7 +163,7 @@ pub async fn new_node_connected(
     db_pool: Arc<Pool<Postgres>>,
 ) {
     let mut config_dispatched = false;
-    let mut topology_ready_sent = false;
+    let mut topology_ready = TopologyReadyNotifier::default();
     let mut start_time = None;
     let expected_node_count = config.topology.compute_node_count();
     let needs_node_addresses = config
@@ -50,7 +171,7 @@ pub async fn new_node_connected(
         .iter()
         .any(|spec| spec.operating_mode == OperatingMode::Max);
     let mut connected_nodes = HashSet::new();
-    let mut locally_ready_nodes = HashSet::new();
+    let mut local_readiness = LocalReadiness::default();
 
     loop {
         let event = match event_receiver.recv().await {
@@ -122,52 +243,68 @@ pub async fn new_node_connected(
                     }
                 }
             }
-            TopologyEvent::NodeLocallyReady { node_id } => {
-                if locally_ready_nodes.insert(node_id) {
+            TopologyEvent::NodeReset { node_id } => {
+                local_readiness.reset_node(node_id);
+                topology_ready.reset_node(node_id);
+            }
+            TopologyEvent::DialAssigned {
+                dialer_id,
+                acceptor_id,
+            } => {
+                local_readiness.assign_dial(dialer_id, acceptor_id);
+            }
+            TopologyEvent::NodeLocallyReady {
+                node_id,
+                dialed_neighbors,
+            } => {
+                local_readiness.record_report(node_id, dialed_neighbors);
+                let missing = local_readiness.missing_dials(node_id);
+                if missing.is_empty() {
                     info!(
                         "Dataplane node {} reports its local topology is ready.",
                         node_id
+                    );
+                } else {
+                    info!(
+                        "Dataplane node {} reported local readiness before dialing assigned neighbors {:?}; waiting for a newer report.",
+                        node_id, missing
                     );
                 }
             }
         }
 
-        maybe_broadcast_topology_ready(
+        maybe_send_topology_ready(
             expected_node_count,
             &connected_nodes,
-            &locally_ready_nodes,
-            &mut topology_ready_sent,
+            &local_readiness,
+            &mut topology_ready,
             node_ws.clone(),
         )
         .await;
     }
 }
 
-async fn maybe_broadcast_topology_ready(
+async fn maybe_send_topology_ready(
     expected_node_count: Option<usize>,
     connected_nodes: &HashSet<usize>,
-    locally_ready_nodes: &HashSet<usize>,
-    topology_ready_sent: &mut bool,
+    local_readiness: &LocalReadiness,
+    topology_ready: &mut TopologyReadyNotifier,
     node_ws: NodeWriterMap,
 ) {
     let Some(expected_node_count) = expected_node_count else {
         return;
     };
-
-    if *topology_ready_sent {
+    let pending = topology_ready.pending(expected_node_count, connected_nodes, local_readiness);
+    if pending.is_empty() {
         return;
     }
-
-    if connected_nodes.len() == expected_node_count
-        && locally_ready_nodes.len() == expected_node_count
-    {
-        *topology_ready_sent = true;
-
-        info!(
-            "All dataplane nodes have finished wiring their topologies. Broadcasting topology-ready signal."
-        );
-
-        send_topology_ready(node_ws).await;
+    info!(
+        "All dataplane nodes have finished wiring their topologies. Sending the topology-ready \
+         signal to nodes {:?}.",
+        pending
+    );
+    for node_id in send_topology_ready(node_ws, &pending).await {
+        topology_ready.mark_notified(node_id);
     }
 }
 
@@ -368,13 +505,19 @@ async fn send_node_addresses(config: Config, node_ws: NodeWriterMap, db_pool: Ar
     }
 }
 
-async fn send_topology_ready(node_ws: NodeWriterMap) {
+/// Sends `TopologyReady` to `node_ids`; returns the nodes it was delivered to (a node without a
+/// writer or with a failed send stays pending).
+async fn send_topology_ready(node_ws: NodeWriterMap, node_ids: &[usize]) -> Vec<usize> {
     let node_ws_guard = node_ws.read().await;
-    info!(
-        "Broadcasting topology-ready signal to {} dataplane nodes.",
-        node_ws_guard.len()
-    );
-    for (node_id, writer) in node_ws_guard.iter() {
+    let mut delivered = Vec::with_capacity(node_ids.len());
+    for node_id in node_ids {
+        let Some(writer) = node_ws_guard.get(node_id) else {
+            warn!(
+                "No websocket writer for node {} while sending topology-ready.",
+                node_id
+            );
+            continue;
+        };
         let msg = ControllerToDataplane::TopologyReady;
         if let Err(err) = writer
             .lock()
@@ -395,6 +538,124 @@ async fn send_topology_ready(node_ws: NodeWriterMap) {
                 "Failed to send the topology-ready message to node {}: {}.",
                 node_id, err
             );
+            continue;
         }
+        delivered.push(*node_id);
+    }
+    delivered
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::{LocalReadiness, TopologyReadyNotifier};
+
+    /// A node that restarts after the first `TopologyReady` gets it again once the
+    /// topology is ready again; nodes already told get no duplicate.
+    #[test]
+    fn topology_ready_reaches_a_restarted_node_again() {
+        let mut readiness = LocalReadiness::default();
+        let mut notifier = TopologyReadyNotifier::default();
+        let connected: HashSet<usize> = [1, 2, 3].into();
+        readiness.assign_dial(1, 2);
+        readiness.assign_dial(1, 3);
+        readiness.assign_dial(2, 3);
+        assert!(notifier.pending(3, &connected, &readiness).is_empty());
+        readiness.record_report(3, Vec::new());
+        readiness.record_report(2, vec![3]);
+        assert!(
+            notifier.pending(3, &connected, &readiness).is_empty(),
+            "node 1 is not ready yet"
+        );
+        readiness.record_report(1, vec![2, 3]);
+        assert!(notifier.pending(2, &connected, &readiness).is_empty());
+        assert_eq!(notifier.pending(3, &connected, &readiness), vec![1, 2, 3]);
+        for node_id in [1, 2, 3] {
+            notifier.mark_notified(node_id);
+        }
+        assert!(notifier.pending(3, &connected, &readiness).is_empty());
+
+        // node 3 restarts: nobody is told until its links are reported again, then only node 3
+        readiness.reset_node(3);
+        notifier.reset_node(3);
+        assert!(notifier.pending(3, &connected, &readiness).is_empty());
+        readiness.assign_dial(1, 3);
+        readiness.assign_dial(2, 3);
+        readiness.record_report(3, Vec::new());
+        assert!(
+            notifier.pending(3, &connected, &readiness).is_empty(),
+            "the dialers have not re-confirmed their links to node 3"
+        );
+        readiness.record_report(1, vec![3]);
+        readiness.record_report(2, vec![3]);
+        assert_eq!(notifier.pending(3, &connected, &readiness), vec![3]);
+        notifier.mark_notified(3);
+        assert!(notifier.pending(3, &connected, &readiness).is_empty());
+    }
+
+    #[test]
+    fn local_readiness_requires_every_assigned_dial() {
+        let mut readiness = LocalReadiness::default();
+        readiness.assign_dial(1, 2);
+        readiness.assign_dial(1, 3);
+
+        // acceptor-only nodes are ready as soon as they report
+        readiness.record_report(2, Vec::new());
+        assert!(readiness.is_ready(2));
+
+        readiness.record_report(1, vec![2]);
+        assert!(!readiness.is_ready(1));
+        assert_eq!(readiness.missing_dials(1), vec![3]);
+        assert_eq!(readiness.ready_count(), 1);
+
+        readiness.record_report(1, vec![2, 3]);
+        assert!(readiness.is_ready(1));
+        assert_eq!(readiness.ready_count(), 2);
+
+        // nodes that never reported are not ready
+        assert!(!readiness.is_ready(3));
+    }
+
+    #[test]
+    fn stale_report_does_not_cover_a_dial_assigned_later() {
+        let mut readiness = LocalReadiness::default();
+        // node 1 registered first and reported ready with no neighbors
+        readiness.record_report(1, Vec::new());
+        assert!(readiness.is_ready(1));
+
+        // node 4 registers later; node 1 (lower ID) is assigned to dial it
+        readiness.assign_dial(1, 4);
+        assert!(!readiness.is_ready(1));
+
+        // a duplicate of the earlier report (processed late) must not satisfy the new dial
+        readiness.record_report(1, Vec::new());
+        assert!(!readiness.is_ready(1));
+
+        readiness.record_report(1, vec![4]);
+        assert!(readiness.is_ready(1));
+
+        // duplicate assignments from concurrent registrations are idempotent
+        readiness.assign_dial(1, 4);
+        assert!(readiness.is_ready(1));
+    }
+
+    #[test]
+    fn re_registration_requires_fresh_reports_for_the_restarted_link() {
+        let mut readiness = LocalReadiness::default();
+        readiness.assign_dial(1, 4);
+        readiness.record_report(1, vec![4]);
+        readiness.record_report(4, Vec::new());
+        assert_eq!(readiness.ready_count(), 2);
+
+        // node 4 restarts: its old link no longer counts for node 1
+        readiness.reset_node(4);
+        assert!(!readiness.is_ready(4));
+        readiness.assign_dial(1, 4);
+        assert!(!readiness.is_ready(1));
+
+        readiness.record_report(4, Vec::new());
+        readiness.record_report(1, vec![4]);
+        assert_eq!(readiness.ready_count(), 2);
     }
 }

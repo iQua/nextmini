@@ -10,6 +10,38 @@ use crate::node::{FlowId, RECEIVE_BUF_SIZE};
 
 static PACKET_BUFFER_POOL: Mutex<Vec<BytesMut>> = Mutex::new(Vec::new());
 
+/// Length of the `u32` big-endian prefix of a framed packet (`[len][packet bytes]`).
+pub(crate) const FRAME_LEN_BYTES: usize = std::mem::size_of::<u32>();
+
+/// Per-thread `PACKET_BUFFER_POOL` counters so tests can prove a path never touches the pool.
+#[cfg(test)]
+pub(crate) mod pool_stats {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACQUIRED: Cell<u64> = const { Cell::new(0) };
+        static DETACHED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_acquired() {
+        ACQUIRED.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn record_detached() {
+        DETACHED.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Pool buffers handed out on this thread.
+    pub(crate) fn acquired() -> u64 {
+        ACQUIRED.with(Cell::get)
+    }
+
+    /// Pooled buffers detached from the pool (frozen into `Bytes`) on this thread.
+    pub(crate) fn detached() -> u64 {
+        DETACHED.with(Cell::get)
+    }
+}
+
 /// Maximum serialized IPv4 packet size supported by the packet envelope.
 pub(crate) const MAX_FRAMED_PACKET_SIZE: usize = u16::MAX as usize;
 /// IPv4, TCP, and private lossless-option bytes around a lossless frame.
@@ -36,6 +68,8 @@ impl PacketBuf {
             .pop()
             .unwrap_or_else(|| BytesMut::with_capacity(RECEIVE_BUF_SIZE));
         buf.truncate(0);
+        #[cfg(test)]
+        pool_stats::record_acquired();
         PacketBuf {
             buf: Some(buf),
             pooled: true,
@@ -92,6 +126,10 @@ impl PacketBuf {
     /// A pooled buffer is detached from the pool: it is not returned on drop, so the pool
     /// allocates a replacement on demand and never hands out storage the `Bytes` still views.
     pub fn into_bytes(mut self) -> Bytes {
+        #[cfg(test)]
+        if self.pooled {
+            pool_stats::record_detached();
+        }
         self.buf
             .take()
             .expect("packet buffer already released")
@@ -111,14 +149,6 @@ impl PacketBuf {
     /// Provides read-only access to the stored bytes.
     pub fn as_slice(&self) -> &[u8] {
         self.deref()
-    }
-
-    /// Provides mutable access to the currently initialised bytes.
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.buf
-            .as_mut()
-            .expect("packet buffer already released")
-            .as_mut()
     }
 }
 
@@ -151,11 +181,23 @@ impl Drop for PacketBuf {
     }
 }
 
+/// Backing storage of a [`Packet`].
+#[derive(Debug)]
+enum PacketStorage {
+    /// Packet bytes at offset 0 of a pooled or vector-backed buffer (TUN, UDP, local sockets,
+    /// locally built packets).
+    Pooled(PacketBuf),
+    /// The exact received frame `[u32 BE len][packet bytes]` (allocation of exactly
+    /// `FRAME_LEN_BYTES + len` bytes, never a slab): the packet is `frame[4..]`, clones are
+    /// refcount bumps, and the frame is forwarded verbatim without re-framing.
+    Shared(Bytes),
+}
+
 #[derive(Debug)]
 pub struct Packet {
     pub flow_id: FlowId,
     pub packet_size: usize,
-    buffer: PacketBuf,
+    storage: PacketStorage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +225,29 @@ impl Packet {
         Self {
             flow_id,
             packet_size: actual_size,
-            buffer,
+            storage: PacketStorage::Pooled(buffer),
+        }
+    }
+
+    /// Wraps one exact `[u32 BE len][packet bytes]` frame without copying it.
+    pub(crate) fn from_frame(frame: Bytes) -> Self {
+        debug_assert!(
+            frame.len() >= FRAME_LEN_BYTES,
+            "frame shorter than its prefix"
+        );
+        debug_assert_eq!(
+            frame
+                .get(..FRAME_LEN_BYTES)
+                .map(|prefix| u32::from_be_bytes(prefix.try_into().expect("prefix")) as usize),
+            Some(frame.len() - FRAME_LEN_BYTES),
+            "frame prefix must match the frame length"
+        );
+        let packet_size = frame.len().saturating_sub(FRAME_LEN_BYTES);
+        let flow_id = Self::get_flow_id_from_buf(&frame[FRAME_LEN_BYTES.min(frame.len())..]);
+        Self {
+            flow_id,
+            packet_size,
+            storage: PacketStorage::Shared(frame),
         }
     }
 
@@ -195,10 +259,36 @@ impl Packet {
 
     /// Returns a read-only view over the packet payload.
     pub fn bytes(&self) -> &[u8] {
-        &self.buffer[..self.packet_size]
+        match &self.storage {
+            PacketStorage::Pooled(buffer) => &buffer[..self.packet_size],
+            PacketStorage::Shared(frame) => {
+                &frame[FRAME_LEN_BYTES..FRAME_LEN_BYTES + self.packet_size]
+            }
+        }
     }
 
-    #[cfg(feature = "python-extension")]
+    /// The stored frame while its prefix still matches `packet_size`.
+    fn exact_frame(&self) -> Option<&Bytes> {
+        match &self.storage {
+            PacketStorage::Shared(frame) if frame.len() == FRAME_LEN_BYTES + self.packet_size => {
+                Some(frame)
+            }
+            _ => None,
+        }
+    }
+
+    /// The complete `[u32 BE len][packet bytes]` wire frame when the packet is stored as one
+    /// (received frames), so writers can send it without re-framing.
+    pub(crate) fn wire_frame(&self) -> Option<&[u8]> {
+        self.exact_frame().map(|frame| &frame[..])
+    }
+
+    /// Zero-copy handle on the complete `[u32 BE len][packet bytes]` frame of a received packet
+    /// (an `O(1)` refcount bump), or `None` when the packet must be framed with a copy.
+    pub fn framed_bytes(&self) -> Option<Bytes> {
+        self.exact_frame().cloned()
+    }
+
     pub fn tcp_payload_range(&self) -> Option<std::ops::Range<usize>> {
         self.tcp_payload_bounds().map(|(start, end)| start..end)
     }
@@ -281,7 +371,12 @@ impl Packet {
         let Some((start, end)) = self.tcp_payload_bounds() else {
             return Err(self);
         };
-        Ok(self.buffer.into_bytes().slice(start..end))
+        Ok(match self.storage {
+            PacketStorage::Pooled(buffer) => buffer.into_bytes().slice(start..end),
+            PacketStorage::Shared(frame) => {
+                frame.slice(FRAME_LEN_BYTES + start..FRAME_LEN_BYTES + end)
+            }
+        })
     }
 
     /// Returns the FEC tree id when this packet carries a lossless-session FEC data frame.
@@ -296,11 +391,18 @@ impl Packet {
     #[cfg(feature = "python-extension")]
     pub fn into_bytes(self) -> Bytes {
         let packet_size = self.packet_size;
-        let bytes = Bytes::from_owner(self.buffer);
-        if bytes.len() > packet_size {
-            bytes.slice(..packet_size)
-        } else {
-            bytes
+        match self.storage {
+            PacketStorage::Pooled(buffer) => {
+                let bytes = Bytes::from_owner(buffer);
+                if bytes.len() > packet_size {
+                    bytes.slice(..packet_size)
+                } else {
+                    bytes
+                }
+            }
+            PacketStorage::Shared(frame) => {
+                frame.slice(FRAME_LEN_BYTES..FRAME_LEN_BYTES + packet_size)
+            }
         }
     }
 
@@ -539,8 +641,16 @@ impl Packet {
 
 impl Clone for Packet {
     fn clone(&self) -> Self {
-        // Duplicate the underlying bytes; flow_id will be recomputed consistently.
-        Packet::from_vec(self.bytes().to_vec())
+        match &self.storage {
+            // Duplicate the underlying bytes; flow_id will be recomputed consistently.
+            PacketStorage::Pooled(_) => Packet::from_vec(self.bytes().to_vec()),
+            // O(1): share the received frame.
+            PacketStorage::Shared(frame) => Self {
+                flow_id: Self::get_flow_id_from_buf(self.bytes()),
+                packet_size: self.packet_size,
+                storage: PacketStorage::Shared(frame.clone()),
+            },
+        }
     }
 }
 
@@ -584,6 +694,110 @@ mod tests {
             churn.prepare_uninit(RECEIVE_BUF_SIZE).fill(0xFF);
         }
         assert_eq!(&payload[..], b"pooled payload");
+    }
+
+    /// `[u32 BE len][packet bytes]` in one exact allocation, as `read_packet` produces it.
+    fn frame_of(packet: &Packet) -> Bytes {
+        let mut frame = Vec::with_capacity(FRAME_LEN_BYTES + packet.packet_size);
+        frame.extend_from_slice(&(packet.packet_size as u32).to_be_bytes());
+        frame.extend_from_slice(packet.bytes());
+        Bytes::from(frame)
+    }
+
+    fn lossless_wire_packet(payload: &[u8]) -> Packet {
+        Packet::build_ipv4_tcp_packet_with_lossless_meta(
+            Ipv4Addr::new(10, 0, 0, 1),
+            4000,
+            Ipv4Addr::new(10, 0, 0, 2),
+            5000,
+            Some(LosslessTransportMeta {
+                session_id: 42,
+                tree_id: Some(3),
+            }),
+            payload,
+        )
+    }
+
+    #[test]
+    fn shared_packet_clone_shares_the_frame_allocation() {
+        let wire = lossless_wire_packet(&[0xAB; 256]);
+        let frame = frame_of(&wire);
+        let packet = Packet::from_frame(frame.clone());
+        assert_eq!(packet.bytes(), wire.bytes());
+        assert_eq!(packet.flow_id, wire.flow_id);
+        assert_eq!(packet.lossless_fec_tree_id(), Some(3));
+
+        let clones: Vec<Packet> = (0..8).map(|_| packet.clone()).collect();
+        for clone in &clones {
+            assert_eq!(
+                clone.bytes().as_ptr(),
+                packet.bytes().as_ptr(),
+                "O(1) clone"
+            );
+            assert_eq!(clone.packet_size, packet.packet_size);
+            assert_eq!(clone.flow_id, packet.flow_id);
+            let framed = clone.framed_bytes().expect("received frame");
+            assert_eq!(framed.as_ptr(), frame.as_ptr());
+            assert_eq!(framed, frame);
+        }
+        drop((packet, clones));
+        assert!(frame.is_unique(), "clones release the shared frame");
+    }
+
+    #[test]
+    fn shared_packet_views_are_slices_of_the_frame_without_pool_traffic() {
+        let (acquired, detached) = (pool_stats::acquired(), pool_stats::detached());
+        let wire = lossless_wire_packet(b"shared payload");
+        let frame = frame_of(&wire);
+        let packet = Packet::from_frame(frame.clone());
+        assert_eq!(packet.wire_frame(), Some(&frame[..]));
+        assert_eq!(packet.bytes().as_ptr(), frame[FRAME_LEN_BYTES..].as_ptr());
+
+        let payload = packet.into_tcp_payload_bytes().expect("tcp payload");
+        assert_eq!(&payload[..], b"shared payload");
+        let frame_range = frame.as_ptr_range();
+        assert!(
+            frame_range.contains(&payload.as_ptr()),
+            "payload is a frame slice"
+        );
+        assert_eq!(
+            (pool_stats::acquired(), pool_stats::detached()),
+            (acquired, detached),
+            "shared packets never use PACKET_BUFFER_POOL"
+        );
+
+        // pooled packets keep their existing semantics (and the counter works)
+        let mut buf = PacketBuf::new();
+        buf.prepare_uninit(wire.packet_size)
+            .copy_from_slice(wire.bytes());
+        let pooled = Packet::new(wire.packet_size, buf);
+        assert!(pooled.framed_bytes().is_none());
+        assert!(pooled.wire_frame().is_none());
+        let copy = pooled.clone();
+        assert_ne!(
+            copy.bytes().as_ptr(),
+            pooled.bytes().as_ptr(),
+            "pooled clones copy"
+        );
+        assert_eq!(
+            &pooled.into_tcp_payload_bytes().expect("tcp payload")[..],
+            b"shared payload"
+        );
+        assert_eq!(pool_stats::acquired(), acquired + 1);
+        assert_eq!(pool_stats::detached(), detached + 1);
+    }
+
+    #[test]
+    fn framed_bytes_requires_the_frame_to_match_the_packet_size() {
+        let wire = lossless_wire_packet(&[1; 32]);
+        let mut packet = Packet::from_frame(frame_of(&wire));
+        assert!(packet.framed_bytes().is_some());
+        packet.packet_size -= 1;
+        assert!(
+            packet.framed_bytes().is_none() && packet.wire_frame().is_none(),
+            "a resized packet no longer matches its frame prefix and must be re-framed"
+        );
+        assert_eq!(packet.bytes(), &wire.bytes()[..wire.packet_size - 1]);
     }
 
     #[test]

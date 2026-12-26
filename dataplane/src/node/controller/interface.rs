@@ -1,25 +1,27 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
-#[cfg(feature = "python-extension")]
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+
+use ahash::AHashMap;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 #[cfg(feature = "python-extension")]
 use tokio::sync::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Duration, Instant, interval, timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async, tungstenite::protocol::Message,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use nextmini_messages::{
     ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupId,
-    GroupRoutingTableEntry, MULTITREE_STRIDE,
+    GroupRoutingTableEntry, GroupTreeEdges, MULTITREE_STRIDE,
 };
 
+use crate::node::NodeId;
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::lossless_unicast::LosslessUnicastFlowManager;
@@ -28,15 +30,36 @@ use crate::node::flow::client::UserSpaceClientHandle;
 use crate::node::flow::server::UserSpaceServerHandle;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::network::scope::TransportScope;
+use crate::node::network::tcp::verify_required_congestion_control;
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::packet::Packet;
-use crate::node::processor::ProcessorHandle;
+use crate::node::processor::{ProcessorHandle, TransportResetEvent, TransportResetReason};
 #[cfg(feature = "python-extension")]
 use crate::node::python::interface::{PythonEvent, PythonInterfaceHandle};
 use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::session::api::LosslessRuntimeHandle;
+use crate::node::session::runtime::GroupTreeLookup;
 
 const LOSSLESS_GROUP_ROUTE_QUIET_PERIOD: Duration = Duration::from_millis(500);
+
+/// Delay before re-dialing a neighbor whose `Default` data edge closed; doubles per attempt.
+const RESET_REDIAL_INITIAL_DELAY: Duration = Duration::from_millis(100);
+
+/// Upper bound for the delay between re-dials after a closed data edge.
+const RESET_REDIAL_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// Re-dials after a closed data edge before giving up (about a minute); a neighbor that comes
+/// back later re-registers, and the controller's `AddNode` dials it again.
+const RESET_REDIAL_MAX_ATTEMPTS: u32 = 36;
+
+/// Delay before re-dialing a neighbor after a bounded connect gave up; doubles per attempt.
+const DIAL_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(2);
+
+/// Upper bound for the delay between neighbor re-dial attempts.
+const DIAL_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+
+/// Per-tree edge lists of the latest `InstallGroupRoutes` of every `(group, source)`.
+type GroupTreeCache = Arc<RwLock<AHashMap<(u64, NodeId), Vec<GroupTreeEdges>>>>;
 
 #[derive(Clone)]
 pub struct ControllerInterfaceHandle {
@@ -45,23 +68,30 @@ pub struct ControllerInterfaceHandle {
     northbridge_sender: mpsc::UnboundedSender<DataplaneToController>,
     #[cfg(feature = "python-extension")]
     python_interface: Arc<Mutex<Option<PythonInterfaceHandle>>>,
+    /// Written by the controller receiver before it publishes `GroupRoutesInstalled`.
+    group_trees: GroupTreeCache,
 }
+
+/// Handles returned by [`ControllerInterfaceHandle::try_new`].
+pub type ControllerInterfaceParts = (
+    ControllerInterfaceHandle,
+    LosslessRuntimeHandle,
+    ControllerReporterHandle,
+    FlowStatsReporterHandle,
+);
 
 /// The handle for the controller interface, which allows sending messages to the controller.
 impl ControllerInterfaceHandle {
-    pub async fn new(
-        config: LocalConfig,
-    ) -> (
-        Self,
-        LosslessRuntimeHandle,
-        ControllerReporterHandle,
-        FlowStatsReporterHandle,
-    ) {
+    /// Connect to the controller and start the node's actors. Fails on startup errors (an
+    /// invalid controller address, a failed StartUp send, an invalid TBP configuration, or a
+    /// missing required congestion control); an unreachable controller is retried forever.
+    pub async fn try_new(config: LocalConfig) -> Result<ControllerInterfaceParts, String> {
         // creates an unbounded channel, the 'northbridge', for sending messages to the controller
         let (northbridge_sender, northbridge_receiver) = mpsc::unbounded_channel();
 
         // connects to the controller over WebSockets
-        let (config, processors, ws_stream) = ControllerInterfaceHandle::connect(config).await;
+        let (config, processors, ws_stream) =
+            ControllerInterfaceHandle::try_connect(config).await?;
 
         let (sender_stream, receiver_stream) = ws_stream.split();
 
@@ -80,6 +110,7 @@ impl ControllerInterfaceHandle {
             northbridge_sender,
             #[cfg(feature = "python-extension")]
             python_interface: python_interface.clone(),
+            group_trees: GroupTreeCache::default(),
         };
 
         let reporter = ControllerReporterHandle::new(
@@ -111,9 +142,20 @@ impl ControllerInterfaceHandle {
             TcpMaxClient::new(config.clone(), processors.clone(), reporter.clone());
         processors.connect_tcp_max_client(tcp_max_client).await;
 
-        // creates the lossless runtime handle with the correct processors
-        let lossless_runtime =
-            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
+        // creates the lossless runtime handle with the correct processors; with TBP enabled it
+        // shares the node-wide TBP services (fast-path registry, control plane, data edges)
+        let tbp_services = processors
+            .transport_registry()
+            .tbp()
+            .map(|tbp| tbp.services());
+        // TBP senders without explicit trees use the family trees of the installed group routes
+        let lossless_runtime = LosslessRuntimeHandle::with_group_trees(
+            processors.clone(),
+            config.lossless_runtime_config.clone(),
+            tbp_services,
+            Some(controller_interface.group_tree_lookup()),
+        );
+        // also links the runtime to the TBP control readers for local control delivery
         processors.connect_lossless_handle(lossless_runtime.clone());
 
         // creates the lossless unicast flow manager with the correct processors
@@ -130,6 +172,8 @@ impl ControllerInterfaceHandle {
             controller: controller_interface.clone(),
             config: config.clone(),
             receiver_stream,
+            transport_resets: processors.transport_registry().subscribe_resets(),
+            transport_resets_open: true,
             processors: processors.clone(),
             reporter: reporter.clone(),
             user_space_client,
@@ -145,6 +189,10 @@ impl ControllerInterfaceHandle {
             pending_lossless_flows: Vec::new(),
             expected_neighbor_count: 0,
             connected_neighbor_count: 0,
+            assigned_dials: HashMap::new(),
+            dialed_neighbors: BTreeSet::new(),
+            dial_generations: HashMap::new(),
+            dial_retry_initial_delay: DIAL_RETRY_INITIAL_DELAY,
             neighbor_addrs: HashMap::new(),
             connected_scopes: HashSet::new(),
             routes_installed: false,
@@ -164,22 +212,32 @@ impl ControllerInterfaceHandle {
             controller_receiver.run().await;
         });
 
-        (
+        Ok((
             controller_interface,
             lossless_runtime,
             reporter,
             flowstats_reporter,
-        )
+        ))
     }
 
-    pub async fn connect(
+    /// Connect to the controller (retrying until it answers), send StartUp, apply the
+    /// controller's settings, validate the TBP prerequisites, and start the processors.
+    pub async fn try_connect(
         mut config: LocalConfig,
-    ) -> (
-        LocalConfig,
-        ProcessorHandle,
-        WebSocketStream<MaybeTlsStream<TcpStream>>,
-    ) {
-        let url = url::Url::parse(&config.controller_addr).unwrap();
+    ) -> Result<
+        (
+            LocalConfig,
+            ProcessorHandle,
+            WebSocketStream<MaybeTlsStream<TcpStream>>,
+        ),
+        String,
+    > {
+        let url = url::Url::parse(&config.controller_addr).map_err(|err| {
+            format!(
+                "invalid controller address {:?}: {err}",
+                config.controller_addr
+            )
+        })?;
         let mut ws_stream: WebSocketStream<MaybeTlsStream<TcpStream>>;
         let connect_timeout = Duration::from_millis(config.controller_connect_timeout_ms.max(1));
 
@@ -223,10 +281,14 @@ impl ControllerInterfaceHandle {
             node_id: config.node_id.to_string().parse().ok(),
         };
 
+        let startup_bytes = rmp_serde::to_vec(&startup_msg)
+            .map_err(|err| format!("Failed to encode the startup message: {err}"))?;
         ws_stream
-            .send(Message::binary(rmp_serde::to_vec(&startup_msg).unwrap()))
+            .send(Message::binary(startup_bytes))
             .await
-            .expect("Failed to send the startup message to the controller");
+            .map_err(|err| {
+                format!("Failed to send the startup message to the controller: {err}")
+            })?;
 
         // waits for the controller's response
         if let Some(response) = ws_stream.next().await {
@@ -236,10 +298,82 @@ impl ControllerInterfaceHandle {
             error!("No response has been received from controller.");
         }
 
+        // TBP prerequisites depend on the protocol assigned by the controller
+        if let Err(e) = config.validate_tbp() {
+            error!(node_id = config.node_id, error = %e, "Invalid TBP configuration.");
+            return Err(format!("Invalid TBP configuration: {e}"));
+        }
+        if config.tbp_enabled()
+            && let Err(e) = verify_required_congestion_control(&config.tcp_edge_tuning)
+        {
+            error!(node_id = config.node_id, error = %e, "Required TCP congestion control is unavailable.");
+            return Err(format!(
+                "Required TCP congestion control is unavailable: {e}"
+            ));
+        }
+
         // starts the processor actor
         let processors = ProcessorHandle::new(config.clone());
 
-        (config, processors, ws_stream)
+        Ok((config, processors, ws_stream))
+    }
+
+    /// Family trees of the latest `InstallGroupRoutes` for `(group_id, src_node_id)` (tree ids
+    /// as installed by the controller), or `None` when none were installed or the group left
+    /// the directory.
+    // used by the Python bindings; the dataplane binary never reads it
+    #[allow(dead_code)]
+    pub fn group_tree_topologies(
+        &self,
+        group_id: u64,
+        src_node_id: NodeId,
+    ) -> Option<Vec<GroupTreeEdges>> {
+        self.group_trees
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(group_id, src_node_id))
+            .cloned()
+    }
+
+    /// Shared read access to the group tree cache (for the lossless runtime).
+    fn group_tree_lookup(&self) -> GroupTreeLookup {
+        let group_trees = Arc::clone(&self.group_trees);
+        Arc::new(move |group_id, src_node_id| {
+            group_trees
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&(group_id, src_node_id))
+                .cloned()
+        })
+    }
+
+    /// Record (or, when empty, forget) the tree topologies of one group route install.
+    fn store_group_tree_topologies(
+        &self,
+        group_id: GroupId,
+        src_node_id: NodeId,
+        trees: &[GroupTreeEdges],
+    ) {
+        let mut cache = self
+            .group_trees
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (group_id as u64, src_node_id);
+        if trees.is_empty() {
+            cache.remove(&key);
+        } else {
+            cache.insert(key, trees.to_vec());
+        }
+    }
+
+    /// Forget the tree topologies of every group missing from the installed directory.
+    fn retain_group_tree_topologies(&self, groups: &HashSet<GroupId>) {
+        self.group_trees
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(group_id, _), _| {
+                usize::try_from(*group_id).is_ok_and(|group_id| groups.contains(&group_id))
+            });
     }
 
     /// Sends a message to the controller.
@@ -302,6 +436,11 @@ pub struct ControllerToDataplaneReceiver {
     controller: ControllerInterfaceHandle,
     config: LocalConfig,
     receiver_stream: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    /// Transport resets of this node's processors: a closed `Default` data edge to a neighbor
+    /// this node dials is dialed again.
+    transport_resets: broadcast::Receiver<TransportResetEvent>,
+    /// Cleared if the reset channel closes (the registry outlives the node, so it never does).
+    transport_resets_open: bool,
     processors: ProcessorHandle,
 
     // reports metrics to controller
@@ -323,6 +462,14 @@ pub struct ControllerToDataplaneReceiver {
     pending_lossless_flows: Vec<Flow>,
     expected_neighbor_count: usize,
     connected_neighbor_count: usize,
+    /// Neighbors this node was told to dial (`AddNode`) and the address to dial; each counts
+    /// once toward topology.
+    assigned_dials: HashMap<usize, String>,
+    /// Neighbors whose counted (`Default`) transport this node dialed successfully.
+    dialed_neighbors: BTreeSet<usize>,
+    /// Bumped on every `AddNode` for a neighbor so stale scheduled re-dials are ignored.
+    dial_generations: HashMap<usize, u64>,
+    dial_retry_initial_delay: Duration,
     neighbor_addrs: HashMap<usize, String>,
     connected_scopes: HashSet<(usize, TransportScope)>,
     routes_installed: bool,
@@ -336,7 +483,21 @@ pub struct ControllerToDataplaneReceiver {
 }
 
 enum ControllerLocalEvent {
-    AttemptActivateLossless { nonce: u64 },
+    AttemptActivateLossless {
+        nonce: u64,
+    },
+    /// Re-dials a neighbor whose bounded connect gave up.
+    RetryDial {
+        remote_node_id: usize,
+        generation: u64,
+        attempt: u32,
+    },
+    /// Re-dials a neighbor whose `Default` data edge closed.
+    RedialAfterReset {
+        remote_node_id: usize,
+        generation: u64,
+        attempt: u32,
+    },
 }
 
 impl ControllerToDataplaneReceiver {
@@ -378,6 +539,19 @@ impl ControllerToDataplaneReceiver {
                         }
                     };
                 }
+                reset = self.transport_resets.recv(), if self.transport_resets_open => {
+                    match reset {
+                        Ok(event) => self.on_transport_reset(event),
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => warn!(
+                            node_id = self.config.node_id,
+                            skipped,
+                            "Controller receiver lagged behind transport resets; continuing"
+                        ),
+                        Err(broadcast::error::RecvError::Closed) => {
+                            self.transport_resets_open = false;
+                        }
+                    }
+                }
                 Some(event) = self.local_event_receiver.recv() => {
                     info!(
                         node_id = self.config.node_id,
@@ -399,16 +573,9 @@ impl ControllerToDataplaneReceiver {
                 remote_node_id,
                 remote_addr,
             } => {
-                self.expected_neighbor_count += 1;
                 self.neighbor_addrs
                     .insert(remote_node_id, remote_addr.clone());
-                self.ensure_scope_connection(
-                    remote_node_id,
-                    remote_addr,
-                    TransportScope::Default,
-                    true,
-                )
-                .await;
+                self.dial_neighbor(remote_node_id, remote_addr).await;
             }
 
             ControllerToDataplane::AddNodeAddress {
@@ -438,6 +605,10 @@ impl ControllerToDataplaneReceiver {
                     self.config.node_id
                 );
 
+                // TBP control frames follow the same unicast next hops, hop by hop
+                if let Some(tbp) = self.processors.transport_registry().tbp() {
+                    tbp.control_plane().install_unicast_routes(&routes);
+                }
                 self.processors.update_routing_table(routes).await;
                 self.processors.sync_workers().await;
                 self.routes_installed = true;
@@ -517,6 +688,12 @@ impl ControllerToDataplaneReceiver {
                     "Controller topology-ready arrived; evaluating lossless topology gate"
                 );
 
+                // TBP senders start now: they never wait for group routes (their startup
+                // quorum checks every overlay edge in-band); this gate never closes again
+                self.lossless_runtime
+                    .set_controller_topology_ready(true)
+                    .await;
+
                 // Emit Python event so Python code can wait for topology ready
                 #[cfg(feature = "python-extension")]
                 if let Some(py_if) = self.python_handle().await {
@@ -559,6 +736,9 @@ impl ControllerToDataplaneReceiver {
                     self.deactivate_lossless_topology().await;
                 }
                 self.processors.update_group_directory(groups.clone()).await;
+                self.controller.retain_group_tree_topologies(
+                    &groups.iter().map(|entry| entry.group_id).collect(),
+                );
                 self.group_ip_by_id.clear();
                 self.installed_group_route_ids.clear();
                 for entry in &groups {
@@ -581,7 +761,14 @@ impl ControllerToDataplaneReceiver {
                 group_id,
                 src_node_id,
                 routes,
+                tree_topologies,
             } => {
+                // first: a TBP-Family source may send as soon as `GroupRoutesInstalled` is out
+                self.controller.store_group_tree_topologies(
+                    group_id,
+                    src_node_id,
+                    &tree_topologies,
+                );
                 self.deactivate_lossless_topology().await;
                 info!(
                     "Installing multicast routes for group {} from src {} on node {} ({} entries).",
@@ -601,7 +788,15 @@ impl ControllerToDataplaneReceiver {
                     route_count = routes.len(),
                     "Preparing scoped transports before multicast route install"
                 );
-                self.ensure_tree_scope_connections(&routes).await;
+                if self.config.tbp_enabled() {
+                    // TBP multiplexes every tree onto the shared `Default` data socket.
+                    info!(
+                        node_id = self.config.node_id,
+                        group_id, src_node_id, "TBP enabled; skipping per-tree scoped transports"
+                    );
+                } else {
+                    self.ensure_tree_scope_connections(&routes).await;
+                }
                 info!(
                     node_id = self.config.node_id,
                     group_id,
@@ -711,7 +906,129 @@ impl ControllerToDataplaneReceiver {
                     );
                 }
             }
+            ControllerLocalEvent::RetryDial {
+                remote_node_id,
+                generation,
+                attempt,
+            } => {
+                if self.dial_generations.get(&remote_node_id) != Some(&generation)
+                    || self.dialed_neighbors.contains(&remote_node_id)
+                {
+                    info!(
+                        node_id = self.config.node_id,
+                        remote_node_id, generation, "Ignoring stale neighbor re-dial"
+                    );
+                    return;
+                }
+                self.attempt_neighbor_dial(remote_node_id, generation, attempt)
+                    .await;
+            }
+            ControllerLocalEvent::RedialAfterReset {
+                remote_node_id,
+                generation,
+                attempt,
+            } => {
+                if self.dial_generations.get(&remote_node_id) != Some(&generation)
+                    || self.dialed_neighbors.contains(&remote_node_id)
+                {
+                    info!(
+                        node_id = self.config.node_id,
+                        remote_node_id, generation, "Ignoring stale re-dial after a closed edge"
+                    );
+                    return;
+                }
+                let Some(remote_addr) = self.assigned_dials.get(&remote_node_id).cloned() else {
+                    return;
+                };
+                if self
+                    .dial_neighbor_transports(remote_node_id, remote_addr)
+                    .await
+                {
+                    info!(
+                        node_id = self.config.node_id,
+                        remote_node_id, attempt, "Re-dialed a neighbor after its data edge closed"
+                    );
+                } else if attempt + 1 < RESET_REDIAL_MAX_ATTEMPTS {
+                    self.schedule_reset_redial(remote_node_id, generation, attempt + 1);
+                } else {
+                    error!(
+                        node_id = self.config.node_id,
+                        remote_node_id,
+                        attempts = RESET_REDIAL_MAX_ATTEMPTS,
+                        "Giving up re-dialing a neighbor after its data edge closed; waiting for \
+                         the controller to announce it again"
+                    );
+                }
+            }
         }
+    }
+
+    /// A transport reset: only a closed edge (`EdgeClosed`) is acted on. `Replaced` is emitted
+    /// for every re-registration, including this node's own re-dials, so reacting to it would
+    /// tear down the edge it just built. The closed scope is forgotten so it can be dialed
+    /// again; a closed `Default` edge to a neighbor this node dials (the lower id dials, `Tree`
+    /// scopes are dialed per route) un-counts the neighbor and schedules a re-dial of its
+    /// transports with a backoff.
+    fn on_transport_reset(&mut self, event: TransportResetEvent) {
+        let TransportResetEvent {
+            scoped_node,
+            epoch,
+            reason,
+        } = event;
+        let remote_node_id = scoped_node.remote_node_id;
+        let scope = scoped_node.scope;
+        if reason != TransportResetReason::EdgeClosed {
+            debug!(
+                node_id = self.config.node_id,
+                remote_node_id,
+                ?scope,
+                epoch,
+                "Transport replaced; nothing to re-dial"
+            );
+            return;
+        }
+        self.connected_scopes.remove(&(remote_node_id, scope));
+        if scope != TransportScope::Default
+            || self.config.node_id >= remote_node_id
+            || !self.assigned_dials.contains_key(&remote_node_id)
+        {
+            info!(
+                node_id = self.config.node_id,
+                remote_node_id,
+                ?scope,
+                epoch,
+                "Transport closed; not re-dialed from this side"
+            );
+            return;
+        }
+        if self.dialed_neighbors.remove(&remote_node_id) {
+            self.connected_neighbor_count = self.connected_neighbor_count.saturating_sub(1);
+        }
+        let generation = {
+            let generation = self.dial_generations.entry(remote_node_id).or_default();
+            *generation += 1;
+            *generation
+        };
+        warn!(
+            node_id = self.config.node_id,
+            remote_node_id, epoch, "Data edge to a neighbor closed; re-dialing it"
+        );
+        self.schedule_reset_redial(remote_node_id, generation, 0);
+    }
+
+    fn schedule_reset_redial(&self, remote_node_id: usize, generation: u64, attempt: u32) {
+        let delay = RESET_REDIAL_INITIAL_DELAY
+            .saturating_mul(2u32.saturating_pow(attempt.min(16)))
+            .min(RESET_REDIAL_MAX_DELAY);
+        let sender = self.local_event_sender.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = sender.send(ControllerLocalEvent::RedialAfterReset {
+                remote_node_id,
+                generation,
+                attempt,
+            });
+        });
     }
 
     fn schedule_lossless_activation_attempt(&self, nonce: u64) {
@@ -746,8 +1063,132 @@ impl ControllerToDataplaneReceiver {
         });
     }
 
+    /// Dials a neighbor the controller assigned to this node (the lower node id of each pair
+    /// dials the higher one).
+    ///
+    /// An `AddNode` for an already connected neighbor means that neighbor re-registered (e.g. it
+    /// restarted): all of its transports are dropped and dialed again. With TBP enabled, the
+    /// `Control` socket is dialed first and only the `Default` data socket counts toward
+    /// topology, so `NodeTopologyReady` never precedes the control socket.
+    async fn dial_neighbor(&mut self, remote_node_id: usize, remote_addr: String) {
+        if self.dialed_neighbors.remove(&remote_node_id) {
+            warn!(
+                node_id = self.config.node_id,
+                remote_node_id,
+                "AddNode for an already connected neighbor (it re-registered); re-dialing all of its transports"
+            );
+            self.connected_neighbor_count = self.connected_neighbor_count.saturating_sub(1);
+            self.connected_scopes
+                .retain(|&(scoped_remote, _)| scoped_remote != remote_node_id);
+        }
+
+        if self
+            .assigned_dials
+            .insert(remote_node_id, remote_addr)
+            .is_none()
+        {
+            self.expected_neighbor_count += 1;
+        }
+
+        if self.local_topology_ready_sent {
+            // A neighbor was (re-)assigned after this node reported readiness; report again once
+            // the link is up so the controller's topology-ready gate includes it.
+            info!(
+                node_id = self.config.node_id,
+                remote_node_id,
+                "Neighbor assigned after local topology readiness; re-arming readiness report"
+            );
+            self.local_topology_ready_sent = false;
+        }
+
+        // a new generation invalidates re-dials scheduled for an older AddNode
+        let generation = {
+            let generation = self.dial_generations.entry(remote_node_id).or_default();
+            *generation += 1;
+            *generation
+        };
+        self.attempt_neighbor_dial(remote_node_id, generation, 0)
+            .await;
+    }
+
+    /// Dials an assigned neighbor once and schedules a delayed re-dial if it fails.
+    async fn attempt_neighbor_dial(
+        &mut self,
+        remote_node_id: usize,
+        generation: u64,
+        attempt: u32,
+    ) {
+        let Some(remote_addr) = self.assigned_dials.get(&remote_node_id).cloned() else {
+            error!(
+                node_id = self.config.node_id,
+                remote_node_id, "No dial address recorded for neighbor"
+            );
+            return;
+        };
+
+        if !self
+            .dial_neighbor_transports(remote_node_id, remote_addr)
+            .await
+        {
+            self.schedule_dial_retry(remote_node_id, generation, attempt);
+        }
+    }
+
+    /// Dials `Control` (TBP only) then `Default`. Returns whether both are connected.
+    async fn dial_neighbor_transports(
+        &mut self,
+        remote_node_id: usize,
+        remote_addr: String,
+    ) -> bool {
+        if self.config.tbp_enabled()
+            && !self
+                .ensure_scope_connection(
+                    remote_node_id,
+                    remote_addr.clone(),
+                    TransportScope::Control,
+                    false,
+                )
+                .await
+        {
+            error!(
+                node_id = self.config.node_id,
+                remote_node_id,
+                "TBP control socket could not be established; not dialing the data socket"
+            );
+            return false;
+        }
+
+        self.ensure_scope_connection(remote_node_id, remote_addr, TransportScope::Default, true)
+            .await
+    }
+
+    fn schedule_dial_retry(&self, remote_node_id: usize, generation: u64, attempt: u32) {
+        let delay = self
+            .dial_retry_initial_delay
+            .saturating_mul(2u32.saturating_pow(attempt))
+            .min(DIAL_RETRY_MAX_DELAY);
+        warn!(
+            node_id = self.config.node_id,
+            remote_node_id,
+            retry = attempt + 1,
+            delay_ms = delay.as_millis() as u64,
+            "Neighbor dial failed; scheduling a re-dial"
+        );
+
+        let sender = self.local_event_sender.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = sender.send(ControllerLocalEvent::RetryDial {
+                remote_node_id,
+                generation,
+                attempt: attempt.saturating_add(1),
+            });
+        });
+    }
+
     async fn record_neighbor_connected(&mut self, remote_node_id: usize) {
         self.connected_neighbor_count += 1;
+        self.dialed_neighbors.insert(remote_node_id);
         info!(
             "Dataplane node {} connected to neighbor {} ({}/{} ready).",
             self.config.node_id,
@@ -758,18 +1199,21 @@ impl ControllerToDataplaneReceiver {
         self.maybe_send_local_topology_ready().await;
     }
 
+    /// Dials a scoped transport unless it is already connected. Returns whether it is connected.
+    ///
+    /// A failed dial is logged and left unregistered so that a later request can retry it.
     async fn ensure_scope_connection(
         &mut self,
         remote_node_id: usize,
         remote_addr: String,
         scope: TransportScope,
         count_toward_topology: bool,
-    ) {
+    ) -> bool {
         if !self.connected_scopes.insert((remote_node_id, scope)) {
-            return;
+            return true;
         }
 
-        let network_interface = NetworkInterfaceHandle::new_as_client(
+        let network_interface = match NetworkInterfaceHandle::new_as_client(
             self.config.clone(),
             remote_node_id,
             remote_addr,
@@ -777,7 +1221,21 @@ impl ControllerToDataplaneReceiver {
             self.processors.clone(),
             self.reporter.clone(),
         )
-        .await;
+        .await
+        {
+            Ok(network_interface) => network_interface,
+            Err(e) => {
+                error!(
+                    node_id = self.config.node_id,
+                    remote_node_id,
+                    ?scope,
+                    error = %e,
+                    "Failed to establish scoped transport; leaving it unregistered"
+                );
+                self.connected_scopes.remove(&(remote_node_id, scope));
+                return false;
+            }
+        };
 
         let scheduler = SchedulerHandle::new(self.config.clone(), network_interface);
         let _ = self.processors.add_node(remote_node_id, scope, scheduler);
@@ -785,6 +1243,7 @@ impl ControllerToDataplaneReceiver {
         if count_toward_topology {
             self.record_neighbor_connected(remote_node_id).await;
         }
+        true
     }
 
     async fn ensure_tree_scope_connections(&mut self, routes: &[GroupRoutingTableEntry]) {
@@ -876,6 +1335,7 @@ impl ControllerToDataplaneReceiver {
         self.controller
             .send(DataplaneToController::NodeTopologyReady {
                 node_id: self.config.node_id,
+                dialed_neighbors: self.dialed_neighbors.iter().copied().collect(),
             })
             .await;
     }
@@ -991,7 +1451,9 @@ impl ControllerToDataplaneReceiver {
             pending_lossless_flows = self.pending_lossless_flows.len(),
             "Publishing topology-ready to lossless runtime"
         );
-        self.lossless_runtime.set_topology_ready(true).await;
+        self.lossless_runtime
+            .set_legacy_group_topology_ready(true)
+            .await;
         self.flush_pending_lossless_flows();
     }
 
@@ -1003,9 +1465,11 @@ impl ControllerToDataplaneReceiver {
         self.lossless_topology_ready = false;
         info!(
             node_id = self.config.node_id,
-            "Lossless topology changed; closing runtime admission until worker route sync completes"
+            "Lossless topology changed; closing legacy sender admission until worker route sync completes"
         );
-        self.lossless_runtime.set_topology_ready(false).await;
+        self.lossless_runtime
+            .set_legacy_group_topology_ready(false)
+            .await;
     }
 
     #[cfg(feature = "python-extension")]
@@ -1046,6 +1510,7 @@ impl ControllerInterfaceHandle {
                 northbridge_sender,
                 #[cfg(feature = "python-extension")]
                 python_interface,
+                group_trees: GroupTreeCache::default(),
             },
             northbridge_receiver,
         )
@@ -1065,7 +1530,7 @@ mod tests {
     use tokio_tungstenite::accept_async;
 
     use super::*;
-    use crate::node::network::scope::TransportScope;
+    use crate::node::network::scope::{ScopedNode, TransportScope};
     use crate::node::packet::{LosslessTransportMeta, Packet};
     use crate::node::scheduler::sched::{SchedulerHandle, SchedulerReaderMessage};
     use crate::node::session::runtime::{SenderRequest, SessionConfig, TransportRoute};
@@ -1074,7 +1539,11 @@ mod tests {
         config: LocalConfig,
         processors: ProcessorHandle,
         lossless_runtime: LosslessRuntimeHandle,
-    ) -> (ControllerToDataplaneReceiver, tokio::task::JoinHandle<()>) {
+    ) -> (
+        ControllerToDataplaneReceiver,
+        tokio::task::JoinHandle<()>,
+        mpsc::UnboundedReceiver<DataplaneToController>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test websocket listener");
@@ -1091,13 +1560,14 @@ mod tests {
             .expect("connect test websocket");
         let (_, receiver_stream) = websocket.split();
 
-        let (northbridge_sender, _northbridge_receiver) = mpsc::unbounded_channel();
+        let (northbridge_sender, northbridge_receiver) = mpsc::unbounded_channel();
         let controller = ControllerInterfaceHandle {
             config: config.clone(),
             processors: processors.clone(),
             northbridge_sender,
             #[cfg(feature = "python-extension")]
             python_interface: Arc::new(Mutex::new(None)),
+            group_trees: GroupTreeCache::default(),
         };
         let reporter = ControllerReporterHandle::new(controller.clone(), 3600);
         let flowstats = FlowStatsReporterHandle::new(controller.clone(), config.clone());
@@ -1119,6 +1589,8 @@ mod tests {
                 controller,
                 config,
                 receiver_stream,
+                transport_resets: processors.transport_registry().subscribe_resets(),
+                transport_resets_open: true,
                 processors,
                 reporter,
                 user_space_client,
@@ -1134,6 +1606,10 @@ mod tests {
                 pending_lossless_flows: Vec::new(),
                 expected_neighbor_count: 0,
                 connected_neighbor_count: 0,
+                assigned_dials: HashMap::new(),
+                dialed_neighbors: BTreeSet::new(),
+                dial_generations: HashMap::new(),
+                dial_retry_initial_delay: DIAL_RETRY_INITIAL_DELAY,
                 neighbor_addrs: HashMap::new(),
                 connected_scopes: HashSet::new(),
                 routes_installed: false,
@@ -1146,7 +1622,516 @@ mod tests {
                 latest_group_route_nonce: 0,
             },
             server_task,
+            northbridge_receiver,
         )
+    }
+
+    const TBP_TEST_LOCAL_NODE: usize = 1;
+    const TBP_TEST_REMOTE_NODE: usize = 2;
+    const TBP_TEST_GROUP_ID: usize = 1;
+
+    fn transport_test_config(node_id: usize, tbp_enabled: bool) -> LocalConfig {
+        let mut config = LocalConfig {
+            node_id,
+            num_packet_processors: 2,
+            channel_capacity: 8,
+            queue_capacity: 8,
+            ..Default::default()
+        };
+        config.lossless_runtime_config.tbp.enabled = tbp_enabled;
+        // keeps the test independent of the host's available congestion controls
+        config.tcp_edge_tuning.congestion_control = None;
+        config
+    }
+
+    /// Starts a real TCP transport server for a remote node and returns its address.
+    async fn spawn_remote_transport_server(
+        config: LocalConfig,
+        processors: ProcessorHandle,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        spawn_remote_transport_server_at(config, processors, "127.0.0.1:0").await
+    }
+
+    async fn spawn_remote_transport_server_at(
+        config: LocalConfig,
+        processors: ProcessorHandle,
+        bind_addr: &str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .expect("bind remote transport listener");
+        let addr = listener
+            .local_addr()
+            .expect("remote transport address")
+            .to_string();
+        let (controller, _northbridge) = ControllerInterfaceHandle::test_handle();
+        let reporter = ControllerReporterHandle::new(controller, 3600);
+        let server = crate::node::network::tcp::TcpServer::new(config, processors, reporter);
+        let task = tokio::spawn(async move { server.serve(listener).await });
+        (addr, task)
+    }
+
+    async fn wait_for_registered_scopes(
+        processors: &ProcessorHandle,
+        expected: &[ScopedNode],
+    ) -> Vec<ScopedNode> {
+        let wait = timeout(Duration::from_secs(1), async {
+            loop {
+                let registered = processors.transport_registry().registered_scopes();
+                if registered.len() >= expected.len() {
+                    return registered;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        wait.unwrap_or_else(|_| processors.transport_registry().registered_scopes())
+    }
+
+    fn tree_route_to_remote() -> Vec<GroupRoutingTableEntry> {
+        vec![GroupRoutingTableEntry {
+            route_id: TBP_TEST_GROUP_ID * MULTITREE_STRIDE,
+            next_hops: vec![TBP_TEST_REMOTE_NODE],
+            src_node_id: TBP_TEST_LOCAL_NODE,
+            group_id: TBP_TEST_GROUP_ID,
+        }]
+    }
+
+    fn expect_topology_ready(
+        northbridge: &mut mpsc::UnboundedReceiver<DataplaneToController>,
+    ) -> Vec<usize> {
+        match northbridge.try_recv() {
+            Ok(DataplaneToController::NodeTopologyReady {
+                node_id,
+                dialed_neighbors,
+            }) => {
+                assert_eq!(node_id, TBP_TEST_LOCAL_NODE);
+                dialed_neighbors
+            }
+            other => panic!("expected NodeTopologyReady, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tbp_neighbor_gets_one_control_and_one_default_socket_and_no_tree_sockets() {
+        let local_config = transport_test_config(TBP_TEST_LOCAL_NODE, true);
+        let remote_config = transport_test_config(TBP_TEST_REMOTE_NODE, true);
+        let local_processors = ProcessorHandle::new(local_config.clone());
+        let remote_processors = ProcessorHandle::new(remote_config.clone());
+        let (remote_addr, remote_server) =
+            spawn_remote_transport_server(remote_config, remote_processors.clone()).await;
+        let lossless_runtime = LosslessRuntimeHandle::new(
+            local_processors.clone(),
+            local_config.lossless_runtime_config.clone(),
+            None,
+        );
+        let (mut receiver, ws_task, mut northbridge) = test_receiver(
+            local_config.clone(),
+            local_processors.clone(),
+            lossless_runtime,
+        )
+        .await;
+
+        // with no neighbors assigned yet, the node reports readiness with no dials
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallRoutes { routes: Vec::new() })
+            .await;
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupDirectory {
+                groups: Vec::new(),
+            })
+            .await;
+        assert_eq!(expect_topology_ready(&mut northbridge), Vec::<usize>::new());
+
+        // a later AddNode re-arms readiness; it is reported again once Control and Default are up
+        receiver
+            .process_control_msg(ControllerToDataplane::AddNode {
+                remote_node_id: TBP_TEST_REMOTE_NODE,
+                remote_addr,
+            })
+            .await;
+        assert_eq!(
+            expect_topology_ready(&mut northbridge),
+            vec![TBP_TEST_REMOTE_NODE]
+        );
+        assert_eq!(receiver.expected_neighbor_count, 1);
+        assert_eq!(receiver.connected_neighbor_count, 1);
+
+        let local_expected = vec![
+            ScopedNode::new(TBP_TEST_REMOTE_NODE, TransportScope::Default),
+            ScopedNode::new(TBP_TEST_REMOTE_NODE, TransportScope::Control),
+        ];
+        let remote_expected = vec![
+            ScopedNode::new(TBP_TEST_LOCAL_NODE, TransportScope::Default),
+            ScopedNode::new(TBP_TEST_LOCAL_NODE, TransportScope::Control),
+        ];
+        assert_eq!(
+            local_processors.transport_registry().registered_scopes(),
+            local_expected
+        );
+        assert_eq!(
+            wait_for_registered_scopes(&remote_processors, &remote_expected).await,
+            remote_expected
+        );
+
+        // multicast routes must not open per-tree sockets when TBP is enabled
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                group_id: TBP_TEST_GROUP_ID,
+                src_node_id: TBP_TEST_LOCAL_NODE,
+                routes: tree_route_to_remote(),
+                tree_topologies: Vec::new(),
+            })
+            .await;
+
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            receiver.connected_scopes,
+            HashSet::from([
+                (TBP_TEST_REMOTE_NODE, TransportScope::Control),
+                (TBP_TEST_REMOTE_NODE, TransportScope::Default),
+            ])
+        );
+        assert_eq!(
+            local_processors.transport_registry().registered_scopes(),
+            local_expected
+        );
+        assert_eq!(
+            remote_processors.transport_registry().registered_scopes(),
+            remote_expected
+        );
+        assert_eq!(remote_processors.transport_registry().reset_count(), 0);
+        assert!(northbridge.try_recv().is_err());
+
+        // node 2 restarts and re-registers: a fresh AddNode for the connected neighbor re-dials
+        // Control and Default to the new process and reports readiness again
+        remote_server.abort();
+        let restarted_processors =
+            ProcessorHandle::new(transport_test_config(TBP_TEST_REMOTE_NODE, true));
+        let (restarted_addr, restarted_server) = spawn_remote_transport_server(
+            transport_test_config(TBP_TEST_REMOTE_NODE, true),
+            restarted_processors.clone(),
+        )
+        .await;
+        receiver
+            .process_control_msg(ControllerToDataplane::AddNode {
+                remote_node_id: TBP_TEST_REMOTE_NODE,
+                remote_addr: restarted_addr,
+            })
+            .await;
+        assert_eq!(
+            expect_topology_ready(&mut northbridge),
+            vec![TBP_TEST_REMOTE_NODE]
+        );
+        assert_eq!(receiver.expected_neighbor_count, 1);
+        assert_eq!(receiver.connected_neighbor_count, 1);
+        assert_eq!(
+            local_processors.transport_registry().reset_count(),
+            2,
+            "both the control and the data transport are replaced"
+        );
+        assert_eq!(
+            wait_for_registered_scopes(&restarted_processors, &remote_expected).await,
+            remote_expected
+        );
+        assert_eq!(
+            local_processors.transport_registry().registered_scopes(),
+            local_expected
+        );
+        restarted_server.abort();
+        ws_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn install_routes_refreshes_the_tbp_control_next_hops() {
+        let config = transport_test_config(TBP_TEST_LOCAL_NODE, true);
+        let processors = ProcessorHandle::new(config.clone());
+        let tbp = processors
+            .transport_registry()
+            .tbp()
+            .cloned()
+            .expect("TBP context");
+        let lossless_runtime = LosslessRuntimeHandle::new(
+            processors.clone(),
+            config.lossless_runtime_config.clone(),
+            Some(tbp.services()),
+        );
+        let (mut receiver, ws_task, _northbridge) =
+            test_receiver(config, processors.clone(), lossless_runtime).await;
+
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallRoutes {
+                routes: vec![nextmini_messages::RoutingTableEntry {
+                    route_id: 1,
+                    next_hops: vec![TBP_TEST_REMOTE_NODE],
+                    src_node_id: TBP_TEST_LOCAL_NODE,
+                    dst_node_id: 3,
+                    forward_mode: nextmini_messages::RouteForwardingMode::Unicast,
+                }],
+            })
+            .await;
+        assert_eq!(
+            tbp.control_plane().routed_next_hop(3),
+            Some(TBP_TEST_REMOTE_NODE)
+        );
+
+        // a reinstall replaces the snapshot
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallRoutes { routes: Vec::new() })
+            .await;
+        assert_eq!(tbp.control_plane().routed_next_hop(3), None);
+        ws_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_neighbor_dial_is_retried_until_the_peer_comes_up() {
+        let mut local_config = transport_test_config(TBP_TEST_LOCAL_NODE, true);
+        local_config.tcp_connect_retry = crate::node::config::TcpConnectRetry {
+            max_attempts: 2,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            connect_timeout: Duration::from_millis(200),
+        };
+        let local_processors = ProcessorHandle::new(local_config.clone());
+        let lossless_runtime = LosslessRuntimeHandle::new(
+            local_processors.clone(),
+            local_config.lossless_runtime_config.clone(),
+            None,
+        );
+        let (mut receiver, ws_task, mut northbridge) = test_receiver(
+            local_config.clone(),
+            local_processors.clone(),
+            lossless_runtime,
+        )
+        .await;
+        receiver.dial_retry_initial_delay = Duration::from_millis(50);
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallRoutes { routes: Vec::new() })
+            .await;
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupDirectory {
+                groups: Vec::new(),
+            })
+            .await;
+        assert_eq!(expect_topology_ready(&mut northbridge), Vec::<usize>::new());
+
+        // the peer's listener is not up yet: reserve its port and close it
+        let peer_addr = {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("reserve peer port");
+            listener.local_addr().expect("peer address").to_string()
+        };
+        receiver
+            .process_control_msg(ControllerToDataplane::AddNode {
+                remote_node_id: TBP_TEST_REMOTE_NODE,
+                remote_addr: peer_addr.clone(),
+            })
+            .await;
+        assert!(receiver.connected_scopes.is_empty());
+        assert_eq!(receiver.expected_neighbor_count, 1);
+        assert_eq!(receiver.connected_neighbor_count, 0);
+        assert!(
+            northbridge.try_recv().is_err(),
+            "no readiness without the link"
+        );
+
+        // one scheduled re-dial still fails while the peer is down
+        let event = timeout(Duration::from_secs(1), receiver.local_event_receiver.recv())
+            .await
+            .expect("a re-dial should be scheduled")
+            .expect("local event channel open");
+        receiver.handle_local_event(event).await;
+        assert!(receiver.connected_scopes.is_empty());
+
+        // the peer comes up; the next scheduled re-dial connects Control and Default
+        let remote_processors =
+            ProcessorHandle::new(transport_test_config(TBP_TEST_REMOTE_NODE, true));
+        let (_, remote_server) = spawn_remote_transport_server_at(
+            transport_test_config(TBP_TEST_REMOTE_NODE, true),
+            remote_processors.clone(),
+            &peer_addr,
+        )
+        .await;
+        let event = timeout(Duration::from_secs(1), receiver.local_event_receiver.recv())
+            .await
+            .expect("another re-dial should be scheduled")
+            .expect("local event channel open");
+        receiver.handle_local_event(event).await;
+
+        assert_eq!(
+            expect_topology_ready(&mut northbridge),
+            vec![TBP_TEST_REMOTE_NODE]
+        );
+        assert_eq!(receiver.connected_neighbor_count, 1);
+        let remote_expected = vec![
+            ScopedNode::new(TBP_TEST_LOCAL_NODE, TransportScope::Default),
+            ScopedNode::new(TBP_TEST_LOCAL_NODE, TransportScope::Control),
+        ];
+        assert_eq!(
+            wait_for_registered_scopes(&remote_processors, &remote_expected).await,
+            remote_expected
+        );
+
+        remote_server.abort();
+        ws_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tbp_edges_are_registered_on_both_sides_and_carry_legacy_traffic() {
+        use crate::node::NodeIdExt;
+        use crate::node::processor::ProcessorPacket;
+
+        let local_config = transport_test_config(TBP_TEST_LOCAL_NODE, true);
+        let remote_config = transport_test_config(TBP_TEST_REMOTE_NODE, true);
+        let local_processors = ProcessorHandle::new(local_config.clone());
+        // the remote hands every received packet to the test instead of processor workers
+        let (remote_processors, mut remote_packets) =
+            ProcessorHandle::new_sequential_stub_for_test(remote_config.clone());
+        let (remote_addr, remote_server) =
+            spawn_remote_transport_server(remote_config, remote_processors.clone()).await;
+        let lossless_runtime = LosslessRuntimeHandle::new(
+            local_processors.clone(),
+            local_config.lossless_runtime_config.clone(),
+            None,
+        );
+        let (mut receiver, ws_task, _northbridge) = test_receiver(
+            local_config.clone(),
+            local_processors.clone(),
+            lossless_runtime,
+        )
+        .await;
+
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallRoutes {
+                routes: vec![nextmini_messages::RoutingTableEntry {
+                    route_id: 1,
+                    next_hops: vec![TBP_TEST_REMOTE_NODE],
+                    src_node_id: TBP_TEST_LOCAL_NODE,
+                    dst_node_id: TBP_TEST_REMOTE_NODE,
+                    forward_mode: nextmini_messages::RouteForwardingMode::Unicast,
+                }],
+            })
+            .await;
+        receiver
+            .process_control_msg(ControllerToDataplane::AddNode {
+                remote_node_id: TBP_TEST_REMOTE_NODE,
+                remote_addr,
+            })
+            .await;
+
+        // both sides register their data and control sockets as edge transports
+        let local_edges = local_processors.transport_registry().edges();
+        let data_edge = local_edges
+            .data_edge(TBP_TEST_REMOTE_NODE)
+            .expect("local data edge");
+        assert_eq!(data_edge.scope(), TransportScope::Default);
+        assert_eq!(
+            local_edges
+                .control_edge(TBP_TEST_REMOTE_NODE)
+                .expect("local control edge")
+                .scope(),
+            TransportScope::Control
+        );
+        assert_eq!(local_edges.data_edges_snapshot().len(), 1);
+        assert!(data_edge.load().fd() >= 0);
+        let remote_edges = remote_processors.transport_registry().edges();
+        timeout(Duration::from_secs(1), async {
+            while remote_edges.data_edge(TBP_TEST_LOCAL_NODE).is_none()
+                || remote_edges.control_edge(TBP_TEST_LOCAL_NODE).is_none()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("remote data and control edges should be registered");
+
+        // legacy traffic: processor -> fan-out -> scheduler -> edge legacy queue -> socket
+        let src_ip =
+            TBP_TEST_LOCAL_NODE.ip_addr(local_config.virtual_base_addr, local_config.local_netmask);
+        let dst_ip = TBP_TEST_REMOTE_NODE
+            .ip_addr(local_config.virtual_base_addr, local_config.local_netmask);
+        let packet =
+            Packet::build_ipv4_tcp_packet(src_ip, 40_000, dst_ip, 50_000, b"legacy over edge");
+        // the AddNode broadcast that installs the fan-out dispatcher is applied asynchronously by
+        // the processor workers; wait for them before routing the first packet
+        local_processors.sync_workers().await;
+        local_processors.process_packet(packet.clone()).await;
+        let received = timeout(Duration::from_secs(1), remote_packets.recv())
+            .await
+            .expect("legacy packet should cross the edge transport")
+            .expect("remote packet channel open");
+        let ProcessorPacket::ProcessPacket(received) = received else {
+            panic!("expected a forwarded packet");
+        };
+        assert_eq!(received.bytes(), packet.bytes());
+        assert_eq!(
+            data_edge
+                .load()
+                .queued_tbp_symbols
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "legacy traffic must never count as TBP symbols"
+        );
+
+        remote_server.abort();
+        ws_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn legacy_neighbor_keeps_default_and_tree_sockets_without_control() {
+        let local_config = transport_test_config(TBP_TEST_LOCAL_NODE, false);
+        let remote_config = transport_test_config(TBP_TEST_REMOTE_NODE, false);
+        let local_processors = ProcessorHandle::new(local_config.clone());
+        let remote_processors = ProcessorHandle::new(remote_config.clone());
+        let (remote_addr, remote_server) =
+            spawn_remote_transport_server(remote_config, remote_processors.clone()).await;
+        let lossless_runtime = LosslessRuntimeHandle::new(
+            local_processors.clone(),
+            local_config.lossless_runtime_config.clone(),
+            None,
+        );
+        let (mut receiver, ws_task, _northbridge) = test_receiver(
+            local_config.clone(),
+            local_processors.clone(),
+            lossless_runtime,
+        )
+        .await;
+
+        receiver
+            .process_control_msg(ControllerToDataplane::AddNode {
+                remote_node_id: TBP_TEST_REMOTE_NODE,
+                remote_addr,
+            })
+            .await;
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                group_id: TBP_TEST_GROUP_ID,
+                src_node_id: TBP_TEST_LOCAL_NODE,
+                routes: tree_route_to_remote(),
+                tree_topologies: Vec::new(),
+            })
+            .await;
+
+        let local_expected = vec![
+            ScopedNode::new(TBP_TEST_REMOTE_NODE, TransportScope::Default),
+            ScopedNode::new(TBP_TEST_REMOTE_NODE, TransportScope::Tree(0)),
+        ];
+        let remote_expected = vec![
+            ScopedNode::new(TBP_TEST_LOCAL_NODE, TransportScope::Default),
+            ScopedNode::new(TBP_TEST_LOCAL_NODE, TransportScope::Tree(0)),
+        ];
+        assert_eq!(
+            local_processors.transport_registry().registered_scopes(),
+            local_expected
+        );
+        assert_eq!(
+            wait_for_registered_scopes(&remote_processors, &remote_expected).await,
+            remote_expected
+        );
+
+        remote_server.abort();
+        ws_task.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1170,9 +2155,12 @@ mod tests {
         config.lossless_runtime_config.ready_grace_ms = 1_000;
 
         let processors = ProcessorHandle::new(config.clone());
-        let lossless_runtime =
-            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        let (mut receiver, server_task) =
+        let lossless_runtime = LosslessRuntimeHandle::new(
+            processors.clone(),
+            config.lossless_runtime_config.clone(),
+            None,
+        );
+        let (mut receiver, server_task, _northbridge) =
             test_receiver(config.clone(), processors.clone(), lossless_runtime.clone()).await;
 
         let (default_scheduler_sender, mut default_scheduler_receiver) = mpsc::channel(8);
@@ -1234,6 +2222,7 @@ mod tests {
                 group_id: GROUP_ID,
                 src_node_id: SOURCE_NODE_ID,
                 routes: routes.clone(),
+                tree_topologies: Vec::new(),
             })
             .await;
 
@@ -1268,6 +2257,7 @@ mod tests {
                     group_id: GROUP_ID,
                     src_node_id: SOURCE_NODE_ID,
                     routes,
+                    tree_topologies: Vec::new(),
                 })
                 .await;
             receiver
@@ -1303,6 +2293,9 @@ mod tests {
                 source_buffer: Bytes::from_static(b"abcdefghijklmnop"),
                 ready_grace_ms: 1_000,
                 peer_report_timeout_ms: 1_000,
+                tbp: None,
+                use_tbp: None,
+                group_id: None,
             })
             .await
             .expect("start sender behind route barrier");
@@ -1373,6 +2366,308 @@ mod tests {
             timeout(Duration::from_secs(1), session.wait()).await,
             Ok(crate::node::session::api::SessionOutcome::Aborted)
         ));
+        server_task.abort();
+    }
+
+    /// The controller's `TopologyReady` opens the TBP sender gate at once, with group
+    /// routes still missing and no quiet period; only legacy senders wait for the group gate,
+    /// and later group directory or route changes never close the TBP gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topology_ready_opens_the_tbp_gate_without_group_routes() {
+        let config = LocalConfig {
+            node_id: 1,
+            num_packet_processors: 2,
+            ..Default::default()
+        };
+        let processors = ProcessorHandle::new(config.clone());
+        let lossless_runtime = LosslessRuntimeHandle::new(
+            processors.clone(),
+            config.lossless_runtime_config.clone(),
+            None,
+        );
+        let (mut receiver, server_task, _northbridge) =
+            test_receiver(config, processors, lossless_runtime.clone()).await;
+        let directory = vec![GroupDirectoryEntry {
+            group_id: 1,
+            group_ip: Ipv4Addr::new(239, 1, 1, 1),
+        }];
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallRoutes { routes: Vec::new() })
+            .await;
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupDirectory {
+                groups: directory.clone(),
+            })
+            .await;
+        receiver
+            .process_control_msg(ControllerToDataplane::TopologyReady)
+            .await;
+        let snapshot = lossless_runtime.snapshot_for_test().await;
+        assert!(snapshot.controller_topology_ready, "TBP gate open at once");
+        assert!(
+            !snapshot.legacy_group_topology_ready,
+            "legacy gate waits for every group's routes"
+        );
+
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                group_id: 1,
+                src_node_id: 1,
+                routes: Vec::new(),
+                tree_topologies: Vec::new(),
+            })
+            .await;
+        let quiet = timeout(
+            LOSSLESS_GROUP_ROUTE_QUIET_PERIOD + Duration::from_secs(1),
+            receiver.local_event_receiver.recv(),
+        )
+        .await
+        .expect("route quiet-period event")
+        .expect("local event channel open");
+        receiver.handle_local_event(quiet).await;
+        let snapshot = lossless_runtime.snapshot_for_test().await;
+        assert!(snapshot.controller_topology_ready);
+        assert!(snapshot.legacy_group_topology_ready);
+
+        // a new group closes only the legacy gate
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupDirectory { groups: directory })
+            .await;
+        let snapshot = lossless_runtime.snapshot_for_test().await;
+        assert!(snapshot.controller_topology_ready);
+        assert!(!snapshot.legacy_group_topology_ready);
+        server_task.abort();
+    }
+
+    /// Only a closed `Default` data edge to a neighbor this node dials (the lower id)
+    /// is re-dialed. `Replaced` (every re-registration, this node's own re-dials included),
+    /// `Tree` scopes and neighbors that dial this node never trigger a re-dial.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closed_data_edges_are_redialed_but_replaced_ones_never_are() {
+        let local_config = transport_test_config(TBP_TEST_LOCAL_NODE, true);
+        let remote_config = transport_test_config(TBP_TEST_REMOTE_NODE, true);
+        let local_processors = ProcessorHandle::new(local_config.clone());
+        let remote_processors = ProcessorHandle::new(remote_config.clone());
+        let (remote_addr, remote_server) =
+            spawn_remote_transport_server(remote_config, remote_processors.clone()).await;
+        let lossless_runtime = LosslessRuntimeHandle::new(
+            local_processors.clone(),
+            local_config.lossless_runtime_config.clone(),
+            None,
+        );
+        let (mut receiver, ws_task, _northbridge) = test_receiver(
+            local_config.clone(),
+            local_processors.clone(),
+            lossless_runtime,
+        )
+        .await;
+        receiver
+            .process_control_msg(ControllerToDataplane::AddNode {
+                remote_node_id: TBP_TEST_REMOTE_NODE,
+                remote_addr,
+            })
+            .await;
+        assert_eq!(receiver.connected_neighbor_count, 1);
+        let connected = receiver.connected_scopes.clone();
+        let no_event = |receiver: &mut ControllerToDataplaneReceiver| {
+            assert!(
+                receiver.local_event_receiver.try_recv().is_err(),
+                "no re-dial scheduled"
+            );
+        };
+        let reset = |scope, reason| TransportResetEvent {
+            scoped_node: ScopedNode::new(TBP_TEST_REMOTE_NODE, scope),
+            epoch: 2,
+            reason,
+        };
+
+        // Replaced: nothing changes and nothing is re-dialed
+        receiver.on_transport_reset(reset(
+            TransportScope::Default,
+            TransportResetReason::Replaced,
+        ));
+        sleep(RESET_REDIAL_INITIAL_DELAY * 3).await;
+        no_event(&mut receiver);
+        assert_eq!(receiver.connected_scopes, connected);
+        assert_eq!(receiver.connected_neighbor_count, 1);
+
+        // a closed Tree scope is forgotten but not re-dialed as a neighbor
+        receiver
+            .connected_scopes
+            .insert((TBP_TEST_REMOTE_NODE, TransportScope::Tree(0)));
+        receiver.on_transport_reset(reset(
+            TransportScope::Tree(0),
+            TransportResetReason::EdgeClosed,
+        ));
+        assert_eq!(receiver.connected_scopes, connected);
+        // neighbors with a lower id dial this node
+        receiver.on_transport_reset(TransportResetEvent {
+            scoped_node: ScopedNode::new(0, TransportScope::Default),
+            epoch: 1,
+            reason: TransportResetReason::EdgeClosed,
+        });
+        sleep(RESET_REDIAL_INITIAL_DELAY * 3).await;
+        no_event(&mut receiver);
+        assert_eq!(receiver.connected_neighbor_count, 1);
+
+        // a closed Default edge, as reported by the transport registry
+        local_processors
+            .transport_registry()
+            .report_edge_closed(ScopedNode::new(
+                TBP_TEST_REMOTE_NODE,
+                TransportScope::Default,
+            ));
+        let event = timeout(Duration::from_secs(1), receiver.transport_resets.recv())
+            .await
+            .expect("the receiver is subscribed to transport resets")
+            .expect("reset channel open");
+        assert_eq!(event.reason, TransportResetReason::EdgeClosed);
+        receiver.on_transport_reset(event);
+        assert_eq!(receiver.connected_neighbor_count, 0);
+        assert!(!receiver.dialed_neighbors.contains(&TBP_TEST_REMOTE_NODE));
+        assert!(
+            !receiver
+                .connected_scopes
+                .contains(&(TBP_TEST_REMOTE_NODE, TransportScope::Default))
+        );
+        let redial = timeout(Duration::from_secs(1), receiver.local_event_receiver.recv())
+            .await
+            .expect("a re-dial is scheduled")
+            .expect("local event channel open");
+        assert!(matches!(
+            redial,
+            ControllerLocalEvent::RedialAfterReset {
+                remote_node_id: TBP_TEST_REMOTE_NODE,
+                attempt: 0,
+                ..
+            }
+        ));
+        receiver.handle_local_event(redial).await;
+        assert_eq!(receiver.connected_neighbor_count, 1);
+        assert!(receiver.dialed_neighbors.contains(&TBP_TEST_REMOTE_NODE));
+        assert!(
+            receiver
+                .connected_scopes
+                .contains(&(TBP_TEST_REMOTE_NODE, TransportScope::Default))
+        );
+        // the re-dial registered a new Default transport: the resulting Replaced is ignored
+        let mut replaced = None;
+        while let Ok(Ok(event)) =
+            timeout(Duration::from_millis(200), receiver.transport_resets.recv()).await
+        {
+            if event.reason == TransportResetReason::Replaced {
+                replaced = Some(event);
+            }
+            receiver.on_transport_reset(event);
+        }
+        assert!(replaced.is_some(), "the re-dial replaced the old transport");
+        sleep(RESET_REDIAL_INITIAL_DELAY * 3).await;
+        no_event(&mut receiver);
+        assert_eq!(receiver.connected_neighbor_count, 1);
+
+        remote_server.abort();
+        ws_task.abort();
+    }
+
+    /// `InstallGroupRoutes` caches its tree topologies per `(group, source)` (replacing the
+    /// previous install; an empty list forgets it) and `InstallGroupDirectory` prunes the
+    /// entries of every group that left the directory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_route_installs_cache_trees_and_directory_updates_prune_them() {
+        let config = LocalConfig {
+            node_id: 1,
+            num_packet_processors: 2,
+            ..Default::default()
+        };
+        let processors = ProcessorHandle::new(config.clone());
+        let lossless_runtime = LosslessRuntimeHandle::new(
+            processors.clone(),
+            config.lossless_runtime_config.clone(),
+            None,
+        );
+        let (mut receiver, server_task, _northbridge) =
+            test_receiver(config, processors, lossless_runtime).await;
+        let controller = receiver.controller.clone();
+        let trees = |src: u32| {
+            vec![
+                GroupTreeEdges {
+                    tree_id: 0,
+                    edges: vec![(src, 2), (2, 3)],
+                },
+                GroupTreeEdges {
+                    tree_id: 5,
+                    edges: vec![(src, 3), (3, 2)],
+                },
+            ]
+        };
+        let directory = |groups: &[GroupId]| {
+            groups
+                .iter()
+                .map(|&group_id| GroupDirectoryEntry {
+                    group_id,
+                    group_ip: Ipv4Addr::new(239, 1, 1, group_id as u8),
+                })
+                .collect::<Vec<_>>()
+        };
+        let install_routes = |group_id: GroupId, src_node_id: NodeId, tree_topologies| {
+            ControllerToDataplane::InstallGroupRoutes {
+                group_id,
+                src_node_id,
+                routes: Vec::new(),
+                tree_topologies,
+            }
+        };
+
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupDirectory {
+                groups: directory(&[1, 2]),
+            })
+            .await;
+        for (group_id, src_node_id) in [(1, 1), (2, 1), (2, 4)] {
+            receiver
+                .process_control_msg(install_routes(
+                    group_id,
+                    src_node_id,
+                    trees(src_node_id as u32),
+                ))
+                .await;
+        }
+        assert_eq!(controller.group_tree_topologies(1, 1), Some(trees(1)));
+        assert_eq!(controller.group_tree_topologies(2, 1), Some(trees(1)));
+        assert_eq!(controller.group_tree_topologies(2, 4), Some(trees(4)));
+        assert_eq!(controller.group_tree_topologies(1, 4), None);
+        assert_eq!(controller.group_tree_topologies(3, 1), None);
+
+        // a later install replaces the trees; an install without trees forgets them
+        let replaced = vec![GroupTreeEdges {
+            tree_id: 7,
+            edges: vec![(1, 3)],
+        }];
+        receiver
+            .process_control_msg(install_routes(1, 1, replaced.clone()))
+            .await;
+        assert_eq!(controller.group_tree_topologies(1, 1), Some(replaced));
+        receiver
+            .process_control_msg(install_routes(2, 1, Vec::new()))
+            .await;
+        assert_eq!(controller.group_tree_topologies(2, 1), None);
+        assert_eq!(controller.group_tree_topologies(2, 4), Some(trees(4)));
+
+        // group 1 leaves the directory: its trees go, group 2's stay
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupDirectory {
+                groups: directory(&[2]),
+            })
+            .await;
+        assert_eq!(controller.group_tree_topologies(1, 1), None);
+        assert_eq!(controller.group_tree_topologies(2, 4), Some(trees(4)));
+
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupDirectory {
+                groups: Vec::new(),
+            })
+            .await;
+        assert_eq!(controller.group_tree_topologies(2, 4), None);
         server_task.abort();
     }
 }

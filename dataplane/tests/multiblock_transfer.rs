@@ -44,6 +44,7 @@ async fn plain_sender_retransmits_only_missing_blocks_from_plain_status() {
             total_bytes: 24,
             total_blocks: 3,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         },
         ready_grace_ms: 500,
         peer_report_timeout_ms: 500,
@@ -186,6 +187,7 @@ async fn plain_receiver_writes_and_reports_complete_after_source_done() {
                     total_bytes: 24,
                     total_blocks: 3,
                     mode: LosslessSessionMode::Plain,
+                    tbp: None,
                 },
             },
         )
@@ -218,7 +220,10 @@ async fn plain_receiver_writes_and_reports_complete_after_source_done() {
     tx.send(InboundFrame {
         bytes: lossless_session::encode_control(
             0xA11C_E102,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         )
         .into(),
         peer_id: Some(SOURCE_NODE_ID),
@@ -268,6 +273,7 @@ async fn fec_sender_emits_symbols_for_every_block_before_completion() {
             total_bytes: 18,
             total_blocks: 3,
             mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![1, 3])),
+            tbp: None,
         },
         ready_grace_ms: 500,
         peer_report_timeout_ms: 500,
@@ -365,6 +371,7 @@ async fn fec_receiver_decodes_and_reports_complete_after_source_done() {
                         4,
                         vec![1, 3],
                     )),
+                    tbp: None,
                 },
             },
         )
@@ -420,7 +427,10 @@ async fn fec_receiver_decodes_and_reports_complete_after_source_done() {
     tx.send(InboundFrame {
         bytes: lossless_session::encode_control(
             0xA11C_E104,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         )
         .into(),
         peer_id: Some(SOURCE_NODE_ID),

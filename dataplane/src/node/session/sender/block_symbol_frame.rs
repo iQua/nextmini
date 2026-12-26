@@ -11,6 +11,7 @@ pub(super) fn encode_into(
     block_id: u64,
     symbol_id: u32,
     tree_id: u16,
+    generation: u16,
     payload: &[u8],
 ) {
     let body_len = BLOCK_SYMBOL_FIXED_BODY_LEN + payload.len();
@@ -33,7 +34,7 @@ pub(super) fn encode_into(
     pos += 4;
     buf[pos..pos + 2].copy_from_slice(&tree_id.to_be_bytes());
     pos += 2;
-    buf[pos..pos + 2].copy_from_slice(&0u16.to_be_bytes());
+    buf[pos..pos + 2].copy_from_slice(&generation.to_be_bytes());
     pos += 2;
     buf[pos..pos + payload.len()].copy_from_slice(payload);
 }
@@ -61,11 +62,18 @@ mod tests {
     #[test]
     fn scratch_encoder_matches_public_block_symbol_encoder() {
         let mut scratch = Vec::new();
-        encode_into(&mut scratch, 42, 7, 3, 5, b"payload");
+        encode_into(&mut scratch, 42, 7, 3, 5, 0, b"payload");
         assert_eq!(
             scratch,
             lossless_session::encode_block_symbol(42, 7, 3, 5, b"payload")
         );
+
+        encode_into(&mut scratch, 42, 7, 3, 5, 6, b"payload");
+        assert_eq!(
+            scratch,
+            lossless_session::encode_block_symbol_with_generation(42, 7, 3, 5, 6, b"payload")
+        );
+        encode_into(&mut scratch, 42, 7, 3, 5, 0, b"payload");
 
         patch_tree_id(&mut scratch, 9).expect("tree-id patch should succeed");
         assert_eq!(

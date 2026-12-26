@@ -124,6 +124,7 @@ pub fn manifest_frame(
                 total_bytes,
                 total_blocks,
                 mode: LosslessSessionMode::Plain,
+                tbp: None,
             },
         },
     )
@@ -171,7 +172,10 @@ pub fn source_done_frame(session_id: u64, peer_id: usize, round_id: u32) -> Inbo
     control_frame(
         session_id,
         peer_id,
-        LosslessSessionControl::SourceDone { round_id },
+        LosslessSessionControl::SourceDone {
+            round_id,
+            per_tree_sent: Vec::new(),
+        },
     )
 }
 

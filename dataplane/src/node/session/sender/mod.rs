@@ -3,17 +3,20 @@
 //! Plain mode sends complete blocks on the default tree and converges with
 //! end-of-round status feedback. FEC mode sends source symbols first, emits
 //! `SourceDone { round_id }` after the source sweep, and only then responds to
-//! aggregate round status feedback with extra fountain symbols.
+//! aggregate round status feedback with extra fountain symbols. TBP mode
+//! (`tbp`) replaces the round loop with the tree-backpressure controller.
 
 mod block_symbol_frame;
 mod cloudcast;
 mod fec;
 mod plain;
 mod state;
+pub(crate) mod tbp;
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use nextmini_messages::lossless_session::{
@@ -26,22 +29,39 @@ use crate::node::session::api::{InboundFrame, SessionOutcome};
 use crate::node::session::control;
 use crate::node::session::plan::{BlockPlan, BlockSpan, SymbolGeometry};
 use crate::node::session::runtime::{SenderConfig, SessionConfig, TransportRoute};
+use crate::node::session::synthetic::fill_synthetic_payload;
 use crate::node::session::timing;
 
 use self::cloudcast::CloudcastSender;
 use self::fec::FecSender;
 use self::plain::PlainSender;
 use self::state::{ActiveSessionQuorum, QuorumLiveness};
+use self::tbp::{TbpSender, TbpSenderSetup};
 
 const MANIFEST_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Run one sender session until completion or channel shutdown.
+/// Run one legacy (non-TBP) sender session until completion or channel shutdown.
+// Public entry point for the integration tests; the runtime calls `run_session`.
+#[allow(dead_code)]
 pub async fn run(
     cfg: SenderConfig,
-    mut ctrl_rx: mpsc::Receiver<InboundFrame>,
+    ctrl_rx: mpsc::Receiver<InboundFrame>,
     processors: ProcessorHandle,
 ) -> SessionOutcome {
-    let mut sender = match SessionSender::new(cfg, processors) {
+    run_session(cfg, None, ctrl_rx, processors, CancellationToken::new()).await
+}
+
+/// Run one sender session; `tbp` selects the TBP sender (FEC manifest with a TBP extension).
+/// Cancelling `cancel` ends the session `Aborted` (a TBP sender first sends `Abort` to every
+/// overlay peer).
+pub(crate) async fn run_session(
+    cfg: SenderConfig,
+    tbp: Option<TbpSenderSetup>,
+    mut ctrl_rx: mpsc::Receiver<InboundFrame>,
+    processors: ProcessorHandle,
+    cancel: CancellationToken,
+) -> SessionOutcome {
+    let mut sender = match SessionSender::new(cfg, tbp, processors, cancel) {
         Ok(sender) => sender,
         Err(reason) => {
             warn!(reason, "Lossless sender aborted before start");
@@ -95,6 +115,8 @@ pub(super) struct SenderShared {
     pub(super) ready_grace: Duration,
     pub(super) topology_ready: Option<watch::Receiver<bool>>,
     pub(super) pacer: Option<TokenBucket>,
+    /// Cooperative cancellation requested through the runtime (`abort`).
+    pub(super) cancel: CancellationToken,
 }
 
 /// Concrete sender mode selected from the manifest.
@@ -102,6 +124,7 @@ enum SenderMode {
     Plain(PlainSender),
     Cloudcast(CloudcastSender),
     Fec(FecSender),
+    Tbp(Box<TbpSender>),
 }
 
 /// Source object wrapper used to derive block payloads and source symbols.
@@ -172,23 +195,14 @@ impl BlockSource {
     }
 }
 
-fn synthetic_payload_byte(offset: u64) -> u8 {
-    (offset as u8).wrapping_mul(31).wrapping_add(7)
-}
-
-fn fill_synthetic_payload(offset: u64, total_bytes: u64, out: &mut [u8]) {
-    if offset >= total_bytes {
-        return;
-    }
-    let copy_len = usize::try_from((total_bytes - offset).min(out.len() as u64)).unwrap_or(0);
-    for (idx, byte) in out[..copy_len].iter_mut().enumerate() {
-        *byte = synthetic_payload_byte(offset + idx as u64);
-    }
-}
-
 impl SessionSender {
     /// Build sender state from the validated runtime configuration.
-    fn new(cfg: SenderConfig, processors: ProcessorHandle) -> Result<Self, &'static str> {
+    fn new(
+        cfg: SenderConfig,
+        tbp: Option<TbpSenderSetup>,
+        processors: ProcessorHandle,
+        cancel: CancellationToken,
+    ) -> Result<Self, &'static str> {
         let manifest = cfg.manifest;
         let block_size =
             usize::try_from(manifest.block_size).map_err(|_| "invalid block size in manifest")?;
@@ -203,7 +217,18 @@ impl SessionSender {
             Duration::from_millis(cfg.peer_report_timeout_ms),
         );
         let cloudcast = cfg.cloudcast.clone();
-        let mode = if let Some(cloudcast) = cloudcast.as_ref() {
+        let mode = if let Some(setup) = tbp {
+            if cloudcast.is_some() || manifest.tbp.is_none() {
+                return Err("TBP sender requires a FEC manifest with a TBP extension");
+            }
+            SenderMode::Tbp(Box::new(TbpSender::new(
+                &manifest,
+                plan,
+                setup,
+                cfg.session.session_id,
+                Duration::from_millis(cfg.peer_report_timeout_ms),
+            )?))
+        } else if let Some(cloudcast) = cloudcast.as_ref() {
             if !matches!(manifest.mode, LosslessSessionMode::Plain) {
                 return Err("cloudcast sender requires a plain manifest");
             }
@@ -229,6 +254,7 @@ impl SessionSender {
                 ready_grace,
                 topology_ready: cfg.topology_ready,
                 pacer,
+                cancel,
             },
             mode,
         })
@@ -245,27 +271,54 @@ impl SessionSender {
             "Lossless sender started"
         );
 
-        self.shared.wait_topology_ready().await;
-        let ready = match &mut self.mode {
-            SenderMode::Plain(mode) => self.shared.negotiate_ready(ctrl_rx, mode).await,
-            SenderMode::Cloudcast(mode) => self.shared.negotiate_ready(ctrl_rx, mode).await,
-            SenderMode::Fec(mode) => self.shared.negotiate_ready(ctrl_rx, mode).await,
+        let cancel = self.shared.cancel.clone();
+        // nothing was sent to any peer yet, so a cancelled wait needs no notification
+        let cancelled = tokio::select! {
+            biased;
+            () = cancel.cancelled() => true,
+            () = self.shared.wait_topology_ready() => false,
         };
-        if !ready {
-            return SessionOutcome::Aborted;
-        }
-
-        let outcome = match &mut self.mode {
-            SenderMode::Plain(mode) => mode.run(&mut self.shared, ctrl_rx).await,
-            SenderMode::Cloudcast(mode) => mode.run(&mut self.shared, ctrl_rx).await,
-            SenderMode::Fec(mode) => mode.run(&mut self.shared, ctrl_rx).await,
+        let outcome = if cancelled {
+            SessionOutcome::Aborted
+        } else if let SenderMode::Tbp(mode) = &mut self.mode {
+            // TBP runs its own strict startup quorum and handles `cancel` itself so that
+            // it can tell every overlay peer
+            mode.run(&self.shared, ctrl_rx).await
+        } else {
+            // legacy senders never notify peers: cancellation just stops the task
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => SessionOutcome::Aborted,
+                outcome = self.run_legacy(ctrl_rx) => outcome,
+            }
         };
         info!(
             session_id = self.shared.session.session_id,
             complete = outcome == SessionOutcome::Completed,
+            cancelled = cancel.is_cancelled(),
             "Lossless sender finished"
         );
         outcome
+    }
+
+    /// READY handshake and transfer of the legacy (plain, cloudcast, FEC) modes; `run`
+    /// dispatches TBP senders separately.
+    async fn run_legacy(&mut self, ctrl_rx: &mut mpsc::Receiver<InboundFrame>) -> SessionOutcome {
+        let ready = match &mut self.mode {
+            SenderMode::Plain(mode) => self.shared.negotiate_ready(ctrl_rx, mode).await,
+            SenderMode::Cloudcast(mode) => self.shared.negotiate_ready(ctrl_rx, mode).await,
+            SenderMode::Fec(mode) => self.shared.negotiate_ready(ctrl_rx, mode).await,
+            SenderMode::Tbp(_) => false,
+        };
+        if !ready {
+            return SessionOutcome::Aborted;
+        }
+        match &mut self.mode {
+            SenderMode::Plain(mode) => mode.run(&mut self.shared, ctrl_rx).await,
+            SenderMode::Cloudcast(mode) => mode.run(&mut self.shared, ctrl_rx).await,
+            SenderMode::Fec(mode) => mode.run(&mut self.shared, ctrl_rx).await,
+            SenderMode::Tbp(_) => SessionOutcome::Aborted,
+        }
     }
 }
 
@@ -466,6 +519,15 @@ impl SenderShared {
         match control {
             LosslessSessionControl::Manifest { .. } | LosslessSessionControl::SourceDone { .. } => {
             }
+            LosslessSessionControl::Abort { .. }
+            | LosslessSessionControl::TbpReport { .. }
+            | LosslessSessionControl::TreeDescriptor { .. }
+            | LosslessSessionControl::SessionEnd { .. } => {
+                debug!(
+                    session_id = self.session.session_id,
+                    "Lossless sender ignored TBP-only control frame"
+                );
+            }
             LosslessSessionControl::Ready => {
                 let Some(peer_id) = frame.peer_id else {
                     warn!(
@@ -568,7 +630,10 @@ impl SenderShared {
                 dst_ip: self.route.dst_ip,
                 dst_port: self.route.dst_port,
             },
-            &LosslessSessionControl::SourceDone { round_id },
+            &LosslessSessionControl::SourceDone {
+                round_id,
+                per_tree_sent: Vec::new(),
+            },
         )
         .await;
     }
@@ -820,13 +885,15 @@ mod tests {
                 total_bytes: 0,
                 total_blocks: 0,
                 mode: LosslessSessionMode::Plain,
+                tbp: None,
             },
             ready_grace_ms: 1,
             peer_report_timeout_ms: 1500,
             topology_ready: None,
             cloudcast: None,
         };
-        let mut sender = SessionSender::new(cfg, processors).expect("sender should build");
+        let mut sender = SessionSender::new(cfg, None, processors, CancellationToken::new())
+            .expect("sender should build");
         sender.shared.quorum_liveness =
             QuorumLiveness::new(Duration::from_millis(50), Duration::from_millis(20));
 
@@ -895,13 +962,15 @@ mod tests {
                 total_bytes: 0,
                 total_blocks: 0,
                 mode: LosslessSessionMode::Plain,
+                tbp: None,
             },
             ready_grace_ms: 1,
             peer_report_timeout_ms: 1500,
             topology_ready: None,
             cloudcast: None,
         };
-        let sender = SessionSender::new(cfg, processors).expect("sender should build");
+        let sender = SessionSender::new(cfg, None, processors, CancellationToken::new())
+            .expect("sender should build");
         let (_ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
 
         assert_eq!(
@@ -943,6 +1012,7 @@ mod tests {
             total_bytes: 4,
             total_blocks: 1,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         };
         let plan = BlockPlan::new(4, 4).expect("valid plan");
         SenderShared {
@@ -977,6 +1047,7 @@ mod tests {
             ready_grace: Duration::from_millis(1),
             topology_ready: None,
             pacer: None,
+            cancel: CancellationToken::new(),
         }
     }
 

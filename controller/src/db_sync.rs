@@ -12,7 +12,8 @@ use nextmini_messages::{ControllerToDataplane, FlowTransport};
 use crate::db::{DbEvent, RecomputedGroupRoutes};
 use crate::models::{DbFlow, DbFlowRoute, DbRoute, Route};
 use crate::utils::{
-    build_flows_for_node, build_group_routes_for_node_multitree, build_routes_for_node,
+    build_flows_for_node, build_group_routes_for_node_multitree, build_group_tree_topologies,
+    build_routes_for_node,
 };
 use crate::{NodeWriterMap, WebSocketWriter};
 
@@ -194,10 +195,22 @@ async fn sync_group_routes(
                 continue;
             }
         };
+        let tree_topologies = match build_group_tree_topologies(plan.group.id as usize, &plan.trees)
+        {
+            Ok(tree_topologies) => tree_topologies,
+            Err(e) => {
+                error!(
+                    "Failed to build tree topologies for group {} node {}: {}",
+                    plan.group.id, node_id, e
+                );
+                continue;
+            }
+        };
         let message = ControllerToDataplane::InstallGroupRoutes {
             group_id: plan.group.id as usize,
             src_node_id: plan.group.src_node_id as usize,
             routes,
+            tree_topologies,
         };
         let payload = rmp_serde::to_vec(&message)?;
         if let Err(e) = writer.lock().await.send(Message::binary(payload)).await {

@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 ahash = "0.8.17"
+arc-swap = "1.9.5"
 byteorder = "1.5.1"
 bytes.workspace = true
 clap.workspace = true
@@ -44,6 +45,7 @@ tun-rs = { version = "2.8.21", features = ["async"] }
 url = "2.5.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.192"
 nix = { version = "0.32.0", features = ["sched", "hostname", "fs", "mman", "signal"] }
 rtnetlink = "0.24.0"
 tokio-splice = "0.2.1"

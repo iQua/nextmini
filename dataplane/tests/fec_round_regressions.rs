@@ -37,6 +37,7 @@ async fn sender_converges_across_staggered_multi_receiver_fec_rounds() {
             total_bytes: 32,
             total_blocks: 2,
             mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+            tbp: None,
         },
         ready_grace_ms: 200,
         peer_report_timeout_ms: 200,
@@ -218,7 +219,7 @@ async fn completed_fec_receiver_replays_complete_on_duplicate_source_done_only()
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.fec_enabled = true;
     runtime_cfg.peer_report_timeout_ms = 200;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
     let session_id = 0xFEC6_0002;
 
     let sink = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -230,6 +231,8 @@ async fn completed_fec_receiver_replays_complete_on_duplicate_source_done_only()
             sink_buffer: Some(sink.clone()),
             sink_file: None,
             progress: None,
+            verify_synthetic: false,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -249,6 +252,7 @@ async fn completed_fec_receiver_replays_complete_on_duplicate_source_done_only()
                                 4,
                                 vec![1, 3],
                             )),
+                            tbp: None,
                         },
                     },
                 )

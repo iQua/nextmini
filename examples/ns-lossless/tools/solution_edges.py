@@ -19,6 +19,13 @@ def parse_args() -> argparse.Namespace:
         required=True,
     )
     parser.add_argument("--min-rate-mbit", type=float, default=0.0)
+    parser.add_argument(
+        "--wire-overhead-comp",
+        type=float,
+        default=1.0,
+        help="Multiply node budgets and per-edge rates/ceils by this factor "
+        "(run.sh passes 1.0456 to compensate for HTB counting wire bytes).",
+    )
     parser.add_argument("--node-budgets-output", type=pathlib.Path)
     parser.add_argument("--node-budget-edges-output", type=pathlib.Path)
     return parser.parse_args()
@@ -31,11 +38,25 @@ def finite_nonnegative(edge: tuple[int, int], field: str, raw_value: Any) -> flo
     return value
 
 
+def compensate_kbit(kbit: float, comp: float) -> int:
+    """Scale a kbit rate by the wire-overhead factor (never below 1 kbit)."""
+    return max(1, int(round(kbit * comp)))
+
+
+def check_comp(comp: float) -> None:
+    if not comp > 0.0:
+        raise ValueError("wire_overhead_comp must be positive")
+
+
 def select_edges(
-    solution: dict[str, Any], profile: str, min_rate_mbit: float
+    solution: dict[str, Any],
+    profile: str,
+    min_rate_mbit: float,
+    wire_overhead_comp: float = 1.0,
 ) -> list[dict[str, int | float | str]]:
     if min_rate_mbit < 0.0:
         raise ValueError("min_rate_mbit must be non-negative")
+    check_comp(wire_overhead_comp)
 
     tree_edges = collections.Counter(
         (int(src), int(dst))
@@ -60,10 +81,10 @@ def select_edges(
             )[:2]
         ]
     else:
+        # Shape every scenario edge, not only those used by the static trees.
         selected = [
             (int(edge["src"]), int(edge["dst"]))
             for edge in solution.get("scenario", {}).get("edges", [])
-            if (int(edge["src"]), int(edge["dst"])) in tree_edges
         ]
 
     rows = []
@@ -83,7 +104,7 @@ def select_edges(
                 "dev": f"veth{dst - 1}a",
                 "src_ip": f"172.16.8.{src + 1}",
                 "dst_ip": f"172.16.8.{dst + 1}",
-                "rate_kbit": max(1, int(round(bw_mbit * 1000.0))),
+                "rate_kbit": compensate_kbit(bw_mbit * 1000.0, wire_overhead_comp),
                 "src": src,
                 "dst": dst,
                 "delay_ms": delay_ms,
@@ -96,13 +117,10 @@ def select_edges(
 
 def select_node_budget_plan(
     solution: dict[str, Any],
+    wire_overhead_comp: float = 1.0,
 ) -> tuple[list[dict[str, int | str]], list[dict[str, int | float | str]]]:
+    check_comp(wire_overhead_comp)
     scenario = solution.get("scenario", {})
-    tree_edges = {
-        (int(src), int(dst))
-        for tree in solution.get("trees", [])
-        for src, dst in tree.get("edges", [])
-    }
     scenario_edges = {
         (int(edge["src"]), int(edge["dst"])): edge
         for edge in scenario.get("edges", [])
@@ -162,7 +180,7 @@ def select_node_budget_plan(
                 "direction": direction,
                 "node": node,
                 "dev": f"veth{node - 1}{'b' if direction == 'egress' else 'a'}",
-                "rate_kbit": rate_kbit,
+                "rate_kbit": compensate_kbit(rate_kbit, wire_overhead_comp),
                 "name": str(budget["name"]),
             }
         )
@@ -174,8 +192,6 @@ def select_node_budget_plan(
                 raise ValueError(
                     f"node budget {budget_id} references missing runtime edge {src}->{dst}"
                 )
-            if (src, dst) not in tree_edges:
-                continue
             apply_conditions = direction == "ingress" or (src, dst) not in ingress_controlled
             edge_rate_kbit = max(1, int(round(float(edge["bw"]) * 1000.0)))
             budget_leaves.append(
@@ -207,16 +223,23 @@ def select_node_budget_plan(
             fair_share_kbit = max(1, rate_kbit // len(budget_leaves))
             for leaf in budget_leaves:
                 edge_rate_kbit = int(leaf.pop("edge_rate_kbit"))
-                leaf["guaranteed_kbit"] = min(edge_rate_kbit, fair_share_kbit)
-                leaf["ceil_kbit"] = min(edge_rate_kbit, rate_kbit)
+                leaf["guaranteed_kbit"] = compensate_kbit(
+                    min(edge_rate_kbit, fair_share_kbit), wire_overhead_comp
+                )
+                leaf["ceil_kbit"] = compensate_kbit(
+                    min(edge_rate_kbit, rate_kbit), wire_overhead_comp
+                )
         leaves.extend(budget_leaves)
     return budgets, leaves
 
 
 def write_node_budget_plan(
-    solution: dict[str, Any], budget_path: pathlib.Path, edge_path: pathlib.Path
+    solution: dict[str, Any],
+    budget_path: pathlib.Path,
+    edge_path: pathlib.Path,
+    wire_overhead_comp: float = 1.0,
 ) -> None:
-    budgets, leaves = select_node_budget_plan(solution)
+    budgets, leaves = select_node_budget_plan(solution, wire_overhead_comp)
     budget_path.parent.mkdir(parents=True, exist_ok=True)
     edge_path.parent.mkdir(parents=True, exist_ok=True)
     budget_path.write_text(
@@ -273,9 +296,14 @@ def main() -> None:
     if args.node_budgets_output is not None:
         assert args.node_budget_edges_output is not None
         write_node_budget_plan(
-            solution, args.node_budgets_output, args.node_budget_edges_output
+            solution,
+            args.node_budgets_output,
+            args.node_budget_edges_output,
+            args.wire_overhead_comp,
         )
-    for row in select_edges(solution, args.profile, args.min_rate_mbit):
+    for row in select_edges(
+        solution, args.profile, args.min_rate_mbit, args.wire_overhead_comp
+    ):
         print(
             "\t".join(
                 (

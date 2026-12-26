@@ -109,13 +109,14 @@ class SolutionImportTests(unittest.TestCase):
             [
                 ("node-1-egress", 1, 2),
                 ("node-1-egress", 1, 3),
+                ("node-2-egress", 2, 3),
                 ("node-2-egress", 2, 4),
                 ("node-4-ingress", 2, 4),
                 ("node-4-ingress", 3, 4),
             ],
         )
         self.assertEqual(leaves[0]["delay_ms"], 8.0)
-        self.assertEqual(leaves[2]["delay_ms"], 0.0)
+        self.assertEqual(leaves[3]["delay_ms"], 0.0)
         self.assertEqual(
             [
                 (
@@ -128,7 +129,8 @@ class SolutionImportTests(unittest.TestCase):
             [
                 ("node-1-egress", 25_000, 50_000),
                 ("node-1-egress", 25_000, 50_000),
-                ("node-2-egress", 80_000, 80_000),
+                ("node-2-egress", 45_000, 60_000),
+                ("node-2-egress", 45_000, 80_000),
                 ("node-4-ingress", 50_000, 80_000),
                 ("node-4-ingress", 50_000, 70_000),
             ],

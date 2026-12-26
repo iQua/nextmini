@@ -113,6 +113,24 @@ impl SchedulerHandle {
         }
     }
 
+    /// Like `new_for_test`, but also returns the writer-side receiver so tests can observe
+    /// rate limits and other writer messages.
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_writer(
+        reader_sender: mpsc::Sender<SchedulerReaderMessage>,
+        backpressure: bool,
+    ) -> (Self, mpsc::UnboundedReceiver<SchedulerWriterMessage>) {
+        let (writer_sender, writer_receiver) = mpsc::unbounded_channel();
+        (
+            Self {
+                reader_sender,
+                writer_sender,
+                backpressure,
+            },
+            writer_receiver,
+        )
+    }
+
     /// Sends a packet to the scheduler.
     pub async fn send(&self, packet: Packet) {
         let msg = SchedulerReaderMessage::InboundPacket(packet);

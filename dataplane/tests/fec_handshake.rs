@@ -39,8 +39,8 @@ async fn start_runtime_sender(
     runtime_cfg.fec_default_symbols_per_block = 4;
     runtime_cfg.fec_default_tree_ids = vec![1, 3];
     let peer_report_timeout_ms = runtime_cfg.peer_report_timeout_ms;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
-    runtime.set_topology_ready(true).await;
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
+    runtime.set_legacy_group_topology_ready(true).await;
 
     let session = runtime
         .start_sender(SenderRequest {
@@ -52,6 +52,9 @@ async fn start_runtime_sender(
             source_buffer: Bytes::from_static(b"abcdefghijklmnop"),
             ready_grace_ms,
             peer_report_timeout_ms,
+            tbp: None,
+            use_tbp: None,
+            group_id: None,
         })
         .await
         .expect("sender should start");
@@ -72,7 +75,7 @@ async fn start_sender_with_runtime_config(
 ) -> Result<u64, StartError> {
     let processors = ProcessorHandle::new(cfg.clone());
     let peer_report_timeout_ms = runtime_cfg.peer_report_timeout_ms;
-    let runtime = LosslessRuntimeHandle::new(processors, runtime_cfg);
+    let runtime = LosslessRuntimeHandle::new(processors, runtime_cfg, None);
 
     runtime
         .start_sender(SenderRequest {
@@ -94,6 +97,9 @@ async fn start_sender_with_runtime_config(
             source_buffer: Bytes::from_static(b"abcdefghijklmnop"),
             ready_grace_ms: 1,
             peer_report_timeout_ms,
+            tbp: None,
+            use_tbp: None,
+            group_id: None,
         })
         .await
         .map(|session| session.id())

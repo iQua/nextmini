@@ -25,6 +25,7 @@ async fn sender_stripes_symbols_across_configured_trees() {
         total_bytes: 24,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(6, tree_ids.clone())),
+        tbp: None,
     };
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 24),

@@ -3,10 +3,8 @@ mod buffer;
 #[cfg(feature = "python-extension")]
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -33,8 +31,11 @@ use nextmini::node::python::interface::{
 };
 #[cfg(feature = "python-extension")]
 use nextmini::node::session;
+use nextmini::node::session::api::deterministic_multicast_session_id;
 #[cfg(feature = "python-extension")]
 use nextmini::node::session::api::{LosslessRuntimeHandle, LosslessSessionHandle, SessionOutcome};
+#[cfg(feature = "python-extension")]
+use nextmini::node::session::runtime::TbpSenderSpec;
 use nextmini::node::{NodeId, NodeIdExt};
 #[cfg(feature = "python-extension")]
 use nextmini_messages::DataplaneToController;
@@ -60,12 +61,49 @@ async fn store_session_handle(
     session_id
 }
 
+/// Removes a session's sink buffer when dropped while armed (failed or cancelled waits), so a
+/// sink pre-sized to the whole object never leaks.
+#[cfg(feature = "python-extension")]
+struct PurgeBufferOnDrop {
+    buffer_registry: BufferRegistry,
+    session_id: u64,
+    armed: bool,
+}
+
+#[cfg(feature = "python-extension")]
+impl Drop for PurgeBufferOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.buffer_registry.try_lock() {
+            guard.remove(&self.session_id);
+            return;
+        }
+        let buffer_registry = self.buffer_registry.clone();
+        let session_id = self.session_id;
+        rt().spawn(async move {
+            buffer_registry.lock().await.remove(&session_id);
+        });
+    }
+}
+
+/// Waits for one session. Cancel-safe: if this future is dropped mid-wait (e.g. a cancelled
+/// asyncio task), the session is aborted; a session that does not complete (aborted, timed
+/// out, or cancelled) also loses its sink buffer.
 #[cfg(feature = "python-extension")]
 async fn wait_for_session_handle(
     mut session: LosslessSessionHandle,
     timeout_ms: Option<u64>,
+    buffer_registry: BufferRegistry,
 ) -> bool {
-    if let Some(ms) = timeout_ms {
+    let mut abort_guard = session.abort_on_drop();
+    let mut purge_guard = PurgeBufferOnDrop {
+        buffer_registry,
+        session_id: session.id(),
+        armed: true,
+    };
+    let completed = if let Some(ms) = timeout_ms {
         match tokio::time::timeout(Duration::from_millis(ms), session.wait()).await {
             Ok(outcome) => outcome == SessionOutcome::Completed,
             Err(_) => {
@@ -76,7 +114,32 @@ async fn wait_for_session_handle(
         }
     } else {
         session.wait().await == SessionOutcome::Completed
-    }
+    };
+    abort_guard.disarm();
+    // a completed session keeps its buffer for get_data_buffer
+    purge_guard.armed = !completed;
+    completed
+}
+
+/// IP address of `node_id` in the user-space subnet, or `None` outside it.
+fn checked_node_ip(node_id: usize, base_addr: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let base = u32::from(base_addr);
+    let mask = u32::from(netmask);
+    let ip = base.checked_add(u32::try_from(node_id).ok()?)?;
+    (base & mask == ip & mask).then_some(Ipv4Addr::from(ip))
+}
+
+/// TBP options of one `send_data*` call.
+#[derive(Default)]
+struct SendOptions {
+    block_size: Option<usize>,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    epoch: u64,
+    ready_grace_ms: Option<u64>,
+    trees: Option<Vec<Vec<(usize, usize)>>>,
+    directed_edges: Option<Vec<(usize, usize)>>,
+    use_tbp: Option<bool>,
 }
 
 fn rt() -> &'static tokio::runtime::Runtime {
@@ -246,6 +309,20 @@ struct Dataplane {
     #[cfg(feature = "python-extension")]
     buffer_registry: BufferRegistry,
     event_stash: Arc<Mutex<VecDeque<PythonEvent>>>,
+    /// Latched once any waiter observed `TopologyReady`: later `wait_for_topology_ready` calls
+    /// return at once (the controller sends it once per node registration).
+    topology_ready_seen: Arc<AtomicBool>,
+}
+
+/// What a waiter does with an event it did not ask for: `TopologyReady` only latches `seen`
+/// (it is never stashed, so repeats cannot pile up); every other event is stashed for a later
+/// waiter. Returns whether to stash it.
+fn stash_unmatched_event(event: &PythonEvent, topology_ready_seen: &AtomicBool) -> bool {
+    if matches!(event, PythonEvent::TopologyReady) {
+        topology_ready_seen.store(true, Ordering::Release);
+        return false;
+    }
+    true
 }
 
 impl Dataplane {
@@ -254,17 +331,69 @@ impl Dataplane {
         rt().block_on(store_session_handle(&self.session_registry, session))
     }
 
+    /// Whether a session requesting `use_tbp` runs TBP on this node.
+    fn effective_use_tbp(&self, use_tbp: Option<bool>) -> PyResult<bool> {
+        match use_tbp {
+            Some(true) if !self.cfg.tbp_enabled() => Err(PyRuntimeError::new_err(
+                "use_tbp=True but TBP is not enabled in this node's configuration \
+                 (lossless_runtime_config.tbp.enabled)",
+            )),
+            Some(requested) => Ok(requested),
+            None => Ok(self.cfg.tbp_enabled()),
+        }
+    }
+
+    /// Explicit TBP sender spec for `send_data` overrides: `directed_edges` (else the
+    /// configured `tbp.directed_edges`) and `trees` (else the trees installed for
+    /// `(group_id, this node)` by `set_group_routes[_multi]`). Without overrides the runtime
+    /// resolves the same spec itself from `group_id` (see `SenderRequest::group_id`).
+    #[cfg(feature = "python-extension")]
+    fn tbp_sender_spec(
+        &self,
+        group_id: u64,
+        trees: Option<Vec<Vec<(usize, usize)>>>,
+        directed_edges: Option<Vec<(usize, usize)>>,
+    ) -> PyResult<TbpSenderSpec> {
+        let family_trees: Vec<(u16, Vec<(usize, usize)>)> = match trees {
+            Some(trees) => trees
+                .into_iter()
+                .enumerate()
+                .map(|(index, edges)| {
+                    u16::try_from(index)
+                        .map(|tree_id| (tree_id, edges))
+                        .map_err(|_| PyRuntimeError::new_err("too many trees (at most 65536)"))
+                })
+                .collect::<PyResult<_>>()?,
+            None => self
+                .controller
+                .group_tree_topologies(group_id, self.cfg.node_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|tree| {
+                    let edges = tree
+                        .edges
+                        .into_iter()
+                        .map(|(u, v)| (u as usize, v as usize))
+                        .collect();
+                    (tree.tree_id, edges)
+                })
+                .collect(),
+        };
+        let directed_edges: Vec<[usize; 2]> = match directed_edges {
+            Some(edges) => edges.into_iter().map(|(u, v)| [u, v]).collect(),
+            None => self.cfg.lossless_runtime_config.tbp.directed_edges.clone(),
+        };
+        Ok(TbpSenderSpec::from_config(&directed_edges, family_trees))
+    }
+
     /// Shared body of `send_data` and `send_data_from_file`.
-    #[allow(clippy::too_many_arguments)]
     fn send_source(
         &self,
         group_id: u64,
         dest_ip: &str,
         receiver_ids: Vec<usize>,
         source: Bytes,
-        block_size: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
+        options: SendOptions,
     ) -> PyResult<u64> {
         #[allow(unused_variables)]
         let dest_ip_addr = parse_ipv4(dest_ip)?;
@@ -273,7 +402,11 @@ impl Dataplane {
                 "receiver_ids must contain at least one entry.",
             ));
         }
-
+        let use_tbp = self.effective_use_tbp(options.use_tbp)?;
+        let runtime_config = &self.cfg.lossless_runtime_config;
+        let block_size = options
+            .block_size
+            .unwrap_or_else(|| runtime_config.effective_default_block_size(use_tbp));
         if block_size == 0 {
             return Err(PyRuntimeError::new_err("block_size must be positive."));
         }
@@ -285,15 +418,14 @@ impl Dataplane {
             ));
         }
 
-        // Compute deterministic session_id from group_id and source_node_id
+        // Both sides derive the same single-use session id from (group, source, epoch).
         #[allow(unused_variables)]
-        let sid = multicast_session_id(group_id, self.cfg.node_id);
+        let sid = deterministic_multicast_session_id(group_id, self.cfg.node_id, options.epoch);
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
-                let runtime_config = &self.cfg.lossless_runtime_config;
-                let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-                let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
+                let sp = options.src_port.unwrap_or(self.cfg.user_space_client_port);
+                let dp = options.dst_port.unwrap_or(self.cfg.user_space_server_port);
                 let session_cfg = session::runtime::SessionConfig {
                     session_id: sid,
                     block_size,
@@ -307,15 +439,31 @@ impl Dataplane {
                     src_port: sp,
                     dst_port: dp,
                 };
+                let overrides = options.trees.is_some() || options.directed_edges.is_some();
+                let tbp = if use_tbp && overrides {
+                    Some(self.tbp_sender_spec(group_id, options.trees, options.directed_edges)?)
+                } else {
+                    None
+                };
                 let cfg = session::runtime::SenderRequest {
                     session: session_cfg,
                     route,
-                    pacing: runtime_config.data_bucket.clone(),
+                    // TBP tree windows set the rate; the token bucket is legacy-only
+                    pacing: if use_tbp {
+                        None
+                    } else {
+                        runtime_config.data_bucket.clone()
+                    },
                     receiver_ids,
                     total_bytes,
                     source_buffer: source,
-                    ready_grace_ms: runtime_config.ready_grace_ms,
+                    ready_grace_ms: options
+                        .ready_grace_ms
+                        .unwrap_or(runtime_config.ready_grace_ms),
                     peer_report_timeout_ms: runtime_config.peer_report_timeout_ms,
+                    tbp,
+                    use_tbp: Some(use_tbp),
+                    group_id: Some(group_id),
                 };
                 let session = rt().block_on(handle.start_sender(cfg)).map_err(|err| {
                     PyRuntimeError::new_err(format!(
@@ -327,7 +475,7 @@ impl Dataplane {
         }
 
         #[cfg(not(feature = "python-extension"))]
-        let _ = total_bytes;
+        let _ = (total_bytes, options);
 
         Ok(sid)
     }
@@ -362,26 +510,47 @@ fn map_file_bytes(path: &std::path::Path) -> PyResult<Bytes> {
 
 #[pymethods]
 impl Dataplane {
+    /// Send `buffer` to `receiver_ids` as one lossless session and return its session id.
+    ///
+    /// `epoch` selects the transfer: session ids are single-use, so every transfer between the
+    /// same group and source needs a new epoch, and receivers must pass the same one.
+    /// `block_size=None` uses the configured default (TBP: `tbp.default_block_size`, 128 KiB).
+    /// TBP only: `ready_grace_ms` bounds the all-or-nothing startup quorum; `trees` (TBP-Family,
+    /// lists of directed `(parent, child)` edges) override the trees installed by
+    /// `set_group_routes[_multi]`; `directed_edges` override `tbp.directed_edges`.
+    /// `use_tbp=None` follows the node configuration; `False` forces a legacy session.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, dest_ip, receiver_ids, buffer, *, block_size=8500, src_port=None, dst_port=None))]
+    #[pyo3(signature = (group_id, dest_ip, receiver_ids, buffer, *, block_size=None, src_port=None, dst_port=None, epoch=0, ready_grace_ms=None, trees=None, directed_edges=None, use_tbp=None))]
     fn send_data(
         &self,
         group_id: u64,
         dest_ip: &str,
         receiver_ids: Vec<usize>,
         buffer: PacketView,
-        block_size: usize,
+        block_size: Option<usize>,
         src_port: Option<u16>,
         dst_port: Option<u16>,
+        epoch: u64,
+        ready_grace_ms: Option<u64>,
+        trees: Option<Vec<Vec<(usize, usize)>>>,
+        directed_edges: Option<Vec<(usize, usize)>>,
+        use_tbp: Option<bool>,
     ) -> PyResult<u64> {
         self.send_source(
             group_id,
             dest_ip,
             receiver_ids,
             buffer.inner.clone(),
-            block_size,
-            src_port,
-            dst_port,
+            SendOptions {
+                block_size,
+                src_port,
+                dst_port,
+                epoch,
+                ready_grace_ms,
+                trees,
+                directed_edges,
+                use_tbp,
+            },
         )
     }
 
@@ -390,16 +559,21 @@ impl Dataplane {
     /// The file is memory-mapped read-only and handed to the sender as the source buffer, so it
     /// must not be modified or truncated while the session is running.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, dest_ip, receiver_ids, path, *, block_size=8500, src_port=None, dst_port=None))]
+    #[pyo3(signature = (group_id, dest_ip, receiver_ids, path, *, block_size=None, src_port=None, dst_port=None, epoch=0, ready_grace_ms=None, trees=None, directed_edges=None, use_tbp=None))]
     fn send_data_from_file(
         &self,
         group_id: u64,
         dest_ip: &str,
         receiver_ids: Vec<usize>,
         path: std::path::PathBuf,
-        block_size: usize,
+        block_size: Option<usize>,
         src_port: Option<u16>,
         dst_port: Option<u16>,
+        epoch: u64,
+        ready_grace_ms: Option<u64>,
+        trees: Option<Vec<Vec<(usize, usize)>>>,
+        directed_edges: Option<Vec<(usize, usize)>>,
+        use_tbp: Option<bool>,
     ) -> PyResult<u64> {
         let source = map_file_bytes(&path)?;
         self.send_source(
@@ -407,24 +581,35 @@ impl Dataplane {
             dest_ip,
             receiver_ids,
             source,
-            block_size,
-            src_port,
-            dst_port,
+            SendOptions {
+                block_size,
+                src_port,
+                dst_port,
+                epoch,
+                ready_grace_ms,
+                trees,
+                directed_edges,
+                use_tbp,
+            },
         )
     }
 
+    /// Post a receiver for transfer `epoch` from `source_node_id` (see `send_data`) into an
+    /// in-memory buffer; fails at once if that session was already aborted.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None))]
+    #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None, epoch=0, use_tbp=None))]
     fn receive_data(
         &self,
         group_id: u64,
         source_node_id: usize,
         src_port: Option<u16>,
         dst_port: Option<u16>,
+        epoch: u64,
+        use_tbp: Option<bool>,
     ) -> PyResult<u64> {
-        // Compute deterministic session_id from group_id and source_node_id
+        let use_tbp = self.effective_use_tbp(use_tbp)?;
         #[allow(unused_variables)]
-        let sid = multicast_session_id(group_id, source_node_id);
+        let sid = deterministic_multicast_session_id(group_id, source_node_id, epoch);
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
@@ -446,6 +631,8 @@ impl Dataplane {
                     sink_buffer: Some(sink_buf.clone()),
                     sink_file: None,
                     progress: Some(Arc::new(session::runtime::ReceiverProgress::default())),
+                    verify_synthetic: false,
+                    use_tbp: Some(use_tbp),
                 };
                 // Direct registration - both sender and receiver compute same session_id
                 let session = rt().block_on(handle.start_receiver(cfg)).map_err(|err| {
@@ -466,8 +653,9 @@ impl Dataplane {
         Ok(sid)
     }
 
+    /// `receive_data` into `output_path` (written at block offsets as blocks decode).
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, source_node_id, output_path, *, src_port=None, dst_port=None))]
+    #[pyo3(signature = (group_id, source_node_id, output_path, *, src_port=None, dst_port=None, epoch=0, use_tbp=None))]
     fn receive_data_to_file(
         &self,
         group_id: u64,
@@ -475,8 +663,11 @@ impl Dataplane {
         output_path: &str,
         src_port: Option<u16>,
         dst_port: Option<u16>,
+        epoch: u64,
+        use_tbp: Option<bool>,
     ) -> PyResult<u64> {
-        let sid = multicast_session_id(group_id, source_node_id);
+        let use_tbp = self.effective_use_tbp(use_tbp)?;
+        let sid = deterministic_multicast_session_id(group_id, source_node_id, epoch);
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
@@ -517,6 +708,8 @@ impl Dataplane {
                     sink_buffer: None,
                     sink_file: Some(Arc::new(Mutex::new(file))),
                     progress: Some(Arc::new(session::runtime::ReceiverProgress::default())),
+                    verify_synthetic: false,
+                    use_tbp: Some(use_tbp),
                 };
                 let session = rt().block_on(handle.start_receiver(cfg)).map_err(|err| {
                     PyRuntimeError::new_err(format!(
@@ -535,8 +728,9 @@ impl Dataplane {
         Ok(sid)
     }
 
+    /// Awaitable `receive_data` (pre-posting a receiver before the transfer starts).
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None))]
+    #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None, epoch=0, use_tbp=None))]
     fn receive_data_async<'py>(
         &self,
         py: Python<'py>,
@@ -544,9 +738,11 @@ impl Dataplane {
         source_node_id: usize,
         src_port: Option<u16>,
         dst_port: Option<u16>,
+        epoch: u64,
+        use_tbp: Option<bool>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        // Compute deterministic session_id from group_id and source_node_id
-        let sid = multicast_session_id(group_id, source_node_id);
+        let use_tbp = self.effective_use_tbp(use_tbp)?;
+        let sid = deterministic_multicast_session_id(group_id, source_node_id, epoch);
 
         #[cfg(feature = "python-extension")]
         {
@@ -575,6 +771,8 @@ impl Dataplane {
                         sink_buffer: Some(sink_buf.clone()),
                         sink_file: None,
                         progress: Some(Arc::new(session::runtime::ReceiverProgress::default())),
+                        verify_synthetic: false,
+                        use_tbp: Some(use_tbp),
                     };
 
                     // Direct registration - both sender and receiver compute same session_id
@@ -584,6 +782,15 @@ impl Dataplane {
                         ))
                     })?;
                     let session_id = session.id();
+                    // until the handle is stored, a cancelled asyncio task (this future dropped
+                    // at an await below) aborts the receiver and drops its sink buffer instead of
+                    // leaving a pre-posted receiver nobody can reach
+                    let mut abort_guard = session.abort_on_drop();
+                    let mut purge_guard = PurgeBufferOnDrop {
+                        buffer_registry: buffer_registry.clone(),
+                        session_id,
+                        armed: true,
+                    };
 
                     {
                         let mut guard = buffer_registry.lock().await;
@@ -591,6 +798,8 @@ impl Dataplane {
                     }
 
                     let _ = store_session_handle(&session_registry, session).await;
+                    abort_guard.disarm();
+                    purge_guard.armed = false;
 
                     Ok(session_id)
                 });
@@ -598,7 +807,7 @@ impl Dataplane {
         }
 
         #[cfg(not(feature = "python-extension"))]
-        let _ = (src_port, dst_port);
+        let _ = (src_port, dst_port, use_tbp);
 
         // Fallback if feature disabled (immediate return)
         future_into_py(py, async move {
@@ -607,21 +816,38 @@ impl Dataplane {
         })
     }
 
+    /// Block until the session ends (the GIL is released meanwhile); True only when it
+    /// completed. A session that did not complete (aborted, or still running at `timeout_ms`,
+    /// which aborts it) also drops its receive buffer. Each session can be waited on once.
     #[pyo3(signature = (session_id, timeout_ms=None))]
-    fn lossless_wait(&self, session_id: u64, timeout_ms: Option<u64>) -> PyResult<bool> {
+    fn lossless_wait(
+        &self,
+        py: Python<'_>,
+        session_id: u64,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<bool> {
         #[cfg(feature = "python-extension")]
         {
-            let session = rt().block_on(async {
-                let mut guard = self.session_registry.lock().await;
-                guard.remove(&session_id)
-            });
-            if let Some(session) = session {
-                return Ok(rt().block_on(wait_for_session_handle(session, timeout_ms)));
-            }
+            let session_registry = self.session_registry.clone();
+            let buffer_registry = self.buffer_registry.clone();
+            return Ok(py.detach(move || {
+                rt().block_on(async move {
+                    let session = session_registry.lock().await.remove(&session_id);
+                    match session {
+                        Some(session) => {
+                            wait_for_session_handle(session, timeout_ms, buffer_registry).await
+                        }
+                        None => false,
+                    }
+                })
+            }));
         }
         // feature disabled ⇒ nothing to wait for
-        let _ = (session_id, timeout_ms);
-        Ok(false)
+        #[allow(unreachable_code)]
+        {
+            let _ = (py, session_id, timeout_ms);
+            Ok(false)
+        }
     }
 
     #[pyo3(signature = (session_id, timeout_ms=None))]
@@ -635,13 +861,17 @@ impl Dataplane {
         {
             if self.lossless_runtime.is_some() {
                 let session_registry = self.session_registry.clone();
+                let buffer_registry = self.buffer_registry.clone();
+                // cancelling the awaiting task aborts the session (wait_for_session_handle)
                 return future_into_py(py, async move {
                     let session = {
                         let mut guard = session_registry.lock().await;
                         guard.remove(&session_id)
                     };
                     let ok = match session {
-                        Some(session) => wait_for_session_handle(session, timeout_ms).await,
+                        Some(session) => {
+                            wait_for_session_handle(session, timeout_ms, buffer_registry).await
+                        }
                         None => false,
                     };
 
@@ -684,6 +914,47 @@ impl Dataplane {
         Ok(PacketView::from_bytes(bytes))
     }
 
+    /// Abort a session by id (sender or receiver; no wait needed): TBP peers are told, a
+    /// pending `lossless_wait` returns False, and the session's receive buffer is dropped.
+    /// Session ids are single-use, so the aborted id cannot be started again.
+    #[cfg(feature = "python-extension")]
+    fn abort_session(&self, py: Python<'_>, session_id: u64) -> PyResult<()> {
+        let Some(handle) = self.lossless_runtime.clone() else {
+            return Ok(());
+        };
+        let session_registry = self.session_registry.clone();
+        let buffer_registry = self.buffer_registry.clone();
+        py.detach(move || {
+            rt().block_on(async move {
+                handle.abort_session(session_id).await;
+                session_registry.lock().await.remove(&session_id);
+                buffer_registry.lock().await.remove(&session_id);
+            })
+        });
+        Ok(())
+    }
+
+    /// Whether this node runs TBP sessions by default (`lossless_runtime_config.tbp.enabled`).
+    fn tbp_enabled(&self) -> bool {
+        self.cfg.tbp_enabled()
+    }
+
+    /// User-space IP address of `node_id` (as used for session routes).
+    fn node_ip(&self, node_id: usize) -> PyResult<String> {
+        checked_node_ip(
+            node_id,
+            self.cfg.user_space_base_addr,
+            self.cfg.local_netmask,
+        )
+        .map(|ip| ip.to_string())
+        .ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "node {node_id} has no address in the user-space subnet {}/{}",
+                self.cfg.user_space_base_addr, self.cfg.local_netmask
+            ))
+        })
+    }
+
     #[new]
     fn new(config_path: &str) -> PyResult<Self> {
         let toml_str = std::fs::read_to_string(config_path)
@@ -694,7 +965,11 @@ impl Dataplane {
         initial_cfg.config_path = config_path.to_string();
         initial_cfg.populate_runtime_defaults();
 
-        let conductor = rt().block_on(async { Conductor::new(initial_cfg.clone()).await });
+        let conductor = rt()
+            .block_on(async { Conductor::try_new(initial_cfg.clone()).await })
+            .map_err(|err| {
+                PyRuntimeError::new_err(format!("failed to start the dataplane: {err}"))
+            })?;
         let processor = conductor.processor_handle();
         let mut cfg = conductor.local_config();
         cfg.config_path = config_path.to_string();
@@ -735,6 +1010,7 @@ impl Dataplane {
             #[cfg(feature = "python-extension")]
             buffer_registry,
             event_stash: Arc::new(Mutex::new(VecDeque::new())),
+            topology_ready_seen: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -939,15 +1215,21 @@ impl Dataplane {
         Ok(matched.is_some())
     }
 
-    /// Waits for the topology to be ready (all nodes connected and routes installed).
-    /// Returns True if topology is ready, False if timeout occurred.
+    /// Waits for the controller's topology-ready signal (every node connected and wired).
+    /// Returns True once it was seen (immediately on every later call), False on timeout.
     #[pyo3(signature = (timeout_ms=None))]
     fn wait_for_topology_ready(&self, timeout_ms: Option<u64>) -> PyResult<bool> {
+        if self.topology_ready_seen.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let timeout = timeout_ms.map(Duration::from_millis);
         let matched = self
             .wait_for_event_matching(timeout, |event| matches!(event, PythonEvent::TopologyReady));
+        if matched.is_some() {
+            self.topology_ready_seen.store(true, Ordering::Release);
+        }
 
-        Ok(matched.is_some())
+        Ok(matched.is_some() || self.topology_ready_seen.load(Ordering::Acquire))
     }
 
     /// Returns the local node ID.
@@ -1045,7 +1327,7 @@ impl Dataplane {
 
             if matcher(&event) {
                 return Some(event);
-            } else {
+            } else if stash_unmatched_event(&event, &self.topology_ready_seen) {
                 // Not a match, stash it at the back
                 rt().block_on(self.event_stash.lock()).push_back(event);
             }
@@ -1079,17 +1361,6 @@ fn next_py_message_id() -> u64 {
     PY_MESSAGE_ID_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Generates a deterministic session ID from group_id and source_node_id.
-/// Both sender and receiver compute the same session_id, enabling direct matching
-/// without needing the pending receiver mechanism.
-fn multicast_session_id(group_id: u64, source_node_id: usize) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    group_id.hash(&mut hasher);
-    source_node_id.hash(&mut hasher);
-    let raw = hasher.finish() & 0x7FFF_FFFF_FFFF_FFFF;
-    raw | 0x8000_0000_0000_0000
-}
-
 #[pymodule]
 fn nextmini_py(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     init_tracing_subscriber();
@@ -1106,6 +1377,55 @@ fn nextmini_py(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 fn parse_ipv4(addr: &str) -> PyResult<Ipv4Addr> {
     addr.parse::<Ipv4Addr>()
         .map_err(|e| PyRuntimeError::new_err(format!("invalid IPv4 address \"{addr}\": {e}")))
+}
+
+#[cfg(test)]
+mod topology_ready_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use nextmini::node::python::interface::PythonEvent;
+
+    use super::stash_unmatched_event;
+
+    /// `TopologyReady` seen by any waiter latches (never stashed, so repeats from a node
+    /// re-registration cannot pile up); other events are stashed for their waiters.
+    #[test]
+    fn topology_ready_latches_and_other_events_are_stashed() {
+        let seen = AtomicBool::new(false);
+        let joined = PythonEvent::LocalMemberJoined {
+            group_id: 1,
+            node_id: 2,
+        };
+        assert!(stash_unmatched_event(&joined, &seen));
+        assert!(!seen.load(Ordering::Acquire));
+        assert!(!stash_unmatched_event(&PythonEvent::TopologyReady, &seen));
+        assert!(seen.load(Ordering::Acquire));
+        assert!(!stash_unmatched_event(&PythonEvent::TopologyReady, &seen));
+        assert!(seen.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod node_ip_tests {
+    use std::net::Ipv4Addr;
+
+    use super::checked_node_ip;
+
+    #[test]
+    fn node_ips_stay_inside_the_subnet() {
+        let base = Ipv4Addr::new(10, 0, 0, 0);
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        assert_eq!(
+            checked_node_ip(1, base, mask),
+            Some(Ipv4Addr::new(10, 0, 0, 1))
+        );
+        assert_eq!(
+            checked_node_ip(254, base, mask),
+            Some(Ipv4Addr::new(10, 0, 0, 254))
+        );
+        assert_eq!(checked_node_ip(256, base, mask), None);
+        assert_eq!(checked_node_ip(usize::MAX, base, mask), None);
+    }
 }
 
 #[cfg(test)]

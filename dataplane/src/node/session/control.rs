@@ -145,7 +145,10 @@ mod tests {
                 dst_ip: Ipv4Addr::new(10, 0, 0, 2),
                 dst_port: 5100,
             },
-            &LosslessSessionControl::SourceDone { round_id: 3 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 3,
+                per_tree_sent: Vec::new(),
+            },
         );
 
         assert_eq!(packet.lossless_session_id(), Some(17));
@@ -159,7 +162,10 @@ mod tests {
                 lossless_session::LosslessSessionHeader::decode_from(payload)
                     .expect("control header should decode")
                     .0,
-                LosslessSessionControl::SourceDone { round_id: 3 },
+                LosslessSessionControl::SourceDone {
+                    round_id: 3,
+                    per_tree_sent: Vec::new()
+                },
             ))
         );
     }

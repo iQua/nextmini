@@ -386,6 +386,7 @@ mod tests {
             total_bytes: 4,
             total_blocks: 1,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         };
 
         SenderShared {
@@ -412,6 +413,7 @@ mod tests {
             ready_grace: Duration::from_millis(1),
             topology_ready: None,
             pacer: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
         }
     }
 }

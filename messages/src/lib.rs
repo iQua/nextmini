@@ -54,6 +54,15 @@ pub struct GroupRouteTree {
     pub edges: Vec<(u32, u32)>,
 }
 
+/// Directed edge list of one multicast tree, shipped alongside group routes so
+/// sources can reconstruct the full tree topology.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GroupTreeEdges {
+    pub tree_id: u16,
+    /// Directed edges (parent_node_id, child_node_id).
+    pub edges: Vec<(u32, u32)>,
+}
+
 /// Types of messages used to communicate from the dataplane to the controller.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type")]
@@ -73,6 +82,11 @@ pub enum DataplaneToController {
     /// Indicates that a dataplane node has finished wiring its local topology.
     NodeTopologyReady {
         node_id: usize,
+        /// Neighbors this node dialed successfully (it dials the higher-id node of each pair it
+        /// was assigned). The controller only counts the node as ready once every assigned dial
+        /// is listed, which also covers dials assigned after an earlier report.
+        #[serde(default)]
+        dialed_neighbors: Vec<usize>,
     },
     UserFlowStart {
         flows: Vec<UserFlowStart>,
@@ -445,6 +459,10 @@ pub enum ControllerToDataplane {
         group_id: GroupId,
         src_node_id: usize,
         routes: Vec<GroupRoutingTableEntry>,
+        /// Full per-tree edge lists for this group (`tree_id == route_id % MULTITREE_STRIDE`).
+        /// Empty when the sender predates this field.
+        #[serde(default)]
+        tree_topologies: Vec<GroupTreeEdges>,
     },
     /// Instructs a node to send probe traffic to a neighbor and measure bandwidth.
     ProbeLink {
@@ -471,7 +489,7 @@ pub struct RoutingTableEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataplaneToController, Metric};
+    use super::{ControllerToDataplane, DataplaneToController, GroupTreeEdges, Metric};
 
     #[test]
     fn metric_timestamp_stays_an_rfc3339_string_on_the_wire() {
@@ -484,6 +502,44 @@ mod tests {
         assert_eq!(
             serde_json::to_value(metric).unwrap()["time_read"],
             timestamp
+        );
+    }
+
+    #[test]
+    fn install_group_routes_tree_topologies_defaults_when_absent() {
+        let legacy = serde_json::json!({
+            "type": "InstallGroupRoutes",
+            "group_id": 3,
+            "src_node_id": 1,
+            "routes": [],
+        });
+        let ControllerToDataplane::InstallGroupRoutes {
+            tree_topologies, ..
+        } = serde_json::from_value(legacy).expect("legacy payload decodes")
+        else {
+            panic!("expected InstallGroupRoutes");
+        };
+        assert!(tree_topologies.is_empty());
+
+        let with_trees = serde_json::json!({
+            "type": "InstallGroupRoutes",
+            "group_id": 3,
+            "src_node_id": 1,
+            "routes": [],
+            "tree_topologies": [{"tree_id": 2, "edges": [[1, 2], [2, 3]]}],
+        });
+        let ControllerToDataplane::InstallGroupRoutes {
+            tree_topologies, ..
+        } = serde_json::from_value(with_trees).expect("payload decodes")
+        else {
+            panic!("expected InstallGroupRoutes");
+        };
+        assert_eq!(
+            tree_topologies,
+            vec![GroupTreeEdges {
+                tree_id: 2,
+                edges: vec![(1, 2), (2, 3)],
+            }]
         );
     }
 
@@ -510,5 +566,30 @@ mod tests {
             decoded.is_err(),
             "the controller message surface should not accept removed lossless session stats"
         );
+    }
+
+    #[test]
+    fn node_topology_ready_defaults_missing_dialed_neighbors() {
+        let legacy = serde_json::json!({ "type": "NodeTopologyReady", "node_id": 3 });
+        let decoded = serde_json::from_value::<DataplaneToController>(legacy)
+            .expect("legacy NodeTopologyReady should decode");
+        assert!(matches!(
+            decoded,
+            DataplaneToController::NodeTopologyReady { node_id: 3, ref dialed_neighbors }
+                if dialed_neighbors.is_empty()
+        ));
+
+        let current = DataplaneToController::NodeTopologyReady {
+            node_id: 1,
+            dialed_neighbors: vec![2, 5],
+        };
+        let encoded = serde_json::to_value(&current).expect("encode NodeTopologyReady");
+        let decoded = serde_json::from_value::<DataplaneToController>(encoded)
+            .expect("decode NodeTopologyReady");
+        assert!(matches!(
+            decoded,
+            DataplaneToController::NodeTopologyReady { node_id: 1, ref dialed_neighbors }
+                if dialed_neighbors == &[2, 5]
+        ));
     }
 }

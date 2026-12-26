@@ -27,6 +27,7 @@ async fn sender_prioritizes_source_symbols_before_extra_symbols() {
         total_bytes: 16,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+        tbp: None,
     };
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 16),
@@ -70,7 +71,7 @@ async fn sender_prioritizes_source_symbols_before_extra_symbols() {
                     assert_eq!(observed_manifest, manifest);
                     saw_manifest = true;
                 }
-                LosslessSessionControl::SourceDone { round_id } => {
+                LosslessSessionControl::SourceDone { round_id, .. } => {
                     assert_eq!(round_id, 0);
                     saw_source_done = true;
                     ctrl_tx
@@ -144,6 +145,7 @@ async fn sender_starts_repair_after_first_receiver_need_without_waiting_for_ever
         total_bytes: 16,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+        tbp: None,
     };
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 16),
@@ -222,6 +224,7 @@ async fn sender_extends_repair_burst_when_late_receiver_need_arrives_after_local
         total_bytes: 16,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+        tbp: None,
     };
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 16),
@@ -324,6 +327,7 @@ async fn sender_merges_same_round_need_while_repair_is_still_in_flight() {
         total_bytes: 16,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+        tbp: None,
     };
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 16),
@@ -422,6 +426,7 @@ async fn sender_ignores_future_round_fec_need_while_waiting_for_reports() {
         total_bytes: 16,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+        tbp: None,
     };
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 16),
@@ -522,6 +527,7 @@ async fn sender_accepts_delayed_control_feedback_before_peer_report_timeout() {
         total_bytes: 16,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+        tbp: None,
     };
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 16),
@@ -606,6 +612,7 @@ async fn sender_retransmits_source_done_while_waiting_for_silent_peer_and_times_
         total_bytes: 16,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+        tbp: None,
     };
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 16),
@@ -660,6 +667,7 @@ async fn sender_aborts_on_changed_same_round_fec_need_from_one_peer() {
         total_bytes: 16,
         total_blocks: 1,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+        tbp: None,
     };
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 16),
@@ -742,7 +750,7 @@ async fn wait_for_source_done(
         let payload = packet
             .tcp_payload()
             .expect("captured packet should include TCP payload");
-        if let Some((_, LosslessSessionControl::SourceDone { round_id })) =
+        if let Some((_, LosslessSessionControl::SourceDone { round_id, .. })) =
             lossless_session::decode_control(payload)
         {
             assert_eq!(round_id, expected_round_id);

@@ -6,10 +6,14 @@
 
 pub mod api;
 pub mod control;
+pub mod fast_path;
 pub mod fec;
 mod fec_policy;
 pub mod plan;
 pub mod receiver;
 pub mod runtime;
 pub mod sender;
+pub(crate) mod synthetic;
+#[cfg(test)]
+pub(crate) mod tbp_test_support;
 pub(crate) mod timing;

@@ -9,6 +9,7 @@ pub(super) fn plain_manifest() -> LosslessSessionManifest {
         total_bytes: 2500,
         total_blocks: 3,
         mode: LosslessSessionMode::Plain,
+        tbp: None,
     }
 }
 
@@ -18,6 +19,7 @@ pub(super) fn fec_manifest() -> LosslessSessionManifest {
         total_bytes: 2500,
         total_blocks: 3,
         mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(8, vec![1, 3, 5])),
+        tbp: None,
     }
 }
 

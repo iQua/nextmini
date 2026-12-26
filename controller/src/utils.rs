@@ -8,8 +8,9 @@ use tracing::{debug, info, warn};
 
 use nextmini_messages::{
     ControllerToDataplane, Flow, FlowLen, FlowSpec, FlowTransport, GroupId, GroupRouteTree,
-    GroupRoutingTableEntry, INVALID, MULTICAST_ROUTE_FLAG, MULTITREE_STRIDE, NodeSpec,
-    OperatingMode, Protocol, RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline,
+    GroupRoutingTableEntry, GroupTreeEdges, INVALID, MULTICAST_ROUTE_FLAG, MULTITREE_STRIDE,
+    NodeSpec, OperatingMode, Protocol, RouteForwardingMode, RoutingTableEntry,
+    SchedulingDiscipline,
 };
 
 use crate::config;
@@ -331,6 +332,27 @@ pub fn canonicalize_group_route_trees(
     }
 
     Ok(ordered)
+}
+
+/// Build the per-tree edge lists shipped in `InstallGroupRoutes::tree_topologies`.
+///
+/// Entries are sorted by `tree_id` ascending; `tree_id` equals
+/// `route_id % MULTITREE_STRIDE` for the matching route.
+pub fn build_group_tree_topologies(
+    group_id: GroupId,
+    trees: &[GroupRouteTree],
+) -> Result<Vec<GroupTreeEdges>, String> {
+    canonicalize_group_route_trees(group_id, trees)?
+        .into_iter()
+        .map(|tree| {
+            let tree_id = u16::try_from(tree.tree_id)
+                .map_err(|_| format!("tree_id {} does not fit in u16", tree.tree_id))?;
+            Ok(GroupTreeEdges {
+                tree_id,
+                edges: tree.edges,
+            })
+        })
+        .collect()
 }
 
 /// Build one per-node multicast routing entry for a specific precomputed route ID.
@@ -1178,6 +1200,47 @@ mod tests {
             let entry = routes.first().unwrap();
             assert_eq!(entry.next_hops, vec![9]);
         }
+    }
+
+    #[test]
+    fn test_build_group_tree_topologies_sorted_and_matches_route_tree_ids() {
+        let trees = [
+            GroupRouteTree {
+                tree_id: 3,
+                weight: None,
+                edges: vec![(1, 4)],
+            },
+            GroupRouteTree {
+                tree_id: 1,
+                weight: None,
+                edges: vec![(1, 2), (2, 3)],
+            },
+        ];
+        let topologies = build_group_tree_topologies(7, &trees).unwrap();
+        assert_eq!(
+            topologies,
+            vec![
+                nextmini_messages::GroupTreeEdges {
+                    tree_id: 1,
+                    edges: vec![(1, 2), (2, 3)],
+                },
+                nextmini_messages::GroupTreeEdges {
+                    tree_id: 3,
+                    edges: vec![(1, 4)],
+                },
+            ]
+        );
+        let members = HashSet::from([3u32]);
+        let routes = build_group_routes_for_node_multitree(7, 1, &trees, 3, &members).unwrap();
+        for (route, topology) in routes.iter().zip(&topologies) {
+            assert_eq!(
+                route.route_id % MULTITREE_STRIDE,
+                usize::from(topology.tree_id)
+            );
+        }
+
+        let duplicate = [trees[0].clone(), trees[0].clone()];
+        assert!(build_group_tree_topologies(7, &duplicate).is_err());
     }
 
     #[test]

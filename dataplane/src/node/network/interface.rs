@@ -7,10 +7,12 @@ use s2n_quic::stream::BidirectionalStream;
 use nextmini_messages::Protocol;
 
 use ahash::AHashMap;
+use tracing::warn;
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::flow::PROBE_FLOW_ID;
+use crate::node::network::edge::{EdgeTransportHandle, spawn_edge_transport};
 use crate::node::network::quic::{QuicClient, QuicReader, QuicWriter};
 use crate::node::network::scope::TransportScope;
 use crate::node::network::tcp::{TcpClient, TcpReader, TcpWriter};
@@ -27,6 +29,8 @@ pub enum NetworkStream {
 
 pub enum ProtocolWriter {
     Tcp(TcpWriter),
+    /// TBP-enabled TCP `Default`/`Control` socket drained by an edge transport writer.
+    Edge(EdgeTransportHandle),
     Quic(QuicWriter),
     Udp(UdpWriter),
 }
@@ -36,6 +40,7 @@ impl ProtocolWriter {
     pub async fn write_packets(&mut self, packets: Vec<Packet>) -> Result<(), Error> {
         match self {
             ProtocolWriter::Tcp(writer) => writer.write_packets(packets).await,
+            ProtocolWriter::Edge(edge) => edge.write_packets(packets).await,
             ProtocolWriter::Quic(writer) => writer.write_packets(packets).await,
             ProtocolWriter::Udp(writer) => writer.write_packets(packets).await,
         }
@@ -78,6 +83,9 @@ impl NetworkInterfaceHandle {
     }
 
     /// Creates and runs a new network interface actor as a client.
+    ///
+    /// Fails when the TCP transport cannot connect within its bounded retries or cannot apply
+    /// the required socket configuration.
     pub async fn new_as_client(
         config: LocalConfig,
         remote_node_id: NodeId,
@@ -85,7 +93,7 @@ impl NetworkInterfaceHandle {
         scope: TransportScope,
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let local_id = config.node_id;
 
         let mut network_interface =
@@ -95,14 +103,14 @@ impl NetworkInterfaceHandle {
         // spawned in init() itself
         let writer = network_interface
             .init_as_client(remote_node_id, remote_addr, scope)
-            .await;
+            .await?;
 
-        Self {
+        Ok(Self {
             local_id,
             remote_node_id,
             reporter,
             writer,
-        }
+        })
     }
 
     // Sends packets in batch through the network interface.
@@ -162,17 +170,15 @@ impl NetworkInterface {
         remote_node_id: NodeId,
         remote_addr: String,
         scope: TransportScope,
-    ) -> ProtocolWriter {
+    ) -> Result<ProtocolWriter, Error> {
         // connects to the remote node
-        match self.config.protocol {
+        let writer = match self.config.protocol {
             Protocol::Tcp => {
-                let tcp_client = TcpClient {
-                    config: self.config.clone(),
-                };
+                let tcp_client = TcpClient::new(self.config.clone());
 
                 let tcp_stream = tcp_client
                     .connect(remote_node_id, remote_addr.as_str(), scope)
-                    .await;
+                    .await?;
 
                 self.init(NetworkStream::Tcp(tcp_stream), remote_node_id, scope)
             }
@@ -198,32 +204,60 @@ impl NetworkInterface {
 
                 self.init(NetworkStream::Udp(udp_stream), remote_node_id, scope)
             }
-        }
+        };
+
+        Ok(writer)
     }
 
     pub fn init(
         &self,
         stream: NetworkStream,
-        _remote_node_id: NodeId,
+        remote_node_id: NodeId,
         scope: TransportScope,
     ) -> ProtocolWriter {
         match stream {
             NetworkStream::Tcp(stream) => {
-                let (reader, writer) = tokio::io::split(stream);
+                let (reader, writer) = stream.into_split();
 
-                let tcp_reader = TcpReader::new(
+                let mut tcp_reader = TcpReader::new(
                     reader,
                     self.processors.clone(),
                     self.config.node_id,
                     self.reporter.clone(),
                 );
-                let tcp_writer = TcpWriter::new(writer);
+
+                // with TBP, the shared data and control sockets are drained by edge transports
+                let uses_edge = self.config.tbp_enabled()
+                    && matches!(scope, TransportScope::Default | TransportScope::Control);
+                let protocol_writer = if uses_edge {
+                    let edge = spawn_edge_transport(
+                        writer,
+                        remote_node_id,
+                        scope,
+                        self.config.lossless_runtime_config.tbp.fifo_cap_symbols,
+                        self.processors.transport_registry().clone(),
+                    );
+                    tcp_reader = tcp_reader.with_edge(edge.clone());
+                    match self.processors.transport_registry().tbp() {
+                        Some(ctx) => {
+                            tcp_reader = tcp_reader.with_tbp(ctx.clone(), scope, remote_node_id);
+                        }
+                        None => warn!(
+                            remote_node_id,
+                            ?scope,
+                            "TBP enabled without a node TBP context; reader keeps the legacy path"
+                        ),
+                    }
+                    ProtocolWriter::Edge(edge)
+                } else {
+                    ProtocolWriter::Tcp(TcpWriter::new(writer))
+                };
 
                 tokio::spawn(async move {
                     tcp_reader.run().await;
                 });
 
-                ProtocolWriter::Tcp(tcp_writer)
+                protocol_writer
             }
             NetworkStream::Quic(stream) => {
                 let (receive_stream, send_stream) = stream.split();

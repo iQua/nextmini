@@ -159,9 +159,26 @@ print(len(payload_bytes), payload_bytes)
 
 This is an intentional breaking change in the Python receive API: `receive_data(...)` and `receive_data_async(...)` no longer accept `expected_bytes` or a receiver-side `block_size`.
 
-The sender fixes `total_bytes` and `block_size` in the first manifest for a session. Receivers only register by `(group_id, source_node_id)` plus optional port overrides, then read the reconstructed bytes from `get_data_buffer(...)`.
+The sender fixes `total_bytes` and `block_size` in the first manifest for a session. Receivers register by `(group_id, source_node_id)` with optional port overrides and an optional `epoch`, then read the reconstructed bytes from `get_data_buffer(...)`. Use a new epoch for each subsequent transfer between the same group and source. All participants must use the same epoch, which defaults to zero.
 
 The core methods are `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async`, `lossless_wait`, `lossless_wait_async`, and `get_data_buffer`.
+
+## Tree Backpressure sessions
+
+Enable TBP on every participating node and select TCP as the transport. For a source at node 1 and receivers at nodes 2 and 3, the following configuration lets the source generate trees over the four available directed edges. The overlay must provide those links.
+
+```toml
+[lossless_runtime_config.tbp]
+enabled = true
+tree_mode = "generated"
+directed_edges = [[1, 2], [1, 3], [2, 3], [3, 2]]
+```
+
+`dp.tbp_enabled()` reports the node's default. The send and receive methods accept `use_tbp=None` to follow that default. Pass `use_tbp=True` to require TBP or `use_tbp=False` to request a legacy session. Use the same choice on all participants.
+
+`send_data` and `send_data_from_file` accept `directed_edges` to override the overlay for one transfer. For `tree_mode = "family"`, pass `trees` as a list of edge lists or install the group routes before sending. The default TBP block size is 128 KiB. Set `ready_grace_ms` on the sender to bound the wait for receivers at startup. Call `abort_session(session_id)` to cancel a local session.
+
+The [namespace example](/docs/examples/networking/ns-lossless#tree-backpressure) shows the v5 profile and how to compare scheduling policies.
 
 ## Packet buffers
 

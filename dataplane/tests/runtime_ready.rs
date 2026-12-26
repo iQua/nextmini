@@ -33,7 +33,7 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
     runtime_cfg.fec_enabled = false;
     runtime_cfg.ready_grace_ms = 300;
     let peer_report_timeout_ms = runtime_cfg.peer_report_timeout_ms;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
 
     let session_id = 0xA11C_E301;
     let mut session = runtime
@@ -46,6 +46,9 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
             source_buffer: Bytes::from_static(b"abcdefghijklmnop"),
             ready_grace_ms: 300,
             peer_report_timeout_ms,
+            tbp: None,
+            use_tbp: None,
+            group_id: None,
         })
         .await
         .expect("sender should start");
@@ -57,7 +60,7 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
         "sender should stay completely quiet while topology is not ready"
     );
 
-    runtime.set_topology_ready(true).await;
+    runtime.set_legacy_group_topology_ready(true).await;
 
     let manifest_packet = common::recv_packet(&mut capture.packet_rx).await;
     let manifest_payload = manifest_packet
@@ -123,8 +126,8 @@ async fn sender_opens_data_gate_after_ready_grace_without_ready() {
     runtime_cfg.fec_enabled = false;
     runtime_cfg.ready_grace_ms = 120;
     let peer_report_timeout_ms = runtime_cfg.peer_report_timeout_ms;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
-    runtime.set_topology_ready(true).await;
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
+    runtime.set_legacy_group_topology_ready(true).await;
 
     let session_id = 0xA11C_E302;
     let mut session = runtime
@@ -137,6 +140,9 @@ async fn sender_opens_data_gate_after_ready_grace_without_ready() {
             source_buffer: Bytes::from_static(b"qrstuvwxyzabcdef"),
             ready_grace_ms: 120,
             peer_report_timeout_ms,
+            tbp: None,
+            use_tbp: None,
+            group_id: None,
         })
         .await
         .expect("sender should start");
@@ -210,7 +216,7 @@ async fn start_receiver_rejects_duplicate_active_session_ids() {
     .await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
     let session_id = 0xA11C_E303;
 
     let mut first = runtime
@@ -221,6 +227,8 @@ async fn start_receiver_rejects_duplicate_active_session_ids() {
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            verify_synthetic: false,
+            use_tbp: None,
         })
         .await
         .expect("first receiver should start");
@@ -233,6 +241,8 @@ async fn start_receiver_rejects_duplicate_active_session_ids() {
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            verify_synthetic: false,
+            use_tbp: None,
         })
         .await;
 
@@ -263,7 +273,7 @@ async fn completed_receiver_replays_complete_on_late_eot() {
     .await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
     let session_id = 0xA11C_E304;
 
     let mut session = runtime
@@ -274,6 +284,8 @@ async fn completed_receiver_replays_complete_on_late_eot() {
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            verify_synthetic: false,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -324,7 +336,7 @@ async fn passive_complete_receiver_answers_later_round_before_handoff_then_runti
     .await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
     let session_id = 0xA11C_E307;
 
     let mut session = runtime
@@ -335,6 +347,8 @@ async fn passive_complete_receiver_answers_later_round_before_handoff_then_runti
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            verify_synthetic: false,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -431,7 +445,7 @@ async fn completed_receiver_does_not_replay_complete_on_late_duplicate_block_dat
     .await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
     let session_id = 0xA11C_E305;
 
     let mut session = runtime
@@ -442,6 +456,8 @@ async fn completed_receiver_does_not_replay_complete_on_late_duplicate_block_dat
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            verify_synthetic: false,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -496,7 +512,7 @@ async fn passive_complete_receiver_ignores_duplicate_payload_after_later_round_b
     .await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
     let session_id = 0xA11C_E308;
 
     let mut session = runtime
@@ -507,6 +523,8 @@ async fn passive_complete_receiver_ignores_duplicate_payload_after_later_round_b
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            verify_synthetic: false,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -578,8 +596,8 @@ async fn sender_converges_across_plain_multireceiver_retransmit_round() {
     runtime_cfg.fec_enabled = false;
     runtime_cfg.ready_grace_ms = 300;
     let peer_report_timeout_ms = runtime_cfg.peer_report_timeout_ms;
-    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
-    runtime.set_topology_ready(true).await;
+    let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg, None);
+    runtime.set_legacy_group_topology_ready(true).await;
 
     let session_id = 0xA11C_E306;
     let mut session = runtime
@@ -592,6 +610,9 @@ async fn sender_converges_across_plain_multireceiver_retransmit_round() {
             source_buffer: Bytes::from_static(b"abcdefghijklmnopqrstuvwxyz123456"),
             ready_grace_ms: 300,
             peer_report_timeout_ms,
+            tbp: None,
+            use_tbp: None,
+            group_id: None,
         })
         .await
         .expect("sender should start");

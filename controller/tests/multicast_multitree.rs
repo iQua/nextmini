@@ -64,6 +64,7 @@ fn multitree_install_payloads_are_stable_and_complete() {
         group_id,
         src_node_id: src_node_id as usize,
         routes: routes_a,
+        tree_topologies: Vec::new(),
     };
     let encoded_a = rmp_serde::to_vec(&message).unwrap();
     let encoded_b = rmp_serde::to_vec(&message).unwrap();

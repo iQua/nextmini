@@ -39,6 +39,7 @@ async fn sender_completes_only_after_every_receiver_reports_complete() {
             total_bytes: 32,
             total_blocks: 2,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         },
         ready_grace_ms: 500,
         peer_report_timeout_ms: 500,
@@ -208,6 +209,7 @@ async fn sender_converges_after_staggered_multi_receiver_rounds() {
             total_bytes: 24,
             total_blocks: 3,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         },
         ready_grace_ms: 500,
         peer_report_timeout_ms: 500,
@@ -409,6 +411,7 @@ async fn sender_starts_plain_retransmit_after_first_useful_need() {
             total_bytes: 32,
             total_blocks: 2,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         },
         ready_grace_ms: 500,
         peer_report_timeout_ms: 500,
@@ -441,7 +444,7 @@ async fn sender_starts_plain_retransmit_after_first_useful_need() {
                         .await
                         .expect("receiver B ready should enqueue");
                 }
-                LosslessSessionControl::SourceDone { round_id } => {
+                LosslessSessionControl::SourceDone { round_id, .. } => {
                     assert_eq!(round_id, 0);
                     saw_source_done = true;
                 }
@@ -509,7 +512,10 @@ async fn sender_starts_plain_retransmit_after_first_useful_need() {
         lossless_session::decode_control(next_round_payload).expect("expected next-round marker");
     assert_eq!(
         next_round_control,
-        LosslessSessionControl::SourceDone { round_id: 1 }
+        LosslessSessionControl::SourceDone {
+            round_id: 1,
+            per_tree_sent: Vec::new()
+        }
     );
 
     for peer_id in [RECEIVER_A, RECEIVER_B] {
@@ -556,6 +562,7 @@ async fn sender_resumes_same_round_plain_retransmit_when_late_need_arrives() {
             total_bytes: 32,
             total_blocks: 2,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         },
         ready_grace_ms: 500,
         peer_report_timeout_ms: 500,
@@ -584,7 +591,7 @@ async fn sender_resumes_same_round_plain_retransmit_when_late_need_arrives() {
                             .expect("ready frame should enqueue");
                     }
                 }
-                LosslessSessionControl::SourceDone { round_id } => {
+                LosslessSessionControl::SourceDone { round_id, .. } => {
                     assert_eq!(round_id, 0);
                     saw_source_done = true;
                 }
@@ -665,7 +672,7 @@ async fn sender_resumes_same_round_plain_retransmit_when_late_need_arrives() {
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
-                LosslessSessionControl::SourceDone { round_id } => {
+                LosslessSessionControl::SourceDone { round_id, .. } => {
                     assert_eq!(round_id, 1);
                     saw_round_one_source_done = true;
                 }
@@ -722,6 +729,7 @@ async fn sender_ignores_future_and_stale_plain_need_rounds() {
             total_bytes: 32,
             total_blocks: 2,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         },
         ready_grace_ms: 500,
         peer_report_timeout_ms: 500,
@@ -752,7 +760,7 @@ async fn sender_ignores_future_and_stale_plain_need_rounds() {
                         .await
                         .expect("receiver B ready should enqueue");
                 }
-                LosslessSessionControl::SourceDone { round_id } => {
+                LosslessSessionControl::SourceDone { round_id, .. } => {
                     assert_eq!(round_id, 0);
                     saw_source_done = true;
                 }
@@ -829,7 +837,10 @@ async fn sender_ignores_future_and_stale_plain_need_rounds() {
         lossless_session::decode_control(next_round_payload).expect("expected next round marker");
     assert_eq!(
         next_round_control,
-        LosslessSessionControl::SourceDone { round_id: 1 }
+        LosslessSessionControl::SourceDone {
+            round_id: 1,
+            per_tree_sent: Vec::new()
+        }
     );
 
     ctrl_tx
@@ -895,6 +906,7 @@ async fn sender_aborts_on_changed_same_round_plain_need_from_one_peer() {
             total_bytes: 32,
             total_blocks: 2,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         },
         ready_grace_ms: 500,
         peer_report_timeout_ms: 500,
@@ -928,7 +940,7 @@ async fn sender_aborts_on_changed_same_round_plain_need_from_one_peer() {
                         .await
                         .expect("receiver B ready should enqueue");
                 }
-                LosslessSessionControl::SourceDone { round_id } => {
+                LosslessSessionControl::SourceDone { round_id, .. } => {
                     assert_eq!(round_id, 0);
                     saw_source_done = true;
                 }

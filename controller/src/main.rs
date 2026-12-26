@@ -40,8 +40,8 @@ use crate::db_sync::spawn_db_sync;
 use crate::models::{DbGroupRoute, DbRoute, Node, Route};
 use crate::new_node::{NodeConnectedEvent, TopologyEvent, new_node_connected};
 use crate::utils::{
-    StartupResponseParams, build_group_routes_for_node_multitree, build_routes_for_node,
-    build_startup_response, canonicalize_group_route_trees,
+    StartupResponseParams, build_group_routes_for_node_multitree, build_group_tree_topologies,
+    build_routes_for_node, build_startup_response, canonicalize_group_route_trees,
 };
 
 type WebSocketReader = SplitStream<WebSocketStream<TcpStream>>;
@@ -54,6 +54,7 @@ struct ConnectionContext {
     node_ws: NodeWriterMap,
     new_node_connected_sender: broadcast::Sender<TopologyEvent>,
     topology_neighbors: Arc<Vec<Vec<i32>>>,
+    dial_assignments: SharedDialAssignments,
     multicast_snapshot_needed: bool,
 }
 
@@ -135,7 +136,12 @@ async fn main() {
     };
 
     // Set up a channel for a background task to process the event as a new node connects.
-    let event_capacity = expected_node_count.saturating_mul(2).max(1024);
+    // per node: connect + reset + readiness reports; per edge: dial assignment + re-reports
+    let event_capacity = expected_node_count
+        .saturating_mul(2)
+        .saturating_add(topology_edges.len().saturating_mul(4))
+        .max(1024);
+    let dial_assignments = SharedDialAssignments::default();
     let (new_node_connected_sender, new_node_connected_receiver) =
         broadcast::channel::<TopologyEvent>(event_capacity);
 
@@ -190,12 +196,14 @@ async fn main() {
         let node_ws = Arc::clone(&node_ws);
         let new_node_connected_sender = new_node_connected_sender.clone();
         let topology_neighbors = Arc::clone(&topology_neighbors);
+        let dial_assignments = Arc::clone(&dial_assignments);
         let context = ConnectionContext {
             db_pool,
             config,
             node_ws,
             new_node_connected_sender,
             topology_neighbors,
+            dial_assignments,
             multicast_snapshot_needed,
         };
 
@@ -217,6 +225,75 @@ async fn main() {
     }
 }
 
+type SharedDialAssignments = Arc<std::sync::Mutex<DialAssignments>>;
+
+/// Neighbor pairs whose dialer has been sent an `AddNode`, keyed `(dialer_id, acceptor_id)`.
+/// Shared by all registration handlers so each pair is dialed exactly once.
+#[derive(Debug, Default)]
+struct DialAssignments {
+    pairs: HashSet<(usize, usize)>,
+}
+
+impl DialAssignments {
+    /// Records the pair; returns false when it was already assigned.
+    fn try_assign(&mut self, dialer_id: usize, acceptor_id: usize) -> bool {
+        self.pairs.insert((dialer_id, acceptor_id))
+    }
+
+    /// Forgets a pair whose `AddNode` could not be delivered.
+    fn release(&mut self, dialer_id: usize, acceptor_id: usize) {
+        self.pairs.remove(&(dialer_id, acceptor_id));
+    }
+
+    /// Forgets every pair involving a (re-)registering node; returns how many were cleared.
+    fn reset_node(&mut self, node_id: usize) -> usize {
+        let before = self.pairs.len();
+        self.pairs
+            .retain(|&(dialer_id, acceptor_id)| dialer_id != node_id && acceptor_id != node_id);
+        before - self.pairs.len()
+    }
+}
+
+/// Decides which endpoint of an undirected neighbor pair dials the other: the lower node ID
+/// dials and the higher one accepts, so concurrent registrations never dial a pair twice.
+/// Returns `(dialer_id, acceptor_id)`.
+fn dial_assignment(new_node_id: usize, existing_neighbor_id: usize) -> (usize, usize) {
+    if new_node_id < existing_neighbor_id {
+        (new_node_id, existing_neighbor_id)
+    } else {
+        (existing_neighbor_id, new_node_id)
+    }
+}
+
+/// Encodes and sends a control message to one dataplane node; failures are logged.
+async fn send_to_node(
+    writer: &Mutex<WebSocketWriter>,
+    target_node_id: usize,
+    msg: &ControllerToDataplane,
+) -> bool {
+    let payload = match rmp_serde::to_vec(msg) {
+        Ok(payload) => payload,
+        Err(e) => {
+            error!(
+                "Failed to encode a control message for node {}: {}.",
+                target_node_id, e
+            );
+            return false;
+        }
+    };
+
+    match writer.lock().await.send(Message::binary(payload)).await {
+        Ok(_) => true,
+        Err(e) => {
+            error!(
+                "Failed to send a control message to node {}: {}.",
+                target_node_id, e
+            );
+            false
+        }
+    }
+}
+
 async fn handle_connection(
     mut read: WebSocketReader,
     write: WebSocketWriter,
@@ -228,6 +305,7 @@ async fn handle_connection(
         node_ws,
         new_node_connected_sender,
         topology_neighbors,
+        dial_assignments,
         multicast_snapshot_needed,
     } = context;
     let write_arc = Arc::new(Mutex::new(write));
@@ -311,29 +389,20 @@ async fn handle_connection(
                             public_network_addr,
                         };
 
-                        // inserts the new node into the database
-                        match sqlx::query(
-                            r#"
-                            INSERT INTO nodes (id, private_network_name, private_network_addr, public_network_addr)
-                            VALUES ($1, $2, $3, $4)
-                            ON CONFLICT (id) DO UPDATE SET
-                                private_network_name = EXCLUDED.private_network_name,
-                                private_network_addr = EXCLUDED.private_network_addr,
-                                public_network_addr = EXCLUDED.public_network_addr
-                            "#,
-                        )
-                        .bind(new_node.id)
-                        .bind(&new_node.private_network_name)
-                        .bind(&new_node.private_network_addr)
-                        .bind(&new_node.public_network_addr)
-                        .execute(&*db_pool)
-                        .await {
-                            Ok(_) => info!("Node {} added to database", node_id),
-                            Err(e) => {
-                                error!("Failed to insert node {} into database: {}. Continuing with partial setup.", node_id, e);
-                                // Don't remove from node_ws - the websocket is connected
-                            }
+                        // a (re-)registering node starts with no dial assignments, so every
+                        // neighbor pair it belongs to is assigned (and dialed) afresh
+                        let cleared_dials = dial_assignments
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .reset_node(node_id);
+                        if cleared_dials > 0 {
+                            info!(
+                                "Cleared {} dial assignments involving re-registering node {}.",
+                                cleared_dials, node_id
+                            );
                         }
+                        let _ =
+                            new_node_connected_sender.send(TopologyEvent::NodeReset { node_id });
 
                         // finds the node specification for the current node
                         let node_spec = config
@@ -342,7 +411,8 @@ async fn handle_connection(
                             .find(|node| node.node_id == node_id)
                             .cloned();
 
-                        // sends the startup response
+                        // sends the startup response before the node becomes discoverable in the
+                        // database, so no neighbor's AddNode can reach it ahead of this response
                         let response = build_startup_response(StartupResponseParams {
                             node_id,
                             net_mask: config.net_mask,
@@ -381,6 +451,30 @@ async fn handle_connection(
                             }
                         }
 
+                        // inserts the new node into the database
+                        match sqlx::query(
+                            r#"
+                            INSERT INTO nodes (id, private_network_name, private_network_addr, public_network_addr)
+                            VALUES ($1, $2, $3, $4)
+                            ON CONFLICT (id) DO UPDATE SET
+                                private_network_name = EXCLUDED.private_network_name,
+                                private_network_addr = EXCLUDED.private_network_addr,
+                                public_network_addr = EXCLUDED.public_network_addr
+                            "#,
+                        )
+                        .bind(new_node.id)
+                        .bind(&new_node.private_network_name)
+                        .bind(&new_node.private_network_addr)
+                        .bind(&new_node.public_network_addr)
+                        .execute(&*db_pool)
+                        .await {
+                            Ok(_) => info!("Node {} added to database", node_id),
+                            Err(e) => {
+                                error!("Failed to insert node {} into database: {}. Continuing with partial setup.", node_id, e);
+                                // Don't remove from node_ws - the websocket is connected
+                            }
+                        }
+
                         current_node_id = Some(node_id);
 
                         // Fetch neighbor nodes only (instead of scanning the whole node table). If the
@@ -407,8 +501,11 @@ async fn handle_connection(
                                 }
                             };
 
-                            // establishes connections between the new node and its neighbors by sending AddNode messages
+                            // wires the new node to its registered neighbors; for every undirected
+                            // pair only the lower node id is told to dial (AddNode)
                             for node in nodes {
+                                let neighbor_id = node.id as usize;
+
                                 // determines the address to use (private or public)
                                 // if two nodes share the same private network name, then we use the private
                                 // network address for this connection; otherwise, we use the public network
@@ -422,40 +519,6 @@ async fn handle_connection(
                                     node.public_network_addr
                                 };
 
-                                // sends an AddNode message to the new node
-                                let msg = ControllerToDataplane::AddNode {
-                                    remote_node_id: node.id as usize,
-                                    remote_addr: addr,
-                                };
-
-                                // informs the new node to connect to the existing node
-                                match write_arc
-                                    .lock()
-                                    .await
-                                    .send({
-                                        match rmp_serde::to_vec(&msg) {
-                                            Ok(buf) => Message::binary(buf),
-                                            Err(e) => {
-                                                error!(
-                                                    "Failed to encode AddNode for {}: {}.",
-                                                    node.id, e
-                                                );
-                                                continue;
-                                            }
-                                        }
-                                    })
-                                    .await
-                                {
-                                    Ok(_) => info!(
-                                        "Sent an AddNode message for node {} to node {}.",
-                                        node.id, node_id
-                                    ),
-                                    Err(e) => error!(
-                                        "Failed to send an AddNode message to node {}: {}.",
-                                        node_id, e
-                                    ),
-                                }
-
                                 let reciprocal_addr = if shares_private_network(
                                     new_node.private_network_name.as_deref(),
                                     node.private_network_name.as_deref(),
@@ -467,40 +530,97 @@ async fn handle_connection(
 
                                 let neighbor_writer = {
                                     let guard = node_ws.read().await;
-                                    guard.get(&(node.id as usize)).cloned()
+                                    guard.get(&neighbor_id).cloned()
                                 };
+
+                                let (dialer_id, acceptor_id) =
+                                    dial_assignment(node_id, neighbor_id);
+                                if dialer_id != node_id {
+                                    // the existing neighbor has the lower ID and dials the new node; the
+                                    // new node still learns the neighbor's address (per-tree scopes)
+                                    let msg = ControllerToDataplane::AddNodeAddress {
+                                        remote_node_id: neighbor_id,
+                                        remote_max_server_addr: addr.clone(),
+                                    };
+                                    if send_to_node(&write_arc, node_id, &msg).await {
+                                        info!(
+                                            "Sent an AddNodeAddress message for node {} to node {}.",
+                                            neighbor_id, node_id
+                                        );
+                                    }
+                                }
+
+                                // exactly one AddNode per pair, even if both endpoints register at once
+                                let newly_assigned = dial_assignments
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .try_assign(dialer_id, acceptor_id);
+                                if newly_assigned {
+                                    let (dialer_writer, add_node) = if dialer_id == node_id {
+                                        (
+                                            Some(write_arc.clone()),
+                                            ControllerToDataplane::AddNode {
+                                                remote_node_id: neighbor_id,
+                                                remote_addr: addr,
+                                            },
+                                        )
+                                    } else {
+                                        (
+                                            neighbor_writer.clone(),
+                                            ControllerToDataplane::AddNode {
+                                                remote_node_id: node_id,
+                                                remote_addr: reciprocal_addr.clone(),
+                                            },
+                                        )
+                                    };
+
+                                    let sent = match &dialer_writer {
+                                        Some(writer) => {
+                                            send_to_node(writer, dialer_id, &add_node).await
+                                        }
+                                        None => {
+                                            warn!(
+                                                "Node {} has no controller connection; it cannot be told to dial node {}.",
+                                                dialer_id, acceptor_id
+                                            );
+                                            false
+                                        }
+                                    };
+                                    if sent {
+                                        info!(
+                                            "Sent an AddNode message for node {} to node {}.",
+                                            acceptor_id, dialer_id
+                                        );
+                                        let _ = new_node_connected_sender.send(
+                                            TopologyEvent::DialAssigned {
+                                                dialer_id,
+                                                acceptor_id,
+                                            },
+                                        );
+                                    } else {
+                                        dial_assignments
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .release(dialer_id, acceptor_id);
+                                    }
+                                } else {
+                                    info!(
+                                        "Node {} was already told to dial node {}; skipping a duplicate AddNode.",
+                                        dialer_id, acceptor_id
+                                    );
+                                }
 
                                 if let Some(neighbor_writer) = neighbor_writer {
                                     let addr_msg = ControllerToDataplane::AddNodeAddress {
                                         remote_node_id: node_id,
                                         remote_max_server_addr: reciprocal_addr,
                                     };
-
-                                    match neighbor_writer
-                                        .lock()
-                                        .await
-                                        .send({
-                                            match rmp_serde::to_vec(&addr_msg) {
-                                                Ok(buf) => Message::binary(buf),
-                                                Err(e) => {
-                                                    error!(
-                                                        "Failed to encode AddNodeAddress for {}: {}.",
-                                                        node.id, e
-                                                    );
-                                                    continue;
-                                                }
-                                            }
-                                        })
-                                        .await
+                                    if send_to_node(&neighbor_writer, neighbor_id, &addr_msg).await
                                     {
-                                        Ok(_) => info!(
+                                        info!(
                                             "Sent an AddNodeAddress message for node {} to node {}.",
-                                            node_id, node.id
-                                        ),
-                                        Err(e) => error!(
-                                            "Failed to send an AddNodeAddress message to node {}: {}.",
-                                            node.id, e
-                                        ),
+                                            node_id, neighbor_id
+                                        );
                                     }
                                 }
                             }
@@ -650,7 +770,10 @@ async fn handle_connection(
                             );
                         }
                     }
-                    DataplaneToController::NodeTopologyReady { node_id } => {
+                    DataplaneToController::NodeTopologyReady {
+                        node_id,
+                        dialed_neighbors,
+                    } => {
                         let Some(registered_id) = current_node_id else {
                             warn!("NodeTopologyReady received before node registration; ignoring.");
                             continue;
@@ -670,6 +793,7 @@ async fn handle_connection(
 
                         let _ = new_node_connected_sender.send(TopologyEvent::NodeLocallyReady {
                             node_id: registered_id,
+                            dialed_neighbors,
                         });
                     }
                     DataplaneToController::UserFlowStart { flows } => {
@@ -1274,10 +1398,22 @@ async fn handle_set_group_routes_update(
             }
         };
 
+        let tree_topologies = match build_group_tree_topologies(group.id as usize, &trees) {
+            Ok(tree_topologies) => tree_topologies,
+            Err(e) => {
+                error!(
+                    "{}: failed to build tree topologies for group {} node {}: {}",
+                    label, group_id, target_node_id, e
+                );
+                continue;
+            }
+        };
+
         let message = ControllerToDataplane::InstallGroupRoutes {
             group_id: group.id as usize,
             src_node_id: group.src_node_id as usize,
             routes,
+            tree_topologies,
         };
         let payload = match rmp_serde::to_vec(&message) {
             Ok(payload) => payload,
@@ -1570,11 +1706,14 @@ fn encode_group_routes_snapshot_payload(
         member_set,
     )
     .map_err(anyhow::Error::msg)?;
+    let tree_topologies =
+        build_group_tree_topologies(group_id_usize, trees).map_err(anyhow::Error::msg)?;
 
     let message = ControllerToDataplane::InstallGroupRoutes {
         group_id: group_id_usize,
         src_node_id: src_node_id_u32 as usize,
         routes,
+        tree_topologies,
     };
     Ok(rmp_serde::to_vec(&message)?)
 }
@@ -1587,7 +1726,50 @@ mod tests {
     use nextmini_messages::{ControllerToDataplane, GroupRouteTree};
     use serde_json::json;
 
-    use super::{build_group_routes_snapshot_trees, encode_group_routes_snapshot_payload};
+    use super::{
+        DialAssignments, build_group_routes_snapshot_trees, dial_assignment,
+        encode_group_routes_snapshot_payload,
+    };
+
+    #[test]
+    fn re_registration_produces_exactly_one_fresh_dial_per_pair() {
+        let mut assignments = DialAssignments::default();
+
+        // nodes 1 and 2 register concurrently: only the first handler assigns the dial
+        let (dialer, acceptor) = dial_assignment(2, 1);
+        assert!(assignments.try_assign(dialer, acceptor));
+        let (dialer, acceptor) = dial_assignment(1, 2);
+        assert!(!assignments.try_assign(dialer, acceptor));
+        assert!(assignments.try_assign(1, 3));
+
+        // node 2 restarts: its pairs are cleared, so its re-registration dials once more
+        assert_eq!(assignments.reset_node(2), 1);
+        let (dialer, acceptor) = dial_assignment(2, 1);
+        assert!(assignments.try_assign(dialer, acceptor));
+        assert!(!assignments.try_assign(dialer, acceptor));
+
+        // pairs not involving the re-registering node are kept
+        assert!(!assignments.try_assign(1, 3));
+
+        // an undeliverable AddNode releases its pair for a later attempt
+        assignments.release(1, 3);
+        assert!(assignments.try_assign(1, 3));
+    }
+
+    #[test]
+    fn dial_assignment_makes_the_lower_node_id_dial() {
+        // the new node has the lower ID: it dials the existing neighbor
+        assert_eq!(dial_assignment(2, 7), (2, 7));
+        // the existing neighbor has the lower ID: it dials the new node
+        assert_eq!(dial_assignment(7, 2), (2, 7));
+
+        // concurrent registrations of both endpoints agree on a single dialer
+        for (a, b) in [(1, 9), (9, 1), (4, 5), (100, 3)] {
+            assert_eq!(dial_assignment(a, b), dial_assignment(b, a));
+            let (dialer, acceptor) = dial_assignment(a, b);
+            assert!(dialer < acceptor);
+        }
+    }
 
     #[test]
     fn reconnect_snapshot_encodes_empty_routes_for_nonparticipant_node() {
@@ -1608,9 +1790,18 @@ mod tests {
                 group_id,
                 src_node_id,
                 routes,
+                tree_topologies,
             } => {
                 assert_eq!(group_id, 42);
                 assert_eq!(src_node_id, 1);
+                assert_eq!(
+                    tree_topologies,
+                    vec![nextmini_messages::GroupTreeEdges {
+                        tree_id: 0,
+                        edges: vec![(1, 2), (2, 3)],
+                    }],
+                    "tree topologies must be shipped even to non-participant nodes"
+                );
                 assert!(
                     routes.is_empty(),
                     "reconnect snapshot must still emit InstallGroupRoutes with an empty routes list to clear stale entries"

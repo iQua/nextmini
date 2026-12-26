@@ -28,7 +28,9 @@ use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::flow::UserSpaceSender;
 use crate::node::flow::server::UserSpaceServerHandle;
 use crate::node::local::interface::LocalInterfaceHandle;
+use crate::node::network::edge::EdgeRegistry;
 use crate::node::network::scope::{ScopedNode, TransportScope};
+use crate::node::network::tbp::TbpNodeContext;
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::packet::Packet;
 #[cfg(feature = "python-extension")]
@@ -70,6 +72,175 @@ impl SyncTracker {
             self.ack_count.fetch_add(1, Ordering::AcqRel);
             self.notify.notify_waiters();
         }
+    }
+}
+
+/// Emitted when a scoped transport is registered again while an older connection for the same
+/// `(remote node, scope)` was still installed. The old dispatcher is aborted and its queued
+/// packets are dropped, so anything relying on that edge (e.g. TBP sessions) must treat this as
+/// a transport fault.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransportResetEvent {
+    pub scoped_node: ScopedNode,
+    /// Registration count for this scoped transport; 2 for the first replacement.
+    pub epoch: u64,
+    pub reason: TransportResetReason,
+}
+
+/// Why a scoped transport was reset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportResetReason {
+    /// A new connection replaced a live one for the same `(remote node, scope)`.
+    Replaced,
+    /// The edge transport writer stopped (socket error, peer close, or replacement).
+    EdgeClosed,
+}
+
+const TRANSPORT_RESET_BROADCAST_CAPACITY: usize = 256;
+
+/// Node-wide registry of installed scoped transports, shared by every `ProcessorHandle` clone.
+#[derive(Debug)]
+pub struct TransportRegistry {
+    epochs: std::sync::Mutex<AHashMap<ScopedNode, u64>>,
+    reset_sender: broadcast::Sender<TransportResetEvent>,
+    reset_count: AtomicU64,
+    edges: Arc<EdgeRegistry>,
+    /// Node-wide TBP services (fast-path registry, control plane, runtime link); `Some` only
+    /// when TBP is enabled.
+    tbp: Option<Arc<TbpNodeContext>>,
+}
+
+impl Default for TransportRegistry {
+    fn default() -> Self {
+        let (reset_sender, _) = broadcast::channel(TRANSPORT_RESET_BROADCAST_CAPACITY);
+        Self {
+            epochs: std::sync::Mutex::new(AHashMap::new()),
+            reset_sender,
+            reset_count: AtomicU64::new(0),
+            edges: Arc::new(EdgeRegistry::default()),
+            tbp: None,
+        }
+    }
+}
+
+impl TransportRegistry {
+    /// Registry for one node; carries the node-wide TBP context when TBP is enabled.
+    pub fn for_config(config: &LocalConfig) -> Self {
+        let mut registry = Self::default();
+        if config.tbp_enabled() {
+            registry.tbp = Some(Arc::new(TbpNodeContext::new(
+                config,
+                Arc::clone(&registry.edges),
+            )));
+        }
+        registry
+    }
+
+    /// Node-wide TBP context, present only when TBP is enabled.
+    pub fn tbp(&self) -> Option<&Arc<TbpNodeContext>> {
+        self.tbp.as_ref()
+    }
+
+    /// Records a registration and returns the reset event when it replaces a live transport.
+    fn register(&self, scoped_node: ScopedNode) -> Option<TransportResetEvent> {
+        let epoch = {
+            let mut epochs = self
+                .epochs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let epoch = epochs.entry(scoped_node).or_insert(0);
+            *epoch += 1;
+            *epoch
+        };
+        if epoch == 1 {
+            return None;
+        }
+
+        let event = TransportResetEvent {
+            scoped_node,
+            epoch,
+            reason: TransportResetReason::Replaced,
+        };
+        self.reset_count.fetch_add(1, Ordering::Relaxed);
+        warn!(
+            remote_node_id = scoped_node.remote_node_id,
+            scope = ?scoped_node.scope,
+            epoch,
+            "Transport reset: scoped transport re-registered; aborting the old dispatcher and \
+             dropping its queued packets"
+        );
+        // No subscribers is fine: nothing currently depends on this edge.
+        let _ = self.reset_sender.send(event);
+        Some(event)
+    }
+
+    /// Node-wide directory of edge transports (TBP only).
+    pub fn edges(&self) -> &EdgeRegistry {
+        &self.edges
+    }
+
+    /// Reports that an edge transport's writer stopped; the edge can no longer carry frames.
+    pub(crate) fn report_edge_closed(&self, scoped_node: ScopedNode) {
+        let epoch = self
+            .epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&scoped_node)
+            .copied()
+            .unwrap_or(0);
+        warn!(
+            remote_node_id = scoped_node.remote_node_id,
+            scope = ?scoped_node.scope,
+            epoch,
+            "Transport reset: edge transport closed"
+        );
+        let _ = self.reset_sender.send(TransportResetEvent {
+            scoped_node,
+            epoch,
+            reason: TransportResetReason::EdgeClosed,
+        });
+    }
+
+    /// Subscribes to transport reset events.
+    #[allow(dead_code)] // consumed by TBP session fault handling in later commits
+    pub fn subscribe_resets(&self) -> broadcast::Receiver<TransportResetEvent> {
+        self.reset_sender.subscribe()
+    }
+
+    /// Total number of transport resets observed on this node.
+    #[allow(dead_code)] // consumed by TBP session fault handling in later commits
+    pub fn reset_count(&self) -> u64 {
+        self.reset_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns true when a transport for `(remote_node_id, scope)` has been registered.
+    #[cfg(test)]
+    pub(crate) fn is_registered(&self, remote_node_id: NodeId, scope: TransportScope) -> bool {
+        self.epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&ScopedNode::new(remote_node_id, scope))
+    }
+
+    /// Returns every registered scoped transport, sorted for deterministic assertions.
+    #[cfg(test)]
+    pub(crate) fn registered_scopes(&self) -> Vec<ScopedNode> {
+        let mut scopes: Vec<_> = self
+            .epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        scopes.sort_by_key(|scoped| {
+            let scope_key = match scoped.scope {
+                TransportScope::Default => (0, 0),
+                TransportScope::Tree(tree_id) => (1, tree_id),
+                TransportScope::Control => (2, 0),
+            };
+            (scoped.remote_node_id, scope_key)
+        });
+        scopes
     }
 }
 
@@ -163,6 +334,7 @@ impl ProcessorHandle {
         let (connector_message_sender, _connector_message_receiver) = mpsc::channel(capacity);
         let (broadcast_sender, _) = broadcast::channel(capacity);
         let handle = SequentialProcHandle {
+            transport_registry: Arc::new(TransportRegistry::for_config(&config)),
             config,
             broadcast_sender,
             packet_senders: vec![packet_sender],
@@ -189,6 +361,14 @@ impl ProcessorHandle {
         }
     }
 
+    /// Node-wide registry of installed scoped transports and transport reset events.
+    pub fn transport_registry(&self) -> &Arc<TransportRegistry> {
+        match self {
+            ProcessorHandle::Sequential(handle) => &handle.transport_registry,
+            ProcessorHandle::Concurrent(handle) => &handle.transport_registry,
+        }
+    }
+
     pub fn add_node(
         &self,
         node_id: NodeId,
@@ -207,6 +387,8 @@ impl ProcessorHandle {
             capacity,
             config.channel_backpressure,
         );
+        // Workers abort the replaced dispatcher; the reset is reported once here, not per worker.
+        self.transport_registry().register(scoped_node);
         let _ = self.broadcast_sender().send(ProcessorMessage::AddNode {
             scoped_node,
             scheduler,
@@ -265,6 +447,10 @@ impl ProcessorHandle {
     }
 
     pub fn connect_lossless_handle(&self, handle: LosslessRuntimeHandle) {
+        // TBP control readers deliver locally addressed control frames straight to the runtime
+        if let Some(tbp) = self.transport_registry().tbp() {
+            tbp.connect_runtime(handle.clone());
+        }
         if let Err(e) = self
             .broadcast_sender()
             .send(ProcessorMessage::ConnectLosslessHandle(handle))
@@ -394,6 +580,15 @@ impl ProcessorHandle {
         match self {
             ProcessorHandle::Sequential(handle) => handle.try_process_packet(packet),
             ProcessorHandle::Concurrent(handle) => handle.try_process_packet(packet),
+        }
+    }
+
+    /// Non-blocking ingress that hands the packet back when the selected lane is full, so the
+    /// caller can queue it elsewhere without losing it (`Err` means `WouldBlock`).
+    pub fn try_process_packet_or_return(&self, packet: Packet) -> Result<SendOutcome, Packet> {
+        match self {
+            ProcessorHandle::Sequential(handle) => handle.try_process_packet_or_return(packet),
+            ProcessorHandle::Concurrent(handle) => handle.try_process_packet_or_return(packet),
         }
     }
 
@@ -539,6 +734,7 @@ pub struct SequentialProcHandle {
     connector_message_sender: mpsc::Sender<ConnectorMessage>,
     sync_tracker: Arc<SyncTracker>,
     next_sync_nonce: Arc<AtomicU64>,
+    transport_registry: Arc<TransportRegistry>,
 }
 
 impl SequentialProcHandle {
@@ -597,6 +793,7 @@ impl SequentialProcHandle {
         });
 
         Self {
+            transport_registry: Arc::new(TransportRegistry::for_config(&config)),
             config,
             broadcast_sender,
             packet_senders,
@@ -664,18 +861,24 @@ impl SequentialProcHandle {
     }
 
     pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
-        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
+        self.try_process_packet_or_return(packet)
+            .unwrap_or(SendOutcome::WouldBlock)
+    }
 
-        // sends through the processor for local delivery
-        if dst_node_id == self.config.node_id {
-            self.try_send_to_processor(packet)
+    /// Non-blocking ingress that hands the packet back when the selected lane is full.
+    pub fn try_process_packet_or_return(&self, packet: Packet) -> Result<SendOutcome, Packet> {
+        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
+        // local delivery always uses the processor; remote packets follow the operating mode
+        let via_connector = dst_node_id != self.config.node_id
+            && matches!(self.config.operating_mode, OperatingMode::Max);
+        let result = if via_connector {
+            self.connector_packet_sender
+                .try_send(ProcessorPacket::ProcessPacket(packet))
         } else {
-            // sends according to the operating mode
-            match self.config.operating_mode {
-                OperatingMode::Normal => self.try_send_to_processor(packet),
-                OperatingMode::Max => self.try_send_to_connector(packet),
-            }
-        }
+            let idx = self.select_processor_ingress_lane(&packet);
+            self.packet_senders[idx].try_send(ProcessorPacket::ProcessPacket(packet))
+        };
+        tokio_try_send_returning(result)
     }
 
     fn lossless_ingress_contract(&self, packet: &Packet) -> LosslessIngressContract {
@@ -695,7 +898,8 @@ impl SequentialProcHandle {
         let lane_count = self.packet_senders.len();
         let scope = TransportScope::from_packet(packet);
         match scope {
-            TransportScope::Default => 0,
+            // `from_packet` never yields `Control`; keep the match exhaustive.
+            TransportScope::Default | TransportScope::Control => 0,
             TransportScope::Tree(tree_id)
                 if lane_count > 1 && usize::from(tree_id) + 1 < lane_count =>
             {
@@ -741,19 +945,6 @@ impl SequentialProcHandle {
     fn send_link_probe_packets(&self, node_id: NodeId, packets: Vec<Packet>) {
         let msg = ProcessorPacket::SendLinkProbePackets { node_id, packets };
         let _ = self.packet_senders[0].try_send(msg);
-    }
-
-    fn try_send_to_processor(&self, packet: Packet) -> SendOutcome {
-        let idx = self.select_processor_ingress_lane(&packet);
-        let sender = &self.packet_senders[idx];
-        map_tokio_try_send_outcome(sender.try_send(ProcessorPacket::ProcessPacket(packet)))
-    }
-
-    fn try_send_to_connector(&self, packet: Packet) -> SendOutcome {
-        map_tokio_try_send_outcome(
-            self.connector_packet_sender
-                .try_send(ProcessorPacket::ProcessPacket(packet)),
-        )
     }
 
     /// For sync producers (Python API, TCP readers, and QUIC readers).
@@ -818,6 +1009,7 @@ pub struct ConcurrentProcHandle {
     worker_count: usize,
     sync_tracker: Arc<SyncTracker>,
     next_sync_nonce: Arc<AtomicU64>,
+    transport_registry: Arc<TransportRegistry>,
 }
 
 impl ConcurrentProcHandle {
@@ -869,6 +1061,7 @@ impl ConcurrentProcHandle {
         });
 
         Self {
+            transport_registry: Arc::new(TransportRegistry::for_config(&config)),
             config,
             broadcast_sender,
             packet_sender,
@@ -938,17 +1131,30 @@ impl ConcurrentProcHandle {
     }
 
     pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
-        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
+        self.try_process_packet_or_return(packet)
+            .unwrap_or(SendOutcome::WouldBlock)
+    }
 
-        // sends through the processor for local delivery
-        if dst_node_id == self.config.node_id {
-            self.try_send_to_processor(packet)
-        } else {
-            // sends according to the operating mode
-            match self.config.operating_mode {
-                OperatingMode::Normal => self.try_send_to_processor(packet),
-                OperatingMode::Max => self.try_send_to_connector(packet),
-            }
+    /// Non-blocking ingress that hands the packet back when the selected lane is full.
+    pub fn try_process_packet_or_return(&self, packet: Packet) -> Result<SendOutcome, Packet> {
+        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
+        // local delivery always uses the processor; remote packets follow the operating mode
+        let via_connector = dst_node_id != self.config.node_id
+            && matches!(self.config.operating_mode, OperatingMode::Max);
+        if via_connector {
+            return tokio_try_send_returning(
+                self.connector_packet_sender
+                    .try_send(ProcessorPacket::ProcessPacket(packet)),
+            );
+        }
+        match self
+            .packet_sender
+            .try_send(ProcessorPacket::ProcessPacket(packet))
+        {
+            Ok(()) => Ok(SendOutcome::Queued),
+            Err(flume::TrySendError::Full(ProcessorPacket::ProcessPacket(packet))) => Err(packet),
+            Err(flume::TrySendError::Full(_)) => Ok(SendOutcome::WouldBlock),
+            Err(flume::TrySendError::Disconnected(_)) => Ok(SendOutcome::Closed),
         }
     }
 
@@ -1012,20 +1218,6 @@ impl ConcurrentProcHandle {
         let _ = self.packet_sender.try_send(msg);
     }
 
-    fn try_send_to_processor(&self, packet: Packet) -> SendOutcome {
-        map_flume_try_send_outcome(
-            self.packet_sender
-                .try_send(ProcessorPacket::ProcessPacket(packet)),
-        )
-    }
-
-    fn try_send_to_connector(&self, packet: Packet) -> SendOutcome {
-        map_tokio_try_send_outcome(
-            self.connector_packet_sender
-                .try_send(ProcessorPacket::ProcessPacket(packet)),
-        )
-    }
-
     fn send_to_processor_blocking(&self, packet: Packet) {
         if self.config.channel_backpressure {
             if let Err(e) = self
@@ -1063,19 +1255,15 @@ impl ConcurrentProcHandle {
     }
 }
 
-fn map_tokio_try_send_outcome<T>(result: Result<(), mpsc::error::TrySendError<T>>) -> SendOutcome {
+/// Maps a tokio `try_send` result, handing the packet back when the channel is full.
+fn tokio_try_send_returning(
+    result: Result<(), mpsc::error::TrySendError<ProcessorPacket>>,
+) -> Result<SendOutcome, Packet> {
     match result {
-        Ok(()) => SendOutcome::Queued,
-        Err(mpsc::error::TrySendError::Full(_)) => SendOutcome::WouldBlock,
-        Err(mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
-    }
-}
-
-fn map_flume_try_send_outcome<T>(result: Result<(), flume::TrySendError<T>>) -> SendOutcome {
-    match result {
-        Ok(()) => SendOutcome::Queued,
-        Err(flume::TrySendError::Full(_)) => SendOutcome::WouldBlock,
-        Err(flume::TrySendError::Disconnected(_)) => SendOutcome::Closed,
+        Ok(()) => Ok(SendOutcome::Queued),
+        Err(mpsc::error::TrySendError::Full(ProcessorPacket::ProcessPacket(packet))) => Err(packet),
+        Err(mpsc::error::TrySendError::Full(_)) => Ok(SendOutcome::WouldBlock),
+        Err(mpsc::error::TrySendError::Closed(_)) => Ok(SendOutcome::Closed),
     }
 }
 
@@ -1269,6 +1457,9 @@ struct Processor {
     // child-scoped pending lanes keyed by the same remote node and transport scope
     fanout_dispatchers: AHashMap<ScopedNode, FanoutDispatcher>,
 
+    // latest link rate per remote node, replayed onto schedulers added later (reconnects)
+    link_rates: AHashMap<NodeId, TokenBucketSpec>,
+
     // optional in-process Python delivery path
     #[cfg(feature = "python-extension")]
     python_interface: Option<PythonInterfaceHandle>,
@@ -1293,6 +1484,7 @@ impl Processor {
             flowstats_reporter: None,
             schedulers: AHashMap::new(),
             fanout_dispatchers: AHashMap::new(),
+            link_rates: AHashMap::new(),
             config,
             #[cfg(feature = "python-extension")]
             python_interface: None,
@@ -1371,8 +1563,20 @@ impl Processor {
                 if let Some(replaced) = self.fanout_dispatchers.insert(scoped_node, dispatcher) {
                     // Reconnects re-register the scoped node. Abort the old drain task so packets
                     // queued for the dead scheduler are discarded instead of leaking into the new
-                    // connection, matching pre-dispatcher replacement semantics.
+                    // connection, matching pre-dispatcher replacement semantics. The transport
+                    // reset itself is reported once by `ProcessorHandle::add_node`.
+                    debug!(
+                        remote_node_id = scoped_node.remote_node_id,
+                        scope = ?scoped_node.scope,
+                        "Aborting replaced fan-out dispatcher after transport reset"
+                    );
                     replaced.abort();
+                }
+                // Link rates shape data scopes only; Control sockets are never rate limited.
+                if scoped_node.scope != TransportScope::Control
+                    && let Some(spec) = self.link_rates.get(&scoped_node.remote_node_id)
+                {
+                    scheduler.limit_rate(spec.clone());
                 }
                 self.schedulers.insert(scoped_node, scheduler);
             }
@@ -1387,10 +1591,13 @@ impl Processor {
             }
             ProcessorMessage::RateLimit(node_id, spec) => {
                 for (scoped_node, scheduler) in self.schedulers.iter() {
-                    if scoped_node.remote_node_id == node_id {
+                    if scoped_node.remote_node_id == node_id
+                        && scoped_node.scope != TransportScope::Control
+                    {
                         scheduler.limit_rate(spec.clone());
                     }
                 }
+                self.link_rates.insert(node_id, spec);
             }
             ProcessorMessage::ConnectServerHandle(user_space_server) => {
                 self.server = Some(*user_space_server);
@@ -1546,8 +1753,7 @@ impl Processor {
             }
         } else {
             let scope = TransportScope::from_packet(&packet);
-            let key = ScopedNode::new(next_hop_id, scope);
-            if let Some(dispatcher) = self.fanout_dispatchers.get(&key).cloned() {
+            if let Some(dispatcher) = self.scoped_dispatcher(next_hop_id, scope) {
                 dispatcher.send(packet).await;
             } else {
                 error!(
@@ -1557,6 +1763,28 @@ impl Processor {
                 );
             }
         }
+    }
+
+    /// Returns the dispatcher for a scoped next hop. With TBP enabled there are no per-tree
+    /// transports, so tree-tagged packets fall back to the shared `Default` data transport.
+    fn scoped_dispatcher(
+        &self,
+        next_hop_id: NodeId,
+        scope: TransportScope,
+    ) -> Option<FanoutDispatcher> {
+        if let Some(dispatcher) = self
+            .fanout_dispatchers
+            .get(&ScopedNode::new(next_hop_id, scope))
+        {
+            return Some(dispatcher.clone());
+        }
+        if matches!(scope, TransportScope::Tree(_)) && self.config.tbp_enabled() {
+            return self
+                .fanout_dispatchers
+                .get(&ScopedNode::new(next_hop_id, TransportScope::Default))
+                .cloned();
+        }
+        None
     }
 
     /// Hand a lossless-session packet to the session runtime, or give it back when it is not one.
@@ -1594,7 +1822,7 @@ mod tests {
     use nextmini_messages::MULTITREE_STRIDE;
 
     use super::*;
-    use crate::node::scheduler::sched::SchedulerReaderMessage;
+    use crate::node::scheduler::sched::{SchedulerReaderMessage, SchedulerWriterMessage};
 
     fn base_config(operating_mode: OperatingMode) -> LocalConfig {
         LocalConfig {
@@ -1680,6 +1908,7 @@ mod tests {
             connector_message_sender,
             sync_tracker: Arc::new(SyncTracker::new()),
             next_sync_nonce: Arc::new(AtomicU64::new(1)),
+            transport_registry: Arc::default(),
         }
     }
 
@@ -2033,6 +2262,213 @@ mod tests {
         assert!(old_dispatcher.abort_handle.is_finished());
     }
 
+    #[tokio::test]
+    async fn re_registering_a_scoped_transport_emits_one_transport_reset() {
+        let config = LocalConfig {
+            num_packet_processors: 3,
+            ..base_config(OperatingMode::Normal)
+        };
+        let processors = ProcessorHandle::new(config);
+        let registry = processors.transport_registry().clone();
+        let mut resets = registry.subscribe_resets();
+
+        let scheduler = || SchedulerHandle::new_for_test(mpsc::channel(1).0, true);
+        processors
+            .add_node(2, TransportScope::Default, scheduler())
+            .expect("register default scope");
+        processors
+            .add_node(2, TransportScope::Control, scheduler())
+            .expect("register control scope");
+        assert_eq!(
+            registry.reset_count(),
+            0,
+            "first registrations are not resets"
+        );
+        assert!(resets.try_recv().is_err());
+
+        processors
+            .add_node(2, TransportScope::Default, scheduler())
+            .expect("re-register default scope");
+        assert_eq!(
+            registry.reset_count(),
+            1,
+            "one reset regardless of worker count"
+        );
+        assert_eq!(
+            resets.try_recv().expect("transport reset event"),
+            TransportResetEvent {
+                scoped_node: ScopedNode::new(2, TransportScope::Default),
+                epoch: 2,
+                reason: TransportResetReason::Replaced,
+            }
+        );
+        assert!(resets.try_recv().is_err());
+        assert_eq!(
+            registry.registered_scopes(),
+            vec![
+                ScopedNode::new(2, TransportScope::Default),
+                ScopedNode::new(2, TransportScope::Control),
+            ]
+        );
+    }
+
+    fn make_test_processor(config: LocalConfig) -> Processor {
+        let (_packet_sender, packet_receiver) = mpsc::channel(1);
+        let (_broadcast_sender, broadcast_receiver) = broadcast::channel(8);
+        let (sync_ack_sender, _sync_ack_receiver) = mpsc::unbounded_channel();
+        Processor::new(
+            PacketReceiver::Sequential(packet_receiver),
+            broadcast_receiver,
+            sync_ack_sender,
+            config,
+        )
+    }
+
+    fn add_node_message(scoped_node: ScopedNode, scheduler: SchedulerHandle) -> ProcessorMessage {
+        ProcessorMessage::AddNode {
+            scoped_node,
+            dispatcher: FanoutDispatcher::new(scoped_node, scheduler.clone(), 1, true),
+            scheduler,
+        }
+    }
+
+    #[tokio::test]
+    async fn link_rate_is_replayed_onto_late_schedulers_but_never_onto_control() {
+        let mut processor = make_test_processor(base_config(OperatingMode::Normal));
+        let first = TokenBucketSpec {
+            rate: 1_000_000,
+            bucket_size: 10_000,
+        };
+        let second = TokenBucketSpec {
+            rate: 2_000_000,
+            bucket_size: 20_000,
+        };
+        let is_rate = |message: Result<SchedulerWriterMessage, _>, expected: &TokenBucketSpec| matches!(message, Ok(SchedulerWriterMessage::RateLimit(ref spec)) if spec == expected);
+
+        // the rate arrives before any transport to node 3 exists
+        processor
+            .handle_message(ProcessorMessage::RateLimit(3, first.clone()))
+            .await;
+
+        let (default_scheduler, mut default_writer) =
+            SchedulerHandle::new_for_test_with_writer(mpsc::channel(1).0, true);
+        processor
+            .handle_message(add_node_message(
+                ScopedNode::new(3, TransportScope::Default),
+                default_scheduler,
+            ))
+            .await;
+        assert!(is_rate(default_writer.try_recv(), &first));
+
+        let (control_scheduler, mut control_writer) =
+            SchedulerHandle::new_for_test_with_writer(mpsc::channel(1).0, true);
+        processor
+            .handle_message(add_node_message(
+                ScopedNode::new(3, TransportScope::Control),
+                control_scheduler,
+            ))
+            .await;
+        assert!(
+            control_writer.try_recv().is_err(),
+            "control must not be rate limited"
+        );
+
+        // later updates reach data scopes only, and replace the remembered rate
+        processor
+            .handle_message(ProcessorMessage::RateLimit(3, second.clone()))
+            .await;
+        assert!(is_rate(default_writer.try_recv(), &second));
+        assert!(
+            control_writer.try_recv().is_err(),
+            "control must not be rate limited"
+        );
+
+        let (reconnected_scheduler, mut reconnected_writer) =
+            SchedulerHandle::new_for_test_with_writer(mpsc::channel(1).0, true);
+        processor
+            .handle_message(add_node_message(
+                ScopedNode::new(3, TransportScope::Default),
+                reconnected_scheduler,
+            ))
+            .await;
+        assert!(is_rate(reconnected_writer.try_recv(), &second));
+    }
+
+    #[tokio::test]
+    async fn tbp_routes_tree_tagged_packets_to_the_default_transport() {
+        const GROUP_ID: GroupId = 7;
+        const TREE_ID: u16 = 3;
+        const CHILD: NodeId = 3;
+
+        async fn processor_with_default_child(
+            tbp_enabled: bool,
+            group_ip: Ipv4Addr,
+        ) -> (Processor, mpsc::Receiver<SchedulerReaderMessage>) {
+            let mut config = base_config(OperatingMode::Normal);
+            config.node_id = 2;
+            config.local_address = Ipv4Addr::new(10, 0, 0, 2);
+            config.virtual_base_addr = Ipv4Addr::new(10, 0, 0, 0);
+            config.local_netmask = Ipv4Addr::new(255, 255, 255, 0);
+            config.lossless_runtime_config.tbp.enabled = tbp_enabled;
+            let mut processor = make_test_processor(config);
+            processor
+                .handle_message(ProcessorMessage::UpdateGroupDirectory(vec![
+                    GroupDirectoryEntry {
+                        group_id: GROUP_ID,
+                        group_ip,
+                    },
+                ]))
+                .await;
+            processor
+                .handle_message(ProcessorMessage::UpdateGroupRoutes {
+                    group_id: GROUP_ID,
+                    src_node_id: 1,
+                    routes: vec![GroupRoutingTableEntry {
+                        route_id: GROUP_ID * MULTITREE_STRIDE + usize::from(TREE_ID),
+                        next_hops: vec![CHILD],
+                        src_node_id: 1,
+                        group_id: GROUP_ID,
+                    }],
+                })
+                .await;
+            let (default_sender, default_receiver) = mpsc::channel(4);
+            processor
+                .handle_message(add_node_message(
+                    ScopedNode::new(CHILD, TransportScope::Default),
+                    SchedulerHandle::new_for_test(default_sender, true),
+                ))
+                .await;
+            (processor, default_receiver)
+        }
+
+        let group_ip = Ipv4Addr::new(10, 0, 0, 200);
+
+        let (mut processor, mut default_receiver) =
+            processor_with_default_child(true, group_ip).await;
+        processor
+            .process_packet(make_multicast_fec_packet(group_ip, TREE_ID, 9))
+            .await;
+        let sequence = timeout(
+            Duration::from_secs(1),
+            recv_scheduler_sequence(&mut default_receiver),
+        )
+        .await
+        .expect("TBP should forward tree-tagged packets on the default transport");
+        assert_eq!(sequence, 9);
+
+        // legacy mode keeps tree-tagged packets off the default transport
+        let (mut processor, mut default_receiver) =
+            processor_with_default_child(false, group_ip).await;
+        processor
+            .process_packet(make_multicast_fec_packet(group_ip, TREE_ID, 9))
+            .await;
+        assert!(
+            timeout(Duration::from_millis(100), default_receiver.recv())
+                .await
+                .is_err()
+        );
+    }
+
     fn make_concurrent_handle(
         config: LocalConfig,
         packet_sender: flume::Sender<ProcessorPacket>,
@@ -2049,6 +2485,7 @@ mod tests {
             worker_count: 1,
             sync_tracker: Arc::new(SyncTracker::new()),
             next_sync_nonce: Arc::new(AtomicU64::new(1)),
+            transport_registry: Arc::default(),
         }
     }
 
