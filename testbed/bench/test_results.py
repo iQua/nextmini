@@ -1,3 +1,5 @@
+import json
+import sys
 from collections import Counter
 
 import pytest
@@ -77,14 +79,55 @@ def test_table_excludes_disturbed_attempts_and_reports_range():
             "adapter": "direct",
             "scenario": "tcp1",
             "metrics": {"rx_mbps": value},
+            "delivered_bytes": 1_000_000_000,
+            "load": {"during": {"busy_cores": value, "seconds": 2}},
             "processes": [],
             "status": "disturbed" if value == 1000 else "ok",
         }
         for value in (1, 2, 5, 6, 9, 1000)
     ]
-    summary = table(rows)
+    summary = table([*rows, {"status": "failed", "error": "timeout"}])
     assert "5 [1..9]" in summary
+    assert "whole VM 10 [2..18] -" in " ".join(summary.split())
     assert "1000" not in summary
+    assert "1 failed, 1 disturbed" in summary
+
+
+def test_table_includes_encryption_tunnel_mtu_and_kernel_cpu():
+    trial = {
+        "adapter": "wireguard",
+        "scenario": "tcp8",
+        "interfaces": {"src/wg0": {"mtu": 1420}},
+        "metrics": {"rx_mbps": 3000},
+        "delivered_bytes": 2_000_000_000,
+        "load": {"during": {"busy_cores": 3.5, "seconds": 5}},
+        "processes": [{"name": "iperf-client", "cpu_s_per_gb": 0.4, "rss_mib": 3}],
+        "status": "ok",
+    }
+    summary = " ".join(table([trial]).split())
+    assert "wireguard yes 1420" in summary
+    assert "wireguard tcp8 1 whole VM 8.75 [8.75..8.75] -" in summary
+    assert "iperf-client 0.4 [0.4..0.4] 3 [3..3]" in summary
+    trial.update(scenario="idle", delivered_bytes=0, processes=[])
+    assert "wireguard idle 1 whole VM - -" in " ".join(table([trial]).split())
+
+
+def test_failed_arms_leave_json_continue_and_exit_nonzero(tmp_path, monkeypatch):
+    from testbed.bench import __main__ as cli
+
+    # Fail real adapter lookup before any hosts or traffic can start.
+    monkeypatch.setattr(cli, "ADAPTERS", ("missing",))
+    monkeypatch.setattr(sys, "argv", ["bench", "--output", str(tmp_path), "--scenario", "tcp1"])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 1
+    results = [json.loads(path.read_text()) for path in sorted(tmp_path.glob("*.json"))]
+    assert [row["repeat"] for row in results] == [1, 2, 3, 4, 5]
+    for row in results:
+        assert row["status"] == "failed" and "missing" in row["error"]
+        assert row["adapter"] == "missing" and row["scenario"] == "tcp1"
+    (report,) = tmp_path.glob("*-table.txt")
+    assert "5 failed, 0 disturbed" in report.read_text()
 
 
 def test_generator_memory_uses_live_rss_not_forked_interpreter_peak():

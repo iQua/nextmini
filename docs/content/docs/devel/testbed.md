@@ -55,14 +55,27 @@ TESTBED_OUTPUT="$PWD/testbed/artifacts" ./testbed/run bench
 ./testbed/run bench --adapter direct --adapter nextmini-quic --scenario tcp8
 ```
 
-The full run covers direct, kernel WireGuard, Tailscale and all three
-Nextmini protocols. It rotates the order over five rounds, giving 180 accepted
-runs on a kernel with WireGuard. Use `--repeats` to increase the count. Each
-arm starts a fresh pair of hosts. Results go to `testbed/artifacts/` by default.
-Every attempt has a JSON file with versions, source commit, release binary
-hashes, CPU, kernel, interface MTUs, offloads, load, process counters and raw
-measurements. The text table reports medians and the observed minimum and
-maximum for each metric. Only attempts with status `ok` enter the table.
+The full matrix covers direct, kernel WireGuard, Tailscale and all three
+Nextmini protocols. It rotates the order over five rounds for a total of 180
+measurements when all adapters succeed. Use `--repeats` to increase the count.
+Each arm starts a fresh pair of hosts. Results go to `testbed/artifacts/` by default.
+Each attempt writes JSON with versions, source commit, release binary hashes,
+CPU, kernel and the observations available at that point. Completed measurements
+include interface MTUs, offloads, load, process counters and raw results.
+If an arm fails, the runner records its error, continues the matrix and exits
+nonzero after printing the table. The table counts failed and disturbed attempts.
+Only attempts with status `ok` contribute to medians and ranges.
+
+The adapters use different packet sizes and provide different protection on
+the link between hosts. Compare encrypted paths separately from plaintext paths.
+
+| Adapter | Encrypted on the underlay | Tunnel MTU in bytes |
+| --- | --- | ---: |
+| `direct` | No | No tunnel, 1,500-byte link |
+| `nextmini-tcp`, `nextmini-udp` | No | 1,400 |
+| `nextmini-quic` | Yes, QUIC | 1,400 |
+| `wireguard` | Yes, WireGuard | 1,420 |
+| `tailscale` | Yes, WireGuard | 1,280 |
 
 | Scenario | Workload and result |
 | --- | --- |
@@ -78,13 +91,17 @@ Use `raw.kernel_delta` to check for link drops, socket buffer errors and
 retransmissions. An endpoint's counters cover both the tunnel and its payload.
 The table summarizes per-run percentiles. It does not pool the latency samples.
 
-CPU cost divides user and system CPU seconds by delivered decimal gigabytes.
-Idle latency has no bulk transfer to normalize against. Long-running processes
-use Linux clock ticks over the traffic window. Short-lived tools use process
-accounting through exit. RSS is read from `/proc` one second into the workload. The JSON
-keeps Postgres processes separate. Summing their RSS counts shared pages
-more than once. Direct forwarding and WireGuard run in the kernel, so there
-is no separate overlay process to charge for them.
+**Compare adapters using the `whole VM` CPU row.** It divides busy CPU seconds
+across the Linux VM by delivered decimal gigabytes. It includes both endpoints,
+traffic generators, kernel workers, software interrupts and any unrelated VM
+activity. WireGuard runs in the kernel. Adding process rows alone misses much of
+its CPU cost. The process rows help locate where user and system CPU time went.
+Idle latency has no bulk transfer to normalize against, so its CPU cost is blank.
+
+Long-running processes use Linux clock ticks over the traffic window. Short-lived
+tools use process accounting through exit. RSS is read from `/proc` one second
+into the workload. The JSON keeps Postgres processes separate. Summing their
+RSS counts shared pages more than once.
 
 Before each measurement the runner waits for a one-second sample with less
 than one busy VM core and less than half a core of user time outside its
