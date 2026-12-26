@@ -1397,7 +1397,7 @@ impl Processor {
             }
             ProcessorMessage::SetFlowWeight(flow_id, weight) => {
                 // updates the flow weight for all schedulers
-                for (_, scheduler) in self.schedulers.iter_mut() {
+                for scheduler in self.schedulers.values_mut() {
                     scheduler.set_flow_weight(flow_id, weight);
                 }
             }

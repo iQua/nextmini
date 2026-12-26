@@ -55,7 +55,7 @@ pub struct RoutingTable {
 }
 
 const INLINE_HOPS: usize = 4;
-pub type HopBuffer = SmallVec<[NodeId; INLINE_HOPS]>;
+pub type HopBuffer = SmallVec<NodeId, INLINE_HOPS>;
 
 fn encode_multicast_route_id(route_id: usize) -> usize {
     MULTICAST_ROUTE_FLAG | route_id
@@ -540,7 +540,7 @@ impl RoutingTable {
             return Err(format!("Route {} invalid at this node", route_id));
         }
 
-        Ok(HopBuffer::from_slice(source))
+        Ok(HopBuffer::from(source))
     }
 }
 

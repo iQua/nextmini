@@ -1,13 +1,15 @@
 [package]
 name = "nextmini-messages"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.5", features = ["derive"] }
+clap.workspace = true
+serde.workspace = true
+time = { workspace = true, features = ["serde-well-known"] }
 
 [dev-dependencies]
-serde_json = "1.0"
+rmp-serde.workspace = true
+serde_json.workspace = true

@@ -5,7 +5,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --de
 ENV PATH="/root/.cargo/bin:${PATH}"
 WORKDIR /app
 COPY . /app
-RUN maturin build --release -m python-api/Cargo.toml -F python-extension
+RUN maturin build --locked --release -m python-api/Cargo.toml -F python-extension
 
 FROM python:3.13-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates iproute2 iputils-ping net-tools libpq5 && rm -rf /var/lib/apt/lists/*

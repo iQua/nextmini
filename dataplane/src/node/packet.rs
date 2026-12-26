@@ -4,12 +4,11 @@ use std::sync::Mutex;
 
 use byteorder::{BigEndian, ByteOrder};
 use bytes::{Bytes, BytesMut};
-use once_cell::sync::Lazy;
 
 use crate::node::flow;
 use crate::node::{FlowId, RECEIVE_BUF_SIZE};
 
-static PACKET_BUFFER_POOL: Lazy<Mutex<Vec<BytesMut>>> = Lazy::new(|| Mutex::new(Vec::new()));
+static PACKET_BUFFER_POOL: Mutex<Vec<BytesMut>> = Mutex::new(Vec::new());
 
 /// Maximum serialized IPv4 packet size supported by the packet envelope.
 pub(crate) const MAX_FRAMED_PACKET_SIZE: usize = u16::MAX as usize;

@@ -629,7 +629,8 @@ impl LocalConfig {
 
         // sets the number of packet processors to the number of threads if it is 0
         if self.num_packet_processors == 0 {
-            self.num_packet_processors = num_cpus::get();
+            self.num_packet_processors =
+                std::thread::available_parallelism().map_or(1, usize::from);
         }
 
         let lossless_control_capacity = self.channel_capacity.max(1024);

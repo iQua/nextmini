@@ -156,7 +156,8 @@ pub struct Metric {
     pub local_node_id: usize,
     pub remote_node_id: usize,
     pub bytes: usize,
-    pub time_read: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub time_read: time::OffsetDateTime,
 }
 
 /// The transport protocol used to transfer data between nodes.
@@ -470,7 +471,21 @@ pub struct RoutingTableEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::DataplaneToController;
+    use super::{DataplaneToController, Metric};
+
+    #[test]
+    fn metric_timestamp_stays_an_rfc3339_string_on_the_wire() {
+        let timestamp = "1970-01-01T00:00:01.123456789Z";
+        let wire = rmp_serde::to_vec(&([0u8; 16], 1, 2, 64, timestamp)).unwrap();
+        let metric: Metric = rmp_serde::from_slice(&wire).unwrap();
+
+        assert_eq!(metric.time_read.unix_timestamp_nanos(), 1_123_456_789);
+        assert_eq!(rmp_serde::to_vec(&metric).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(metric).unwrap()["time_read"],
+            timestamp
+        );
+    }
 
     #[test]
     fn dataplane_to_controller_rejects_removed_lossless_stats_variant() {

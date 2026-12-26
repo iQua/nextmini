@@ -589,14 +589,7 @@ impl FlowStore {
                     output.finishes.push(info);
                 }
 
-                if matches!(user_entry.stage, UserStage::Finished)
-                    && !user_entry.pending_start
-                    && user_entry.pending_finish.is_none()
-                {
-                    return false;
-                }
-
-                true
+                !matches!(user_entry.stage, UserStage::Finished)
             }
         });
 
