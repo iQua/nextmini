@@ -155,7 +155,7 @@ pub struct Metric {
     pub flow_id: [u8; 16],
     pub local_node_id: usize,
     pub remote_node_id: usize,
-    pub bytes: usize,
+    pub bytes: u64,
     #[serde(with = "time::serde::rfc3339")]
     pub time_read: time::OffsetDateTime,
 }
