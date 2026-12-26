@@ -1,11 +1,10 @@
-// Initiates and builds the Torus network topology.
 use std::collections::HashSet;
 
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 use tracing::info;
 
-use crate::config;
-use crate::config::PresetTopology;
+use crate::config::{PresetTopology, Topology, TopologyConfig};
 
 #[derive(Error, Debug)]
 pub enum TopologyError {
@@ -31,39 +30,84 @@ pub trait TopologyBuilder {
     fn build(&self) -> Result<Vec<(u32, u32)>>;
 }
 
-// Builds all topology edges from the configuration file, including both the preset topology and custom edges.
-pub fn build_topology(config: &config::Config) -> Option<Vec<(u32, u32)>> {
-    // for deduplication of preset topology and custom edges
-    let mut edge_set: HashSet<(u32, u32)> = HashSet::new();
+pub(super) fn deserialize_node_count<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    let count = u32::deserialize(deserializer)?;
+    if count == 0 {
+        return Err(serde::de::Error::custom("n_nodes must be positive"));
+    }
+    Ok(count)
+}
 
-    // adds preset topology edges
-    if let Some(preset) = &config.topology.topology_type {
-        let preset_edges = match preset {
-            PresetTopology::FullMesh => config.topology.full_mesh_config.as_ref()?.build().ok(),
-            PresetTopology::FatTree => config.topology.fat_tree_config.as_ref()?.build().ok(),
-            PresetTopology::Torus => config.topology.torus_config.as_ref()?.build().ok(),
-            PresetTopology::Ring => config.topology.ring_config.as_ref()?.build().ok(),
+impl TryFrom<TopologyConfig> for Topology {
+    type Error = TopologyError;
+
+    fn try_from(mut input: TopologyConfig) -> Result<Self> {
+        let missing = |key: &str| TopologyError::InvalidConfig(format!("missing {key}"));
+        let mut node_ids = HashSet::new();
+        // A one-node mesh has a participant but no edges.
+        if input
+            .full_mesh_config
+            .as_ref()
+            .is_some_and(|mesh| mesh.n_nodes == 1)
+        {
+            node_ids.insert(1);
+        }
+        let edges = match input.topology_type {
+            Some(PresetTopology::FullMesh) => input
+                .full_mesh_config
+                .take()
+                .ok_or_else(|| missing("full_mesh_config"))?
+                .build()?,
+            Some(PresetTopology::FatTree) => input
+                .fat_tree_config
+                .take()
+                .ok_or_else(|| missing("fat_tree_config"))?
+                .build()?,
+            Some(PresetTopology::Ring) => input
+                .ring_config
+                .take()
+                .ok_or_else(|| missing("ring_config"))?
+                .build()?,
+            Some(PresetTopology::Torus) => input
+                .torus_config
+                .take()
+                .ok_or_else(|| missing("torus_config"))?
+                .build()?,
+            None => Vec::new(),
         };
-
-        // This could be redundant if the preset topology doesn't need to be normalized.
-        if let Some(preset_edges) = preset_edges {
-            for (a, b) in preset_edges {
-                edge_set.insert(if a <= b { (a, b) } else { (b, a) });
+        for (key, unused) in [
+            ("full_mesh_config", input.full_mesh_config.is_some()),
+            ("fat_tree_config", input.fat_tree_config.is_some()),
+            ("ring_config", input.ring_config.is_some()),
+            ("torus_config", input.torus_config.is_some()),
+        ] {
+            if unused {
+                return Err(TopologyError::InvalidConfig(format!(
+                    "{key} does not match topology.type"
+                )));
             }
         }
-    }
 
-    // adds custom topology edges from the [topology] section in the configuration file
-    if let Some(custom_edges) = &config.topology.edges {
-        for &(a, b) in custom_edges {
-            edge_set.insert(if a <= b { (a, b) } else { (b, a) });
+        // Count actual endpoints, including custom edges and non-contiguous node IDs.
+        let mut links = HashSet::new();
+        for (a, b) in edges.into_iter().chain(input.edges) {
+            node_ids.extend([a, b]);
+            links.insert((a.min(b), a.max(b)));
         }
-    }
-
-    if edge_set.is_empty() {
-        None
-    } else {
-        info!("Total number of edges in the topology: {}", edge_set.len());
-        Some(edge_set.into_iter().collect())
+        let count = (!node_ids.is_empty()).then_some(node_ids.len());
+        if let Some(n) = input.n_nodes
+            && (n == 0 || count.is_some_and(|actual| n != actual))
+        {
+            return Err(TopologyError::InvalidConfig(
+                "n_nodes must be positive and match the topology".into(),
+            ));
+        }
+        info!("Total number of edges in the topology: {}", links.len());
+        Ok(Self {
+            n_nodes: count.or(input.n_nodes),
+            edges: links.into_iter().collect(),
+        })
     }
 }

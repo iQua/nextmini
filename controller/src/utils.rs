@@ -16,7 +16,6 @@ use crate::config;
 use crate::models::{DbFlow, DbFlowRoute, Route};
 use crate::routing;
 use crate::routing::RoutingProtocol;
-use crate::topology::topo;
 
 /// Describes a directed path between two nodes as a list of edges.
 pub type RoutePath = Vec<(u32, u32)>;
@@ -457,18 +456,10 @@ pub fn merge_all_routes(config: &config::Config) -> RouteCollection {
         }
     }
 
-    // adds topology routes after implementing (shortest path) routing protocol
-    // obtains all the edges from preset topology and custom edges
-    if let Some(edges) = topo::build_topology(config) {
-        // builds routes from all topology edges using the specified routing protocol
-        let topology_routes = build_routes_from_topology(&edges, &config.routing.protocol);
-
-        for (src_node_id, dst_node_id, route_edges) in topology_routes {
-            if !route_edges.is_empty() {
-                routes.push((src_node_id, dst_node_id, route_edges));
-            }
-        }
-    }
+    routes.extend(build_routes_from_topology(
+        &config.topology.edges,
+        &config.routing.protocol,
+    ));
 
     routes
 }
@@ -946,7 +937,7 @@ mod tests {
     fn test_merge_all_routes_includes_topology_routes() {
         let mut config = config::Config::default();
         config.routing.protocol = Some(config::RoutingProtocol::ShortestPath);
-        config.topology.edges = Some(vec![(1, 2)]);
+        config.topology.edges = vec![(1, 2)];
 
         let routes = merge_all_routes(&config);
         assert_eq!(routes.len(), 2);

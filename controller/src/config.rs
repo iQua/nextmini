@@ -30,54 +30,29 @@ pub enum PresetTopology {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(try_from = "TopologyConfig")]
 pub struct Topology {
-    #[serde(default)]
-    #[serde(alias = "topology")]
-    #[serde(rename = "type")]
-    pub topology_type: Option<PresetTopology>,
-
-    #[serde(default)]
     pub n_nodes: Option<usize>,
-
-    #[serde(default)]
-    pub full_mesh_config: Option<FullMeshConfig>,
-
-    #[serde(default)]
-    pub fat_tree_config: Option<FatTreeConfig>,
-
-    #[serde(default)]
-    pub torus_config: Option<TorusConfig>,
-
-    #[serde(default)]
-    pub ring_config: Option<RingConfig>,
-
-    #[serde(default)]
-    pub edges: Option<Vec<(u32, u32)>>,
+    pub edges: Vec<(u32, u32)>,
 }
 
-impl Topology {
-    pub fn compute_node_count(&self) -> Option<usize> {
-        match &self.topology_type {
-            Some(PresetTopology::FullMesh) => self.full_mesh_config.as_ref().map(|c| c.n_nodes),
-            Some(PresetTopology::FatTree) => self.fat_tree_config.as_ref().map(|c| {
-                // FatTree-k has k^3 / 4 nodes (servers) and (5 k^2) / 4 switches
-                let k = c.k as u64;
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TopologyConfig {
+    #[serde(rename = "type", alias = "topology")]
+    pub topology_type: Option<PresetTopology>,
 
-                ((k * k * k) / 4 + (5 * k * k) / 4) as usize
-            }),
-            Some(PresetTopology::Torus) => self.torus_config.as_ref().map(|c| {
-                // a Torus topology with a dimension of 'dim' and number of nodes 'n' in each dimension
-                // has n^dim nodes in total
-                let n = c.n as u64;
-                let dim = c.dim as u32;
+    pub n_nodes: Option<usize>,
 
-                n.pow(dim) as usize
-            }),
-            Some(PresetTopology::Ring) => self.ring_config.as_ref().map(|c| c.n_nodes),
-            // if there is no preset topology, the total number of nodes needs to be explicitly specified
-            None => self.n_nodes,
-        }
-    }
+    pub full_mesh_config: Option<FullMeshConfig>,
+
+    pub fat_tree_config: Option<FatTreeConfig>,
+
+    pub torus_config: Option<TorusConfig>,
+
+    pub ring_config: Option<RingConfig>,
+
+    pub edges: Vec<(u32, u32)>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -304,6 +279,89 @@ impl Default for Config {
             scheduler_type: default_scheduler_type(),
             db: default_db_config(),
             nodes: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fat_tree_waits_only_for_generated_switches() {
+        let topology: Topology =
+            toml::from_str("type = 'fat_tree'\nfat_tree_config = { k = 4 }").unwrap();
+        assert_eq!(topology.n_nodes, Some(20));
+    }
+
+    #[test]
+    fn custom_edges_count_distinct_nodes_without_a_preset() {
+        let topology: Topology = toml::from_str("edges = [[10, 20], [20, 30], [20, 10]]").unwrap();
+        assert_eq!(topology.n_nodes, Some(3));
+    }
+
+    #[test]
+    fn single_node_mesh_still_has_a_start_barrier() {
+        let topology: Topology =
+            toml::from_str("type = 'full_mesh'\nfull_mesh_config = { n_nodes = 1 }").unwrap();
+        assert_eq!(topology.n_nodes, Some(1));
+    }
+
+    #[test]
+    fn rejects_contradictory_node_counts() {
+        let result = toml::from_str::<Topology>("n_nodes = 4\nedges = [[1, 2], [2, 3]]");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_a_fat_tree_that_overflows_the_edge_calculation() {
+        assert!(
+            toml::from_str::<Topology>("type = 'fat_tree'\nfat_tree_config = { k = 65536 }")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_a_torus_that_overflows_the_node_calculation() {
+        assert!(
+            toml::from_str::<Topology>("type = 'torus'\ntorus_config = { dim = 3, n = 65536 }")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_a_full_mesh_that_truncates_the_node_count() {
+        assert!(
+            toml::from_str::<Topology>(
+                "type = 'full_mesh'\nfull_mesh_config = { n_nodes = 4294967296 }"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_preset_parameters_before_startup() {
+        let error =
+            toml::from_str::<Config>("[topology]\ntype = 'fat_tree'\nfat_tree_config = { k = 3 }")
+                .unwrap_err();
+        assert!(error.message().contains("k must be even"));
+    }
+
+    #[test]
+    fn refuses_missing_or_mismatched_topology_settings() {
+        for settings in [
+            "type = 'ring'",
+            "type = 'torus'\ntorus_config = { dim = 4, n = 2 }",
+            "type = 'full_mesh'\nfull_mesh_config = { n_nodes = 0 }",
+            "type = 'ring'\nring_config = { n_nodes = 0 }",
+            "fat_tree_config = { k = 4 }",
+            "type = 'ring'\nring_config = { n_nodes = 2 }\nfat_tree_config = { k = 4 }",
+        ] {
+            let input = format!("[topology]\n{settings}");
+            assert!(
+                toml::from_str::<Config>(&input).is_err(),
+                "accepted {settings}"
+            );
         }
     }
 }

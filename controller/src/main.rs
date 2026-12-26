@@ -89,8 +89,8 @@ fn build_neighbor_index(edges: &[(u32, u32)]) -> Vec<Vec<i32>> {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().init();
-    let config = get_config("config.toml");
-    let expected_node_count = config.topology.compute_node_count().unwrap_or(1024);
+    let mut config = get_config("config.toml");
+    let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
     let db_pool = Arc::new(init_db(&config).await);
 
     let listen_backlog = expected_node_count.saturating_mul(2).clamp(1024, 131_072) as u32;
@@ -116,8 +116,10 @@ async fn main() {
 
     let node_ws: NodeWriterMap = Arc::new(RwLock::new(HashMap::new()));
 
-    let topology_edges = topology::topo::build_topology(&config).unwrap_or_default();
-    let topology_neighbors = Arc::new(build_neighbor_index(&topology_edges));
+    // Connections share the index and no longer need a copy of the full edge list.
+    let topology_neighbors = Arc::new(build_neighbor_index(&std::mem::take(
+        &mut config.topology.edges,
+    )));
     let multicast_snapshot_needed = match sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM groups) OR EXISTS (SELECT 1 FROM group_routes)",
     )
