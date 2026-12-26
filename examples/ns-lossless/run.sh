@@ -7,7 +7,6 @@ artifacts_root="${script_dir}/artifacts"
 controller_bin="${CONTROLLER_BIN:-${root_dir}/target/release/controller}"
 dataplane_bin="${NEXTMINI_BIN:-${root_dir}/target/release/nextmini}"
 cargo_bin="${CARGO_BIN:-}"
-database_container_name="${DATABASE_CONTAINER_NAME:-nextmini-database}"
 
 # RaptorQ legacy baseline used for namespace sanity checks:
 #   --mode fec --trees 2 --receivers 10 --payload-size $((256*1024*1024)) \
@@ -39,6 +38,8 @@ receiver_sweep_trees="3"
 status_timeout_seconds="300"
 original_args=("$@")
 current_case_dir=""
+current_controller_pid=""
+current_dataplane_pid=""
 current_cpu_sampler_pid=""
 current_cpu_case_dir=""
 cpu_ceiling_pct="75"
@@ -465,31 +466,14 @@ report_case_logs() {
 }
 
 ensure_database() {
-  if port_is_open 127.0.0.1 5432; then
-    return 0
+  # The generator uses port 5432. A helper on another port would leave the
+  # controller free to reset an unrelated PostgreSQL installation.
+  # shellcheck source=../../.env
+  if ! (source "$root_dir/.env" && [[ $DATABASE_URL == *@*:5432/* ]]); then
+    echo "The ns-lossless example requires the development database on port 5432." >&2
+    exit 1
   fi
-
-  (
-    cd "$root_dir"
-    bash utils/start-database.sh
-  )
-
-  if wait_for_port 127.0.0.1 5432 "" "Postgres"; then
-    return 0
-  fi
-
-  if command -v docker >/dev/null 2>&1; then
-    if docker ps -a --format '{{.Names}}' | grep -qx "$database_container_name"; then
-      if ! docker port "$database_container_name" 5432 >/dev/null 2>&1; then
-        echo "Database container '$database_container_name' is not publishing host port 5432." >&2
-        echo "Recreate that container so the controller can reach 127.0.0.1:5432." >&2
-        exit 1
-      fi
-    fi
-  fi
-
-  echo "Postgres did not become reachable on 127.0.0.1:5432." >&2
-  exit 1
+  bash "$root_dir/utils/start-database.sh"
 }
 
 generate_case() {
@@ -500,20 +484,18 @@ generate_case() {
 
 start_controller() {
   local case_dir="$1"
-  local controller_pid=""
-
   assert_port_available 127.0.0.1 3000
   mkdir -p "${case_dir}/controller-run"
   cp "${case_dir}/controller-config.toml" "${case_dir}/controller-run/config.toml"
   echo "Starting controller for case $(basename "$case_dir")."
   (
     cd "${case_dir}/controller-run"
-    RUST_LOG="${RUST_LOG:-info}" "$controller_bin" >"${case_dir}/controller.log" 2>&1 &
-    echo $! >"${case_dir}/controller.pid"
-  )
-  controller_pid="$(cat "${case_dir}/controller.pid")"
+    RUST_LOG="${RUST_LOG:-info}" exec "$controller_bin"
+  ) >"${case_dir}/controller.log" 2>&1 &
+  current_controller_pid=$!
+  echo "$current_controller_pid" >"${case_dir}/controller.pid"
 
-  if ! wait_for_port 127.0.0.1 3000 "$controller_pid" "controller"; then
+  if ! wait_for_port 127.0.0.1 3000 "$current_controller_pid" "controller"; then
     echo "Controller failed to bind 127.0.0.1:3000 for case ${case_dir}." >&2
     report_case_logs "$case_dir"
     exit 1
@@ -525,33 +507,23 @@ start_dataplane() {
   echo "Starting dataplane for case $(basename "$case_dir")."
   RUST_LOG="${RUST_LOG:-info}" "$dataplane_bin" --config-path "${case_dir}/dataplane-config.toml" \
     >"${case_dir}/dataplane.log" 2>&1 &
-  echo $! >"${case_dir}/dataplane.pid"
+  current_dataplane_pid=$!
+  echo "$current_dataplane_pid" >"${case_dir}/dataplane.pid"
 }
 
 stop_case() {
-  local case_dir="$1"
-  local config_path="${case_dir}/dataplane-config.toml"
+  local case_dir="$1" pid
   stop_cpu_monitor "$case_dir"
-  if [[ -f "${case_dir}/dataplane.pid" ]]; then
-    kill "$(cat "${case_dir}/dataplane.pid")" >/dev/null 2>&1 || true
-    wait "$(cat "${case_dir}/dataplane.pid")" 2>/dev/null || true
-    rm -f "${case_dir}/dataplane.pid"
-  fi
-  if [[ -f "${case_dir}/controller.pid" ]]; then
-    kill "$(cat "${case_dir}/controller.pid")" >/dev/null 2>&1 || true
-    wait "$(cat "${case_dir}/controller.pid")" 2>/dev/null || true
-    rm -f "${case_dir}/controller.pid"
-  fi
-  while IFS= read -r pid; do
-    [[ -z "$pid" ]] && continue
-    kill "$pid" >/dev/null 2>&1 || true
+  for pid in "$current_dataplane_pid" "$current_controller_pid"; do
+    [[ -n $pid ]] || continue
+    if jobs -p | grep -Fxq "$pid"; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
-  done < <(
-    ps -eo pid=,args= | awk -v bin="$dataplane_bin" -v cfg="$config_path" '
-      index($0, bin " --config-path " cfg) { print $1 }
-    '
-  )
-  bash "${script_dir}/cleanup.sh" --config "${case_dir}/dataplane-config.toml" >/dev/null 2>&1 || true
+  done
+  current_dataplane_pid=""
+  current_controller_pid=""
+  rm -f "$case_dir/dataplane.pid" "$case_dir/controller.pid"
 }
 
 start_cpu_monitor() {
@@ -590,13 +562,14 @@ stop_cpu_monitor() {
 }
 
 wait_for_veth_devices() {
-  local n_nodes="$1"
+  local n_nodes="$1" prefix="$2" launcher="$3"
   local deadline=$((SECONDS + 30))
 
   while (( SECONDS < deadline )); do
     local missing="false"
     for ((idx = 0; idx < n_nodes; idx++)); do
-      if [[ ! -e "/sys/class/net/veth${idx}a" ]]; then
+      local owner="/sys/class/net/${prefix}${idx}a/ifalias"
+      if [[ ! -r "$owner" || $(<"$owner") != "nextmini:$launcher" ]]; then
         missing="true"
         break
       fi
@@ -615,16 +588,14 @@ wait_for_veth_devices() {
 
 find_node_namespace_pid() {
   local dataplane_parent_pid="$1"
-  local node_id="$2"
-  local target_ip="172.16.8.$((node_id + 1))"
+  local dev="$2"
   local deadline=$((SECONDS + 30))
 
   while (( SECONDS < deadline )); do
     local child_pid
     while IFS= read -r child_pid; do
       [[ -z "$child_pid" ]] && continue
-      if nsenter -t "$child_pid" -n ip -o -4 addr show 2>/dev/null |
-        grep -q " ${target_ip}/"; then
+      if nsenter -t "$child_pid" -n ip link show dev "$dev" >/dev/null 2>&1; then
         printf '%s\n' "$child_pid"
         return 0
       fi
@@ -632,7 +603,7 @@ find_node_namespace_pid() {
     sleep 0.1
   done
 
-  echo "Could not find network namespace for node ${node_id}." >&2
+  echo "Could not find network namespace for device ${dev}." >&2
   return 1
 }
 
@@ -655,7 +626,11 @@ apply_tc_profile() {
   if [[ -z "$n_nodes" ]]; then
     n_nodes=$((1 + (trees * 2) + receivers))
   fi
-  wait_for_veth_devices "$n_nodes"
+  # Match only this launcher's links, including when other experiments run.
+  local launcher prefix
+  launcher=$(<"${case_dir}/dataplane.pid")
+  printf -v prefix 'nm%x-' "$launcher"
+  wait_for_veth_devices "$n_nodes" "$prefix" "$launcher"
 
   local tc_log="${case_dir}/tc-profile.txt"
   {
@@ -679,7 +654,7 @@ apply_tc_profile() {
           relay-b) node_id=$((3 + (tree_idx * 2))) ;;
         esac
 
-        local dev="veth$((node_id - 1))a"
+        local dev="${prefix}$((node_id - 1))a"
         echo "tree=${tree_idx} node_id=${node_id} dev=${dev}" >>"$tc_log"
         tc qdisc del dev "$dev" root >/dev/null 2>&1 || true
         if (( tc_slow_delay_ms > 0 )); then
@@ -711,14 +686,15 @@ apply_tc_profile() {
 
       if [[ -s "$node_budget_file" ]]; then
         local dataplane_parent_pid
-        dataplane_parent_pid="$(cat "${case_dir}/dataplane.pid")"
+        dataplane_parent_pid="$(pgrep -P "$launcher")"
         local budget_id direction node_id dev budget_kbit budget_name
         while IFS=$'\t' read -r budget_id direction node_id dev budget_kbit budget_name; do
           [[ -z "$budget_id" ]] && continue
+          dev="${prefix}${dev#veth}"
           local tc_prefix=()
           local namespace_pid=""
           if [[ "$direction" == "egress" ]]; then
-            namespace_pid="$(find_node_namespace_pid "$dataplane_parent_pid" "$node_id")"
+            namespace_pid="$(find_node_namespace_pid "$dataplane_parent_pid" "$dev")"
             tc_prefix=(nsenter -t "$namespace_pid" -n tc)
           else
             tc_prefix=(tc)
@@ -772,6 +748,8 @@ apply_tc_profile() {
           } >>"$tc_log"
         done <"$node_budget_file"
       else
+        # The solver emits logical veth indices. Qualify them before invoking tc.
+        sed -i "s/^veth/$prefix/" "$edge_file"
         local shaped_devs
         shaped_devs="$(cut -f1 "$edge_file" | sort -u)"
         while IFS= read -r dev; do

@@ -1,39 +1,20 @@
-networks:
-  network:
-    driver: bridge
-    ipam:
-      driver: default
-      config:
-        - subnet: 170.16.8.0/24
-
 services:
   postgres:
-    container_name: postgres
     image: postgres:alpine
-    hostname: postgres
-    # command: postgres -c max_connections=<number_of_max_connections> -c shared_preload_libraries=pg_stat_statements
     environment:
       POSTGRES_USER: pgusr
       POSTGRES_PASSWORD: pgpwrd
       POSTGRES_DB: nextmini
-    ports:
-      - "5432:5432"
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "pgusr", "-d", "nextmini"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pgusr", "-d", "nextmini"]
       interval: 5s
       timeout: 3s
       retries: 30
-    networks:
-      network:
-        ipv4_address: 170.16.8.2
     volumes:
       - ../../controller/init.sql:/docker-entrypoint-initdb.d/init.sql
     restart: unless-stopped
 
   controller:
-    container_name: controller
-    hostname: controller
-    image: nextmini_controller
     build:
       context: ../../
       dockerfile: ./controller/Dockerfile
@@ -41,14 +22,22 @@ services:
       nofile:
         soft: 200000
         hard: 200000
-    networks:
-      network:
-        ipv4_address: 170.16.8.3
-    stdin_open: true
+    environment:
+      N_NODES: "${NEXTMINI_NAMESPACE_NODES:-}"
     volumes:
-      - ./controller-config.toml:/var/nextmini/config.toml
+      - ./controller-config.toml:/var/nextmini/controller-config.toml:ro
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     ports:
       - 3000:3000
-    command: /bin/bash -c "sleep 5 && /var/nextmini/controller"
+    # The launcher can override the ring size without writing to the host.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        awk -v n="$$N_NODES" '
+          n != "" && /^ring_config/ { sub(/n_nodes[[:space:]]*=[[:space:]]*[0-9]+/, "n_nodes = " n) }
+          { print }
+        ' controller-config.toml > config.toml
+        exec /var/nextmini/controller
