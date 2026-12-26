@@ -3,7 +3,7 @@ name: End-to-end tests
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, testbed-t1]
 
 permissions:
   contents: read
