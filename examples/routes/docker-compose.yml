@@ -1,3 +1,5 @@
+name: nextmini-routes
+
 networks:
   network:
     driver: bridge
@@ -8,7 +10,6 @@ networks:
 
 services:
   postgres:
-    container_name: postgres
     image: postgres:alpine
     hostname: postgres
     # command: postgres -c max_connections=<number_of_max_connections> -c shared_preload_libraries=pg_stat_statements
@@ -17,7 +18,7 @@ services:
       POSTGRES_PASSWORD: pgpwrd
       POSTGRES_DB: nextmini
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "pgusr", "-d", "nextmini"]
       interval: 5s
@@ -31,7 +32,6 @@ services:
     restart: unless-stopped
 
   controller:
-    container_name: controller
     hostname: controller
     image: nextmini_controller
     build:
@@ -50,7 +50,6 @@ services:
     command: /bin/bash -c "sleep 2 && /var/nextmini/controller"
 
   node1:
-    container_name: node1
     hostname: node1
     image: nextmini_datapath
     build:
@@ -71,7 +70,6 @@ services:
     command: /bin/bash -c "sleep 7 && /var/nextmini/nextmini ws://controller:3000"
 
   node2:
-    container_name: node2
     hostname: node2
     image: nextmini_datapath
     build:
@@ -93,7 +91,6 @@ services:
     command: /bin/bash -c "sleep 7 && /var/nextmini/nextmini ws://controller:3000"
 
   node3:
-    container_name: node3
     hostname: node3
     image: nextmini_datapath
     build:
@@ -115,7 +112,6 @@ services:
     command: /bin/bash -c "sleep 7 && /var/nextmini/nextmini ws://controller:3000"
 
   node4:
-    container_name: node4
     hostname: node4
     image: nextmini_datapath
     build:

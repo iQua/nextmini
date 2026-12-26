@@ -14,6 +14,5 @@ services:
             - ../../tools/:/var/nextmini/tools
         cap_add:
             - NET_ADMIN
-        # Change the ip address to the public ip of the controller.
-        command: /bin/bash -c "sleep 7 && /var/nextmini/nextmini ws://206.12.89.244:3000"
+        command: ["/var/nextmini/nextmini", "ws://${CONTROLLER_IP:?Set CONTROLLER_IP}:3000"]
         restart: unless-stopped

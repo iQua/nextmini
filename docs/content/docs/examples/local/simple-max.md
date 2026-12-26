@@ -17,7 +17,7 @@ Confirm the topology is up:
 
 ```bash
 docker compose ps
-docker exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_connected FROM nodes;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_connected FROM nodes;"
 ```
 
 The expected node count is `3`.
@@ -25,7 +25,7 @@ The expected node count is `3`.
 Verify the path can carry traffic end to end:
 
 ```bash
-docker exec node1 ping -c 3 10.0.0.3
+docker compose exec node1 ping -c 3 10.0.0.3
 ```
 
 If you want to confirm the active Max-mode setting directly from the example config:

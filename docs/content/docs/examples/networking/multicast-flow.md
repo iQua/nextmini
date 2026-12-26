@@ -45,14 +45,14 @@ SetGroupRoutes { group_id: 7, edges: [(1, 3), (1, 6)] }
 The controller stores the edges in `group_routes` and pushes `InstallGroupRoutes` to
 nodes referenced by the DAG.
 
-Example payload for node `2` (an intermediate hop):
+`SetGroupRoutes` installs tree `0`. The controller computes each route ID as `group_id * 65536 + tree_id`, so group `7` on tree `0` uses route `458752`. The source, node `1`, receives the following entry.
 
 ```
 InstallGroupRoutes {
     group_id: 7,
     src_node_id: 1,
     routes: [{
-        route_id: 7,
+        route_id: 458752,
         next_hops: [3, 6],
         src_node_id: 1,
         group_id: 7
@@ -84,7 +84,7 @@ InstallGroupRoutes {
     group_id: 7,
     src_node_id: 1,
     routes: [{
-        route_id: 7,
+        route_id: 458752,
         next_hops: [3],
         src_node_id: 1,
         group_id: 7
@@ -113,7 +113,7 @@ When node `6` leaves:
 LeaveGroup { group_id: 7 }
 ```
 
-The controller reuses the stored DAG edges, rebuilds per-node routes (dropping local delivery for the departed member), and sends `InstallGroupRoutes` updates. Nodes that no longer participate receive an empty route list (or no message if they have no active connection), effectively removing the fan-out.
+The controller rebuilds the per-node routes from the stored edges. Node `6` receives an empty route list if still connected, ending local delivery. The source continues to forward to `6` until it changes the DAG.
 
 ---
 
@@ -122,7 +122,7 @@ The controller reuses the stored DAG edges, rebuilds per-node routes (dropping l
 The `nextmini_py` bindings expose helpers for create/join/leave and receiver registration, so applications do not need a
 separate CLI:
 
-Receiver registration follows the intentionally simplified Python receive API: applications register by `(group_id, source_node_id)` and optional ports, while the first sender manifest supplies the receive geometry.
+The packet receiver below registers by `(src_node_id, group_ip)` and optional ports. Run the source and receiver on separate nodes, sharing the group details between them.
 
 ```python
 import nextmini_py as nm
@@ -156,7 +156,7 @@ rx_dp.leave_group(group_id)
 - `cargo check --workspace`
 - `cargo test -p controller build_group_routes_for_node_includes_local_delivery`
 - `cargo test -p controller build_routes_for_node_multicast_entries`
-- `cargo test -p dataplane returns_multicast_next_hops_from_group_routes`
+- `cargo test --locked -p nextmini returns_multicast_next_hops_from_group_routes`
 
 - Follow the integration recipe in [`multicast`](/docs/devel/multicast) to exercise membership churn with the docker-compose harness.
 

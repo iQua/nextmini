@@ -32,11 +32,7 @@ docker compose up
 
 When startup is complete, `external_client` prints metrics from its `curl` run after a short warm-up.
 
-If you see an address-space conflict from Docker networking, clean up stale networks and volumes first:
-
-```bash
-docker system prune -a
-```
+If Docker reports a subnet overlap, stop a previous run of this example with `docker compose down`. If another project owns the subnet, leave it running. Choose a different unused private range for the Compose network and the matching addresses in this example's configuration, generation script and client.
 
 ## What happens under the hood
 
