@@ -6,6 +6,7 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 use nix::errno::Errno;
+use nix::libc;
 use nix::sched::*;
 use nix::sys::mman::{MapFlags, ProtFlags, mmap_anonymous, munmap};
 use nix::sys::prctl;
@@ -143,7 +144,20 @@ impl NamespaceManager {
         let mut signals = SigSet::empty();
         signals.add(Signal::SIGINT);
         signals.add(Signal::SIGTERM);
-        signals.add(Signal::SIGHUP);
+        // Blocking an ignored SIGHUP would make sigwait receive it even under nohup.
+        let mut action = std::mem::MaybeUninit::uninit();
+        // SAFETY: a null new action only queries the disposition. Success initializes action.
+        let hup = unsafe {
+            Errno::result(libc::sigaction(
+                libc::SIGHUP,
+                std::ptr::null(),
+                action.as_mut_ptr(),
+            ))?;
+            action.assume_init()
+        };
+        if hup.sa_sigaction != libc::SIG_IGN {
+            signals.add(Signal::SIGHUP);
+        }
         signals.add(Signal::SIGCHLD);
         signals.thread_block()?;
 

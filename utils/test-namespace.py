@@ -31,7 +31,7 @@ class Namespace(unittest.TestCase):
         command("ip", "link", "set", "lo", "up")
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
 
-    def start(self, *, reserve_veth=None, **options):
+    def start(self, *, reserve_veth=None, nohup=False, **options):
         with socket.socket() as sock:
             sock.bind(("", 0))
             port = sock.getsockname()[1]
@@ -42,6 +42,8 @@ class Namespace(unittest.TestCase):
         path = Path(self.directory) / "config.toml"
         path.write_text("".join(f"{key} = {json.dumps(value)}\n" for key, value in config.items()))
         args = [os.environ["NEXTMINI_BIN"], "--config-path", str(path)]
+        if nohup:
+            args.insert(0, "nohup")
         if reserve_veth:
             # exec keeps the PID used by the manager to name this run.
             args = ["sh", "-ec",
@@ -116,6 +118,18 @@ class Namespace(unittest.TestCase):
 
     def test_hangup_stops_children_and_removes_links(self):
         self.shutdown(signal.SIGHUP)
+
+    def test_nohup_preserves_nodes_on_group_hangup(self):
+        before = links()
+        process = self.start(nohup=True)
+        self.wait_for(process)
+        running = links()
+        os.killpg(process.pid, signal.SIGHUP)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            process.wait(timeout=1)
+        self.assertEqual(links(), running)
+        self.finish(process, signal.SIGTERM)
+        self.assertEqual(links(), before)
 
     def test_sigkill_stops_children_and_removes_links(self):
         self.shutdown(signal.SIGKILL)
