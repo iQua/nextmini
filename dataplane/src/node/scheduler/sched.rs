@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::error;
 
 use nextmini_messages::{SchedulingDiscipline, TokenBucketSpec};
@@ -35,10 +36,12 @@ pub struct SchedulerHandle {
     reader_sender: mpsc::Sender<SchedulerReaderMessage>,
     writer_sender: mpsc::UnboundedSender<SchedulerWriterMessage>,
     backpressure: bool,
+    // The last sender must also interrupt a blocked socket write or a rate-limit wait.
+    _task: Arc<AbortOnDropHandle<()>>,
 }
 
 impl SchedulerHandle {
-    pub fn new(config: LocalConfig, net_interface: NetworkInterfaceHandle) -> Self {
+    pub fn new(config: LocalConfig, mut net_interface: NetworkInterfaceHandle) -> Self {
         let (reader_sender, reader_receiver) = mpsc::channel(config.channel_capacity);
         let (writer_sender, writer_receiver) = mpsc::unbounded_channel();
         let backpressure = config.channel_backpressure;
@@ -76,6 +79,7 @@ impl SchedulerHandle {
             config.scheduler_type,
         );
 
+        let network_reader = net_interface.take_reader_task();
         let mut writer = SchedulerWriter::new(
             queue_strategy,
             net_interface,
@@ -84,18 +88,22 @@ impl SchedulerHandle {
             writer_receiver,
         );
 
-        tokio::task::spawn(async move {
-            let _ = reader.run().await;
-        });
-
-        tokio::task::spawn(async move {
-            let _ = writer.run().await;
+        let queue_reader = AbortOnDropHandle::new(tokio::spawn(async move { reader.run().await }));
+        let task = tokio::spawn(async move {
+            // Either reader can finish while the other one is blocked. Dropping
+            // the writer releases the socket and aborts the network reader.
+            tokio::select! {
+                _ = network_reader => {},
+                _ = queue_reader => {},
+                _ = writer.run() => {},
+            }
         });
 
         Self {
             reader_sender,
             writer_sender,
             backpressure,
+            _task: Arc::new(AbortOnDropHandle::new(task)),
         }
     }
 
@@ -105,11 +113,12 @@ impl SchedulerHandle {
         backpressure: bool,
     ) -> Self {
         let (writer_sender, mut writer_receiver) = mpsc::unbounded_channel();
-        tokio::task::spawn(async move { while writer_receiver.recv().await.is_some() {} });
+        let task = tokio::spawn(async move { while writer_receiver.recv().await.is_some() {} });
         Self {
             reader_sender,
             writer_sender,
             backpressure,
+            _task: Arc::new(AbortOnDropHandle::new(task)),
         }
     }
 
@@ -162,7 +171,119 @@ impl SchedulerHandle {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
     use super::*;
+    use crate::node::controller::interface::ControllerInterfaceHandle;
+    use crate::node::controller::reporter::ControllerReporterHandle;
+    use crate::node::network::framing;
+    use crate::node::network::interface::NetworkStream;
+    use crate::node::network::scope::TransportScope;
+    use crate::node::processor::ProcessorHandle;
+
+    async fn connected_interface(
+        processors: &ProcessorHandle,
+    ) -> (NetworkInterfaceHandle, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, stream) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let config = LocalConfig::default();
+        let (controller, _messages) = ControllerInterfaceHandle::test_handle();
+        let interface = NetworkInterfaceHandle::new(
+            config,
+            NetworkStream::Tcp(stream.unwrap().0),
+            processors.clone(),
+            ControllerReporterHandle::new(controller, 60),
+            2,
+            TransportScope::Default,
+        )
+        .await;
+        (interface, peer.unwrap())
+    }
+
+    async fn connected_scheduler(processors: &ProcessorHandle) -> (SchedulerHandle, TcpStream) {
+        let (interface, peer) = connected_interface(processors).await;
+        (
+            SchedulerHandle::new(LocalConfig::default(), interface),
+            peer,
+        )
+    }
+
+    #[tokio::test]
+    async fn writer_returns_when_the_control_channel_closes() {
+        let processors = ProcessorHandle::new(LocalConfig::default());
+        let (interface, _peer) = connected_interface(&processors).await;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut writer = SchedulerWriter::new(
+            Arc::new(FifoQueue::new(1)),
+            interface,
+            Arc::new(Notify::new()),
+            None,
+            receiver,
+        );
+        drop(sender);
+        timeout(Duration::from_secs(1), writer.run())
+            .await
+            .expect("closed control channel must stop the writer");
+    }
+
+    #[tokio::test]
+    async fn peer_eof_closes_both_scheduler_channels_and_the_socket() {
+        let processors = ProcessorHandle::new(LocalConfig::default());
+        let (scheduler, mut peer) = connected_scheduler(&processors).await;
+        peer.shutdown().await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            scheduler.reader_sender.closed().await;
+            scheduler.writer_sender.closed().await;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("the peer closed while the processor still held its handle");
+    }
+
+    #[tokio::test]
+    async fn replacing_a_scheduler_closes_the_idle_socket_and_keeps_the_new_link() {
+        let processors = ProcessorHandle::new(LocalConfig {
+            num_packet_processors: 2,
+            ..Default::default()
+        });
+        let (first, mut old_peer) = connected_scheduler(&processors).await;
+        processors
+            .add_node(2, TransportScope::Default, first)
+            .unwrap();
+        processors.sync_workers().await;
+        let (second, mut new_peer) = connected_scheduler(&processors).await;
+        processors
+            .add_node(2, TransportScope::Default, second)
+            .unwrap();
+        processors.sync_workers().await;
+
+        let read = timeout(Duration::from_secs(2), old_peer.read(&mut [0]))
+            .await
+            .expect("replaced socket was still open")
+            .unwrap();
+        assert_eq!(read, 0);
+        let packet = Packet::build_ipv4_tcp_packet(
+            Ipv4Addr::new(10, 0, 0, 1),
+            4000,
+            Ipv4Addr::new(10, 0, 0, 2),
+            5000,
+            b"new link",
+        );
+        processors.send_link_probe_packets(2, vec![packet.clone()]);
+        let received = timeout(Duration::from_secs(2), framing::read_packet(&mut new_peer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.bytes(), packet.bytes());
+    }
 
     #[tokio::test]
     async fn scheduler_test_handle_keeps_writer_channel_open() {

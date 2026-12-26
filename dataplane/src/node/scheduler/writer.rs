@@ -79,7 +79,7 @@ impl SchedulerWriter {
                             Some(SchedulerWriterMessage::SetFlowWeight(flow_id, weight)) => {
                                 self.queue.set_flow_weight(flow_id, weight);
                             }
-                            None => {}
+                            None => return,
                         }
                     }
                 }

@@ -7,6 +7,7 @@ use bytes::BytesMut;
 use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::node::RECEIVE_BUF_SIZE;
@@ -235,7 +236,7 @@ impl UdpClient {
         let (packet_sender, packet_receiver) = mpsc::channel(self.config.channel_capacity);
         let socket_for_recv = socket.clone();
 
-        tokio::spawn(async move {
+        let receive_task = tokio::spawn(async move {
             let mut recv_buf = BytesMut::with_capacity(RECEIVE_BUF_SIZE);
             loop {
                 if recv_buf.capacity() < RECEIVE_BUF_SIZE {
@@ -273,7 +274,9 @@ impl UdpClient {
             }
         });
 
-        UdpStream::new(socket, remote_addr, packet_receiver)
+        let mut stream = UdpStream::new(socket, remote_addr, packet_receiver);
+        stream.receive_task = Some(AbortOnDropHandle::new(receive_task));
+        stream
     }
 }
 
@@ -282,6 +285,8 @@ pub struct UdpStream {
     pub socket: Arc<UdpSocket>,
     pub remote_addr: SocketAddr,
     pub receiver: mpsc::Receiver<PacketBuf>,
+    // Only the client owns a socket reader. Server peers share the listener.
+    pub(super) receive_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl UdpStream {
@@ -294,6 +299,7 @@ impl UdpStream {
             socket,
             remote_addr,
             receiver,
+            receive_task: None,
         }
     }
 }
@@ -390,4 +396,33 @@ fn determine_worker_count(num_packet_processors: usize) -> usize {
         num_packet_processors
     }
     .max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_an_idle_udp_client_stream_releases_its_socket() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpClient {
+            config: LocalConfig::default(),
+        };
+        let stream = client
+            .connect(
+                2,
+                &peer.local_addr().unwrap().to_string(),
+                TransportScope::Default,
+            )
+            .await;
+        let socket = Arc::downgrade(&stream.socket);
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while socket.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("UDP receive task retained the old client socket");
+    }
 }
