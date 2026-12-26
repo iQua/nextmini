@@ -50,7 +50,8 @@ impl PacketDrop for TailDrop {
     }
 }
 
-/// Random Early Detection (RED), as defined in RFC 2309.
+/// The current integer weight keeps the moving average at zero. Only the
+/// instantaneous upper threshold and capacity checks reliably drop packets.
 pub struct Red {
     capacity: usize, // 0 for unlimited
     capacity_unit: CapacityUnit,
@@ -100,7 +101,7 @@ impl PacketDrop for Red {
             CapacityUnit::Packets => self.capacity > 0 && queue_length + 1 > self.capacity,
         };
 
-        // drops the packet if the average queue length exceeds the max_threshold
+        // This threshold uses the current queue occupancy.
         let threshold_overflow = match self.capacity_unit {
             CapacityUnit::Bytes => {
                 if byte_size + packet_size
