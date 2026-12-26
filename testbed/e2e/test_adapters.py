@@ -3,17 +3,6 @@ import pytest
 from testbed.adapters import WireGuardUnavailable, adapter
 
 
-def test_adapter_has_an_explicit_lifecycle():
-    pair = adapter("direct")
-    try:
-        pair.start()
-        pair.wait_ready()
-        assert pair.hosts[0].ping(pair.address(1)), pair.logs()
-    finally:
-        pair.stop()
-    assert not pair.lab.path.exists()
-
-
 @pytest.mark.parametrize("name", ["direct", "wireguard", "tailscale"])
 def test_pair_routes_between_isolated_endpoints(name):
     try:

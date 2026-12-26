@@ -11,6 +11,7 @@ The kernel WireGuard case skips with a reason if the driver is unavailable.
 ```bash
 ./testbed/run e2e
 ./testbed/run e2e -k 'udp and killed' -v
+./testbed/run e2e -k test_results
 ```
 
 The first invocation downloads the toolchain and dependencies. Cargo builds
@@ -19,8 +20,12 @@ privileged container with Docker networking disabled. Run only code you trust.
 Each host has a fresh network namespace. The switch has no uplink. No host
 routes, DNS settings, TUN devices or Tailscale state are needed.
 
-The image, containers and build volume use the prefix `nextmini-testbed`.
-Give a second checkout its own prefix to run the two suites side by side.
+The image and build volume use `nextmini-testbed-` followed by a checksum of
+the checkout's absolute path. Each checkout builds its own binaries. The build
+and test containers reserve the same name so a second invocation in the same
+checkout cannot rebuild binaries while a run uses them. To override the default,
+choose a unique `TESTBED_NAME` per checkout. Reusing a name across checkouts
+can cause Cargo to reuse stale binaries.
 
 ```bash
 TESTBED_NAME=nextmini-testbed-second ./testbed/run e2e
@@ -105,4 +110,5 @@ its commands through the endpoint hosts in `measure`, wait for readiness,
 record the raw observations and return numeric metrics with units in the names.
 Include a parser or calculation test in `testbed/bench/test_results.py`.
 Run the new scenario against direct and an overlay first. The matrix,
-repetitions, load checks and table are shared. CI only runs the end-to-end suite.
+repetitions, load checks and table are shared. CI runs the end-to-end and
+calculation tests with `./testbed/run e2e`. It never runs a benchmark matrix.
