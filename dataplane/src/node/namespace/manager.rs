@@ -62,7 +62,7 @@ struct MmapStack {
 
 impl MmapStack {
     fn new(len: usize) -> nix::Result<Self> {
-        let length = NonZeroUsize::new(len).ok_or_else(|| nix::errno::Errno::EINVAL)?;
+        let length = NonZeroUsize::new(len).ok_or(nix::errno::Errno::EINVAL)?;
         let ptr = unsafe {
             mmap_anonymous(
                 None,
@@ -592,24 +592,6 @@ fn child_runtime_flavor(num_packet_processors: usize) -> ChildRuntimeFlavor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ChildRuntimeFlavor, child_runtime_flavor};
-
-    #[test]
-    fn child_runtime_uses_current_thread_for_single_processor() {
-        assert_eq!(child_runtime_flavor(1), ChildRuntimeFlavor::CurrentThread);
-    }
-
-    #[test]
-    fn child_runtime_uses_multi_thread_for_multiple_processors() {
-        assert_eq!(
-            child_runtime_flavor(4),
-            ChildRuntimeFlavor::MultiThread { worker_threads: 4 }
-        );
-    }
-}
-
 /// The child process that runs in its own isolated network namespace.
 fn child_process(args: ChildProcessArgs) -> isize {
     let ChildProcessArgs {
@@ -717,4 +699,22 @@ fn child_process(args: ChildProcessArgs) -> isize {
 
     info!("Child process finished.");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChildRuntimeFlavor, child_runtime_flavor};
+
+    #[test]
+    fn child_runtime_uses_current_thread_for_single_processor() {
+        assert_eq!(child_runtime_flavor(1), ChildRuntimeFlavor::CurrentThread);
+    }
+
+    #[test]
+    fn child_runtime_uses_multi_thread_for_multiple_processors() {
+        assert_eq!(
+            child_runtime_flavor(4),
+            ChildRuntimeFlavor::MultiThread { worker_threads: 4 }
+        );
+    }
 }
