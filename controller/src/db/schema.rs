@@ -1,19 +1,17 @@
 use anyhow::Result as AnyResult;
-use sqlx::{Pool, Postgres};
+use sqlx::PgConnection;
 use tracing::{info, warn};
 
-pub(super) async fn apply_schema(pool: &Pool<Postgres>) -> AnyResult<()> {
+pub(super) async fn apply_schema(conn: &mut PgConnection) -> AnyResult<()> {
     for &statement in SCHEMA_BOOTSTRAP {
-        sqlx::query(statement).execute(pool).await?;
+        sqlx::query(statement).execute(&mut *conn).await?;
     }
 
     Ok(())
 }
 
-/// Drops all controller-owned tables and reapplies schema bootstrap.
-///
-/// Intended for dev/test via `CONTROLLER_RESET_DB`.
-pub(super) async fn reset_db(pool: &Pool<Postgres>) -> AnyResult<()> {
+/// Called only on an explicit reset, within the startup transaction.
+pub(super) async fn reset_db(conn: &mut PgConnection) -> AnyResult<()> {
     warn!("Resetting controller database - dropping tables and reapplying schema...");
 
     // Drop controller-owned tables so schema bootstrap can be reapplied.
@@ -39,11 +37,10 @@ pub(super) async fn reset_db(pool: &Pool<Postgres>) -> AnyResult<()> {
         ("routes", "DROP TABLE IF EXISTS routes CASCADE"),
         ("nodes", "DROP TABLE IF EXISTS nodes CASCADE"),
     ] {
-        sqlx::query(sql).execute(pool).await?;
+        sqlx::query(sql).execute(&mut *conn).await?;
         info!("Dropped table {}.", table);
     }
 
-    apply_schema(pool).await?;
     Ok(())
 }
 
@@ -266,10 +263,14 @@ EXECUTE FUNCTION notify_flow_trigger_function()
 
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests {
-    use super::apply_schema;
     use crate::db::{add_group_member, create_group, load_group_members, remove_group_member};
     use sqlx::PgPool;
     use sqlx::types::time::OffsetDateTime;
+
+    async fn apply_schema(pool: &PgPool) -> anyhow::Result<()> {
+        let mut conn = pool.acquire().await?;
+        super::apply_schema(&mut conn).await
+    }
 
     #[sqlx::test]
     async fn metric_bytes_survive_the_wire_and_insert_without_wrapping(

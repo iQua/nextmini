@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tracing::info;
 
 use nextmini_messages::{
-    Flow, FlowTransport, NodeSpec, Protocol, SchedulingDiscipline, config_diagnostic,
+    FlowLen, FlowSpec, FlowTransport, NodeSpec, Protocol, SchedulingDiscipline, config_diagnostic,
 };
 
 use crate::route_ser::deserialize_route_edges;
@@ -109,6 +109,23 @@ pub struct LinkRate {
     pub bucket_size: usize,
 }
 
+// IDs, route pins and transport are assigned after the configured flows enter the database.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ConfiguredFlow {
+    pub src_node_id: usize,
+    pub dst_node_id: usize,
+    pub flow_spec: toml::Spanned<ConfiguredFlowSpec>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ConfiguredFlowSpec {
+    pub flow_len: FlowLen,
+    pub flow_rate: Option<usize>,
+    pub flow_weight: Option<usize>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -155,7 +172,7 @@ pub struct Config {
     pub topology: Topology,
 
     /// Initial flows for a new experiment.
-    pub flows: Vec<Flow>,
+    pub flows: Vec<ConfiguredFlow>,
 
     /// The scheduler type
     pub scheduler_type: SchedulingDiscipline,
@@ -186,6 +203,20 @@ pub fn get_config(filename: &str) -> Result<Config> {
         let detail = config_diagnostic(&content, error.span(), error.message());
         anyhow!("{filename}: {detail}")
     })?;
+    for (index, flow) in config.flows.iter().enumerate() {
+        let input = flow.flow_spec.get_ref();
+        let spec = FlowSpec {
+            flow_len: input.flow_len,
+            flow_rate: input.flow_rate,
+            flow_weight: input.flow_weight,
+            transport: config.flow_transport,
+        };
+        spec.validate().map_err(|error| {
+            let detail =
+                config_diagnostic(&content, Some(flow.flow_spec.span()), &error.to_string());
+            anyhow!("{filename}: flows[{index}].flow_spec: {detail}")
+        })?;
+    }
     info!(
         filename,
         routes = config.routes.len(),
@@ -362,6 +393,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_flow_fields_overridden_by_the_controller() {
+        for fields in [
+            "controller_id = 23\nflow_spec = { flow_len = { Bytes = 10 } }",
+            "route_id = 42\nflow_spec = { flow_len = { Bytes = 10 } }",
+            "flow_spec = { flow_len = { Bytes = 10 }, transport = 'lossless_unicast' }",
+        ] {
+            let input = format!("[[flows]]\nsrc_node_id = 1\ndst_node_id = 2\n{fields}");
+            assert!(
+                toml::from_str::<Config>(&input).is_err(),
+                "accepted {fields}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_database_ports_before_connecting() {
         for port in ["not-a-port", "70000"] {
             assert!(toml::from_str::<Config>(&format!("[db]\nport = '{port}'")).is_err());
@@ -378,6 +424,7 @@ mod tests {
             "[[routes]]\nroute = [1, 2]\nhops = [1, 2]",
             "[[nodes]]\nnode_id = 2\nmode = 'max'",
             "[[link_rates]]\nsrc_node_id=1\ndst_node_id=2\nrate=1\nbucket_size=1\ntypo=1",
+            "[[flows]]\nsrc_node_id=1\ndst_node_id=2\nflow_spec={flow_len={Bytes=10},typo=1}",
         ] {
             assert!(toml::from_str::<Config>(input).is_err(), "accepted {input}");
         }

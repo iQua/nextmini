@@ -1,137 +1,156 @@
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{Pool, Postgres, Row};
-use tracing::{error, info};
+use anyhow::{Context, Result};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgConnection, PgPool};
+use tracing::info;
 
-use crate::config;
+use crate::config::Config;
 use crate::utils::merge_all_routes;
 
 use super::schema::{apply_schema, reset_db};
 
-/// Connects to and initializes the PostgreSQL database.
-pub async fn init_db(config: &config::Config) -> Pool<Postgres> {
-    let db_url = format!(
-        "postgres://{}:{}@{}:{}/{}",
-        config.db.user, config.db.password, config.db.host, config.db.port, config.db.database
-    );
+pub async fn init_db(config: &Config, reset: bool) -> Result<PgPool> {
+    let db = &config.db;
+    let options = PgConnectOptions::new()
+        .host(&db.host)
+        .port(db.port)
+        .database(&db.database)
+        .username(&db.user)
+        .password(&db.password);
 
-    info!("Connecting to PostgreSQL: {}", db_url);
-
+    info!("Connecting to PostgreSQL.");
     let pool = PgPoolOptions::new()
         .max_connections(100)
         .min_connections(50)
-        .connect(&db_url)
+        .connect_with(options)
         .await
-        .unwrap_or_else(|e| {
-            panic!("Failed to connect to database: {}", e);
-        });
+        .context("Failed to connect to PostgreSQL")?;
 
-    // Controls initial database reset for dev/test. Default: enabled, unless CONTROLLER_RESET_DB explicitly disables it.
-    let reset_enabled = std::env::var("CONTROLLER_RESET_DB")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-        .unwrap_or(true);
-    if reset_enabled {
-        reset_db(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("Failed to reset database: {}", e));
-    } else {
-        apply_schema(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("Failed to apply schema: {}", e));
-        info!("Database reset disabled via CONTROLLER_RESET_DB env var.");
-    }
-
-    seed_routes(&pool, config).await;
-    seed_custom_flows(&pool, config).await;
-
-    pool
+    initialize(&pool, config, reset).await?;
+    Ok(pool)
 }
 
-async fn seed_routes(pool: &Pool<Postgres>, config: &config::Config) {
-    let all_routes = merge_all_routes(config);
-    info!("Adding all {} routes to the database.", all_routes.len());
-
-    for (src_node_id, dst_node_id, edges) in all_routes {
-        let edges_json: serde_json::Value = match serde_json::to_value(&edges) {
-            Ok(v) => v,
-            Err(e) => {
-                error!("Failed to convert edges to JSON: {}", e);
-                continue;
-            }
-        };
-
-        let result = sqlx::query(
-            r#"
-            INSERT INTO routes (src_node_id, dst_node_id, edges)
-            VALUES ($1, $2, $3)
-            RETURNING route_id
-            "#,
-        )
-        .bind(src_node_id as i32)
-        .bind(dst_node_id as i32)
-        .bind(edges_json)
-        .fetch_optional(pool)
-        .await
-        .expect("Failed to insert route");
-
-        if let Some(row) = result {
-            let route_id: i32 = row.get("route_id");
-            info!(
-                "Created route_id {} from {}→{} with {} edges.",
-                route_id,
-                src_node_id,
-                dst_node_id,
-                edges.len()
-            );
-        }
+async fn initialize(pool: &PgPool, config: &Config, reset: bool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if reset {
+        reset_db(&mut tx).await?;
     }
+    apply_schema(&mut tx).await?;
+
+    // Identical flow specifications and multiple paths for one pair are intentional.
+    // Seed the experiment as a unit so a restart preserves IDs, edits and finished flows.
+    let seeded: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM routes) OR EXISTS (SELECT FROM flows)")
+            .fetch_one(&mut *tx)
+            .await?;
+    if !seeded {
+        seed_routes(&mut tx, config).await?;
+        seed_custom_flows(&mut tx, config).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
-async fn seed_custom_flows(pool: &Pool<Postgres>, config: &config::Config) {
-    info!("Adding custom flows from the configuration file.");
+async fn seed_routes(conn: &mut PgConnection, config: &Config) -> Result<()> {
+    let routes = merge_all_routes(config);
+    info!("Adding {} routes to the database.", routes.len());
+    for (src, dst, edges) in routes {
+        sqlx::query("INSERT INTO routes (src_node_id, dst_node_id, edges) VALUES ($1, $2, $3)")
+            .bind(i32::try_from(src)?)
+            .bind(i32::try_from(dst)?)
+            .bind(sqlx::types::Json(edges))
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
 
-    for flow in config.flows.clone() {
-        let src_node_id = flow.src_node_id as i32;
-        let dst_node_id = flow.dst_node_id as i32;
-
-        if let Err(err) = flow.flow_spec.validate() {
-            panic!(
-                "Invalid custom flow {} -> {} in controller config: {}",
-                src_node_id, dst_node_id, err
-            );
-        }
-
-        // converts the FlowLen to the database format
-        let (flow_len_type, flow_len_bytes, flow_len_duration) = match flow.flow_spec.flow_len {
-            nextmini_messages::FlowLen::Bytes(bytes) => ("bytes", Some(bytes as i64), None),
-            nextmini_messages::FlowLen::Duration(duration) => ("duration", None, Some(duration)),
+async fn seed_custom_flows(conn: &mut PgConnection, config: &Config) -> Result<()> {
+    info!(
+        "Adding {} configured flows to the database.",
+        config.flows.len()
+    );
+    for flow in &config.flows {
+        let spec = flow.flow_spec.get_ref();
+        let (length_type, bytes, duration) = match spec.flow_len {
+            nextmini_messages::FlowLen::Bytes(n) => ("bytes", Some(i64::try_from(n)?), None),
+            nextmini_messages::FlowLen::Duration(n) => ("duration", None, Some(n)),
         };
 
-        // inserts the flow with an auto-generated id
-        let result = sqlx::query(
-            r#"
-            INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes, flow_len_duration, flow_rate, flow_weight, is_finished)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            RETURNING id
-            "#,
+        sqlx::query(
+            "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes,
+                                flow_len_duration, flow_rate, flow_weight)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
-        .bind(src_node_id)
-        .bind(dst_node_id)
-        .bind(flow_len_type)
-        .bind(flow_len_bytes)
-        .bind(flow_len_duration)
-        .bind(flow.flow_spec.flow_rate.map(|r| r as i32))
-        .bind(flow.flow_spec.flow_weight.map(|w| w as i32))
-        .bind(false) // is_finished defaults to false
-        .fetch_optional(pool)
-        .await
-        .expect("Failed to insert custom flow");
+        .bind(i32::try_from(flow.src_node_id)?)
+        .bind(i32::try_from(flow.dst_node_id)?)
+        .bind(length_type)
+        .bind(bytes)
+        .bind(duration)
+        .bind(spec.flow_rate.map(i64::try_from).transpose()?)
+        .bind(spec.flow_weight.map(i32::try_from).transpose()?)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
 
-        if let Some(row) = result {
-            let flow_id: i32 = row.get("id");
-            info!(
-                "Auto-assigned flow id {} to custom flow from node {} to node {} with {:?}",
-                flow_id, src_node_id, dst_node_id, flow.flow_spec
-            );
-        }
+#[cfg(all(test, feature = "postgres-tests"))]
+mod tests {
+    use super::*;
+
+    // Requires a disposable PostgreSQL instance with permission to create test databases.
+    #[sqlx::test]
+    async fn restart_preserves_routes_duplicate_flow_specs_and_metrics(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let config: Config = toml::from_str(
+            r#"
+            [topology]
+            edges = [[1, 2]]
+            [routing]
+            protocol = "shortest_path"
+            [[flows]]
+            src_node_id = 1
+            dst_node_id = 2
+            flow_spec = { flow_len = { Bytes = 5000000000 }, flow_rate = 3000000000 }
+            [[flows]]
+            src_node_id = 1
+            dst_node_id = 2
+            flow_spec = { flow_len = { Bytes = 5000000000 }, flow_rate = 3000000000 }
+        "#,
+        )?;
+        initialize(&pool, &config, false).await?;
+        sqlx::query("UPDATE flows SET is_finished = true WHERE id = 1")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO metrics (flow_id, local_node_id, remote_node_id, bytes, time_read)
+                     VALUES ('sample', 1, 2, 42, now())",
+        )
+        .execute(&pool)
+        .await?;
+        let snapshot = "SELECT (SELECT jsonb_agg(r ORDER BY route_id) FROM routes r),
+                               (SELECT jsonb_agg(f ORDER BY id) FROM flows f),
+                               (SELECT jsonb_agg(m ORDER BY id) FROM metrics m)";
+        type Snapshot = (serde_json::Value, serde_json::Value, serde_json::Value);
+        let before: Snapshot = sqlx::query_as(snapshot).fetch_one(&pool).await?;
+        assert_eq!(before.0.as_array().unwrap().len(), 2);
+        assert_eq!(before.1.as_array().unwrap().len(), 2);
+        assert_eq!(before.2[0]["bytes"], 42);
+        initialize(&pool, &config, false).await?;
+        let after: Snapshot = sqlx::query_as(snapshot).fetch_one(&pool).await?;
+        assert_eq!(after, before);
+        assert_eq!(after.1[0]["flow_rate"], 3_000_000_000_i64);
+        assert_eq!(after.1[0]["flow_len_bytes"], 5_000_000_000_i64);
+
+        initialize(&pool, &config, true).await?;
+        let metrics: i64 = sqlx::query_scalar("SELECT count(*) FROM metrics")
+            .fetch_one(&pool)
+            .await?;
+        let active: i64 = sqlx::query_scalar("SELECT count(*) FROM flows WHERE NOT is_finished")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!((metrics, active), (0, 2));
+        Ok(())
     }
 }

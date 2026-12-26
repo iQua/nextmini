@@ -86,12 +86,24 @@ fn build_neighbor_index(edges: &[(u32, u32)]) -> Vec<Vec<i32>> {
     neighbors
 }
 
+fn reset_requested(args: &[std::ffi::OsString], env: Option<&str>) -> AnyResult<bool> {
+    match args {
+        [] => Ok(matches!(env, Some("1" | "true" | "yes"))),
+        [flag] if flag == "--reset-db" => Ok(true),
+        _ => anyhow::bail!("Usage: controller [--reset-db]"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> AnyResult<()> {
     tracing_subscriber::fmt().init();
+    let reset = reset_requested(
+        &std::env::args_os().skip(1).collect::<Vec<_>>(),
+        std::env::var("CONTROLLER_RESET_DB").ok().as_deref(),
+    )?;
     let mut config = get_config("config.toml")?;
     let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
-    let db_pool = Arc::new(init_db(&config).await);
+    let db_pool = Arc::new(init_db(&config, reset).await?);
 
     let listen_backlog = expected_node_count.saturating_mul(2).clamp(1024, 131_072) as u32;
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.port));
@@ -1573,7 +1585,21 @@ mod tests {
     use nextmini_messages::{ControllerToDataplane, GroupRouteTree};
     use serde_json::json;
 
-    use super::{build_group_routes_snapshot_trees, encode_group_routes_snapshot_payload};
+    use super::{
+        build_group_routes_snapshot_trees, encode_group_routes_snapshot_payload, reset_requested,
+    };
+
+    #[test]
+    fn resets_database_only_on_explicit_request() {
+        for env in [None, Some("0"), Some("no"), Some("false"), Some("typo")] {
+            assert!(!reset_requested(&[], env).unwrap());
+            assert!(reset_requested(&["--reset-db".into()], env).unwrap());
+        }
+        for value in ["1", "true", "yes"] {
+            assert!(reset_requested(&[], Some(value)).unwrap());
+        }
+        assert!(reset_requested(&["--reset".into()], None).is_err());
+    }
 
     #[test]
     fn reconnect_snapshot_encodes_empty_routes_for_nonparticipant_node() {
