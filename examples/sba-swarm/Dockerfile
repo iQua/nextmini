@@ -14,23 +14,24 @@ RUN apk update && \
 WORKDIR /var/nextmini
 
 # Copy the source code
-COPY Cargo.toml /var/nextmini/Cargo.toml
+COPY Cargo.toml Cargo.lock ./
 COPY controller /var/nextmini/controller
 COPY messages /var/nextmini/messages
 COPY cert-gen /var/nextmini/cert-gen
+COPY python-api /var/nextmini/python-api
 COPY dataplane/Cargo.toml /var/nextmini/dataplane/Cargo.toml
 COPY dataplane/src /var/nextmini/dataplane/src
 COPY examples/sba-swarm/ring-emu/Cargo.toml /var/nextmini/examples/sba-swarm/ring-emu/Cargo.toml
 COPY examples/sba-swarm/ring-emu/src /var/nextmini/examples/sba-swarm/ring-emu/src
 
 # running the certificate generator first
-RUN /bin/bash -c "cargo run -p cert-gen"
+RUN /bin/bash -c "cargo run --locked -p cert-gen"
 
 # build the dataplane from source
-RUN /bin/bash -c "cargo build -p nextmini --release"
+RUN /bin/bash -c "cargo build --locked -p nextmini --release"
 
 # build the ring emulator
-RUN /bin/bash -c "cargo build -p ringallreduce --release"
+RUN /bin/bash -c "cargo build --locked -p ringallreduce --release"
 
 FROM bitnami/minideb:latest
 

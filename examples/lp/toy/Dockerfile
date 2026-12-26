@@ -29,7 +29,7 @@ WORKDIR /workspace
 COPY . /workspace
 
 # Build and install nextmini_py once at image build time.
-RUN maturin build --release -m python-api/Cargo.toml -F python-extension -o /tmp/wheels \
+RUN maturin build --locked --release -m python-api/Cargo.toml -F python-extension -o /tmp/wheels \
     && pip install --no-cache-dir /tmp/wheels/nextmini_py-*.whl
 
 ENV PYTHONPATH=/workspace

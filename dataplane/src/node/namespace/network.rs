@@ -2,10 +2,10 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::{fmt, net::Ipv4Addr, str::FromStr, sync::Arc, time::Instant};
 
-use futures::TryStreamExt;
-use once_cell::sync::OnceCell;
+use futures_util::TryStreamExt;
 use rtnetlink::{
     AddressHandle, Handle, LinkBridge, LinkUnspec, LinkVeth, RouteMessageBuilder, new_connection,
 };
@@ -53,7 +53,7 @@ impl From<std::io::Error> for NetworkError {
     }
 }
 
-static GLOBAL_NETLINK: OnceCell<Arc<Handle>> = OnceCell::new();
+static GLOBAL_NETLINK: OnceLock<Arc<Handle>> = OnceLock::new();
 
 async fn get_global_handle() -> Result<Arc<Handle>, NetworkError> {
     if let Some(h) = GLOBAL_NETLINK.get() {
