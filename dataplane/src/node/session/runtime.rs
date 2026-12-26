@@ -113,6 +113,10 @@ pub struct ReceiverRequest {
 pub struct ReceiverProgress {
     first_payload_unit_at: OnceLock<Instant>,
     object_complete_at: OnceLock<Instant>,
+    #[cfg(feature = "python-extension")]
+    object_ready: tokio::sync::Notify,
+    #[cfg(feature = "python-extension")]
+    pub(super) expected_synthetic_bytes: Option<u64>,
 }
 
 impl ReceiverProgress {
@@ -129,6 +133,23 @@ impl ReceiverProgress {
     /// Record when the receiver first reached local object completion.
     pub fn mark_object_complete(&self) {
         let _ = self.object_complete_at.set(Instant::now());
+        #[cfg(feature = "python-extension")]
+        self.object_ready.notify_one();
+    }
+
+    #[cfg(feature = "python-extension")]
+    pub(crate) fn for_synthetic_payload(size: u64) -> Self {
+        Self {
+            expected_synthetic_bytes: Some(size),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(feature = "python-extension")]
+    pub(crate) async fn wait_for_object(&self) {
+        if self.object_complete_at().is_none() {
+            self.object_ready.notified().await;
+        }
     }
 
     /// Return the timestamp of local object completion, if any.

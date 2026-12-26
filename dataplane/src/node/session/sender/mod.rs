@@ -173,7 +173,7 @@ impl BlockSource {
     }
 }
 
-fn synthetic_payload_byte(offset: u64) -> u8 {
+pub(super) fn synthetic_payload_byte(offset: u64) -> u8 {
     (offset as u8).wrapping_mul(31).wrapping_add(7)
 }
 

@@ -602,6 +602,24 @@ impl ReceiverShared {
         if payload.len() != span.len() {
             return Err(format!("decoded block {block_id} has the wrong length"));
         }
+        // Synthetic integration runs can be larger than RAM. Verify in place, including
+        // out-of-order blocks and the short tail, before marking any block complete.
+        #[cfg(feature = "python-extension")]
+        if self
+            .cfg
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.expected_synthetic_bytes.is_some())
+            && let Some(index) = payload.iter().enumerate().position(|(index, byte)| {
+                *byte != super::sender::synthetic_payload_byte(span.offset() + index as u64)
+            })
+        {
+            return Err(format!(
+                "synthetic payload mismatch at offset {}",
+                span.offset() + index as u64
+            ));
+        }
+
         if let Some(sink) = &self.cfg.sink_buffer {
             let mut buffer = sink.lock().await;
             let object_len = plan
@@ -636,6 +654,18 @@ impl ReceiverShared {
     }
 
     async fn prepare_sinks(&self, object_len: usize) -> Result<(), String> {
+        #[cfg(feature = "python-extension")]
+        if let Some(expected) = self
+            .cfg
+            .progress
+            .as_ref()
+            .and_then(|p| p.expected_synthetic_bytes)
+            && expected != object_len as u64
+        {
+            return Err(format!(
+                "expected {expected} synthetic bytes, got {object_len}"
+            ));
+        }
         if let Some(sink) = &self.cfg.sink_buffer {
             let mut guard = sink.lock().await;
             if guard.len() < object_len && !try_grow_sink_buffer(&mut guard, object_len) {
