@@ -17,12 +17,12 @@ use tokio::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use nextmini_messages::lossless_session::{
-    self, LosslessSessionControl, LosslessSessionManifest, LosslessSessionMode, NeedReport,
+    LosslessSessionControl, LosslessSessionManifest, LosslessSessionMode, NeedReport,
 };
 
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::token_bucket::TokenBucket;
-use crate::node::session::api::{InboundFrame, SessionOutcome};
+use crate::node::session::api::{InboundFrame, SessionOutcome, ValidatedFrame};
 use crate::node::session::control;
 use crate::node::session::plan::{BlockPlan, BlockSpan, SymbolGeometry};
 use crate::node::session::runtime::{SenderConfig, SessionConfig, TransportRoute};
@@ -95,6 +95,7 @@ pub(super) struct SenderShared {
     pub(super) ready_grace: Duration,
     pub(super) topology_ready: Option<watch::Receiver<bool>>,
     pub(super) pacer: Option<TokenBucket>,
+    invalid_frames: u64,
 }
 
 /// Concrete sender mode selected from the manifest.
@@ -230,6 +231,7 @@ impl SessionSender {
                 ready_grace,
                 topology_ready: cfg.topology_ready,
                 pacer,
+                invalid_frames: 0,
             },
             mode,
         })
@@ -264,6 +266,7 @@ impl SessionSender {
         info!(
             session_id = self.shared.session.session_id,
             complete = outcome == SessionOutcome::Completed,
+            invalid_frames = self.shared.invalid_frames,
             "Lossless sender finished"
         );
         outcome
@@ -460,7 +463,8 @@ impl SenderShared {
 
     /// Apply one inbound control frame to the sender state machine.
     fn handle_control<M: ModeHooks>(&mut self, frame: InboundFrame, mode: &mut M) {
-        let Some((_, control)) = lossless_session::decode_control(&frame.bytes) else {
+        let Some(ValidatedFrame::Control(control)) = frame.validate(Some(&self.manifest)) else {
+            self.invalid_frames = self.invalid_frames.saturating_add(1);
             return;
         };
 
@@ -503,22 +507,6 @@ impl SenderShared {
                     warn!(
                         session_id = self.session.session_id,
                         peer_id, "Lossless sender ignored Need from non-quorum peer"
-                    );
-                    return;
-                }
-                if let Err(err) = self
-                    .manifest
-                    .validate_control(&LosslessSessionControl::Need {
-                        round_id,
-                        report: report.clone(),
-                    })
-                {
-                    warn!(
-                        session_id = self.session.session_id,
-                        ?err,
-                        peer_id,
-                        round_id,
-                        "Lossless sender dropped invalid Need for the current manifest"
                     );
                     return;
                 }
@@ -597,6 +585,7 @@ mod tests {
     use tokio::time::Duration;
 
     use crate::node::config::LocalConfig;
+    use nextmini_messages::lossless_session;
 
     #[test]
     #[ignore = "T1 red test scaffold; enable when round state machine lands"]
@@ -703,6 +692,45 @@ mod tests {
                 .copied()
                 .collect::<Vec<_>>(),
             vec![22]
+        );
+    }
+
+    #[tokio::test]
+    async fn sender_counts_bad_need_indices_and_counts_before_updating_the_round() {
+        let mut shared = test_sender_shared();
+        shared.active_quorum.record_ready(22);
+        shared.freeze_active_quorum();
+        let mut mode = RecordingMode::default();
+        let need = |end_block_id| {
+            lossless_session::encode_control(
+                7,
+                &LosslessSessionControl::Need {
+                    round_id: 0,
+                    report: NeedReport::Plain {
+                        ranges: vec![lossless_session::MissingBlockRange {
+                            start_block_id: 0,
+                            end_block_id,
+                        }],
+                    },
+                },
+            )
+        };
+        let mut bad_count = need(1);
+        let offset = lossless_session::LosslessSessionHeader::LEN + 5;
+        bad_count[offset..offset + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        for bytes in [need(2), need(u64::MAX), bad_count, need(1)] {
+            shared.handle_control(
+                InboundFrame {
+                    bytes: bytes.into(),
+                    peer_id: Some(22),
+                },
+                &mut mode,
+            );
+        }
+        assert_eq!(shared.invalid_frames, 3);
+        assert_eq!(mode.needs.len(), 1);
+        assert!(
+            matches!(&mode.needs[0], (22, 0, NeedReport::Plain { ranges }) if ranges[0].end_block_id == 1)
         );
     }
 
@@ -1011,6 +1039,7 @@ mod tests {
             ready_grace: Duration::from_millis(1),
             topology_ready: None,
             pacer: None,
+            invalid_frames: 0,
         }
     }
 

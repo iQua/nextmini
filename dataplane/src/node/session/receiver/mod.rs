@@ -25,8 +25,8 @@ use nextmini_messages::lossless_session::{
 };
 
 use crate::node::processor::ProcessorHandle;
-use crate::node::session::api::SessionId;
 use crate::node::session::api::{CompletedReceiverReplay, InboundFrame, LosslessRuntimeMessage};
+use crate::node::session::api::{SessionId, ValidatedFrame};
 use crate::node::session::control;
 use crate::node::session::plan::BlockPlan;
 use crate::node::session::runtime::{ReceiverConfig, TransportRoute};
@@ -42,9 +42,9 @@ pub async fn run(
     cfg: ReceiverConfig,
     data_rx: mpsc::Receiver<InboundFrame>,
     processors: ProcessorHandle,
-) {
+) -> Result<(), String> {
     let (_control_tx, control_rx) = mpsc::channel(1);
-    run_with_runtime(cfg, control_rx, data_rx, processors, None).await;
+    run_with_runtime(cfg, control_rx, data_rx, processors, None).await
 }
 
 pub(super) async fn run_with_runtime(
@@ -53,11 +53,11 @@ pub(super) async fn run_with_runtime(
     mut data_rx: mpsc::Receiver<InboundFrame>,
     processors: ProcessorHandle,
     runtime_sender: Option<mpsc::Sender<LosslessRuntimeMessage>>,
-) {
+) -> Result<(), String> {
     let mut receiver = SessionReceiver::new(cfg, processors);
     receiver
         .run(&mut control_rx, &mut data_rx, runtime_sender)
-        .await;
+        .await
 }
 
 /// Stateful receiver loop shared by plain and FEC transfer modes.
@@ -67,6 +67,7 @@ struct SessionReceiver {
     lifecycle: ReceiverLifecycle,
     passive_complete_deadline: Option<Instant>,
     pending_control_frames: VecDeque<InboundFrame>,
+    invalid_frames: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +114,7 @@ impl SessionReceiver {
             lifecycle: ReceiverLifecycle::Active,
             passive_complete_deadline: None,
             pending_control_frames: VecDeque::new(),
+            invalid_frames: 0,
         }
     }
 
@@ -122,7 +124,7 @@ impl SessionReceiver {
         control_rx: &mut mpsc::Receiver<InboundFrame>,
         data_rx: &mut mpsc::Receiver<InboundFrame>,
         runtime_sender: Option<mpsc::Sender<LosslessRuntimeMessage>>,
-    ) {
+    ) -> Result<(), String> {
         info!(
             session_id = self.shared.session_id,
             "Lossless receiver started"
@@ -133,13 +135,7 @@ impl SessionReceiver {
                 break;
             };
 
-            if lossless_session::decode_control(&frame.bytes).is_some() {
-                self.handle_control_frame(frame).await;
-            } else if lossless_session::decode_block_data(&frame.bytes).is_some() {
-                self.handle_block_data_frame(frame).await;
-            } else if lossless_session::decode_block_symbol(&frame.bytes).is_some() {
-                self.handle_block_symbol_frame(frame).await;
-            }
+            self.handle_frame(frame).await?;
 
             if self.reported_complete() {
                 self.enter_passive_complete();
@@ -155,8 +151,10 @@ impl SessionReceiver {
             session_id = self.shared.session_id,
             complete = self.reported_complete(),
             lifecycle = ?self.lifecycle,
+            invalid_frames = self.invalid_frames,
             "Lossless receiver finished"
         );
+        Ok(())
     }
 
     async fn next_frame(
@@ -312,63 +310,55 @@ impl SessionReceiver {
             ))
     }
 
-    /// Handle one inbound control frame.
-    async fn handle_control_frame(&mut self, frame: InboundFrame) {
-        let Some((_, control)) = lossless_session::decode_control(&frame.bytes) else {
-            return;
+    async fn handle_frame(&mut self, frame: InboundFrame) -> Result<(), String> {
+        let Some(frame) = frame.validate(self.shared.manifest.as_ref()) else {
+            self.invalid_frames = self.invalid_frames.saturating_add(1);
+            return Ok(());
         };
-
-        match control {
-            LosslessSessionControl::Manifest { manifest } => {
-                info!(
-                    session_id = self.shared.session_id,
-                    local_node_id = self.shared.local_node_id,
-                    total_bytes = manifest.total_bytes,
-                    total_blocks = manifest.total_blocks,
-                    fec = manifest.mode.is_fec(),
-                    "Lossless receiver received manifest control frame"
-                );
-                self.install_manifest(manifest).await;
+        match frame {
+            ValidatedFrame::Control(LosslessSessionControl::Manifest { manifest }) => {
+                self.install_manifest(manifest).await?;
             }
-            LosslessSessionControl::Ready | LosslessSessionControl::Need { .. } => {}
-            LosslessSessionControl::SourceDone { round_id } => {
-                if let Some(ReceiverMode::Plain(mode)) = self.mode.as_mut() {
-                    mode.handle_source_done(&self.shared, round_id).await;
+            ValidatedFrame::Control(LosslessSessionControl::SourceDone { round_id }) => {
+                match &mut self.mode {
+                    Some(ReceiverMode::Plain(mode)) => {
+                        mode.handle_source_done(&self.shared, round_id).await
+                    }
+                    Some(ReceiverMode::Cloudcast(mode)) => {
+                        mode.handle_source_done(&self.shared, round_id).await
+                    }
+                    Some(ReceiverMode::Fec(mode)) => {
+                        mode.handle_source_done(&self.shared, round_id).await
+                    }
+                    None => {}
                 }
-                if let Some(ReceiverMode::Cloudcast(mode)) = self.mode.as_mut() {
-                    mode.handle_source_done(&self.shared, round_id).await;
+            }
+            ValidatedFrame::Control(_) => {}
+            ValidatedFrame::Data(block_id, payload) => {
+                if self.shared.complete_blocks.contains(&block_id) {
+                    return Ok(());
                 }
-                if let Some(ReceiverMode::Fec(mode)) = self.mode.as_mut() {
-                    mode.handle_source_done(&self.shared, round_id).await;
+                self.shared.mark_first_payload_unit();
+                self.shared.write_block(block_id, payload).await?;
+                if let Some(ReceiverMode::Cloudcast(mode)) = &mut self.mode
+                    && self.shared.has_all_blocks()
+                    && let Some(round_id) = mode.last_source_done_round_id()
+                {
+                    mode.report_complete(&self.shared, round_id).await;
+                }
+            }
+            ValidatedFrame::Symbol(symbol, payload) => {
+                if let Some(ReceiverMode::Fec(mode)) = &mut self.mode {
+                    mode.handle_symbol(&mut self.shared, symbol, payload)
+                        .await?;
                 }
             }
         }
-    }
-
-    /// Dispatch one plain data frame when the installed manifest is plain.
-    async fn handle_block_data_frame(&mut self, frame: InboundFrame) {
-        match self.mode.as_mut() {
-            Some(ReceiverMode::Plain(mode)) => {
-                mode.handle_block_data_frame(&mut self.shared, frame).await;
-            }
-            Some(ReceiverMode::Cloudcast(mode)) => {
-                mode.handle_block_data_frame(&mut self.shared, frame).await;
-            }
-            _ => {}
-        }
-    }
-
-    /// Dispatch one FEC symbol frame when the installed manifest is FEC.
-    async fn handle_block_symbol_frame(&mut self, frame: InboundFrame) {
-        let Some(ReceiverMode::Fec(mode)) = self.mode.as_mut() else {
-            return;
-        };
-        mode.handle_block_symbol_frame(&mut self.shared, frame)
-            .await;
+        Ok(())
     }
 
     /// Install the first valid manifest and send READY.
-    async fn install_manifest(&mut self, manifest: LosslessSessionManifest) {
+    async fn install_manifest(&mut self, manifest: LosslessSessionManifest) -> Result<(), String> {
         if let Some(existing) = &self.shared.manifest {
             if existing == &manifest {
                 self.shared.send_ready().await;
@@ -382,7 +372,7 @@ impl SessionReceiver {
                     "Lossless receiver ignored conflicting manifest after install"
                 );
             }
-            return;
+            return Ok(());
         }
 
         if manifest.mode.is_fec() && !self.shared.cfg.fec_enabled {
@@ -390,14 +380,14 @@ impl SessionReceiver {
                 session_id = self.shared.session_id,
                 "Lossless receiver rejected FEC manifest because local runtime disabled FEC"
             );
-            return;
+            return Ok(());
         }
 
         let Ok(block_size) = usize::try_from(manifest.block_size) else {
-            return;
+            return Ok(());
         };
         let Ok(plan) = BlockPlan::new(manifest.total_bytes, block_size) else {
-            return;
+            return Ok(());
         };
         let mode = match &manifest.mode {
             LosslessSessionMode::Plain => {
@@ -409,7 +399,7 @@ impl SessionReceiver {
             }
             LosslessSessionMode::Fec(fec) => {
                 let Some(geometry) = plan.symbol_geometry(fec.symbols_per_block).ok() else {
-                    return;
+                    return Ok(());
                 };
                 ReceiverMode::Fec(FecReceiver::new(geometry))
             }
@@ -421,11 +411,9 @@ impl SessionReceiver {
                 manifest_total_bytes = manifest.total_bytes,
                 "Lossless receiver rejected manifest that did not fit local address space"
             );
-            return;
+            return Ok(());
         };
-        if !self.shared.ensure_sink_buffer_len(object_len).await {
-            return;
-        }
+        self.shared.prepare_sinks(object_len).await?;
         self.shared.plan = Some(plan);
         self.shared.manifest = Some(manifest);
         self.mode = Some(mode);
@@ -452,6 +440,7 @@ impl SessionReceiver {
             "Lossless receiver installed manifest"
         );
         self.shared.send_ready().await;
+        Ok(())
     }
 
     async fn register_completed_replay(
@@ -523,7 +512,7 @@ fn source_done_round(frame: &InboundFrame) -> Option<u32> {
 /// An empty buffer (the normal case) is replaced by a zeroed allocation, which the allocator
 /// serves with lazily zeroed pages instead of memsetting the whole object up front. A fresh
 /// `try_reserve_exact` + `resize` would touch every page, so the fallible allocation is done
-/// with `alloc_zeroed` directly to keep the "fail and warn instead of abort" behavior.
+/// with `alloc_zeroed` directly so an allocation error can be reported to the caller.
 fn try_grow_sink_buffer(buf: &mut Vec<u8>, len: usize) -> bool {
     if !buf.is_empty() {
         if buf.try_reserve_exact(len - buf.len()).is_err() {
@@ -604,80 +593,65 @@ impl ReceiverShared {
         );
     }
 
-    /// Copy one completed block payload into the optional sink buffer.
-    pub(super) async fn write_block(&self, block_id: u64, payload: &[u8]) {
-        let Some(plan) = self.plan else {
-            return;
-        };
-        let Some(span) = plan.block_span(block_id) else {
-            return;
-        };
-        let copy_len = payload.len().min(span.len());
-        if copy_len == 0 {
-            return;
+    /// A block can be acknowledged only after every configured sink accepted its bytes.
+    async fn write_block(&mut self, block_id: u64, payload: &[u8]) -> Result<(), String> {
+        let plan = self.plan.ok_or("missing receiver block plan")?;
+        let span = plan
+            .block_span(block_id)
+            .ok_or("invalid receiver block index")?;
+        if payload.len() != span.len() {
+            return Err(format!("decoded block {block_id} has the wrong length"));
         }
-
         if let Some(sink) = &self.cfg.sink_buffer {
-            let mut guard = sink.lock().await;
-            let Some(object_len) = plan.total_bytes_usize() else {
-                return;
-            };
-            if guard.len() < object_len && !try_grow_sink_buffer(&mut guard, object_len) {
-                warn!(
-                    session_id = self.session_id,
-                    block_id,
-                    object_len,
-                    "Lossless receiver failed to grow sink buffer; dropping block"
-                );
-                return;
+            let mut buffer = sink.lock().await;
+            let object_len = plan
+                .total_bytes_usize()
+                .ok_or("object is too large for the sink buffer")?;
+            if buffer.len() < object_len && !try_grow_sink_buffer(&mut buffer, object_len) {
+                return Err(format!(
+                    "failed to grow sink buffer to {object_len} bytes for block {block_id}"
+                ));
             }
-
-            let start = usize::try_from(span.offset()).unwrap_or(0);
-            let end = start + copy_len;
-            if end <= guard.len() {
-                guard[start..end].copy_from_slice(&payload[..copy_len]);
-            }
+            let start = span.offset() as usize;
+            buffer[start..start + span.len()].copy_from_slice(payload);
         }
 
         if let Some(sink) = &self.cfg.sink_file {
-            let guard = sink.lock().await;
-            if guard
-                .write_all_at(&payload[..copy_len], span.offset())
-                .is_err()
-            {
-                warn!(
-                    session_id = self.session_id,
-                    block_id, "Lossless receiver failed to write block to sink file"
-                );
-            }
+            sink.lock()
+                .await
+                .write_all_at(payload, span.offset())
+                .map_err(|err| {
+                    format!(
+                        "failed to write block {block_id} to sink file at offset {}: {err}",
+                        span.offset()
+                    )
+                })?;
         }
+
+        self.complete_blocks.insert(block_id);
+        if self.has_all_blocks() {
+            self.mark_object_complete();
+        }
+        Ok(())
     }
 
-    /// Ensure optional sinks are large enough for the full object.
-    async fn ensure_sink_buffer_len(&self, object_len: usize) -> bool {
+    async fn prepare_sinks(&self, object_len: usize) -> Result<(), String> {
         if let Some(sink) = &self.cfg.sink_buffer {
             let mut guard = sink.lock().await;
             if guard.len() < object_len && !try_grow_sink_buffer(&mut guard, object_len) {
-                warn!(
-                    session_id = self.session_id,
-                    object_len, "Lossless receiver failed to reserve sink buffer for manifest"
-                );
-                return false;
+                return Err(format!(
+                    "failed to allocate {object_len} bytes for sink buffer"
+                ));
             }
         }
 
         if let Some(sink) = &self.cfg.sink_file {
-            let guard = sink.lock().await;
-            if guard.set_len(object_len as u64).is_err() {
-                warn!(
-                    session_id = self.session_id,
-                    object_len, "Lossless receiver failed to size sink file for manifest"
-                );
-                return false;
-            }
+            sink.lock()
+                .await
+                .set_len(object_len as u64)
+                .map_err(|err| format!("failed to size sink file to {object_len} bytes: {err}"))?;
         }
-
-        true
+        Ok(())
     }
 
     /// Send a READY control frame back to the sender.
@@ -839,12 +813,12 @@ mod tests {
             }],
         };
 
-        receiver.handle_control_frame(source_done.clone()).await;
+        receiver.handle_frame(source_done.clone()).await.unwrap();
         assert_eq!(recv_fec_need(&mut packet_rx).await, expected.clone());
         assert!(!receiver.is_complete());
 
         receiver
-            .handle_block_symbol_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_block_symbol(
                     receiver.shared.session_id,
                     0,
@@ -855,9 +829,10 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
-        receiver.handle_control_frame(source_done).await;
+        receiver.handle_frame(source_done).await.unwrap();
         assert_eq!(recv_fec_need(&mut packet_rx).await, expected);
         assert!(!receiver.is_complete());
     }
@@ -1045,6 +1020,7 @@ mod tests {
             lifecycle: ReceiverLifecycle::Active,
             passive_complete_deadline: None,
             pending_control_frames: VecDeque::new(),
+            invalid_frames: 0,
         };
 
         assert!(!receiver.is_complete());
@@ -1125,12 +1101,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffer_sink_failure_does_not_count_a_block() {
+        let (mut receiver, _packets) = plain_test_receiver(1, BTreeSet::new()).await;
+        // A capacity overflow fails deterministically without allocating any pages.
+        let plan = BlockPlan::new(usize::MAX as u64, 8).unwrap();
+        let manifest = receiver.shared.manifest.as_mut().unwrap();
+        manifest.total_bytes = usize::MAX as u64;
+        manifest.total_blocks = plan.total_blocks();
+        receiver.shared.plan = Some(plan);
+        receiver.shared.cfg.sink_buffer = Some(Arc::new(tokio::sync::Mutex::new(Vec::new())));
+        let error = receiver
+            .handle_frame(InboundFrame {
+                bytes: lossless_session::encode_block_data(8, 0, b"abcdefgh").into(),
+                peer_id: Some(SOURCE_NODE_ID),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("sink buffer") && error.contains("block 0"),
+            "{error}"
+        );
+        assert!(receiver.shared.complete_blocks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_frames_cannot_install_unframeable_manifest_or_change_progress() {
+        let (mut receiver, _packets) = plain_test_receiver(1, BTreeSet::new()).await;
+        receiver.shared.plan = None;
+        receiver.shared.manifest = None;
+        receiver.mode = None;
+        let manifest_frame = |block_size| InboundFrame {
+            bytes: lossless_session::encode_control(
+                8,
+                &LosslessSessionControl::Manifest {
+                    manifest: LosslessSessionManifest {
+                        block_size,
+                        total_bytes: 8,
+                        total_blocks: 1,
+                        mode: LosslessSessionMode::Plain,
+                    },
+                },
+            )
+            .into(),
+            peer_id: Some(SOURCE_NODE_ID),
+        };
+        receiver.handle_frame(manifest_frame(65_452)).await.unwrap();
+        assert!(receiver.shared.manifest.is_none());
+        receiver.handle_frame(manifest_frame(8)).await.unwrap();
+        assert!(receiver.shared.manifest.is_some());
+        for (id, size) in [(0, 7), (0, 9), (1, 8), (u64::MAX, 8)] {
+            receiver
+                .handle_frame(InboundFrame {
+                    bytes: lossless_session::encode_block_data(8, id, &vec![0; size]).into(),
+                    peer_id: Some(SOURCE_NODE_ID),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(receiver.shared.complete_blocks.is_empty());
+        assert_eq!(receiver.invalid_frames, 5);
+    }
+
+    #[tokio::test]
+    async fn fec_receiver_drops_out_of_range_symbol_before_decode() {
+        let (mut receiver, _packets) = fec_test_receiver(8, BTreeSet::new(), BTreeMap::new()).await;
+        let sink = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        receiver.shared.cfg.sink_buffer = Some(sink.clone());
+        let symbol = |block_id, symbol_id, tree_id, payload: &[u8]| InboundFrame {
+            bytes: lossless_session::encode_block_symbol(10, block_id, symbol_id, tree_id, payload)
+                .into(),
+            peer_id: Some(SOURCE_NODE_ID),
+        };
+        for frame in [
+            symbol(u64::MAX, 3, 0, &[9; 2]),
+            symbol(1, 3, 0, &[9; 2]),
+            symbol(0, 3, u16::MAX, &[9; 2]),
+            symbol(0, 3, 0, &[9; 1]),
+            symbol(0, 3, 0, &[9; 3]),
+        ] {
+            receiver.handle_frame(frame).await.unwrap();
+        }
+        assert!(sink.lock().await.is_empty());
+        assert_eq!(receiver.invalid_frames, 5);
+        for id in [0, 1, 2, 1 << 24, u32::MAX, 3] {
+            receiver
+                .handle_frame(symbol(0, id, 0, &[id as u8; 2]))
+                .await
+                .unwrap();
+        }
+        assert!(receiver.object_complete());
+        assert_eq!(&*sink.lock().await, &[0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(receiver.invalid_frames, 7);
+    }
+
+    #[tokio::test]
     async fn fec_receiver_rejects_malformed_symbol_payload_length() {
         let (mut receiver, _packet_rx) =
             fec_test_receiver(8, BTreeSet::new(), BTreeMap::new()).await;
 
         receiver
-            .handle_block_symbol_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_block_symbol(
                     receiver.shared.session_id,
                     0,
@@ -1141,7 +1211,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
         assert!(
             receiver
@@ -1161,7 +1232,7 @@ mod tests {
         let (mut receiver, mut packet_rx) = plain_test_receiver(2, BTreeSet::from([0, 1])).await;
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 0 },
@@ -1169,7 +1240,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
@@ -1214,7 +1286,7 @@ mod tests {
         };
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 0 },
@@ -1222,7 +1294,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(recv_plain_need(&mut packet_rx).await, expected);
         assert!(!receiver.is_complete());
@@ -1247,13 +1320,13 @@ mod tests {
             }],
         };
 
-        receiver.handle_control_frame(source_done.clone()).await;
+        receiver.handle_frame(source_done.clone()).await.unwrap();
         assert_eq!(recv_plain_need(&mut packet_rx).await, expected.clone());
         assert!(!receiver.is_complete());
         assert_eq!(receiver.shared.plain_need(), Some(expected.clone()));
 
         receiver
-            .handle_block_data_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_block_data(
                     receiver.shared.session_id,
                     1,
@@ -1262,9 +1335,10 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
-        receiver.handle_control_frame(source_done).await;
+        receiver.handle_frame(source_done).await.unwrap();
         assert_eq!(recv_plain_need(&mut packet_rx).await, expected.clone());
         assert!(!receiver.is_complete());
     }
@@ -1278,7 +1352,7 @@ mod tests {
         receiver.mode = Some(ReceiverMode::Cloudcast(CloudcastReceiver::new(&[0, 1])));
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 0 },
@@ -1286,7 +1360,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
@@ -1301,7 +1376,7 @@ mod tests {
         receiver.mode = Some(ReceiverMode::Cloudcast(CloudcastReceiver::new(&[0, 1])));
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 0 },
@@ -1309,7 +1384,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
         assert!(
             timeout(Duration::from_millis(100), packet_rx.recv())
@@ -1319,7 +1395,7 @@ mod tests {
         );
 
         receiver
-            .handle_block_data_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_block_data(
                     receiver.shared.session_id,
                     1,
@@ -1328,7 +1404,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
@@ -1339,7 +1416,7 @@ mod tests {
         let (mut receiver, mut packet_rx) = plain_test_receiver(2, BTreeSet::from([0])).await;
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 1 },
@@ -1347,7 +1424,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             recv_plain_need(&mut packet_rx).await,
             NeedReport::Plain {
@@ -1359,7 +1437,7 @@ mod tests {
         );
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 0 },
@@ -1367,7 +1445,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
         assert!(
             timeout(Duration::from_millis(100), packet_rx.recv())
                 .await
@@ -1386,7 +1465,7 @@ mod tests {
         .await;
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 1 },
@@ -1394,7 +1473,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             recv_fec_need(&mut packet_rx).await,
             NeedReport::Fec {
@@ -1406,7 +1486,7 @@ mod tests {
         );
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 0 },
@@ -1414,7 +1494,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
         assert!(
             timeout(Duration::from_millis(100), packet_rx.recv())
                 .await
@@ -1432,8 +1513,8 @@ mod tests {
             peer_id: Some(SOURCE_NODE_ID),
         };
 
-        receiver.handle_block_data_frame(frame.clone()).await;
-        receiver.handle_block_data_frame(frame).await;
+        receiver.handle_frame(frame.clone()).await.unwrap();
+        receiver.handle_frame(frame).await.unwrap();
 
         assert!(
             timeout(Duration::from_millis(100), packet_rx.recv())
@@ -1458,7 +1539,7 @@ mod tests {
         let (mut receiver, mut packet_rx) = plain_test_receiver(0, BTreeSet::new()).await;
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 0 },
@@ -1466,7 +1547,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
@@ -1478,7 +1560,7 @@ mod tests {
             fec_test_receiver(0, BTreeSet::new(), BTreeMap::new()).await;
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 0 },
@@ -1486,7 +1568,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(recv_fec_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
@@ -1612,7 +1695,7 @@ mod tests {
             Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
         let (packet_tx, mut packet_rx) = mpsc::channel(8);
         processors.connect_user_space_sender(flow_id, packet_tx);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        processors.sync_workers().await;
 
         let geometry = BlockPlan::new(8, 8)
             .ok()
@@ -1653,10 +1736,11 @@ mod tests {
             lifecycle: ReceiverLifecycle::Active,
             passive_complete_deadline: None,
             pending_control_frames: VecDeque::new(),
+            invalid_frames: 0,
         };
 
         receiver
-            .handle_control_frame(InboundFrame {
+            .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
                     &LosslessSessionControl::SourceDone { round_id: 0 },
@@ -1664,7 +1748,8 @@ mod tests {
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
             })
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             recv_fec_need(&mut packet_rx).await,
             NeedReport::Complete,
@@ -1737,7 +1822,7 @@ mod tests {
             Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
         let (packet_tx, mut packet_rx) = mpsc::channel(8);
         processors.connect_user_space_sender(flow_id, packet_tx);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        processors.sync_workers().await;
 
         let (runtime_tx, mut runtime_rx) = mpsc::channel(8);
         let (control_tx, control_rx) = mpsc::channel(8);
@@ -1858,7 +1943,8 @@ mod tests {
 
         receiver_task
             .await
-            .expect("receiver task should exit cleanly after handoff");
+            .expect("receiver task should exit cleanly after handoff")
+            .expect("receiver should not fail");
     }
 
     #[tokio::test]
@@ -1893,7 +1979,7 @@ mod tests {
             Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
         let (packet_tx, mut packet_rx) = mpsc::channel(8);
         processors.connect_user_space_sender(flow_id, packet_tx);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        processors.sync_workers().await;
 
         let (runtime_tx, mut runtime_rx) = mpsc::channel(8);
         let (control_tx, control_rx) = mpsc::channel(8);
@@ -2012,7 +2098,8 @@ mod tests {
 
         receiver_task
             .await
-            .expect("receiver task should exit cleanly after handoff");
+            .expect("receiver task should exit cleanly after handoff")
+            .expect("receiver should not fail");
     }
 
     async fn plain_test_receiver(
@@ -2049,7 +2136,7 @@ mod tests {
             Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
         let (packet_tx, packet_rx) = mpsc::channel(8);
         processors.connect_user_space_sender(flow_id, packet_tx);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        processors.sync_workers().await;
 
         (
             SessionReceiver {
@@ -2082,6 +2169,7 @@ mod tests {
                 lifecycle: ReceiverLifecycle::Active,
                 passive_complete_deadline: None,
                 pending_control_frames: VecDeque::new(),
+                invalid_frames: 0,
             },
             packet_rx,
         )
@@ -2122,7 +2210,7 @@ mod tests {
             Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
         let (packet_tx, packet_rx) = mpsc::channel(8);
         processors.connect_user_space_sender(flow_id, packet_tx);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        processors.sync_workers().await;
 
         let plan = BlockPlan::new(total_bytes, 8).expect("valid plan");
         let geometry = plan.symbol_geometry(4).expect("valid geometry");
@@ -2169,6 +2257,7 @@ mod tests {
                 lifecycle: ReceiverLifecycle::Active,
                 passive_complete_deadline: None,
                 pending_control_frames: VecDeque::new(),
+            invalid_frames: 0,
             },
             packet_rx,
         )
