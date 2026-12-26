@@ -38,6 +38,7 @@ else
 fi
 
 # During initialization PostgreSQL starts a temporary Unix-socket-only server.
+SECONDS=0
 until docker exec "$id" pg_isready -q -h 127.0.0.1 -U pgusr -d nextmini; do
   if (( SECONDS >= 30 )) || [[ $(docker inspect -f '{{.State.Running}}' "$id") != true ]]; then
     echo "PostgreSQL did not become ready. Check docker logs $id." >&2
