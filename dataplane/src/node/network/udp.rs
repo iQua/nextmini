@@ -14,6 +14,7 @@ use crate::node::RECEIVE_BUF_SIZE;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::network::interface::{NetworkInterfaceHandle, NetworkStream};
+use crate::node::network::listener::startup_failed;
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::{Packet, PacketBuf};
 use crate::node::processor::ProcessorHandle;
@@ -53,10 +54,7 @@ impl UdpServer {
     pub async fn start_listening(&mut self, addr: &str) {
         let raw_socket = match UdpSocket::bind(addr).await {
             Ok(sock) => sock,
-            Err(e) => {
-                error!("Failed to bind UDP socket on {addr}: {e}");
-                return;
-            }
+            Err(error) => return startup_failed("UDP", addr, error),
         };
 
         configure_socket_buffers(&raw_socket);

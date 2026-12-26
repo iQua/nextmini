@@ -14,7 +14,7 @@ use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::PROBE_FLOW_ID;
 use crate::node::network::framing;
 use crate::node::network::interface::NetworkStream;
-use crate::node::network::listener::{IncomingLinks, serve_tcp};
+use crate::node::network::listener::{IncomingLinks, serve_tcp, startup_failed};
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
@@ -33,10 +33,7 @@ impl TcpServer {
     pub async fn start_listening(&mut self, addr: &str) {
         let listener = match TcpListener::bind(addr).await {
             Ok(listener) => listener,
-            Err(e) => {
-                error!("Failed to bind to address {}: {}", addr, e);
-                return;
-            }
+            Err(error) => return startup_failed("TCP", addr, error),
         };
 
         self.serve(listener).await;

@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::network::interface::{NetworkInterfaceHandle, NetworkStream};
-use crate::node::network::listener::serve_tcp;
+use crate::node::network::listener::{serve_tcp, startup_failed};
 use crate::node::network::scope::TransportScope;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
@@ -30,10 +30,7 @@ impl TcpMaxServer {
     pub async fn start_listening(&mut self, addr: &str) {
         let listener = match TcpListener::bind(addr).await {
             Ok(listener) => listener,
-            Err(e) => {
-                error!("Failed to bind to address {}: {}", addr, e);
-                return;
-            }
+            Err(error) => return startup_failed("TCP max", addr, error),
         };
 
         self.serve(listener).await;

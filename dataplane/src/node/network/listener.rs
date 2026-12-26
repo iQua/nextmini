@@ -19,6 +19,15 @@ use crate::node::scheduler::sched::SchedulerHandle;
 pub(super) const MAX_PENDING_HANDSHAKES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(super) fn startup_failed(protocol: &str, addr: &str, error: impl std::fmt::Display) {
+    error!("Failed to start {protocol} listener on {addr}: {error}");
+    // The standalone node's task tracker treats a returning conductor as success.
+    // The library is also embedded in Python and must never exit its host process.
+    if option_env!("CARGO_BIN_NAME") == Some("nextmini") {
+        std::process::exit(1);
+    }
+}
+
 /// Each listening socket has its own budget. Reject excess peers immediately
 /// so a full set of silent connections cannot block the accept loop.
 #[derive(Default)]

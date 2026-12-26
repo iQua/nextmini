@@ -18,7 +18,7 @@ use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::network::framing;
 use crate::node::network::interface::NetworkStream;
-use crate::node::network::listener::{Handshakes, IncomingLinks};
+use crate::node::network::listener::{Handshakes, IncomingLinks, startup_failed};
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
@@ -35,30 +35,27 @@ impl QuicServer {
     }
 
     pub async fn start_listening(&mut self, addr: &str) {
-        let server_addr: SocketAddr = addr.parse().unwrap();
+        match self.bind(addr) {
+            Ok(server) => self.serve(server).await,
+            Err(error) => startup_failed("QUIC", addr, error),
+        }
+    }
 
-        let server = match self.0.config.quic_congestion_control {
-            CongestionControl::Cubic => Server::builder()
-                .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))
-                .expect("Failed to set TLS config")
-                .with_congestion_controller(congestion_controller::Cubic::default())
-                .expect("Failed to set congestion controller")
-                .with_io(server_addr)
-                .expect("Failed to bind to address")
-                .start()
-                .expect("Failed to start server"),
-            CongestionControl::Bbr => Server::builder()
-                .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))
-                .expect("Failed to set TLS config")
-                .with_congestion_controller(congestion_controller::Bbr::default())
-                .expect("Failed to set congestion controller")
-                .with_io(server_addr)
-                .expect("Failed to bind to address")
-                .start()
-                .expect("Failed to start server"),
-        };
-
-        self.serve(server).await;
+    fn bind(
+        &self,
+        addr: &str,
+    ) -> std::result::Result<Server, Box<dyn std::error::Error + Send + Sync>> {
+        let builder = Server::builder()
+            .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))?
+            .with_io(addr.parse::<SocketAddr>()?)?;
+        Ok(match self.0.config.quic_congestion_control {
+            CongestionControl::Cubic => builder
+                .with_congestion_controller(congestion_controller::Cubic::default())?
+                .start()?,
+            CongestionControl::Bbr => builder
+                .with_congestion_controller(congestion_controller::Bbr::default())?
+                .start()?,
+        })
     }
 
     pub(super) async fn serve(&self, mut server: Server) {

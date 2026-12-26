@@ -4,7 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use s2n_quic::{Client, Server, client::Connect};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
@@ -13,6 +13,7 @@ use super::quic::QuicServer;
 use super::scope::TransportScope;
 use super::tcp::TcpServer;
 use super::tcp_max::TcpMaxServer;
+use super::udp::UdpServer;
 use crate::node::config::LocalConfig;
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
@@ -253,4 +254,74 @@ async fn quic_keeps_listening_after_a_short_handshake() {
 #[tokio::test]
 async fn quic_keeps_listening_after_an_invalid_scope() {
     quic_join_after(Some(&[0xff; TransportScope::ENCODED_LEN])).await;
+}
+
+// The node is compiled both as a binary and as an embeddable library. Exercise
+// startup in a child so the binary's fatal error cannot kill the test runner.
+#[tokio::test]
+async fn occupied_listener_reports_its_address_and_fails_the_node() {
+    const CHILD: &str = "NEXTMINI_TEST_OCCUPIED_LISTENER";
+    if let Ok(request) = std::env::var(CHILD) {
+        tracing_subscriber::fmt().with_ansi(false).init();
+        let (kind, addr) = request.split_once(' ').unwrap();
+        let cfg = LocalConfig::default();
+        let processors = ProcessorHandle::new(cfg.clone());
+        match kind {
+            "tcp" => {
+                TcpServer::new(cfg, processors, reporter())
+                    .start_listening(addr)
+                    .await
+            }
+            "max" => TcpMaxServer::new(processors).start_listening(addr).await,
+            "udp" => {
+                UdpServer::new(cfg, processors, reporter())
+                    .start_listening(addr)
+                    .await
+            }
+            "quic" => {
+                QuicServer::new(cfg, processors, reporter())
+                    .start_listening(addr)
+                    .await
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
+
+    let dir = credentials();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for kind in ["tcp", "max", "udp", "quic"] {
+        let addr = if matches!(kind, "tcp" | "max") {
+            tcp.local_addr().unwrap()
+        } else {
+            udp.local_addr().unwrap()
+        };
+        let output = timeout(
+            WAIT,
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&dir.0)
+                .args([
+                    "occupied_listener_reports_its_address_and_fails_the_node",
+                    "--nocapture",
+                ])
+                .env(CHILD, format!("{kind} {addr}"))
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            log.contains(&addr.to_string()) && log.contains("ERROR"),
+            "{kind}: {log}"
+        );
+        let expected = if option_env!("CARGO_BIN_NAME").is_some() {
+            1
+        } else {
+            0
+        };
+        assert_eq!(output.status.code(), Some(expected), "{kind}: {log}");
+    }
 }
