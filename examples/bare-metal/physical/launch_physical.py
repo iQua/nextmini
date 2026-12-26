@@ -7,7 +7,7 @@ not TUN interfaces. Useful for baseline performance measurements.
 
 Example:
     uv run launch_physical.py \
-      --hosts 206.12.95.232 206.12.91.229 \
+      --hosts 192.0.2.5 192.0.2.6 \
       --port 9000 \
       --len 1048576 \
       --init rank \
@@ -108,9 +108,9 @@ async def main():
         epilog=__doc__
     )
     ap.add_argument("--hosts", nargs="+", default=None,
-                    help="Physical IP addresses for binding (e.g., 192.168.196.164 192.168.196.80).")
+                    help="Physical IP addresses for binding (e.g., 192.0.2.7 192.0.2.8).")
     ap.add_argument("--ssh-hosts", nargs="+", default=None,
-                    help="SSH connection addresses (e.g., 206.12.95.232 206.12.91.229). Defaults to --hosts.")
+                    help="SSH connection addresses (e.g., 192.0.2.5 192.0.2.6). Defaults to --hosts.")
     ap.add_argument("--ssh-hosts-file", type=pathlib.Path, default=None,
                     help="File with SSH hosts (user@host format, one per line).")
     ap.add_argument("--port", type=int, default=9000,
@@ -121,8 +121,8 @@ async def main():
                     help="SSH port (default: 22).")
     ap.add_argument("--ssh-key", type=pathlib.Path, default=None,
                     help="SSH private key file (e.g., dataplane/ssh/id_rsa).")
-    ap.add_argument("--remote-dir", type=str, default="~/ring-test",
-                    help="Remote working directory (default: ~/ring-test).")
+    ap.add_argument("--remote-dir", type=str, default="~/nextmini-physical",
+                    help="Remote working directory (default: %(default)s).")
     ap.add_argument("--len", type=int, default=104857, dest="length",
                     help="Tensor length in elements (default: 104857).")
     ap.add_argument("--init", type=str, default="rank",
@@ -180,7 +180,7 @@ async def main():
     print(f"[launcher] Remote dir: {remote_dir}")
     
     # Find the binary
-    bin_path = pathlib.Path.home() / "nextmini/examples/bare-metal/ring-emu/target/release/ringallreduce-routes"
+    bin_path = pathlib.Path(__file__).resolve().parents[1] / "ring-emu/target/release/ringallreduce-routes"
     if not bin_path.exists():
         raise SystemExit(f"ERROR: Binary not found at {bin_path}. Build first:\n"
                         f"  cd ~/nextmini/examples/bare-metal/ring-emu\n"
@@ -237,7 +237,9 @@ async def main():
     for rank, ssh_host in enumerate(ssh_hosts):
         verify_flag = "--verify" if args.verify else ""
         cmdline = (
-            f"cd ~/{remote_dir} && ./{remote_bin.split('/')[-1]} "
+            f"cd ~/{remote_dir} && "
+            "echo $$ $(cut -d' ' -f22 /proc/$$/stat) > ringallreduce-routes.pid && "
+            f"exec ./{remote_bin.split('/')[-1]} "
             f"--ring ring.txt "
             f"--rank {rank} "
             f"--len {args.length} "

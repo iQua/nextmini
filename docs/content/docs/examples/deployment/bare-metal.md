@@ -1,125 +1,54 @@
 ---
-title: "Bare Metal Deployment"
-description: "Documents native binary deployment of controller and dataplane across physical hosts."
+title: "Bare-metal deployment"
+description: "Run the controller and four QUIC nodes on dedicated Linux hosts."
 ---
 
+The controller runs on a Linux host with Docker for PostgreSQL. Each node runs the same Linux release binary on a separate host with TUN support. Use a trusted, isolated lab network. Deployment over SSH, QUIC connectivity and the optional ring workload were not run on physical hosts.
 
-Deploy Nextmini Controller and Dataplane Nodes as native binaries across multiple physical machines.
+## Prepare the hosts
 
-This guide demonstrates **native binary deployment** on bare metal servers or virtual machines using automated Python deployment scripts. Unlike Docker-based examples where components run in containers, **both the Controller and Dataplane nodes run directly on the host operating system** as native processes, leveraging TUN interfaces for networking. This deployment model requires **sudo privileges** for network configuration. PostgreSQL runs in a Docker container to simplify database management.
-
-## Quick Start
-
-Before you start, remember to generate your own SSH key.
-
-**Generate SSH Key:**
+Run these commands from the repository root on the controller host. Use a fresh checkout for the generated test certificate and the [development toolchain](/docs/devel). Build for the architecture of the target hosts.
 
 ```bash
-# Generate a new RSA SSH key pair (if you don't have one).
-ssh-keygen -t rsa -b 4096 -f ~/nextmini/examples/bare-metal/dataplane/ssh/id_rsa -N ""
+umask 077
+cargo run --locked -p cert-gen
+cargo build --locked --release -p controller -p nextmini
 ```
 
-The `-N ""` flag creates a key without a passphrase. If you prefer to use a passphrase for added security, omit this flag.
+Configure SSH access to your own machines and verify their host keys first. The scripts use your SSH configuration. Nodes need permission to run the dataplane with `sudo`. Use `-i` on both node scripts if `sudo` needs a terminal.
 
-### Step 1: Build the Rust Binaries
+1. In `examples/bare-metal/dataplane/hosts.txt`, replace all the documentation addresses. Each row is `node_id|user@host|IPv4`. Use node IDs 1 through 4. The last field is the address the other nodes can reach on UDP port 8080.
+2. In `examples/bare-metal/dataplane/node.toml`, set `controller_addr` to the controller's WebSocket address, for example `ws://192.0.2.9:3000`. The nodes must reach TCP port 3000.
+3. In `examples/bare-metal/controller/config.toml`, keep `n_nodes` equal to the number of hosts. Match `[db]` to the disposable local database in the repository's `.env`. The default host is `127.0.0.1`.
+
+## Start and verify
+
+The controller script invokes `utils/start-database.sh` and waits for PostgreSQL before launching `target/release/controller`. Check the listener before starting nodes.
 
 ```bash
-cd nextmini
-cargo run -p cert-gen
-cargo build --release -p controller
-cargo build --release -p nextmini
+examples/bare-metal/controller/deploy.sh
+grep 'controller is now listening' examples/bare-metal/controller/controller.log
 ```
 
-### Optional Step: Start Database (One-time)
+When the listener is ready, deploy the nodes. Each node runs in `~/nextmini-node` on its host. Check for a readiness message from each node, then ping `10.0.0.2` from node 1.
 
 ```bash
-bash utils/start-database.sh
+examples/bare-metal/dataplane/deploy.sh
+grep 'local topology is ready' examples/bare-metal/controller/controller.log
 ```
 
-### Step 2: Deploy Controller
+## Stop
+
+Use the same checkout and host list. Each stop script checks the recorded process ID, executable, working directory and start time before sending a signal. Keep the binaries in place until shutdown.
 
 ```bash
-cd examples/bare-metal/controller
-chmod +x ./deploy.sh
-./deploy.sh
+examples/bare-metal/dataplane/stop.sh
+examples/bare-metal/controller/stop.sh
 ```
 
-### Step 3: Setup SSH (One-time)
-
-This could be set up on any physical machine.
+The database stays available to other development runs. If this run started the default database and it is no longer needed, stop it by its labeled container ID.
 
 ```bash
-# Install keychain firstly.
-sudo apt-get install keychain
-
-# Load SSH key.
-eval $(keychain --eval ~/nextmini/examples/bare-metal/dataplane/ssh/id_rsa)
-```
-
-Or add to ~/.bashrc for permanent setup:
-
-```bash
-echo 'eval $(keychain --eval --quiet ~/nextmini/examples/bare-metal/dataplane/ssh/id_rsa)' >> ~/.bashrc
-source ~/.bashrc
-```
-
-Enter passphrase once, it will persist across terminal sessions.
-
-### Step 4: Configure
-
-For a complete list of configuration options, see the [Configuration](/docs/config) section.
-
-Edit `controller/config.toml`:
-
-```toml
-[topology]
-type = "full_mesh"
-full_mesh_config = { n_nodes = 2 }
-```
-
-Edit `dataplane/hosts.txt`:
-
-Each line contains three pipe-separated fields: `node_id|username@host|public_ip_address`
-
-- Column 1: Unique node ID
-- Column 2: SSH connection string (`username@host`, supports both IP addresses and DNS hostnames)
-- Column 3: Public IP address for network configuration
-
-```text
-1|root@157.180.84.40|157.180.84.40
-2|ubuntu@206.12.91.229|206.12.91.229
-```
-
-Edit `dataplane/node.toml`:
-
-Specify the Controller's WebSocket address (IP address with port 3000).
-
-```toml
-controller_addr = "ws://206.12.89.244:3000"
-```
-
-### Step 5: Deploy Nodes
-
-```bash
-cd examples/bare-metal/dataplane
-chmod +x ./deploy.sh
-./deploy.sh
-```
-
-### Step 6: Manage Services
-
-**Stop nodes:**
-
-```bash
-cd examples/bare-metal/dataplane
-chmod +x ./stop.sh
-./stop.sh
-```
-
-**Stop controller:**
-
-```bash
-cd examples/bare-metal/controller
-chmod +x ./stop.sh
-./stop.sh
+db=$(docker ps -q --filter 'name=^/nextmini-database$' --filter 'label=org.nextmini.database=development')
+if [ -n "$db" ]; then docker stop "$db"; fi
 ```
