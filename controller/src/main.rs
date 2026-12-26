@@ -87,9 +87,9 @@ fn build_neighbor_index(edges: &[(u32, u32)]) -> Vec<Vec<i32>> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> AnyResult<()> {
     tracing_subscriber::fmt().init();
-    let mut config = get_config("config.toml");
+    let mut config = get_config("config.toml")?;
     let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
     let db_pool = Arc::new(init_db(&config).await);
 
@@ -101,13 +101,7 @@ async fn main() {
         socket.listen(listen_backlog)
     }) {
         Ok(listener) => listener,
-        Err(e) => {
-            error!(
-                "Failed to bind controller port {}: {}. Exiting.",
-                config.port, e
-            );
-            return;
-        }
+        Err(e) => anyhow::bail!("Failed to bind controller port {}: {e}", config.port),
     };
     info!(
         "The controller is now listening on port {} (backlog requested: {}).",

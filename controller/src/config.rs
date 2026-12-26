@@ -1,23 +1,49 @@
 /// Defines configuration structs and loading logic.
 use std::fs;
 use std::net::Ipv4Addr;
-use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-use tracing::{error, info};
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Deserializer, Serialize};
+use tracing::info;
 
-use nextmini_messages::{Flow, FlowTransport, NodeSpec, Protocol, SchedulingDiscipline};
+use nextmini_messages::{
+    Flow, FlowTransport, NodeSpec, Protocol, SchedulingDiscipline, config_diagnostic,
+};
 
 use crate::route_ser::deserialize_route_edges;
 use crate::topology::{FatTreeConfig, FullMeshConfig, RingConfig, TorusConfig};
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
 pub struct DBConfig {
     pub user: String,
     pub password: String,
     pub host: String,
     pub database: String,
-    pub port: String,
+    #[serde(deserialize_with = "deserialize_db_port")]
+    pub port: u16,
+}
+
+impl std::fmt::Debug for DBConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DBConfig").finish_non_exhaustive()
+    }
+}
+
+// Existing configuration files store this port as a quoted decimal.
+fn deserialize_db_port<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Port {
+        Number(u16),
+        Text(String),
+    }
+    match Port::deserialize(deserializer)? {
+        Port::Number(port) => Ok(port),
+        Port::Text(port) => port
+            .parse()
+            .map_err(|_| serde::de::Error::custom("invalid database port")),
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -62,18 +88,20 @@ pub enum RoutingProtocol {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Route {
-    #[serde(default, deserialize_with = "deserialize_route_edges")]
+    #[serde(deserialize_with = "deserialize_route_edges")]
     pub route: Vec<(u32, u32)>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Routing {
-    #[serde(default)]
     pub protocol: Option<RoutingProtocol>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct LinkRate {
     pub src_node_id: usize,
     pub dst_node_id: usize,
@@ -82,202 +110,110 @@ pub struct LinkRate {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// The port for the persistent TCP/QUIC server operating in normal mode to listen on
-    #[serde(default = "default_port")]
+    /// Port for the controller WebSocket listener.
     pub port: u16,
 
     /// The base ipv4 address for the network
-    #[serde(default = "default_base_addr")]
     pub base_addr: Ipv4Addr,
 
     /// The net mask for the network.
     /// This is used to calculate the ipv4 address for each node. Change this only if you understand what you are doing.
-    #[serde(default = "default_net_mask")]
     pub net_mask: Ipv4Addr,
 
     /// The base ipv4 address for user-space smoltcp network
-    #[serde(default = "default_user_space_base_addr")]
     pub user_space_base_addr: Ipv4Addr,
 
     /// The base ipv4 address for external network
-    #[serde(default = "default_external_base_addr")]
     pub external_base_addr: Ipv4Addr,
 
     /// Base multicast pool for (S,G) group allocation.
-    #[serde(default = "default_multicast_pool_base")]
     pub multicast_pool_base: Ipv4Addr,
 
     /// Netmask applied to multicast pool.
-    #[serde(default = "default_multicast_pool_mask")]
     pub multicast_pool_mask: Ipv4Addr,
 
     /// The port for the connection-on-demand TCP server operating in both normal and max mode to listen on
-    #[serde(default = "default_max_server_port")]
     pub max_server_port: u16,
 
-    /// The transport protocol: TCP or QUIC.
-    #[serde(default = "default_protocol")]
+    /// Transport used between nodes.
     pub protocol: Protocol,
 
     /// Default transport used for controller-managed flows.
-    #[serde(default = "default_flow_transport")]
     pub flow_transport: FlowTransport,
 
     /// The routes configuration
-    #[serde(default)]
     pub routes: Vec<Route>,
 
     /// Routing protocol configuration for generated routes from topology.
-    #[serde(default)]
     pub routing: Routing,
 
-    /// A vector of link rates.
-    #[serde(default)]
-    pub link_rates: Vec<LinkRate>, // A list of link rates.
+    pub link_rates: Vec<LinkRate>,
 
     /// Topology configuration for automatic route generation.
-    #[serde(default)]
     pub topology: Topology,
 
-    /// The Flows configuration
-    #[serde(default)]
-    pub flows: Vec<Flow>, // A list of flows.
+    /// Initial flows for a new experiment.
+    pub flows: Vec<Flow>,
 
     /// The scheduler type
-    #[serde(default = "default_scheduler_type")]
     pub scheduler_type: SchedulingDiscipline,
 
     /// The database configuration.
-    #[serde(default = "default_db_config")]
     pub db: DBConfig,
 
     /// The operating mode.
-    #[serde(default)]
     pub nodes: Vec<NodeSpec>,
 }
 
-// Default values if they are missing from the configuration file
-
-/// The default port for the TCP server operating in max mode to listen on
-fn default_max_server_port() -> u16 {
-    8081
-}
-
-/// The default port number to listen on
-fn default_port() -> u16 {
-    3000
-}
-
-/// The default base ipv4 address for the network
-fn default_base_addr() -> Ipv4Addr {
-    Ipv4Addr::new(10, 0, 0, 0)
-}
-
-/// The default net mask for the network.
-fn default_net_mask() -> Ipv4Addr {
-    // accommodates up to 255 * 255 nodes in the private network
-    Ipv4Addr::new(255, 255, 0, 0)
-}
-
-/// The default base ipv4 address for user-space smoltcp network
-fn default_user_space_base_addr() -> Ipv4Addr {
-    Ipv4Addr::new(192, 168, 0, 0)
-}
-
-/// The default base ipv4 address for external network
-fn default_external_base_addr() -> Ipv4Addr {
-    Ipv4Addr::new(172, 16, 8, 3)
-}
-
-fn default_multicast_pool_base() -> Ipv4Addr {
-    Ipv4Addr::new(239, 255, 0, 0)
-}
-
-fn default_multicast_pool_mask() -> Ipv4Addr {
-    Ipv4Addr::new(255, 255, 0, 0)
-}
-
-/// The default transport protocol: TCP
-fn default_protocol() -> Protocol {
-    Protocol::Tcp
-}
-
-/// The default scheduler type: FIFO
-fn default_scheduler_type() -> SchedulingDiscipline {
-    SchedulingDiscipline::Fifo
-}
-
-/// The default configuration for the database
-fn default_db_config() -> DBConfig {
-    DBConfig {
-        user: "pgusr".to_string(),
-        password: "pgpwrd".to_string(),
-        host: "172.16.8.2".to_string(),
-        database: "nextmini".to_string(),
-        port: "5432".to_string(),
-    }
-}
-
-fn default_flow_transport() -> FlowTransport {
-    FlowTransport::Tcp
-}
-
-pub fn get_config(filename: &str) -> Config {
-    if Path::new(filename).exists() {
-        match fs::read_to_string(filename) {
-            Ok(content) => match toml::from_str::<Config>(&content) {
-                Ok(config) => {
-                    info!("Successfully loaded configuration from: {}", filename);
-
-                    info!(
-                        "Loaded {} custom routes from configuration",
-                        config.routes.len()
-                    );
-                    config
-                }
-                Err(e) => {
-                    error!(
-                        "Error parsing TOML config file: {}. Using the default configuration.",
-                        e
-                    );
-                    Config::default()
-                }
-            },
-            Err(e) => {
-                error!(
-                    "Error reading config file: {}. Using the default configuration.",
-                    e
-                );
-                Config::default()
-            }
+impl Default for DBConfig {
+    fn default() -> Self {
+        Self {
+            user: "pgusr".to_string(),
+            password: "pgpwrd".to_string(),
+            host: "172.16.8.2".to_string(),
+            database: "nextmini".to_string(),
+            port: 5432,
         }
-    } else {
-        info!("The configuration file cannot be found. Using the default configuration.");
-        Config::default()
     }
+}
+
+pub fn get_config(filename: &str) -> Result<Config> {
+    let content = fs::read_to_string(filename)
+        .with_context(|| format!("Cannot read configuration file {filename}"))?;
+    let config: Config = toml::from_str(&content).map_err(|error: toml::de::Error| {
+        let detail = config_diagnostic(&content, error.span(), error.message());
+        anyhow!("{filename}: {detail}")
+    })?;
+    info!(
+        filename,
+        routes = config.routes.len(),
+        "Loaded controller configuration."
+    );
+    Ok(config)
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
-            port: default_port(),
-            base_addr: default_base_addr(),
-            net_mask: default_net_mask(),
-            user_space_base_addr: default_user_space_base_addr(),
-            external_base_addr: default_external_base_addr(),
-            multicast_pool_base: default_multicast_pool_base(),
-            multicast_pool_mask: default_multicast_pool_mask(),
-            max_server_port: default_max_server_port(),
-            protocol: default_protocol(),
-            flow_transport: default_flow_transport(),
+            port: 3000,
+            base_addr: Ipv4Addr::new(10, 0, 0, 0),
+            net_mask: Ipv4Addr::new(255, 255, 0, 0),
+            user_space_base_addr: Ipv4Addr::new(192, 168, 0, 0),
+            external_base_addr: Ipv4Addr::new(172, 16, 8, 3),
+            multicast_pool_base: Ipv4Addr::new(239, 255, 0, 0),
+            multicast_pool_mask: Ipv4Addr::new(255, 255, 0, 0),
+            max_server_port: 8081,
+            protocol: Protocol::Tcp,
+            flow_transport: FlowTransport::Tcp,
             routes: Vec::new(),
             flows: Vec::new(),
             link_rates: Vec::new(),
             topology: Topology::default(),
             routing: Routing::default(),
-            scheduler_type: default_scheduler_type(),
-            db: default_db_config(),
+            scheduler_type: SchedulingDiscipline::Fifo,
+            db: DBConfig::default(),
             nodes: Vec::new(),
         }
     }
@@ -286,6 +222,58 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_settings_do_not_expose_credentials_in_debug_output() {
+        let mut config = Config::default();
+        config.db.password = "private-test-value".into();
+        assert!(!format!("{config:?}").contains("private-test-value"));
+    }
+
+    #[test]
+    fn diagnostic_does_not_echo_a_connection_url_even_in_a_key() {
+        let input = "[db]\n'postgres://host/database' = 'private-test-value'";
+        let error = toml::from_str::<Config>(input).unwrap_err();
+        let detail = config_diagnostic(input, error.span(), error.message());
+        assert!(detail.contains("line 2"));
+        assert!(!detail.contains("://"));
+        assert!(!detail.contains("private-test-value"));
+    }
+
+    #[test]
+    fn errors_in_a_multiline_list_name_the_setting_and_the_bad_line() {
+        let input = "[topology]\nedges = [\n    [1, 2],\n    [2, 'wrong'],\n]";
+        let error = toml::from_str::<Config>(input).unwrap_err();
+        let detail = config_diagnostic(input, error.span(), error.message());
+        assert!(
+            detail.contains("line 4") && detail.contains("edges"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn missing_file_does_not_start_with_defaults() {
+        let path =
+            std::env::temp_dir().join(format!("nextmini-absent-{}.toml", std::process::id()));
+        let filename = path.to_str().unwrap();
+        let error = get_config(filename).unwrap_err().to_string();
+        assert!(error.contains(filename), "{error}");
+    }
+
+    #[test]
+    fn invalid_file_does_not_start_with_defaults() {
+        let path =
+            std::env::temp_dir().join(format!("nextmini-invalid-{}.toml", std::process::id()));
+        fs::write(&path, "port = 0\n[topology]\ntype = 'fullmesh'").unwrap();
+        let filename = path.to_str().unwrap();
+        let result = get_config(filename);
+        fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(filename) && error.contains("line 3") && error.contains("type"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn fat_tree_waits_only_for_generated_switches() {
@@ -362,6 +350,36 @@ mod tests {
                 toml::from_str::<Config>(&input).is_err(),
                 "accepted {settings}"
             );
+        }
+    }
+
+    #[test]
+    fn partial_database_config_inherits_field_defaults() {
+        let config: Config = toml::from_str("[db]\nhost = 'localhost'").unwrap();
+        assert_eq!(config.db.host, "localhost");
+        assert_eq!(config.db.port, Config::default().db.port);
+        assert_eq!(config.db.user, Config::default().db.user);
+    }
+
+    #[test]
+    fn rejects_invalid_database_ports_before_connecting() {
+        for port in ["not-a-port", "70000"] {
+            assert!(toml::from_str::<Config>(&format!("[db]\nport = '{port}'")).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_keys_in_controller_settings() {
+        for input in [
+            "poort = 80",
+            "[topology]\nedgess = []",
+            "[topology]\ntype = 'ring'\nring_config = { n_nodes = 2, typo = 1 }",
+            "[routing]\nprotcol = 'shortest_path'",
+            "[[routes]]\nroute = [1, 2]\nhops = [1, 2]",
+            "[[nodes]]\nnode_id = 2\nmode = 'max'",
+            "[[link_rates]]\nsrc_node_id=1\ndst_node_id=2\nrate=1\nbucket_size=1\ntypo=1",
+        ] {
+            assert!(toml::from_str::<Config>(input).is_err(), "accepted {input}");
         }
     }
 }
