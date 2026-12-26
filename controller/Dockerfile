@@ -7,15 +7,14 @@ RUN apk update && \
     openssl \
     ca-certificates
 
-# First, create directories and copy files
 WORKDIR /var/nextmini
-COPY messages /var/nextmini/messages
-COPY controller /var/nextmini/server
-
-WORKDIR /var/nextmini/server
-
-# Build the Rust controller
-RUN cargo build --release
+COPY Cargo.toml Cargo.lock ./
+COPY cert-gen ./cert-gen
+COPY controller ./controller
+COPY dataplane ./dataplane
+COPY messages ./messages
+COPY python-api ./python-api
+RUN cargo build --locked --release -p controller
 
 FROM alpine:latest
 
@@ -38,6 +37,6 @@ RUN apk update && \
     htop
 
 WORKDIR /var/nextmini
-COPY --from=build /var/nextmini/server/target/release/controller /var/nextmini/controller
+COPY --from=build /var/nextmini/target/release/controller /var/nextmini/controller
 
 EXPOSE 3000

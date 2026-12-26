@@ -2,7 +2,7 @@
 # Use Alpine with musl for smaller image and no GLIBC issues
 FROM rust:alpine AS chef
 RUN apk add --no-cache musl-dev pkgconf openssl-dev openssl-libs-static
-RUN cargo install cargo-chef
+RUN cargo install --locked cargo-chef
 WORKDIR /app
 
 # Planner stage - analyze dependencies
@@ -12,6 +12,7 @@ COPY messages ./messages
 COPY controller ./controller
 COPY dataplane ./dataplane
 COPY cert-gen ./cert-gen
+COPY python-api ./python-api
 RUN cargo chef prepare --recipe-path recipe.json
 
 # Builder stage - build dependencies and application
@@ -22,7 +23,7 @@ COPY --from=planner /app/recipe.json recipe.json
 RUN apk add --no-cache musl-dev pkgconf openssl-dev openssl-libs-static
 
 # Build dependencies - this is the caching Docker layer!
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN cargo chef cook --locked --release -p nextmini --recipe-path recipe.json
 
 # Build application
 COPY Cargo.toml Cargo.lock ./
@@ -30,9 +31,10 @@ COPY messages ./messages
 COPY controller ./controller
 COPY dataplane ./dataplane
 COPY cert-gen ./cert-gen
+COPY python-api ./python-api
 COPY examples/localserver-flyio/ring-emu ./ring-emu
 
-RUN cargo build --release -p nextmini
+RUN cargo build --locked --release -p nextmini
 RUN cargo build --release --manifest-path ring-emu/Cargo.toml
 
 # Runtime stage - minimal Alpine image with TUN support

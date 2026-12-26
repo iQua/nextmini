@@ -20,7 +20,7 @@ ENV RUST_LOG=info
 WORKDIR /var/nextmini
 
 # Copy the source code
-COPY Cargo.toml /var/nextmini/Cargo.toml
+COPY Cargo.toml Cargo.lock ./
 COPY controller /var/nextmini/controller
 COPY messages /var/nextmini/messages
 COPY cert-gen /var/nextmini/cert-gen
@@ -31,10 +31,10 @@ COPY dataplane/src /var/nextmini/dataplane/src
 # Run the certificate generator first from the root directory
 # This will generate the certificate files in /var/nextmini/
 WORKDIR /var/nextmini
-RUN cargo run -p cert-gen
+RUN cargo run --locked -p cert-gen
 
 # Build the dataplane from source
-RUN cargo build -p nextmini --release
+RUN cargo build --locked -p nextmini --release
 
 FROM alpine:latest
 
