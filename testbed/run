@@ -28,6 +28,8 @@ commit=$(git rev-parse HEAD)
 if [[ -n $(git status --porcelain -- testbed Cargo.toml controller dataplane messages cert-gen) ]]; then
     commit+=-dirty
 fi
+host_cpu=
+if [[ $(uname -s) == Darwin ]]; then host_cpu=$(sysctl -n machdep.cpu.brand_string); fi
 exec docker run --rm --name "$name-$mode" --privileged --init --network none \
     "${mounts[@]}" \
-    -e TESTBED_COMMIT="$commit" "$image" python3 "${args[@]}" "$@"
+    -e TESTBED_HOST_CPU="$host_cpu" -e TESTBED_COMMIT="$commit" "$image" python3 "${args[@]}" "$@"
