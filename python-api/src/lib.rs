@@ -362,6 +362,8 @@ fn map_file_bytes(path: &std::path::Path) -> PyResult<Bytes> {
 
 #[pymethods]
 impl Dataplane {
+    /// Plain and Cloudcast sessions accept blocks up to 65,451 bytes. For FEC,
+    /// each encoded symbol must fit in 65,443 bytes.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (group_id, dest_ip, receiver_ids, buffer, *, block_size=8500, src_port=None, dst_port=None))]
     fn send_data(
@@ -785,6 +787,7 @@ impl Dataplane {
         )
     }
 
+    /// Send one IPv4/TCP payload of at most 65,495 bytes.
     #[pyo3(signature = (dst_node_id, frozen, src_port=None, dst_port=None))]
     fn send_to_node(
         &self,
@@ -800,7 +803,7 @@ impl Dataplane {
             (dst_node_id as NodeId).ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask);
         let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
         let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
-        self.transmit_python_payload(src_ip, dst_ip, sp, dp, body)
+        Self::transmit_python_payload(&self.processor, src_ip, dst_ip, sp, dp, body)
     }
 
     #[pyo3(signature = (label))]
@@ -995,18 +998,24 @@ impl Dataplane {
 
 impl Dataplane {
     fn transmit_python_payload(
-        &self,
+        processor: &ProcessorHandle,
         src_ip: Ipv4Addr,
         dst_ip: Ipv4Addr,
         src_port: u16,
         dst_port: u16,
         body: Bytes,
     ) -> PyResult<u64> {
-        let message_id = next_py_message_id();
+        // The unicast wrapper uses minimal IPv4 and TCP headers, without session options.
+        const MAX_PAYLOAD: usize = u16::MAX as usize - 20 - 20;
+        if body.len() > MAX_PAYLOAD {
+            return Err(PyRuntimeError::new_err(format!(
+                "payload of {} bytes exceeds the {MAX_PAYLOAD}-byte IPv4/TCP limit",
+                body.len()
+            )));
+        }
         let packet = Packet::build_ipv4_tcp_packet(src_ip, src_port, dst_ip, dst_port, &body);
-        self.processor.process_packet_blocking(packet);
-
-        Ok(message_id)
+        processor.process_packet_blocking(packet);
+        Ok(next_py_message_id())
     }
 
     fn wait_for_event_matching<F>(
@@ -1137,5 +1146,35 @@ mod file_source_tests {
     #[test]
     fn rejects_missing_file() {
         assert!(map_file_bytes(&temp_path("missing")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_payload_rejects_an_oversize_ipv4_packet_before_submission() {
+        let processors = {
+            let _guard = rt().enter();
+            ProcessorHandle::new(LocalConfig {
+                num_packet_processors: 1,
+                ..Default::default()
+            })
+        };
+        Python::attach(|_py| {
+            let send = |size| {
+                Dataplane::transmit_python_payload(
+                    &processors,
+                    Ipv4Addr::LOCALHOST,
+                    Ipv4Addr::LOCALHOST,
+                    0,
+                    0,
+                    Bytes::from(vec![0; size]),
+                )
+            };
+            assert!(send(65_495).is_ok());
+            assert!(send(65_496).is_err());
+        });
     }
 }
