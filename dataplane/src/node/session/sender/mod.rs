@@ -790,17 +790,20 @@ mod tests {
         assert_eq!(outcome, QuorumWaitOutcome::TimedOut);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ready_grace_completion_only_waits_for_active_quorum() {
-        let processors = ProcessorHandle::new(LocalConfig {
-            node_id: 0,
-            n_nodes: 1,
-            num_packet_processors: 1,
-            channel_capacity: 8,
-            user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-            local_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            ..Default::default()
-        });
+        use crate::node::processor::ProcessorPacket;
+
+        let (processors, mut packets) =
+            ProcessorHandle::new_sequential_stub_for_test(LocalConfig {
+                node_id: 0,
+                n_nodes: 1,
+                num_packet_processors: 1,
+                channel_capacity: 8,
+                user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
+                local_netmask: Ipv4Addr::new(255, 255, 255, 0),
+                ..Default::default()
+            });
         let cfg = SenderConfig {
             session: SessionConfig {
                 session_id: 9,
@@ -831,7 +834,29 @@ mod tests {
             QuorumLiveness::new(Duration::from_millis(50), Duration::from_millis(20));
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-        let sender_task = tokio::spawn(async move { sender.run(&mut ctrl_rx).await });
+        let sender_task = tokio::spawn(async move {
+            let outcome = sender.run(&mut ctrl_rx).await;
+            assert_eq!(sender.shared.active_quorum.active_members(), &[22].into());
+            outcome
+        });
+        let mut next_control = async || {
+            let ProcessorPacket::ProcessPacket(packet) =
+                tokio::time::timeout(Duration::from_secs(1), packets.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected a session packet");
+            };
+            lossless_session::decode_control(packet.tcp_payload().unwrap())
+                .unwrap()
+                .1
+        };
+
+        assert!(matches!(
+            next_control().await,
+            LosslessSessionControl::Manifest { .. }
+        ));
 
         ctrl_tx
             .send(InboundFrame {
@@ -840,7 +865,15 @@ mod tests {
             })
             .await
             .expect("ready control should enqueue");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Need is only valid once the sender has emitted SourceDone for this round.
+        assert_eq!(
+            next_control().await,
+            LosslessSessionControl::SourceDone { round_id: 0 }
+        );
+        assert!(
+            !sender_task.is_finished(),
+            "the ready peer still owes feedback"
+        );
         ctrl_tx
             .send(InboundFrame {
                 bytes: lossless_session::encode_control(
