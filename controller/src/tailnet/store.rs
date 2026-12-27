@@ -14,7 +14,7 @@ use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 
 use super::address::addresses;
 use super::keys::{DiscoKey, MachineKey, NodeKey};
-use super::messages::{Hostinfo, MapRequest, RegisterRequest};
+use super::messages::{Hostinfo, MAX_ENDPOINTS, MapRequest, RegisterRequest};
 
 pub async fn create_tables(db: impl PgExecutor<'_>) -> Result<()> {
     sqlx::raw_sql(
@@ -324,20 +324,12 @@ pub async fn register(
     }
 }
 
-/// Short map requests can omit fields. Keep the previous values for the first
-/// peer map after a restart, including the name suffix if the host is unchanged.
+/// Only short reports replace the endpoint snapshot. Go omits an empty list.
 pub async fn update_reported(
     pool: &PgPool,
     machine: MachineKey,
     req: &MapRequest,
 ) -> Result<Option<Device>> {
-    if let Some(host) = &req.hostinfo {
-        check_host(host)?;
-    }
-    ensure!(
-        req.endpoints.as_ref().is_none_or(|v| v.len() <= 64),
-        "too many endpoints"
-    );
     loop {
         let mut tx = pool.begin().await?;
         let Some(mut node) = find(&mut tx, req.node_key).await? else {
@@ -346,9 +338,13 @@ pub async fn update_reported(
         if node.machine_key != machine {
             return Ok(None);
         }
+        if req.stream {
+            return Ok(Some(node));
+        }
         let report = &mut node.reported;
         report.cap = req.version;
         if let Some(host) = &req.hostinfo {
+            check_host(host)?;
             if host.hostname != report.hostinfo.hostname {
                 node.name = free_name(&mut tx, &host.hostname, node.id).await?;
             }
@@ -357,9 +353,7 @@ pub async fn update_reported(
         if req.disco_key != DiscoKey::default() {
             report.disco_key = Some(req.disco_key);
         }
-        if let Some(endpoints) = &req.endpoints {
-            report.endpoints.clone_from(endpoints);
-        }
+        report.endpoints = req.endpoints.iter().take(MAX_ENDPOINTS).copied().collect();
         let updated = sqlx::query(
             "UPDATE tailnet_nodes SET name = $1, reported = $2
              WHERE id = $3 AND node_key = $4 AND machine_key = $5",
@@ -638,7 +632,7 @@ mod postgres_tests {
         assert_eq!(saved.name, "new-name");
         assert_eq!(saved.reported.cap, 149);
         assert_eq!(saved.reported.disco_key, Some(map.disco_key));
-        assert_eq!(&saved.reported.endpoints, map.endpoints.as_ref().unwrap());
+        assert_eq!(saved.reported.endpoints, map.endpoints);
         assert_eq!(saved.reported.home_derp(), 999);
         assert_eq!(saved.reported.hostinfo.os, "O'S");
         assert_eq!(saved.reported.hostinfo.ipn_version, "1.104.7");
@@ -647,27 +641,47 @@ mod postgres_tests {
             .await?
             .unwrap();
         assert_eq!(other.name, "new-name-1");
-        map.hostinfo = None;
-        map.endpoints = None;
-        map.disco_key = DiscoKey::default();
-        let partial = update_reported(&pool, second.machine_key, &map)
+        map.stream = true;
+        map.disco_key = DiscoKey([8; 32]);
+        map.hostinfo.as_mut().unwrap().hostname = "stale".into();
+        map.endpoints.clear();
+        let stream = update_reported(&pool, second.machine_key, &map)
             .await?
             .unwrap();
-        assert_eq!(partial.reported.home_derp(), 999);
-        assert_eq!(partial.reported.disco_key, saved.reported.disco_key);
-        assert_eq!(partial.reported.endpoints, saved.reported.endpoints);
-        map.endpoints = Some(vec!["192.0.2.1:41641".parse()?; 65]);
-        assert!(
-            update_reported(&pool, second.machine_key, &map)
-                .await
-                .is_err()
-        );
-        assert_eq!(load_nodes(&pool).await?[1].reported.endpoints.len(), 2);
-        map.endpoints = Some(Vec::new());
-        let empty = update_reported(&pool, second.machine_key, &map)
-            .await?
-            .unwrap();
-        assert!(empty.reported.endpoints.is_empty());
+        assert_eq!(stream.name, "new-name-1");
+        assert_eq!(stream.reported.disco_key, saved.reported.disco_key);
+        assert_eq!(stream.reported.endpoints, saved.reported.endpoints);
+        let current = load_nodes(&pool).await?;
+        assert_eq!(current[1].name, stream.name);
+        assert_eq!(current[1].reported.endpoints, stream.reported.endpoints);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn a_short_report_with_no_endpoints_clears_the_last_address(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        let req = request(1, &issue(&pool, "alice").await?);
+        let Created(node) = join(&pool, 1, &req).await? else {
+            panic!()
+        };
+        let mut report: MapRequest = serde_json::from_value(serde_json::json!({
+            "Version":148, "NodeKey":req.node_key, "OmitPeers":true,
+            "DiscoKey":DiscoKey([7;32]), "Hostinfo":{"NetInfo":{"PreferredDERP":999}}
+        }))?;
+        report.endpoints = vec!["192.0.2.1:41641".parse()?; 65];
+        update_reported(&pool, node.machine_key, &report).await?;
+        assert_eq!(load_nodes(&pool).await?[0].reported.endpoints.len(), 64);
+        report.endpoints.truncate(1);
+        update_reported(&pool, node.machine_key, &report).await?;
+        assert_eq!(load_nodes(&pool).await?[0].reported.endpoints.len(), 1);
+        let empty = serde_json::from_value(serde_json::json!({
+            "Version":148, "NodeKey":req.node_key, "OmitPeers":true
+        }))?;
+        update_reported(&pool, node.machine_key, &empty).await?;
+        let nodes = load_nodes(&pool).await?;
+        assert!(nodes[0].reported.endpoints.is_empty());
+        assert_eq!(nodes[0].reported.disco_key, Some(report.disco_key));
+        assert_eq!(nodes[0].reported.home_derp(), 999);
         Ok(())
     }
 

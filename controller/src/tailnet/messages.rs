@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt, net::SocketAddr, ops::Not};
 
-use serde::de::{Error, SeqAccess, Visitor};
+use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::keys::{DiscoKey, MachineKey, NodeKey};
@@ -95,34 +95,48 @@ pub struct MapRequest {
     pub stream: bool,
     pub hostinfo: Option<Hostinfo>,
     #[serde(default, deserialize_with = "endpoints")]
-    pub endpoints: Option<Vec<SocketAddr>>,
+    pub endpoints: Vec<SocketAddr>,
     #[serde(default)]
     pub omit_peers: bool,
 }
 
-// Stop reading at the limit instead of first collecting an untrusted list.
-fn endpoints<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<SocketAddr>>, D::Error> {
+pub(super) const MAX_ENDPOINTS: usize = 64;
+
+// Clients retry rejected snapshots unchanged. Keep usable addresses in preference order.
+fn endpoints<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Address(SocketAddr),
+        Invalid(IgnoredAny),
+    }
     struct Endpoints;
     impl<'de> Visitor<'de> for Endpoints {
-        type Value = Option<Vec<SocketAddr>>;
+        type Value = Vec<SocketAddr>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("null or at most 64 endpoints")
+            f.write_str("null or a list of endpoints")
         }
 
         fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
+            Ok(Vec::new())
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut addresses = Vec::new();
-            while let Some(addr) = seq.next_element()? {
-                if addresses.len() == 64 {
-                    return Err(A::Error::invalid_length(65, &self));
+            while addresses.len() < MAX_ENDPOINTS {
+                let Some(entry) = seq.next_element()? else {
+                    return Ok(addresses);
+                };
+                // A zone index only has meaning on the reporting machine.
+                if let Entry::Address(addr) = entry
+                    && !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0)
+                {
+                    addresses.push(addr);
                 }
-                addresses.push(addr);
             }
-            Ok(Some(addresses))
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(addresses)
         }
     }
     d.deserialize_any(Endpoints)
@@ -356,37 +370,57 @@ mod tests {
         let host = req.hostinfo.unwrap();
         assert_eq!(host.os, "linux");
         assert_eq!(host.net_info.unwrap().preferred_derp, 7);
-        assert_eq!(req.endpoints.unwrap()[1].to_string(), "[2001:db8::1]:41641");
+        assert_eq!(req.endpoints[1].to_string(), "[2001:db8::1]:41641");
         let short = MAP.replace(r#""Stream":true"#, r#""OmitPeers":true"#);
         let req: MapRequest = from_str(&short).unwrap();
         assert!(!req.stream && req.omit_peers);
     }
 
     #[test]
-    fn accepts_64_endpoints_and_rejects_the_next() {
-        for count in [64, 65] {
+    fn keeps_the_first_64_readable_endpoints_in_order() {
+        let mut entries = vec![
+            "".to_owned(),
+            "[fe80::1%eth0]:1".into(),
+            "[fe80::1%5]:1".into(),
+        ];
+        entries.extend((1..=65).map(|port| format!("192.0.2.1:{port}")));
+        entries.insert(15, "not an address".into());
+        for stream in [false, true] {
             let json = serde_json::json!({
-                "Version":148, "NodeKey":NodeKey([1; 32]),
-                "Endpoints":vec!["192.0.2.1:41641"; count]
+                "Version":148, "NodeKey":NodeKey([1; 32]), "Stream":stream, "Endpoints":entries
             });
-            assert_eq!(
-                from_str::<MapRequest>(&json.to_string()).is_ok(),
-                count == 64
-            );
+            let req = from_str::<MapRequest>(&json.to_string()).unwrap();
+            let ports: Vec<_> = req.endpoints.iter().map(SocketAddr::port).collect();
+            assert_eq!(ports, (1..=64).collect::<Vec<_>>());
         }
     }
 
     #[test]
-    fn distinguishes_empty_endpoints_from_absent_or_null() {
+    fn stops_storing_after_the_limit_and_reads_the_following_fields() {
+        let mut entries = vec![serde_json::json!("192.0.2.1:1"); 65];
+        entries.insert(5, serde_json::Value::Null);
+        entries.insert(6, serde_json::json!({"unexpected":true}));
+        entries.push(serde_json::json!({"ignored":true}));
+        let json = format!(
+            r#"{{"Version":148,"NodeKey":"{}","Endpoints":{},"OmitPeers":true}}"#,
+            NodeKey([1; 32]),
+            to_string(&entries).unwrap()
+        );
+        let req = from_str::<MapRequest>(&json).unwrap();
+        assert_eq!(req.endpoints.len(), 64);
+        assert!(req.omit_peers);
+    }
+
+    #[test]
+    fn missing_null_and_empty_lists_all_mean_no_endpoints() {
         let key = NodeKey([1; 32]);
-        for (suffix, expected) in [
-            ("", None),
-            (r#","Endpoints":null"#, None),
-            (r#","Endpoints":[]"#, Some(vec![])),
-        ] {
-            let json = format!(r#"{{"Version":148,"NodeKey":"{key}"{suffix}}}"#);
-            let req: MapRequest = from_str(&json).unwrap();
-            assert_eq!(req.endpoints, expected);
+        for stream in [false, true] {
+            for suffix in ["", r#","Endpoints":null"#, r#","Endpoints":[]"#] {
+                let json =
+                    format!(r#"{{"Version":148,"Stream":{stream},"NodeKey":"{key}"{suffix}}}"#);
+                let req: MapRequest = from_str(&json).unwrap();
+                assert!(req.endpoints.is_empty());
+            }
         }
     }
 
