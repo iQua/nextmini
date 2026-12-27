@@ -10,12 +10,16 @@ postgres-tests = ["sqlx/macros", "sqlx/migrate"]
 
 [dependencies]
 anyhow = "1.0.105"
+blake2.workspace = true
+chacha20poly1305.workspace = true
 futures-util.workspace = true
+hkdf.workspace = true
 nextmini-messages.workspace = true
 petgraph = "0.8.3"
 rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = [
     "runtime-tokio", "tls-rustls", "postgres", "derive", "json", "time",
 ] }
@@ -25,6 +29,7 @@ tokio-tungstenite.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+x25519-dalek.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
