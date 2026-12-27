@@ -3,3 +3,4 @@
 //! Transport, storage, authorization and map streaming belong to the server.
 
 pub mod keys;
+pub mod record;
