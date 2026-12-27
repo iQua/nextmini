@@ -54,7 +54,11 @@ impl TcpMaxServer {
             async move {
                 keep_alive(&stream);
                 let flow_id = match stream.read_u8().await? {
-                    0x05 => Self::handle_socks5_request(&mut stream).await?,
+                    0x05 => {
+                        let id = Self::read_socks5_request(&mut stream).await?;
+                        Self::reply_socks5(&mut stream, 0).await?;
+                        id
+                    }
                     0x06 => stream.read_u128().await?,
                     _ => {
                         return Err(Error::new(
@@ -70,8 +74,13 @@ impl TcpMaxServer {
         .await;
     }
 
-    /// Handles connection request from an external client using the SOCKS5 protocol.
-    async fn handle_socks5_request(stream: &mut TcpStream) -> io::Result<FlowId> {
+    pub async fn reply_socks5(stream: &mut TcpStream, code: u8) -> io::Result<()> {
+        stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
+    }
+
+    /// After the listener reads version 5, leave the CONNECT reply to the caller.
+    /// A proxy that knows the result of the downstream dial can report it here.
+    pub async fn read_socks5_request(stream: &mut TcpStream) -> io::Result<FlowId> {
         // reads the number of verfication methods supported
         let mut nmethods = [0u8; 1];
         stream.read_exact(&mut nmethods).await?;
@@ -100,8 +109,7 @@ impl TcpMaxServer {
 
         // only supports connect requests
         if request_header[1] != 0x01 {
-            let response = [0x05, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-            stream.write_all(&response).await?;
+            Self::reply_socks5(stream, 7).await?;
             return Err(Error::new(ErrorKind::NotFound, "Unsupported request type"));
         }
 
@@ -134,10 +142,6 @@ impl TcpMaxServer {
                     | ((server_ip as u128) << 64)
                     | ((client_port as u128) << 48)
                     | ((server_port as u128) << 32);
-
-                // sends a response indicating success
-                let response = [0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-                stream.write_all(&response).await?;
 
                 Ok(flow_id)
             }
@@ -392,6 +396,33 @@ fn allowed_silence(sent: Direction, received: Direction) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::FlowIdExt;
+
+    #[tokio::test]
+    async fn socks_request_leaves_the_connect_reply_to_the_caller() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (mut proxy, peer) = listener.accept().await.unwrap();
+        let [hi, lo] = address.port().to_be_bytes();
+        // The listener has consumed the initial version byte.
+        client
+            .write_all(&[1, 0, 5, 1, 0, 1, 127, 0, 0, 1, hi, lo, 42])
+            .await
+            .unwrap();
+        let id = TcpMaxServer::read_socks5_request(&mut proxy).await.unwrap();
+        assert_eq!(id.dst_ip(), address.ip());
+        assert_eq!(id.dst_port(), address.port());
+        assert_eq!(id.src_port(), peer.port());
+        assert_eq!(proxy.read_u8().await.unwrap(), 42);
+        let mut method = [0; 2];
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        proxy.shutdown().await.unwrap();
+        let mut early_reply = Vec::new();
+        client.read_to_end(&mut early_reply).await.unwrap();
+        assert!(early_reply.is_empty(), "premature reply {early_reply:?}");
+    }
 
     fn packet(flags: u8) -> Packet {
         let packet =
