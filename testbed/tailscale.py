@@ -56,9 +56,6 @@ class Tailnet:
         self.lan = lan
         self.endpoint = Endpoint(lab, lan)
         self.relay = Relay(lab, lan, self.endpoint)
-        self.start(server)
-
-    def start(self, server):
         self.control = server(self.endpoint)
         self.control.start(self.relay)
         self.user = self.control.create_user("testbed")
@@ -186,9 +183,12 @@ def block_udp(host, peer):
 
 
 class Tailscale(Direct):
+    def __init__(self, *, server=Headscale):
+        self.server = server
+
     def start(self):
         super().start()
-        self.net = Tailnet(self.lab, self.lan)
+        self.net = Tailnet(self.lab, self.lan, server=self.server)
         self.clients = [self.net.client(host, f"node{i + 1}") for i, host in enumerate(self.hosts)]
 
     def wait_ready(self):

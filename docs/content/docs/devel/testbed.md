@@ -55,20 +55,19 @@ cleanup after failure, direct routing and WireGuard.
 
 ## Test a private tailnet
 
-The registration tests run stock Tailscale 1.104.7 clients against the
-[Nextmini controller](/docs/config/tailnet). They check the client's messages
-and the rows in a disposable PostgreSQL database. A fresh client registers
-directly but generates a new node key on restart without its first map.
-For the reconnect and logout test, Headscale supplies the first map so the
-client saves its own identity. Nextmini then takes over the same HTTPS
-address with an empty database and issues a single-use key.
+The same peer tests run stock Tailscale 1.104.7 clients against the
+[Nextmini controller](/docs/config/tailnet) and Headscale 0.29.7.
+To run one server's cases, use `./testbed/run e2e -k 'test_tailnet and Nextmini'`
+or replace `Nextmini` with `Headscale`. A separate Nextmini test starts a
+fresh client and checks its identity, single-use key and logout in a
+disposable PostgreSQL database.
 
-The peer tests use Headscale 0.29.7.
 A separate `derper` 1.104.7 process provides the only relay and STUN server.
-Headscale sends clients the SHA-256 hash of the relay's self-signed certificate.
-The relay checks each new connection with Headscale and refuses it if Headscale
-is unreachable. Clients use the lab's control certificate and local host files.
-There is no public relay map or external DNS resolver.
+Both control servers send clients the SHA-256 hash of the relay's self-signed
+certificate. The relay checks each new connection with the selected server
+and refuses it if that server is unreachable. Clients use the lab's control
+certificate and local host files. There is no public relay map or external
+DNS resolver.
 
 The tests check direct connectivity and block peer UDP to force ping and TCP
 data through the relay. With both clients behind separate NAT gateways, easy
@@ -77,11 +76,13 @@ ports and the clients use the relay. The `tailscale` benchmark requires a direct
 path before and after each run.
 
 Both observers must notice a new peer and its logout within five seconds each.
-Headscale marks a logged-out peer as expired and offline. A stopped ephemeral
-node must disappear from the peer list. Headscale requires an inactivity limit
-above 65 seconds, so the test sets it to 66 seconds and starts that timer while
-the other cases run. A client restart must preserve its address. A second
-machine cannot join with the same single-use key.
+Nextmini removes the node on logout. Headscale marks it expired and
+offline. A stopped ephemeral node must disappear from both peer lists.
+The testbed starts this timer while the other cases run. It uses a private
+test switch to shorten Nextmini's 30 minutes to 10 seconds. Headscale
+requires more than 65 seconds, so its test uses 66 seconds. A client
+restart must preserve the address. A second machine cannot join with the
+same single-use key.
 
 A separate pair keeps pinging through a control server restart until both
 clients see a new node join. No packets may be lost.
