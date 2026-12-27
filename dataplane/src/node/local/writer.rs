@@ -116,13 +116,20 @@ pub(super) fn check_write(written: usize, expected: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn add(message: LocalInterfaceMessage, waiting: &mut Vec<Packet>) {
-    match message {
-        LocalInterfaceMessage::WritePacket(packet) => waiting.push(packet),
-        LocalInterfaceMessage::WriteRun(run) => {
-            waiting.extend(run.into_iter().flat_map(Run::into_packets))
-        }
-    }
+fn packets(message: LocalInterfaceMessage) -> impl Iterator<Item = Packet> {
+    let (one, run) = match message {
+        LocalInterfaceMessage::WritePacket(packet) => (Some(packet), None),
+        LocalInterfaceMessage::WriteRun(run) => (None, run),
+    };
+    one.into_iter()
+        .chain(run.into_iter().flat_map(Run::into_packets))
+}
+
+// A run in the last slot can extend past the batch boundary.
+fn next_batch(ready: &mut impl Iterator<Item = Packet>, batch: &mut Vec<Packet>) -> bool {
+    batch.clear();
+    batch.extend(ready.take(BATCH_SIZE));
+    !batch.is_empty()
 }
 
 pub struct SequentialLocalWriter {
@@ -134,7 +141,7 @@ pub struct SequentialLocalWriter {
 impl SequentialLocalWriter {
     pub async fn run(&mut self) {
         let mut messages = Vec::with_capacity(BATCH_SIZE);
-        let mut packets = Vec::with_capacity(BATCH_SIZE);
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
         loop {
             tokio::select! {
                 _ = self.shutdown_receiver.recv() => {
@@ -145,11 +152,10 @@ impl SequentialLocalWriter {
                     if count == 0 {
                         break;
                     }
-                    for message in messages.drain(..) {
-                        add(message, &mut packets);
+                    let mut ready = messages.drain(..).flat_map(packets);
+                    while next_batch(&mut ready, &mut batch) {
+                        self.writer.write(&batch).await;
                     }
-                    self.writer.write(&packets).await;
-                    packets.clear();
                 }
             }
         }
@@ -249,13 +255,11 @@ impl ConcurrentLocalWriterProducer {
     }
 
     pub async fn run(&mut self) {
-        let mut pending = Vec::new();
         loop {
             tokio::select! {
                 msg = self.packet_receiver.recv() => {
                     let Some(message) = msg else { break };
-                    add(message, &mut pending);
-                    for packet in pending.drain(..) {
+                    for packet in packets(message) {
                         self.receive(packet).await;
                     }
                 }
@@ -563,6 +567,45 @@ impl ConcurrentLocalWriterConsumer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounds_ready_drain_and_keeps_fifo_order_when_a_run_spans_batches() {
+        let (tx, mut rx) = mpsc::channel(BATCH_SIZE * 2);
+        let packet = |id: usize| Packet::from_vec(vec![id as u8]);
+        for id in 0..BATCH_SIZE - 1 {
+            tx.try_send(LocalInterfaceMessage::WritePacket(packet(id)))
+                .unwrap();
+        }
+        let run = Run::split((BATCH_SIZE - 1..BATCH_SIZE + 3).map(packet).collect())
+            .next()
+            .unwrap();
+        assert_eq!(
+            run.try_send(
+                &tx,
+                LocalInterfaceMessage::WriteRun,
+                LocalInterfaceMessage::WritePacket
+            ),
+            0
+        );
+        tx.try_send(LocalInterfaceMessage::WritePacket(packet(BATCH_SIZE + 3)))
+            .unwrap();
+        drop(tx);
+
+        let mut received = Vec::new();
+        let mut messages = Vec::new();
+        let mut batch = Vec::new();
+        while rx.recv_many(&mut messages, BATCH_SIZE).await > 0 {
+            let mut ready = messages.drain(..).flat_map(packets);
+            while next_batch(&mut ready, &mut batch) {
+                if received.is_empty() {
+                    assert_eq!(batch.len(), BATCH_SIZE);
+                }
+                assert!(batch.len() <= BATCH_SIZE);
+                received.extend(batch.iter().map(|p| p.bytes()[0]));
+            }
+        }
+        assert!(received.into_iter().eq(0..BATCH_SIZE as u8 + 4));
+    }
 
     #[test]
     fn accepts_only_complete_tun_writes() {

@@ -762,7 +762,11 @@ impl SequentialProcHandle {
     fn process_run(&self, run: Run) {
         let lane = self.select_processor_ingress_lane(run.path);
         let packets = run.count();
-        let dropped = run.try_send(&self.packet_senders[lane], ProcessorPacket::ProcessRun);
+        let dropped = run.try_send(
+            &self.packet_senders[lane],
+            ProcessorPacket::ProcessRun,
+            ProcessorPacket::ProcessPacket,
+        );
         if dropped > 0 {
             warn!(lane, packets, dropped, "The queue of a processor is full");
         }
@@ -2121,8 +2125,8 @@ mod tests {
                 panic!("expected a run");
             };
             let Some(run) = run else { continue };
-            let payload = |packet: &Packet| packet.tcp_payload().unwrap()[0] as char;
-            runs.push(run.into_packets().iter().map(payload).collect::<String>());
+            let payload = |packet: Packet| packet.tcp_payload().unwrap()[0] as char;
+            runs.push(run.into_packets().map(payload).collect::<String>());
         }
         assert_eq!(runs, ["ab", "c", "d"]);
     }

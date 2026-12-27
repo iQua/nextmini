@@ -240,7 +240,7 @@ mod tests {
         let lengths = runs.iter().map(Run::count).collect();
         let packets = runs.into_iter().flat_map(|run| {
             let path = run.path;
-            run.into_packets().into_iter().map(move |packet| {
+            run.into_packets().map(move |packet| {
                 assert_eq!(packet.path(), path);
                 packet.bytes().to_vec()
             })
@@ -284,6 +284,45 @@ mod tests {
             let (all, _, result) = found(&chunks);
             result.unwrap();
             assert_eq!(all, packets, "chunks of {size} bytes");
+        }
+    }
+
+    #[test]
+    fn long_runs_share_the_chunk_and_only_complete_frames_survive_a_cut() {
+        let mut stream = Vec::new();
+        let mut packets = Vec::new();
+        for id in 0..MIN_SHARED_PACKETS + 1 {
+            let packet = Packet::build_ipv4_tcp_packet(
+                [10, 0, 0, 1].into(),
+                1234,
+                [10, 0, 0, 2].into(),
+                80,
+                &[id as u8],
+            );
+            stream.extend_from_slice(&(packet.packet_size as u32).to_be_bytes());
+            stream.extend_from_slice(packet.bytes());
+            packets.push(packet.bytes().to_vec());
+        }
+        let chunk = Bytes::from(stream);
+        let frame_size = FRAME_LEN_BYTES + packets[0].len();
+        let mut runs = Vec::new();
+        RunFinder::default().add(chunk.clone(), &mut runs).unwrap();
+        assert_eq!(runs.len(), 1);
+        let run = runs.pop().unwrap();
+        assert_eq!(run.count(), packets.len());
+        for (index, packet) in run.into_packets().enumerate() {
+            let start = index * frame_size + FRAME_LEN_BYTES;
+            assert_eq!(packet.bytes().as_ptr(), chunk[start..].as_ptr());
+        }
+
+        for at in 0..=chunk.len() {
+            let (prefix, rest) = chunk.split_at(at);
+            let (complete, _, result) = found(&[prefix]);
+            result.unwrap();
+            assert_eq!(complete, packets[..at / frame_size], "EOF at {at}");
+            let (all, _, result) = found(&[prefix, rest]);
+            result.unwrap();
+            assert_eq!(all, packets, "split at {at}");
         }
     }
 

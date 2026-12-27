@@ -149,7 +149,11 @@ impl SchedulerHandle {
     /// Sends a run without waiting for room.
     pub fn send_run(&self, run: Run) {
         let packets = run.count();
-        let dropped = run.try_send(&self.reader_sender, SchedulerReaderMessage::InboundRun);
+        let dropped = run.try_send(
+            &self.reader_sender,
+            SchedulerReaderMessage::InboundRun,
+            SchedulerReaderMessage::InboundPacket,
+        );
         if dropped > 0 {
             error!(packets, dropped, "The queue of a scheduler is full");
         }
@@ -397,7 +401,7 @@ mod tests {
             match msg {
                 SchedulerReaderMessage::InboundPacket(packet) => record(packet),
                 SchedulerReaderMessage::InboundRun(Some(run)) => {
-                    run.into_packets().into_iter().for_each(&mut record)
+                    run.into_packets().for_each(&mut record)
                 }
                 SchedulerReaderMessage::InboundRun(None) => {}
             }
@@ -406,6 +410,21 @@ mod tests {
             assert!(received.into_iter().eq(0..250));
         }
         assert_eq!(tx.capacity(), 1000);
+    }
+
+    #[tokio::test]
+    async fn a_partially_admitted_run_uses_ordinary_packets_for_the_prefix() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = SchedulerHandle::new_for_test(tx, false);
+        let packets = (0..4).map(|id| Packet::from_vec(vec![id])).collect();
+        link.send_run(Run::split(packets).next().unwrap());
+        for id in 0..2 {
+            let SchedulerReaderMessage::InboundPacket(packet) = rx.try_recv().unwrap() else {
+                panic!("a partial send should not allocate one run per packet");
+            };
+            assert_eq!(packet.bytes(), &[id]);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
