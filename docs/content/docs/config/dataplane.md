@@ -89,7 +89,7 @@ The node rejects the following fields in its configuration file. It also rejects
 | `user_space_base_addr` | Received from controller startup configuration. |
 | `user_space_address` | Computed from node identity and user-space base network. |
 | `operating_mode` | Updated from controller node specifications. |
-| `max_server_port` | Received from controller startup configuration. |
+| `max_server_port` | Received from controller startup configuration. It is 0, and the node does not listen, if the experiment uses neither max mode nor the SOCKS5 proxy. |
 
 ## TCP Reordering Configuration
 
