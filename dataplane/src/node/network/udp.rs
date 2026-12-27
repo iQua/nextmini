@@ -1,12 +1,12 @@
-use std::collections::HashMap;
-use std::future::pending;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::BytesMut;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use socket2::SockRef;
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
@@ -23,14 +23,14 @@ use crate::node::scheduler::sched::SchedulerHandle;
 const HANDSHAKE_MAGIC: u8 = 0xAA;
 const HANDSHAKE_LEN: usize = 1 + TransportScope::ENCODED_LEN;
 const SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_UDP_WORKERS: usize = 2;
+const DEFAULT_PENDING_DATAGRAMS: usize = 2;
 // Several datagrams share one allocation.
 const RECEIVE_CHUNK_SIZE: usize = 4 * RECEIVE_BUF_SIZE;
 
-#[derive(Clone, Debug)]
 struct PeerState {
     sender: mpsc::Sender<PacketBuf>,
     remote_node_id: usize,
+    waiting: VecDeque<PacketBuf>,
 }
 
 /// A UDP listener that accepts handshake datagrams and multiplexes packets per peer.
@@ -66,127 +66,116 @@ impl UdpServer {
         configure_socket_buffers(&raw_socket);
 
         let socket = Arc::new(raw_socket);
-        let peers: Arc<Mutex<HashMap<SocketAddr, PeerState>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let mut peers = HashMap::<SocketAddr, PeerState>::new();
+        let mut recv_buf = BytesMut::new();
+        // Keep the old limit of one waiting datagram per worker. Only a full
+        // peer channel needs a reservation, and each such peer waits in FIFO order.
+        let mut slots = match self.config.num_packet_processors {
+            0 => DEFAULT_PENDING_DATAGRAMS,
+            count => count,
+        };
+        let mut blocked = FuturesUnordered::new();
+        let writable = |addr, sender: mpsc::Sender<PacketBuf>| async move {
+            (addr, sender.reserve_owned().await)
+        };
 
-        let worker_count = determine_worker_count(self.config.num_packet_processors);
-
-        for _ in 0..worker_count {
-            let socket = Arc::clone(&socket);
-            let peers = Arc::clone(&peers);
-            let config = self.config.clone();
-            let processors = self.processors.clone();
-            let reporter = self.reporter.clone();
-
-            tokio::spawn(async move {
-                let mut recv_buf = BytesMut::new();
-                loop {
-                    let (datagram, remote_addr) = match receive(&socket, &mut recv_buf).await {
-                        Ok(res) => res,
-                        Err(e) => {
-                            warn!("UDP server recv_from failed: {e}");
-                            continue;
-                        }
-                    };
-
-                    let len = datagram.len();
-                    if len == 0 {
-                        continue;
-                    }
-
-                    let frame = PacketBuf::from_bytes_mut(datagram);
-                    let payload = frame.as_slice();
-                    let is_handshake = payload[0] == HANDSHAKE_MAGIC && len == HANDSHAKE_LEN;
-
-                    if is_handshake {
-                        let mut handshake_buf = [0u8; TransportScope::ENCODED_LEN];
-                        handshake_buf.copy_from_slice(&payload[1..]);
-                        let Some((remote_node_id, scope)) =
-                            TransportScope::decode_handshake(&handshake_buf)
-                        else {
-                            warn!("UDP server received invalid scoped transport handshake.");
-                            continue;
-                        };
-
-                        {
-                            let peers_guard = peers.lock().await;
-                            if peers_guard.contains_key(&remote_addr) {
-                                debug!(
-                                    "UDP server received duplicate handshake from {remote_addr} (node {remote_node_id}), ignoring."
-                                );
-                                continue;
+        loop {
+            let received = if blocked.is_empty() {
+                receive(&socket, &mut recv_buf).await
+            } else {
+                tokio::select! {
+                    biased;
+                    Some((addr, permit)) = blocked.next() => {
+                        let peer = peers.get_mut(&addr).unwrap();
+                        match permit {
+                            Ok(permit) => {
+                                mpsc::OwnedPermit::send(permit, peer.waiting.pop_front().unwrap());
+                                slots += 1;
+                                if !peer.waiting.is_empty() {
+                                    blocked.push(writable(addr, peer.sender.clone()));
+                                }
+                            }
+                            Err(e) => {
+                                warn!("UDP packet delivery to node {} (addr {addr}) failed: {e}", peer.remote_node_id);
+                                slots += peer.waiting.len();
+                                peers.remove(&addr);
                             }
                         }
-
-                        let (sender, receiver) = mpsc::channel(config.channel_capacity);
-                        let udp_stream = UdpStream::new(socket.clone(), remote_addr, receiver);
-
-                        let network_interface = NetworkInterfaceHandle::new(
-                            config.clone(),
-                            NetworkStream::Udp(udp_stream),
-                            processors.clone(),
-                            reporter.clone(),
-                            remote_node_id,
-                            scope,
-                        )
-                        .await;
-
-                        let scheduler = SchedulerHandle::new(config.clone(), network_interface);
-
-                        if let Err(e) = processors.add_node(remote_node_id, scope, scheduler) {
-                            error!(
-                                "Failed to add UDP peer {} (addr {}): {}",
-                                remote_node_id, remote_addr, e
-                            );
-                            continue;
-                        }
-
-                        {
-                            let mut peers_guard = peers.lock().await;
-                            peers_guard.insert(
-                                remote_addr,
-                                PeerState {
-                                    sender: sender.clone(),
-                                    remote_node_id,
-                                },
-                            );
-                        }
-
-                        info!(
-                            "UDP {:?} connection established with node {} at {}.",
-                            scope, remote_node_id, remote_addr
-                        );
-
                         continue;
                     }
-
-                    let peer_sender = {
-                        let peers_guard = peers.lock().await;
-                        peers_guard
-                            .get(&remote_addr)
-                            .map(|state| (state.sender.clone(), state.remote_node_id))
-                    };
-
-                    if let Some((sender, remote_node_id)) = peer_sender {
-                        if let Err(e) = sender.send(frame).await {
-                            warn!(
-                                "UDP packet delivery to node {} (addr {}) failed: {}",
-                                remote_node_id, remote_addr, e
-                            );
-
-                            let mut peers_guard = peers.lock().await;
-                            peers_guard.remove(&remote_addr);
-                        }
-                    } else {
-                        debug!(
-                            "UDP server received packet from unknown peer {remote_addr}, dropping."
-                        );
-                    }
+                    result = receive(&socket, &mut recv_buf), if slots > 0 => result,
                 }
-            });
-        }
+            };
+            let (datagram, addr) = match received {
+                Ok(res) => res,
+                Err(e) => {
+                    warn!("UDP server recv_from failed: {e}");
+                    continue;
+                }
+            };
+            if datagram.is_empty() {
+                continue;
+            }
 
-        pending::<()>().await;
+            if datagram.len() == HANDSHAKE_LEN && datagram[0] == HANDSHAKE_MAGIC {
+                let mut handshake = [0; TransportScope::ENCODED_LEN];
+                handshake.copy_from_slice(&datagram[1..]);
+                let Some((remote_node_id, scope)) = TransportScope::decode_handshake(&handshake)
+                else {
+                    warn!("UDP server received invalid scoped transport handshake.");
+                    continue;
+                };
+                if peers.contains_key(&addr) {
+                    debug!(
+                        "UDP server received duplicate handshake from {addr} (node {remote_node_id}), ignoring."
+                    );
+                    continue;
+                }
+
+                let (sender, receiver) = mpsc::channel(self.config.channel_capacity);
+                let stream = UdpStream::new(socket.clone(), addr, receiver);
+                let interface = NetworkInterfaceHandle::new(
+                    self.config.clone(),
+                    NetworkStream::Udp(stream),
+                    self.processors.clone(),
+                    self.reporter.clone(),
+                    remote_node_id,
+                    scope,
+                )
+                .await;
+                let scheduler = SchedulerHandle::new(self.config.clone(), interface);
+                if let Err(e) = self.processors.add_node(remote_node_id, scope, scheduler) {
+                    error!("Failed to add UDP peer {remote_node_id} (addr {addr}): {e}");
+                    continue;
+                }
+                peers.insert(
+                    addr,
+                    PeerState {
+                        sender,
+                        remote_node_id,
+                        waiting: VecDeque::new(),
+                    },
+                );
+                info!("UDP {scope:?} connection established with node {remote_node_id} at {addr}.");
+                continue;
+            }
+
+            let Some(peer) = peers.get_mut(&addr) else {
+                debug!("UDP server received packet from unknown peer {addr}, dropping.");
+                continue;
+            };
+            let frame = PacketBuf::from_bytes_mut(datagram);
+            if peer.waiting.is_empty() {
+                let Err(e) = peer.sender.try_send(frame) else {
+                    continue;
+                };
+                blocked.push(writable(addr, peer.sender.clone()));
+                peer.waiting.push_back(e.into_inner());
+            } else {
+                peer.waiting.push_back(frame);
+            }
+            slots -= 1;
+        }
     }
 }
 
@@ -383,15 +372,6 @@ fn configure_socket_buffers(socket: &UdpSocket) {
     }
 }
 
-fn determine_worker_count(num_packet_processors: usize) -> usize {
-    if num_packet_processors == 0 {
-        DEFAULT_UDP_WORKERS
-    } else {
-        num_packet_processors
-    }
-    .max(1)
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -406,6 +386,104 @@ mod tests {
 
     fn payload(round: usize, size: usize) -> Vec<u8> {
         (0..size).map(|i| (i + round) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn peer_can_return_on_a_new_port_and_listener_shutdown_releases_the_socket() {
+        use crate::node::controller::interface::ControllerInterfaceHandle;
+        use crate::node::processor::{ProcessorMessage, ProcessorPacket};
+
+        let config = LocalConfig {
+            node_id: 1,
+            num_packet_processors: 2,
+            channel_capacity: 1,
+            channel_backpressure: true,
+            ..Default::default()
+        };
+        let (processors, mut packets) =
+            ProcessorHandle::new_sequential_stub_for_test(config.clone());
+        let mut joins = processors.broadcast_sender().subscribe();
+        let reporter =
+            ControllerReporterHandle::new(ControllerInterfaceHandle::test_handle().0, 60);
+        let server = UdpServer::new(config, processors, reporter);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let task = tokio::spawn(async move { server.serve(socket).await });
+
+        let mut handshake = [HANDSHAKE_MAGIC; HANDSHAKE_LEN];
+        handshake[1..].copy_from_slice(&TransportScope::Tree(1).encode_handshake(3));
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let packet = Packet::build_ipv4_tcp_packet(
+            [10, 0, 0, 3].into(),
+            1234,
+            [10, 0, 0, 1].into(),
+            80,
+            b"hello",
+        );
+        let mut buf = [0; 128];
+        for (i, peer) in [&first, &second].into_iter().enumerate() {
+            peer.send_to(&handshake, addr).await.unwrap();
+            let ProcessorMessage::AddNode {
+                scoped_node,
+                scheduler,
+                ..
+            } = timeout(WAIT, joins.recv()).await.unwrap().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(scoped_node.remote_node_id, 3);
+            assert_eq!(scoped_node.scope, TransportScope::Tree(1));
+            if i == 1 {
+                // Fill the last slot too before draining the original peer's queue.
+                buf[1] = 5;
+                first
+                    .send_to(&buf[..packet.bytes().len()], addr)
+                    .await
+                    .unwrap();
+                for seq in 1..=5 {
+                    let Some(ProcessorPacket::ProcessPacket(p)) =
+                        timeout(WAIT, packets.recv()).await.unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(p.bytes()[1], seq);
+                }
+            }
+            // A duplicate must not replace the live stream or obscure a later port change.
+            peer.send_to(&handshake, addr).await.unwrap();
+            peer.send_to(packet.bytes(), addr).await.unwrap();
+            let Some(ProcessorPacket::ProcessPacket(received)) =
+                timeout(WAIT, packets.recv()).await.unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(received.bytes(), packet.bytes());
+            assert!(joins.is_empty());
+            scheduler.send(received).await;
+            let (n, src) = timeout(WAIT, peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(src, addr);
+            assert_eq!(&buf[..n], packet.bytes());
+            if i == 0 {
+                // One packet each in the processor channel, reader, peer channel and listener.
+                for seq in 1..=4 {
+                    buf[1] = seq;
+                    peer.send_to(&buf[..n], addr).await.unwrap();
+                }
+            }
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        timeout(WAIT, async {
+            while UdpSocket::bind(addr).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("listener leaked a socket reader");
     }
 
     #[tokio::test]
