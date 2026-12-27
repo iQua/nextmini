@@ -57,9 +57,9 @@ else:
     print(delivery.src_ip, delivery.src_port, len(delivery.payload))
 ```
 
-`register_receiver_from_node` subscribes to a `(src_node_id, src_port, dst_port)` flow definition.  
-`send_to_node` injects a `PacketView` for TCP-style payload traffic.  
-`recv(timeout_ms=None)` blocks until a packet arrives or times out; `recv_async()` returns an awaitable receiver.
+`register_receiver_from_node` subscribes to a `(src_node_id, src_port, dst_port)` flow. `send_to_node` sends one `PacketView` as an IPv4/TCP payload. It raises `RuntimeError` before sending if the payload exceeds 65,495 bytes.
+
+`recv(timeout_ms=None)` waits for a packet and returns `None` on timeout. Use `recv_async()` to await a packet. Blocking calls release the Python GIL so other threads can run.
 
 ## Multicast control
 
@@ -93,7 +93,9 @@ Receivers use `join_group(group_id)` to become members, register a payload recei
 
 ## Lossless sessions
 
-Lossless workflows are grouped around session IDs returned by the start calls.
+`send_data` and `send_data_from_file` return a session ID. Both take a positive `block_size` in bytes, defaulting to 8,500. In plain and Cloudcast modes the maximum is 65,451 bytes. In FEC mode each symbol can carry up to 65,443 bytes. See [block size limits](/docs/config/lossless#block-size-limits) for the FEC calculation.
+
+Both calls raise `RuntimeError` at startup if the requested block size exceeds the limit, even for a smaller buffer or file. The error includes the maximum block size in bytes.
 
 ```python
 import nextmini_py as nm
@@ -161,7 +163,13 @@ This is an intentional breaking change in the Python receive API: `receive_data(
 
 The sender fixes `total_bytes` and `block_size` in the first manifest for a session. Receivers only register by `(group_id, source_node_id)` plus optional port overrides, then read the reconstructed bytes from `get_data_buffer(...)`.
 
-The core methods are `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async`, `lossless_wait`, `lossless_wait_async`, and `get_data_buffer`.
+### Waiting for a transfer
+
+`lossless_wait` and `lossless_wait_async` return `True` on completion and `False` if the session aborts or the ID is unavailable. When `timeout_ms` expires, the wait aborts the transfer and returns `False`.
+
+On the receiver, both waits raise `RuntimeError` with the cause if the dataplane cannot allocate the receive buffer, size the output file or write a block. The sender does not receive this error. A file created by `receive_data_to_file` may contain partial data.
+
+Ctrl-C during a synchronous `lossless_wait` raises `KeyboardInterrupt` and leaves the transfer running. Call `lossless_wait` again with the same session ID to resume waiting.
 
 ## Packet buffers
 

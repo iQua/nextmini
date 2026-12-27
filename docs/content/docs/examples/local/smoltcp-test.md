@@ -5,6 +5,8 @@ description: "Exercise weighted flows and link-rate limits in a three-node local
 
 This scenario runs three dataplane nodes and uses controller-defined TCP flows to test scheduling behavior. The example keeps its original directory name. `examples/smoltcp-test/controller-config.toml` sets `scheduler_type = "wrr"`, applies a link rate from node 1 to node 2, and defines two long flows from node 1 to node 2 with weights `1` and `2`.
 
+To repeat the experiment, save any results and run `docker compose down` from the example directory first. The next launch gets a fresh database. A controller restart keeps registered nodes and completed flows.
+
 From the repository root:
 
 ```bash
@@ -17,7 +19,7 @@ Check that all services are healthy and all dataplane nodes are registered:
 
 ```bash
 docker compose ps
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_connected FROM nodes;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
 ```
 
 The expected node count is `3`.

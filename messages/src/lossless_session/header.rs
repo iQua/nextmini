@@ -50,7 +50,8 @@ impl LosslessSessionHeader {
     #[inline]
     pub fn decode_from(buf: &[u8]) -> Option<(Self, usize)> {
         let raw = peek_header(buf)?;
-        if raw.version != LOSSLESS_SESSION_VERSION {
+        if raw.version != LOSSLESS_SESSION_VERSION || raw.body_len as usize != buf.len() - Self::LEN
+        {
             return None;
         }
         let kind = match raw.kind {

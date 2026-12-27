@@ -96,6 +96,9 @@ impl Encoder {
     /// Generates a deterministic RaptorQ repair symbol payload for the provided ESI.
     #[must_use]
     pub fn coded_symbol(&self, esi: u32) -> Option<Vec<u8>> {
+        if esi > nextmini_messages::lossless_session::MAX_RAPTORQ_SYMBOL_ID {
+            return None;
+        }
         let repair_index = self.repair_index(esi)?;
         let packets = self.inner.repair_packets(repair_index, 1);
         packets
@@ -188,6 +191,14 @@ mod tests {
     #[test]
     fn block_seed_is_stable_for_known_input() {
         assert_eq!(block_seed(0xA55A, 17), 0xD429_E47F_291A_692B);
+    }
+
+    #[test]
+    fn out_of_range_repair_symbol_is_rejected_before_encoding() {
+        let encoder = Encoder::from_block(BlockParams::new(4, 1, 0), b"abcd").unwrap();
+        assert!(encoder.coded_symbol((1 << 24) - 1).is_some());
+        assert!(encoder.coded_symbol(1 << 24).is_none());
+        assert!(encoder.coded_symbol(u32::MAX).is_none());
     }
 
     #[test]

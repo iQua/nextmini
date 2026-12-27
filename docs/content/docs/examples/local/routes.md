@@ -32,10 +32,10 @@ docker compose exec node1 /bin/bash
 node1:/var/nextmini# iperf3 -c 10.0.0.4
 ```
 
-To stop the Docker containers:
+Before changing the topology or routes, save any results you need. Remove the project and its disposable database so the next launch uses the new routes. Restarting just the controller keeps the old routes.
 
 ```bash
-docker compose down
+docker compose down --volumes
 ```
 
 ### Defining the Network Topology
@@ -66,7 +66,7 @@ type = "torus"
 torus_config = { dim = 3, n = 4 }
 ```
 
-Alternatively, one can choose to define the edges in the network topology directly:
+For custom edges, the controller counts distinct node IDs. The following topology waits for four nodes. Set `n_nodes` to a larger value if additional nodes have no links.
 
 ```toml
 [topology]
@@ -102,7 +102,7 @@ Nextmini's controller will read these routes, and automatically compute the node
 
 ### Example: Defining a Ring Topology with the Shortest Path Protocol
 
-Copy and paste the following lines into the `controller-config.toml` file in the `examples/routes` directory.
+After taking down the previous run, replace the contents of `examples/routes/controller-config.toml` with the following configuration.
 
 ```toml
 protocol = "tcp"
@@ -115,9 +115,16 @@ ring_config = { n_nodes = 4 }
 protocol = "shortest_path"
 ```
 
-With this configuration, Nextmini will create all the routes, such as `1 → 2`, `2 → 3`, `3 → 4`, `4 → 1`.
+From `examples/routes`, start the four nodes with a fresh database and wait for the controller to finish loading routes.
 
-To view the exact routes created and stored in the database, open a new terminal and run:
+```bash
+docker compose up -d
+docker compose logs -f controller
+```
+
+When the controller reports that it is listening, press `Ctrl+C` to leave the log viewer. The ring has 12 routes between distinct nodes.
+
+Query the routes from the same directory.
 
 ```bash
 docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT * FROM routes ORDER BY src_node_id, dst_node_id;"

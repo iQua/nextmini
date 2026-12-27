@@ -85,7 +85,7 @@ pub async fn packet_capture(
     let flow_id = Packet::flow_id_from_parts(src_ip, src_port, dst_ip, dst_port);
     let (packet_tx, packet_rx) = mpsc::channel(2048);
     processors.connect_user_space_sender(flow_id, packet_tx);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    processors.sync_workers().await;
 
     PacketCaptureHarness {
         cfg,

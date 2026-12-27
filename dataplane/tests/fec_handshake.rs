@@ -69,6 +69,7 @@ async fn start_sender_with_runtime_config(
     cfg: LocalConfig,
     runtime_cfg: nextmini::node::config::LosslessConfig,
     session_id: u64,
+    block_size: usize,
 ) -> Result<u64, StartError> {
     let processors = ProcessorHandle::new(cfg.clone());
     let peer_report_timeout_ms = runtime_cfg.peer_report_timeout_ms;
@@ -78,7 +79,7 @@ async fn start_sender_with_runtime_config(
         .start_sender(SenderRequest {
             session: SessionConfig {
                 session_id,
-                block_size: 16,
+                block_size,
             },
             route: TransportRoute {
                 src_ip: cfg
@@ -99,6 +100,57 @@ async fn start_sender_with_runtime_config(
         .map(|session| session.id())
 }
 
+#[tokio::test]
+async fn sender_preflight_rejects_unframeable_blocks_in_each_mode() {
+    use nextmini::node::config::LosslessRuntimeSessionMode::{Cloudcast, Fec, Plain};
+
+    for (mode, max_block) in [(Plain, 65_451), (Cloudcast, 65_451), (Fec, 2 * 65_443)] {
+        let cfg = LocalConfig {
+            node_id: 1,
+            n_nodes: 3,
+            num_packet_processors: 1,
+            ..Default::default()
+        };
+        let mut runtime_cfg = cfg.lossless_runtime_config.clone();
+        runtime_cfg.session_mode = mode;
+        runtime_cfg.fec_enabled = mode == Fec;
+        runtime_cfg.fec_default_symbols_per_block = 2;
+        for size in [max_block, max_block + 1, usize::MAX] {
+            let result =
+                start_sender_with_runtime_config(cfg.clone(), runtime_cfg.clone(), 123, size).await;
+            if size == max_block {
+                assert_eq!(result, Ok(123), "{mode:?} should fit");
+            } else {
+                let Err(StartError::Preflight(error)) = result else {
+                    panic!("{mode:?} block size {size} should fail preflight: {result:?}");
+                };
+                assert!(
+                    error.to_string().contains(&format!("{max_block} bytes")),
+                    "{mode:?} error omitted the block size limit: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sender_preflight_rejects_unsupported_raptorq_symbol_counts() {
+    let cfg = LocalConfig {
+        node_id: 1,
+        n_nodes: 3,
+        num_packet_processors: 1,
+        ..Default::default()
+    };
+    let mut runtime_cfg = cfg.lossless_runtime_config.clone();
+    runtime_cfg.fec_enabled = true;
+    runtime_cfg.fec_default_symbols_per_block = 56_404;
+    let result = start_sender_with_runtime_config(cfg, runtime_cfg, 123, 16).await;
+    assert!(
+        matches!(result, Err(StartError::Preflight(_))),
+        "{result:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_sender_surfaces_preflight_error_to_caller() {
     let cfg = LocalConfig {
@@ -114,7 +166,7 @@ async fn start_sender_surfaces_preflight_error_to_caller() {
     runtime_cfg.fec_enabled = true;
     runtime_cfg.fec_default_tree_ids.clear();
 
-    let started = start_sender_with_runtime_config(cfg, runtime_cfg, 0x0FEC_2001).await;
+    let started = start_sender_with_runtime_config(cfg, runtime_cfg, 0x0FEC_2001, 16).await;
 
     assert!(
         matches!(
@@ -141,7 +193,7 @@ async fn start_sender_rejects_zero_symbols_per_block_without_clamping() {
     runtime_cfg.fec_default_symbols_per_block = 0;
     runtime_cfg.fec_default_tree_ids = vec![1];
 
-    let started = start_sender_with_runtime_config(cfg, runtime_cfg, 0x0FEC_2002).await;
+    let started = start_sender_with_runtime_config(cfg, runtime_cfg, 0x0FEC_2002, 16).await;
 
     assert!(
         matches!(
@@ -200,7 +252,7 @@ async fn start_sender_rejects_unsorted_duplicate_fec_tree_ids() {
     runtime_cfg.fec_default_symbols_per_block = 4;
     runtime_cfg.fec_default_tree_ids = vec![3, 1, 3];
 
-    let started = start_sender_with_runtime_config(cfg, runtime_cfg, 0x0FEC_2003).await;
+    let started = start_sender_with_runtime_config(cfg, runtime_cfg, 0x0FEC_2003, 16).await;
 
     assert!(
         matches!(

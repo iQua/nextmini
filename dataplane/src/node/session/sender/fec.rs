@@ -1035,6 +1035,7 @@ mod tests {
             ready_grace: Duration::from_millis(1),
             topology_ready: None,
             pacer: None,
+            invalid_frames: 0,
         }
     }
 }

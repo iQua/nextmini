@@ -25,7 +25,7 @@ Use dedicated test VMs on a trusted network. The dataplanes can enable IPv4 forw
 
 ## 1. Prepare config files on each host
 
-The `ns-public` example does not use a generator script; edit the three TOML files directly.
+Before changing the topology, save any results and [stop the previous run](#6-cleanup) on all three hosts. Running `docker compose -f examples/ns-public/docker-compose.yml down` on the controller host gives the next launch a fresh database. Otherwise the old routes and node registrations remain. Edit the three TOML files directly.
 
 On the controller host, confirm `examples/ns-public/controller-config.toml` matches your node count (default ring with `n_nodes = 10`).
 

@@ -54,7 +54,13 @@ The default composition has one client, one server, and three dataplane nodes. E
 
 ## Change the path length (recommended)
 
-The example includes a helper script to regenerate the topology for different hop counts:
+The controller keeps the previous route across restarts. Before regenerating the Compose file, save any results you need and remove the old project and its disposable database from `examples/curl`.
+
+```bash
+docker compose down --volumes
+```
+
+Generate a six-node path.
 
 ```bash
 python nodes.py --nodes 6
@@ -116,4 +122,4 @@ When you are done, stop the example:
 docker compose down
 ```
 
-If you started it in the foreground, `Ctrl+C` in that terminal is also valid. This keeps the generated files in place so you can reproduce a new launch with the same shape.
+`Ctrl+C` stops a foreground run but leaves the containers and database in place. The generated files survive `docker compose down`.

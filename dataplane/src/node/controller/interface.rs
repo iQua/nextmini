@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
 #[cfg(feature = "python-extension")]
 use std::sync::Arc;
 
@@ -16,8 +15,8 @@ use tokio_tungstenite::{
 use tracing::{error, info, warn};
 
 use nextmini_messages::{
-    ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupId,
-    GroupRoutingTableEntry, MULTITREE_STRIDE,
+    ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupRoutingTableEntry,
+    MULTITREE_STRIDE,
 };
 
 use crate::node::config::LocalConfig;
@@ -131,7 +130,6 @@ impl ControllerInterfaceHandle {
             #[cfg(feature = "python-extension")]
             python_interface,
             lossless_runtime: lossless_runtime.clone(),
-            group_ip_by_id: HashMap::new(),
             lossless_unicast,
             topology_ready: false,
             lossless_topology_ready: false,
@@ -143,7 +141,6 @@ impl ControllerInterfaceHandle {
             connected_scopes: HashSet::new(),
             routes_installed: false,
             group_directory_installed: false,
-            installed_group_route_ids: HashSet::new(),
             local_topology_ready_sent: false,
             local_event_sender,
             local_event_receiver,
@@ -307,7 +304,6 @@ pub struct ControllerToDataplaneReceiver {
     #[cfg(feature = "python-extension")]
     python_interface: Arc<Mutex<Option<PythonInterfaceHandle>>>,
 
-    group_ip_by_id: HashMap<GroupId, Ipv4Addr>,
     lossless_runtime: LosslessRuntimeHandle,
     lossless_unicast: LosslessUnicastFlowManager,
     topology_ready: bool,
@@ -320,7 +316,6 @@ pub struct ControllerToDataplaneReceiver {
     connected_scopes: HashSet<(usize, TransportScope)>,
     routes_installed: bool,
     group_directory_installed: bool,
-    installed_group_route_ids: HashSet<GroupId>,
     local_topology_ready_sent: bool,
     local_event_sender: mpsc::UnboundedSender<ControllerLocalEvent>,
     local_event_receiver: mpsc::UnboundedReceiver<ControllerLocalEvent>,
@@ -501,8 +496,6 @@ impl ControllerToDataplaneReceiver {
                 info!(
                     node_id = self.config.node_id,
                     group_directory_installed = self.group_directory_installed,
-                    installed_group_routes = self.installed_group_route_ids.len(),
-                    expected_group_routes = self.group_ip_by_id.len(),
                     "Controller topology-ready arrived; evaluating lossless topology gate"
                 );
 
@@ -544,15 +537,9 @@ impl ControllerToDataplaneReceiver {
                     groups.len(),
                     self.config.node_id
                 );
-                if !groups.is_empty() {
-                    self.deactivate_lossless_topology().await;
-                }
+                // The directory is global. Only participants receive a group's route updates,
+                // so admission must wait on actual worker updates, never on directory size.
                 self.processors.update_group_directory(groups.clone()).await;
-                self.group_ip_by_id.clear();
-                self.installed_group_route_ids.clear();
-                for entry in &groups {
-                    self.group_ip_by_id.insert(entry.group_id, entry.group_ip);
-                }
 
                 #[cfg(feature = "python-extension")]
                 if let Some(py_if) = self.python_handle().await {
@@ -635,7 +622,6 @@ impl ControllerToDataplaneReceiver {
                     node_id = self.config.node_id,
                     group_id, src_node_id, "Processor workers synced after multicast route update"
                 );
-                self.installed_group_route_ids.insert(group_id);
                 self.last_group_route_update_at = Some(Instant::now());
                 self.latest_group_route_nonce += 1;
                 self.schedule_lossless_activation_attempt(self.latest_group_route_nonce);
@@ -919,8 +905,6 @@ impl ControllerToDataplaneReceiver {
             controller_topology_ready = self.topology_ready,
             lossless_topology_ready = self.lossless_topology_ready,
             group_directory_installed = self.group_directory_installed,
-            installed_group_routes = self.installed_group_route_ids.len(),
-            expected_group_routes = self.group_ip_by_id.len(),
             last_group_route_elapsed_ms = elapsed_since_last_route_ms,
             "Evaluating lossless topology activation gate"
         );
@@ -954,18 +938,7 @@ impl ControllerToDataplaneReceiver {
             info!(
                 node_id = self.config.node_id,
                 group_directory_installed = self.group_directory_installed,
-                group_count = self.group_ip_by_id.len(),
                 "Lossless topology activation is waiting for multicast group directory"
-            );
-            return;
-        }
-
-        if self.installed_group_route_ids.len() < self.group_ip_by_id.len() {
-            info!(
-                node_id = self.config.node_id,
-                installed_group_routes = self.installed_group_route_ids.len(),
-                expected_group_routes = self.group_ip_by_id.len(),
-                "Lossless topology activation is waiting for all multicast group routes"
             );
             return;
         }
@@ -1044,6 +1017,7 @@ impl ControllerInterfaceHandle {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
+    use std::net::Ipv4Addr;
 
     use bytes::Bytes;
     use futures_util::StreamExt;
@@ -1111,7 +1085,6 @@ mod tests {
                 user_space_client,
                 #[cfg(feature = "python-extension")]
                 python_interface: Arc::new(Mutex::new(None)),
-                group_ip_by_id: HashMap::new(),
                 lossless_runtime,
                 lossless_unicast,
                 topology_ready: false,
@@ -1124,7 +1097,6 @@ mod tests {
                 connected_scopes: HashSet::new(),
                 routes_installed: false,
                 group_directory_installed: false,
-                installed_group_route_ids: HashSet::new(),
                 local_topology_ready_sent: false,
                 local_event_sender,
                 local_event_receiver,
@@ -1360,5 +1332,71 @@ mod tests {
             Ok(crate::node::session::api::SessionOutcome::Aborted)
         ));
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unrelated_groups_do_not_close_lossless_admission() {
+        check_group_updates(false).await;
+    }
+
+    #[tokio::test]
+    async fn second_group_does_not_require_first_group_routes_to_be_resent() {
+        check_group_updates(true).await;
+    }
+
+    async fn check_group_updates(participant: bool) {
+        let config = LocalConfig {
+            node_id: 1,
+            num_packet_processors: 1,
+            ..Default::default()
+        };
+        let processors = ProcessorHandle::new(config.clone());
+        let runtime =
+            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
+        let (mut receiver, server) = test_receiver(config, processors, runtime).await;
+        let directory = |count: u8| ControllerToDataplane::InstallGroupDirectory {
+            groups: (1..=count)
+                .map(|id| GroupDirectoryEntry {
+                    group_id: usize::from(id),
+                    group_ip: Ipv4Addr::new(239, 1, 1, id),
+                })
+                .collect(),
+        };
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallRoutes { routes: vec![] })
+            .await;
+        receiver.process_control_msg(directory(1)).await;
+        receiver
+            .process_control_msg(ControllerToDataplane::TopologyReady)
+            .await;
+        if !participant {
+            assert!(receiver.lossless_topology_ready, "not a member of group 1");
+            server.abort();
+            return;
+        }
+        for group_id in [1, 2] {
+            receiver
+                .process_control_msg(directory(group_id as u8))
+                .await;
+            receiver
+                .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                    group_id,
+                    src_node_id: 1,
+                    routes: vec![GroupRoutingTableEntry {
+                        group_id,
+                        route_id: group_id * MULTITREE_STRIDE,
+                        src_node_id: 1,
+                        next_hops: vec![1],
+                    }],
+                })
+                .await;
+            let event = timeout(Duration::from_secs(2), receiver.local_event_receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            receiver.handle_local_event(event).await;
+            assert!(receiver.lossless_topology_ready, "group {group_id}");
+        }
+        server.abort();
     }
 }

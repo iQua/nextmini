@@ -6,6 +6,9 @@ pub const LOSSLESS_SESSION_MAGIC: u32 = 0x524C_4D31;
 pub const LOSSLESS_SESSION_VERSION: u8 = 8;
 /// Maximum number of tree ids representable in a manifest body.
 pub const MAX_MANIFEST_TREE_IDS: usize = u8::MAX as usize;
+/// RFC 6330 limits a RaptorQ source block to K'_max source symbols and its ESI to 24 bits.
+pub const MAX_RAPTORQ_SOURCE_SYMBOLS: u32 = 56_403;
+pub const MAX_RAPTORQ_SYMBOL_ID: u32 = (1 << 24) - 1;
 
 /// Top-level frame kind carried in the header.
 #[repr(u8)]
@@ -155,6 +158,12 @@ pub enum LosslessSessionValidationError {
         scheme: u8,
     },
     ZeroSymbolsPerBlock,
+    TooManySourceSymbols {
+        count: u32,
+    },
+    SymbolIdOutOfRange {
+        symbol_id: u32,
+    },
     FecTreeIdsEmpty,
     TooManyTreeIds {
         configured: usize,

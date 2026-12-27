@@ -3,9 +3,9 @@ title: "Controller Configuration"
 description: "Reference for controller settings, topology, routing, flows, and database fields."
 ---
 
-The controller binary reads `./config.toml` at startup (`get_config("config.toml")`).
-Examples often keep a source file named `controller-config.toml` and mount or copy it to `./config.toml` at runtime.
-This file defines network topology, routing, flows, and database settings.
+The controller requires a readable `./config.toml` in its working directory. Examples often mount or copy `controller-config.toml` to that path.
+
+Invalid TOML, unknown keys, incorrect types and invalid presets stop startup before the controller connects to PostgreSQL. Check the file, line and field named in the diagnostic.
 
 ## Server Settings
 
@@ -42,12 +42,9 @@ Set these fields at the top of the controller file, before any TOML table. The c
 
 ## Topology Configuration
 
-```toml
-[topology]
-type = "full_mesh"  # full_mesh | ring | fat_tree | torus
-```
+Choose a preset with `type` (legacy alias `topology`) and supply its matching configuration in the same `[topology]` table. A missing or mismatched preset block stops startup.
 
-`type` is the canonical key. The legacy alias `topology` is still accepted for backward compatibility.
+For a preset, the controller counts distinct nodes across generated and custom edges. A one-node full mesh counts as one node even though it has no links. If you also set `topology.n_nodes`, it must equal this count.
 
 ### Full Mesh
 
@@ -73,7 +70,7 @@ type = "fat_tree"
 fat_tree_config = { k = 4 }  # k must be even
 ```
 
-The fat tree topology creates `k^3/4` server nodes and `5k^2/4` switch nodes.
+Use a positive, even `k`. The preset creates links between `5k²/4` switches. For `k = 4`, the controller waits for 20 switches. It does not add servers.
 
 ### Torus
 
@@ -90,8 +87,10 @@ Supports 1D, 2D, and 3D torus topologies. Total nodes = `n^dim`.
 ```toml
 [topology]
 edges = [[1, 2], [2, 3], [3, 4], [4, 1]]
-n_nodes = 4  # Required when using custom edges
+n_nodes = 5  # Four linked nodes and one node without links
 ```
+
+With custom edges alone, omit `n_nodes` to count distinct endpoints. Set a positive count to include unlinked nodes or to specify the size of a topology without edges. The count cannot be smaller than the number of distinct endpoints.
 
 ## Routing Configuration
 
@@ -100,7 +99,7 @@ n_nodes = 4  # Required when using custom edges
 protocol = "shortest_path"
 ```
 
-Currently only `shortest_path` is supported. The `[routing]` section is optional; when omitted, no topology-derived routes are generated and only explicit `[[routes]]` entries are used.
+The controller generates shortest paths between reachable pairs and skips disconnected pairs. Omit `[routing]` to use only explicit `[[routes]]` entries.
 
 ## Custom Routes
 
@@ -128,7 +127,7 @@ bucket_size = 312_000_000  # token bucket size in bytes
 
 ## Flow Configuration
 
-The controller uses the top-level `flow_transport` for all configured flows. Run separate experiments to compare `tcp` and `lossless_unicast`.
+Set `flow_transport` at the top of the file for all configured flows. The controller assigns IDs and routes. It rejects `controller_id`, `route_id` and `flow_spec.transport` in `[[flows]]`. Run separate experiments to compare `tcp` and `lossless_unicast`.
 
 ```toml
 [[flows]]
@@ -157,6 +156,8 @@ operating_mode = "max"  # normal (default) | max
 
 ## Database Configuration
 
+You can override individual `[db]` fields. Omitted fields use the defaults shown below. The port accepts an unsigned 16-bit integer or a quoted decimal string.
+
 ```toml
 [db]
 user = "pgusr"
@@ -165,3 +166,13 @@ host = "172.16.8.2"
 database = "nextmini"
 port = "5432"
 ```
+
+### Restarts and new experiments
+
+The controller keeps the experiment by default. It loads configured routes, generated routes and flows only when **both** `routes` and `flows` are empty.
+
+If either table contains a row, the controller keeps the stored routes, flow IDs, completion state and metrics. It warns once if it skips configured routes or flows. The links and expected node count still come from the current configuration.
+
+To change routes or replay flows, use a new database or run `controller --reset-db` once. This drops and recreates the controller tables and loads the new experiment. Use it only on a disposable database. Do not enable reset in an automatically restarting service. See [environment variables](/docs/config/environment) for the equivalent startup setting.
+
+On startup, the controller upgrades existing `INTEGER` columns for `metrics.bytes` and `flows.flow_rate` to `BIGINT`. Allow time and disk space for PostgreSQL to rewrite large tables.

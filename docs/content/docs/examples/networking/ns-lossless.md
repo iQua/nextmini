@@ -16,6 +16,8 @@ Unlike [Namespace Flow Example](/docs/examples/networking/ns-flow), this example
 
 The launcher asks the development helper to verify its database container before each run. Reserve `127.0.0.1:5432` for this disposable database. An unrelated listener or an unlabeled container with the same name will prevent startup.
 
+Each case starts the controller with `--reset-db`, including every iteration of a sweep. This erases the previous controller tables so the case can load its own routes and reuse its group label. Keep this database dedicated to the example.
+
 ## Run one transfer
 
 From the repository root:

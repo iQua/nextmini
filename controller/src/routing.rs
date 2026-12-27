@@ -4,7 +4,7 @@ use petgraph::graph::{DiGraph, NodeIndex};
 
 /// Defines the interface for all routing protocols.
 pub trait RoutingProtocol {
-    fn compute_route(&mut self, start: NodeIndex, end: NodeIndex) -> Vec<NodeIndex>;
+    fn compute_route(&self, start: NodeIndex, end: NodeIndex) -> Option<Vec<NodeIndex>>;
 }
 
 #[derive(Debug, Clone)]
@@ -20,18 +20,14 @@ impl ShortestPath {
 
 impl RoutingProtocol for ShortestPath {
     /// Returns a shortest path between two nodes in the graph using A*.
-    fn compute_route(&mut self, start: NodeIndex, end: NodeIndex) -> Vec<NodeIndex> {
-        let path = astar(
+    fn compute_route(&self, start: NodeIndex, end: NodeIndex) -> Option<Vec<NodeIndex>> {
+        astar(
             &self.graph,
             start,
             |n| n == end,
             |_| 1, // Uniform cost
             |_| 0, // Heuristic ignored for uniform cost
-        );
-
-        match path {
-            Some((_, path)) => path,
-            None => panic!("No path can be found."),
-        }
+        )
+        .map(|(_, path)| path)
     }
 }
