@@ -10,8 +10,10 @@ postgres-tests = ["sqlx/macros", "sqlx/migrate"]
 
 [dependencies]
 anyhow = "1.0.105"
+blake2.workspace = true
 chacha20poly1305.workspace = true
 futures-util.workspace = true
+hkdf.workspace = true
 nextmini-messages.workspace = true
 petgraph = "0.8.3"
 rmp-serde.workspace = true
