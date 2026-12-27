@@ -10,14 +10,12 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
-use nextmini_messages::OperatingMode;
 use nextmini_messages::{ControllerToDataplane, FlowTransport, TokenBucketSpec};
 
 use crate::NodeWriterMap;
 use crate::WebSocketWriter;
-use crate::addr::shares_private_network;
 use crate::config::Config;
-use crate::models::{DbFlow, DbFlowRoute, Node};
+use crate::models::{DbFlow, DbFlowRoute};
 use crate::utils::build_flows_for_node;
 
 // Event to be sent when a new node has connected to the controller.
@@ -45,10 +43,6 @@ pub async fn new_node_connected(
     let mut topology_ready_sent = false;
     let mut start_time = None;
     let expected_node_count = config.topology.n_nodes;
-    let needs_node_addresses = config
-        .nodes
-        .iter()
-        .any(|spec| spec.operating_mode == OperatingMode::Max);
     let mut connected_nodes = HashSet::new();
     let mut locally_ready_nodes = HashSet::new();
 
@@ -84,19 +78,9 @@ pub async fn new_node_connected(
                         tokio::time::sleep(Duration::from_secs(1)).await;
 
                         info!(
-                            "All {} nodes are now connected. Sending node addresses, link rates and flows to all nodes.",
+                            "All {} nodes are now connected. Sending link rates and flows to all nodes.",
                             expected_node_count
                         );
-
-                        if needs_node_addresses {
-                            // updates remote node addresses for the connector
-                            send_node_addresses(config.clone(), node_ws.clone(), db_pool.clone())
-                                .await;
-                        } else {
-                            info!(
-                                "Skipping AddNodeAddress broadcast (no Max-mode nodes configured)."
-                            );
-                        }
 
                         // waits for all nodes to receive the AddNode messages
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -282,86 +266,6 @@ async fn send_link_rates(config: Config, node_ws: NodeWriterMap) {
                 Err(e) => error!(
                     "Failed to send the SetLinkRate message to node {}: {}.",
                     link_rate.src_node_id, e
-                ),
-            }
-        }
-    }
-}
-
-async fn send_node_addresses(config: Config, node_ws: NodeWriterMap, db_pool: Arc<Pool<Postgres>>) {
-    let nodes: Vec<Node> = match sqlx::query_as("SELECT * FROM nodes")
-        .fetch_all(&*db_pool)
-        .await
-    {
-        Ok(nodes) => nodes,
-        Err(e) => {
-            error!("Failed to fetch nodes from database: {}", e);
-            return;
-        }
-    };
-
-    let node_ws_guard = node_ws.read().await;
-
-    info!(
-        "Sending AddNodeAddress messages to {} nodes.",
-        node_ws_guard.len()
-    );
-
-    for (node_id, writer) in node_ws_guard.iter() {
-        let current_node = match nodes.iter().find(|n| n.id == *node_id as i32) {
-            Some(node) => node,
-            None => {
-                warn!(
-                    "Node {} is in the writer map but not in the database. Skipping.",
-                    node_id
-                );
-                continue;
-            }
-        };
-
-        let remote_nodes: Vec<_> = nodes
-            .iter()
-            .filter(|node| node.id != *node_id as i32)
-            .collect();
-
-        for node in remote_nodes {
-            let remote_addr = if shares_private_network(
-                node.private_network_name.as_deref(),
-                current_node.private_network_name.as_deref(),
-            ) {
-                node.private_network_addr.clone()
-            } else {
-                node.public_network_addr.clone()
-            };
-
-            // replace the port with the Tcp max server port
-            let Some(remote_ip) = remote_addr.split(':').next() else {
-                warn!("new_node: could not parse remote ip from {}", remote_addr);
-                continue;
-            };
-            let remote_addr = format!("{}:{}", remote_ip, config.max_server_port);
-
-            let msg = ControllerToDataplane::AddNodeAddress {
-                remote_node_id: node.id as usize,
-                remote_max_server_addr: remote_addr,
-            };
-
-            match writer
-                .lock()
-                .await
-                .send(Message::binary(match rmp_serde::to_vec(&msg) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        error!("Failed to encode controller message: {}", e);
-                        continue;
-                    }
-                }))
-                .await
-            {
-                Ok(_) => {}
-                Err(e) => error!(
-                    "Failed to send an AddNodeAddress message to node {}: {}.",
-                    node.id, e
                 ),
             }
         }

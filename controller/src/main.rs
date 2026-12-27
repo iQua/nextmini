@@ -48,6 +48,7 @@ type WebSocketReader = SplitStream<WebSocketStream<TcpStream>>;
 pub type WebSocketWriter = SplitSink<WebSocketStream<TcpStream>, Message>;
 pub type NodeWriterMap = Arc<RwLock<HashMap<usize, Arc<Mutex<WebSocketWriter>>>>>;
 
+#[derive(Clone)]
 struct ConnectionContext {
     db_pool: Arc<Pool<Postgres>>,
     config: Config,
@@ -396,26 +397,29 @@ async fn handle_connection(
                         // Fetch neighbor nodes only (instead of scanning the whole node table). If the
                         // topology has no edges, skip neighbor wiring but still continue with startup
                         // (routes, multicast snapshots, and NodeConnected event emission).
-                        let mut neighbor_ids =
+                        let neighbor_ids =
                             topology_neighbors.get(node_id).cloned().unwrap_or_default();
-                        {
-                            // Stored addresses can outlive the peer's connection.
-                            let live = node_ws.read().await;
-                            neighbor_ids.retain(|id| live.contains_key(&(*id as usize)));
-                        }
+                        // Stored addresses can outlive the peer's connection.
+                        let mut peer_ids: Vec<i32> =
+                            node_ws.read().await.keys().map(|&id| id as i32).collect();
+                        // Max mode and the proxy also connect nodes that are not neighbors.
+                        let all_peers = config.max_server_port != 0;
+                        peer_ids.retain(|id| {
+                            *id != node_id as i32 && (all_peers || neighbor_ids.contains(id))
+                        });
 
-                        if !neighbor_ids.is_empty() {
+                        if !peer_ids.is_empty() {
                             let nodes: Vec<Node> = match sqlx::query_as(
                                 "SELECT * FROM nodes WHERE id = ANY($1)",
                             )
-                            .bind(&neighbor_ids)
+                            .bind(&peer_ids)
                             .fetch_all(&*db_pool)
                             .await
                             {
                                 Ok(nodes) => nodes,
                                 Err(e) => {
                                     error!(
-                                        "Failed to fetch neighbor nodes for node {}: {}. Skipping neighbor setup.",
+                                        "Failed to fetch the peers of node {}: {}. Skipping neighbor setup.",
                                         node_id, e
                                     );
                                     Vec::new()
@@ -437,13 +441,19 @@ async fn handle_connection(
                                     node.public_network_addr
                                 };
 
-                                // sends an AddNode message to the new node
-                                let msg = ControllerToDataplane::AddNode {
-                                    remote_node_id: node.id as usize,
-                                    remote_addr: addr,
+                                // informs the new node to connect to an existing neighbor
+                                let msg = if neighbor_ids.contains(&node.id) {
+                                    ControllerToDataplane::AddNode {
+                                        remote_node_id: node.id as usize,
+                                        remote_addr: addr,
+                                    }
+                                } else {
+                                    ControllerToDataplane::AddNodeAddress {
+                                        remote_node_id: node.id as usize,
+                                        remote_addr: addr,
+                                    }
                                 };
 
-                                // informs the new node to connect to the existing node
                                 match write_arc
                                     .lock()
                                     .await
@@ -452,7 +462,7 @@ async fn handle_connection(
                                             Ok(buf) => Message::binary(buf),
                                             Err(e) => {
                                                 error!(
-                                                    "Failed to encode AddNode for {}: {}.",
+                                                    "Failed to encode the address of node {}: {}.",
                                                     node.id, e
                                                 );
                                                 continue;
@@ -462,11 +472,11 @@ async fn handle_connection(
                                     .await
                                 {
                                     Ok(_) => info!(
-                                        "Sent an AddNode message for node {} to node {}.",
+                                        "Sent the address of node {} to node {}.",
                                         node.id, node_id
                                     ),
                                     Err(e) => error!(
-                                        "Failed to send an AddNode message to node {}: {}.",
+                                        "Failed to send a peer's address to node {}: {}.",
                                         node_id, e
                                     ),
                                 }
@@ -488,7 +498,7 @@ async fn handle_connection(
                                 if let Some(neighbor_writer) = neighbor_writer {
                                     let addr_msg = ControllerToDataplane::AddNodeAddress {
                                         remote_node_id: node_id,
-                                        remote_max_server_addr: reciprocal_addr,
+                                        remote_addr: reciprocal_addr,
                                     };
 
                                     match neighbor_writer
@@ -1593,9 +1603,45 @@ mod tests {
     use serde_json::json;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use tokio::net::TcpListener;
-    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::{MaybeTlsStream, connect_async};
 
     use super::*;
+
+    fn context(db_pool: Pool<Postgres>) -> ConnectionContext {
+        ConnectionContext {
+            db_pool: Arc::new(db_pool),
+            config: Config::default(),
+            node_ws: NodeWriterMap::default(),
+            new_node_connected_sender: broadcast::channel(16).0,
+            topology_neighbors: Arc::default(),
+            multicast_snapshot_needed: false,
+        }
+    }
+
+    /// Connects a node and sends its StartUp message.
+    async fn join(
+        context: &ConnectionContext,
+        node_id: usize,
+        address: &str,
+    ) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (node, stream) = tokio::join!(connect_async(url), async {
+            accept_async(listener.accept().await.unwrap().0).await
+        });
+        let (mut node, _) = node.unwrap();
+        let (write, read) = stream.unwrap().split();
+        tokio::spawn(handle_connection(read, write, context.clone()));
+        let request = DataplaneToController::StartUp {
+            private_network_name: String::new(),
+            private_network_addr: address.into(),
+            public_network_addr: address.into(),
+            node_id: Some(node_id),
+        };
+        let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
+        node.send(request).await.unwrap();
+        node
+    }
 
     #[tokio::test]
     async fn a_node_is_not_connected_before_its_address_is_saved() {
@@ -1604,36 +1650,11 @@ mod tests {
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
             .port(database.local_addr().unwrap().port());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let (node, stream) = tokio::join!(connect_async(url), async {
-            accept_async(listener.accept().await.unwrap().0).await
-        });
-        let (mut node, _) = node.unwrap();
-        let (write, read) = stream.unwrap().split();
-        let node_ws = NodeWriterMap::default();
-        tokio::spawn(handle_connection(
-            read,
-            write,
-            ConnectionContext {
-                db_pool: Arc::new(PgPoolOptions::new().connect_lazy_with(options)),
-                config: Config::default(),
-                node_ws: node_ws.clone(),
-                new_node_connected_sender: broadcast::channel(1).0,
-                topology_neighbors: Arc::default(),
-                multicast_snapshot_needed: false,
-            },
-        ));
-        let request = DataplaneToController::StartUp {
-            private_network_name: String::new(),
-            private_network_addr: "127.0.0.1:1".into(),
-            public_network_addr: "127.0.0.1:1".into(),
-            node_id: Some(1),
-        };
-        let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
+        let context = context(PgPoolOptions::new().connect_lazy_with(options));
+        let node_ws = context.node_ws.clone();
 
         tokio::time::timeout(Duration::from_secs(10), async {
-            node.send(request).await.unwrap();
+            let mut node = join(&context, 1, "127.0.0.1:1").await;
             let (query, _) = database.accept().await.unwrap();
             let connected = node_ws.try_read().is_ok_and(|nodes| nodes.contains_key(&1));
             assert!(!connected, "others can read the address of its last run");
@@ -1646,6 +1667,55 @@ mod tests {
         })
         .await
         .expect("the registration ends when the database fails");
+    }
+
+    /// Needs PostgreSQL at `DATABASE_URL`.
+    #[cfg(feature = "postgres-tests")]
+    #[sqlx::test]
+    async fn max_mode_nodes_learn_the_new_address_of_every_peer_that_rejoins(
+        db_pool: Pool<Postgres>,
+    ) -> AnyResult<()> {
+        crate::db::apply_schema(&mut *db_pool.acquire().await?).await?;
+        let mut context = context(db_pool);
+        // Nodes 1 and 3 are not neighbors.
+        context.topology_neighbors = Arc::new(build_neighbor_index(&[(1, 2), (2, 3)]));
+        assert_ne!(context.config.max_server_port, 0);
+
+        let mut first = join(&context, 1, "192.0.2.1:8080").await;
+        for address in ["192.0.2.3:8080", "192.0.2.4:9090"] {
+            let mut third = join(&context, 3, address).await;
+            assert_eq!(
+                peer_address(&mut third).await,
+                (1, "192.0.2.1:8080".into()),
+                "the new node learns about a node that it has no link to"
+            );
+            assert_eq!(peer_address(&mut first).await, (3, address.into()));
+            third.close(None).await.unwrap();
+            while context.node_ws.read().await.contains_key(&3) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres-tests")]
+    async fn peer_address(
+        node: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ) -> (usize, String) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = node.next().await.unwrap().unwrap();
+                if let Ok(ControllerToDataplane::AddNodeAddress {
+                    remote_node_id,
+                    remote_addr,
+                }) = rmp_serde::from_slice(&message.into_data())
+                {
+                    return (remote_node_id, remote_addr);
+                }
+            }
+        })
+        .await
+        .expect("no address arrived")
     }
 
     #[test]

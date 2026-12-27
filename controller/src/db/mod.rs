@@ -18,6 +18,8 @@ pub use notifications::{
 };
 
 pub(crate) use group_routes::{RecomputedGroupRoutes, recompute_group_routes};
+#[cfg(all(test, feature = "postgres-tests"))]
+pub(crate) use schema::apply_schema;
 
 pub(crate) async fn insert_metric(
     pool: &sqlx::PgPool,
