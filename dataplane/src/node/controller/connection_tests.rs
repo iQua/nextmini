@@ -1,0 +1,322 @@
+use std::net::Ipv4Addr;
+
+use futures_util::{SinkExt, StreamExt};
+use nextmini_messages::{
+    ControllerToDataplane as Down, DataplaneToController as Up, NodeSpec, OperatingMode, Protocol,
+    SchedulingDiscipline,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Duration, timeout};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, frame::coding::CloseCode};
+use tokio_tungstenite::{WebSocketStream, accept_async};
+
+use super::{ControllerInterfaceHandle, LocalConfig};
+
+type Socket = WebSocketStream<TcpStream>;
+
+fn config(listener: &TcpListener) -> LocalConfig {
+    LocalConfig {
+        node_id: 1,
+        controller_addr: format!("ws://{}", listener.local_addr().unwrap()),
+        num_packet_processors: 1,
+        ..LocalConfig::default()
+    }
+}
+
+async fn accept(listener: &TcpListener) -> Socket {
+    timeout(Duration::from_secs(5), async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        assert!(matches!(
+            receive(&mut socket).await,
+            Up::StartUp {
+                node_id: Some(1),
+                ..
+            }
+        ));
+        socket
+    })
+    .await
+    .expect("node did not register")
+}
+
+async fn receive(socket: &mut Socket) -> Up {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Binary(data) => return rmp_serde::from_slice(&data).unwrap(),
+                Message::Ping(_) => (),
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("missing node message")
+}
+
+async fn send(socket: &mut Socket, msg: Down) {
+    socket
+        .send(Message::binary(rmp_serde::to_vec(&msg).unwrap()))
+        .await
+        .unwrap();
+}
+
+async fn reply(socket: &mut Socket, max_server_port: u16) {
+    send(
+        socket,
+        Down::StartUp {
+            node_id: 1,
+            net_mask: Ipv4Addr::new(255, 255, 0, 0),
+            virtual_base_addr: Ipv4Addr::new(10, 0, 0, 0),
+            user_space_base_addr: Ipv4Addr::new(10, 1, 0, 0),
+            external_base_addr: Ipv4Addr::new(10, 2, 0, 0),
+            max_server_port,
+            protocol: Protocol::Tcp,
+            scheduler_type: SchedulingDiscipline::Fifo,
+            node_spec: NodeSpec {
+                node_id: 1,
+                operating_mode: OperatingMode::Normal,
+            },
+        },
+    )
+    .await;
+}
+
+async fn start() -> (TcpListener, Socket, ControllerInterfaceHandle) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, socket) = tokio::join!(ControllerInterfaceHandle::new(config(&listener)), async {
+        let mut socket = accept(&listener).await;
+        reply(&mut socket, 0).await;
+        socket
+    });
+    (listener, socket, node.unwrap().0)
+}
+
+async fn install(socket: &mut Socket) {
+    send(socket, Down::InstallRoutes { routes: vec![] }).await;
+    send(socket, Down::InstallGroupDirectory { groups: vec![] }).await;
+    assert!(matches!(
+        receive(socket).await,
+        Up::NodeTopologyReady { node_id: 1 }
+    ));
+    send(socket, Down::TopologyReady).await;
+}
+
+#[tokio::test]
+async fn clean_close_and_connection_error_both_reconnect_and_report_ready() {
+    let (listener, mut socket, _node) = start().await;
+    install(&mut socket).await;
+    socket.close(None).await.unwrap();
+    let mut next = accept(&listener).await;
+    reply(&mut next, 0).await;
+    install(&mut next).await;
+    drop(next);
+    let mut last = accept(&listener).await;
+    reply(&mut last, 0).await;
+    install(&mut last).await;
+}
+
+#[tokio::test]
+async fn losing_the_first_reply_retries_startup() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, _socket) = tokio::join!(ControllerInterfaceHandle::new(config(&listener)), async {
+        drop(accept(&listener).await);
+        let mut next = accept(&listener).await;
+        reply(&mut next, 0).await;
+        next
+    });
+    assert_eq!(node.unwrap().0.config.max_server_port, 0);
+}
+
+async fn refuse(socket: &mut Socket) {
+    socket
+        .close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: "node ID 1 is already in use".into(),
+        }))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_id_at_first_start_is_an_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, ()) = tokio::join!(ControllerInterfaceHandle::new(config(&listener)), async {
+        refuse(&mut accept(&listener).await).await;
+    });
+    assert!(node.err().unwrap().contains("already in use"));
+}
+
+#[tokio::test]
+async fn reconnect_retries_a_busy_id_and_refuses_changed_settings() {
+    let (listener, socket, node) = start().await;
+    drop(socket);
+    refuse(&mut accept(&listener).await).await;
+    let mut changed = accept(&listener).await;
+    node.send(Up::JoinGroup { group_id: 5 }).await;
+    reply(&mut changed, 1234).await;
+    let result = timeout(Duration::from_secs(3), changed.next())
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, None | Some(Err(_) | Ok(Message::Close(_)))),
+        "{result:?}"
+    );
+    let mut same = accept(&listener).await;
+    reply(&mut same, 0).await;
+    assert!(matches!(
+        receive(&mut same).await,
+        Up::JoinGroup { group_id: 5 }
+    ));
+    assert_eq!(node.config.max_server_port, 0);
+}
+
+#[tokio::test]
+async fn unconfirmed_flow_reports_replay_in_order_without_metrics_probes_or_group_calls() {
+    let (listener, mut socket, node) = start().await;
+    let reports = [
+        Up::UserFlowStart { flows: vec![] },
+        Up::Metrics { metrics: vec![] },
+        Up::AppFlowStart { appflows: vec![] },
+        Up::CreateGroup {
+            label: "only once".into(),
+        },
+        Up::RouteAssigned {
+            assignments: vec![],
+        },
+        Up::ProbeLinkResult {
+            probe_id: 1,
+            from_node_id: 1,
+            to_node_id: 2,
+            bandwidth_mbps: 1.0,
+        },
+        Up::FlowFinished { flows: vec![] },
+    ];
+    for report in reports {
+        let wire = rmp_serde::to_vec(&report).unwrap();
+        node.send(report).await;
+        assert_eq!(
+            rmp_serde::to_vec(&receive(&mut socket).await).unwrap(),
+            wire
+        );
+    }
+    drop(socket);
+    let mut next = accept(&listener).await;
+    node.send(Up::LeaveGroup { group_id: 8 }).await;
+    reply(&mut next, 0).await;
+    assert!(matches!(receive(&mut next).await, Up::UserFlowStart { .. }));
+    assert!(matches!(receive(&mut next).await, Up::AppFlowStart { .. }));
+    assert!(matches!(receive(&mut next).await, Up::RouteAssigned { .. }));
+    assert!(matches!(receive(&mut next).await, Up::FlowFinished { .. }));
+    assert!(matches!(
+        receive(&mut next).await,
+        Up::LeaveGroup { group_id: 8 }
+    ));
+}
+
+#[tokio::test]
+async fn disconnected_queue_keeps_the_latest_16384_messages() {
+    let (listener, socket, node) = start().await;
+    drop(socket);
+    let mut next = accept(&listener).await;
+    for group_id in 1..=16_386 {
+        node.send(Up::JoinGroup { group_id }).await;
+    }
+    reply(&mut next, 0).await;
+    for expected in 3..=16_386 {
+        let Up::JoinGroup { group_id } = receive(&mut next).await else {
+            panic!("missing queued group call");
+        };
+        assert_eq!(group_id, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_peer_known_when_topology_was_ready_is_not_dialed_after_reconnecting() {
+    let (listener, mut socket, _node) = start().await;
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = peer.local_addr().unwrap().to_string();
+    send(
+        &mut socket,
+        Down::AddNodeAddress {
+            remote_node_id: 2,
+            remote_addr: addr.clone(),
+        },
+    )
+    .await;
+    install(&mut socket).await;
+    socket.close(None).await.unwrap();
+    let mut next = accept(&listener).await;
+    reply(&mut next, 0).await;
+    send(
+        &mut next,
+        Down::AddNode {
+            remote_node_id: 2,
+            remote_addr: addr,
+        },
+    )
+    .await;
+    install(&mut next).await;
+    assert!(
+        timeout(Duration::from_millis(50), peer.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_pong_only_confirms_reports_written_before_its_ping() {
+    let (listener, mut socket, node) = start().await;
+    node.send(Up::UserFlowStart { flows: vec![] }).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        Up::UserFlowStart { .. }
+    ));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::resume();
+    let ping = timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Ping(counter) = ping else {
+        panic!("expected ping")
+    };
+    assert_eq!(counter.len(), 8);
+    socket.flush().await.unwrap();
+    node.send(Up::FlowFinished { flows: vec![] }).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        Up::FlowFinished { .. }
+    ));
+    // Send a duplicate pong after the finish. It still only covers the start.
+    socket.send(Message::Pong(counter)).await.unwrap();
+    install(&mut socket).await;
+    drop(socket);
+
+    let mut next = accept(&listener).await;
+    reply(&mut next, 0).await;
+    node.send(Up::JoinGroup { group_id: 8 }).await;
+    assert!(matches!(receive(&mut next).await, Up::FlowFinished { .. }));
+    assert!(matches!(
+        receive(&mut next).await,
+        Up::JoinGroup { group_id: 8 }
+    ));
+}
+
+#[tokio::test]
+async fn an_unanswered_startup_times_out_and_retries() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, _socket) = tokio::join!(ControllerInterfaceHandle::new(config(&listener)), async {
+        let _silent = accept(&listener).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        let mut next = accept(&listener).await;
+        reply(&mut next, 0).await;
+        next
+    });
+    assert_eq!(node.unwrap().0.config.max_server_port, 0);
+}

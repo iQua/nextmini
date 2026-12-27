@@ -172,10 +172,6 @@ def test_second_run_where_nodes_start_together_on_the_same_database():
         check_every_pair(net)
 
 
-class NoReconnections(AssertionError):
-    pass
-
-
 @pytest.fixture(scope="module", params=CASES, ids=lambda p: f"{p[0]}-{p[1]}")
 def restarted_controller(request):
     with Nextmini(*request.param) as net:
@@ -191,23 +187,10 @@ def test_controller_restart_preserves_node_rows(restarted_controller):
     assert net.registered_ids() == list(range(1, net.size + 1))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=NoReconnections,
-    reason="Ping survives controller restart, but after 15 s no node has reconnected",
-)
 def test_controller_restart_restores_registration(restarted_controller):
     net = restarted_controller
     expected = list(range(1, net.size + 1))
-    try:
-        until(lambda: net.registrations() == net.size, "nodes reconnecting to the new controller")
-    except TimeoutError:
-        assert all(node.running() for node in net.nodes)
-        assert net.hosts[0].ping(net.address(-1))
-        if net.registrations() == 0 and net.registered_ids() == expected:
-            raise NoReconnections(
-                f"{net.protocol}: ping works after 15 s, but 0/{net.size} control sessions"
-            ) from None
-        raise
+    until(lambda: net.registrations() == net.size, "nodes reconnecting to the new controller")
+    assert all(node.running() for node in net.nodes)
     assert net.hosts[0].ping(net.address(-1))
     until(lambda: net.registered_ids() == expected, "all nodes registered")

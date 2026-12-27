@@ -701,7 +701,7 @@ async fn handle_connection(
                             match sqlx::query(
                                 r#"
                                 UPDATE flows
-                                SET start_time = $2, is_finished = FALSE
+                                SET start_time = $2
                                 WHERE id = $1
                                 "#,
                             )
@@ -1699,6 +1699,41 @@ mod tests {
         };
         assert_eq!(refusal.reason.as_str(), "node ID 3 is already in use");
         assert!(Arc::ptr_eq(&context.node_ws.read().await[&3], &writer));
+    }
+
+    #[cfg(feature = "postgres-tests")]
+    #[sqlx::test]
+    async fn replaying_a_start_does_not_reopen_a_finished_flow(
+        db_pool: Pool<Postgres>,
+    ) -> AnyResult<()> {
+        crate::db::apply_schema(&mut *db_pool.acquire().await?).await?;
+        let id: i32 = sqlx::query_scalar(
+            "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes, start_time, finish_time, is_finished)
+             VALUES (1, 2, 'bytes', 1000, 10, 50, TRUE) RETURNING id",
+        ).fetch_one(&db_pool).await?;
+        let context = context(db_pool.clone());
+        let mut node = join(&context, 1, "127.0.0.1:1").await;
+        let start = DataplaneToController::UserFlowStart {
+            flows: vec![nextmini_messages::UserFlowStart {
+                controller_id: id,
+                flow_id: [0; 16],
+                start_time: 10,
+            }],
+        };
+        node.send(Message::binary(rmp_serde::to_vec(&start)?))
+            .await?;
+        node.send(Message::Ping(vec![1].into())).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(node.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+        })
+        .await?;
+        let row: (bool, i64, i64) =
+            sqlx::query_as("SELECT is_finished, start_time, finish_time FROM flows WHERE id = $1")
+                .bind(id)
+                .fetch_one(&db_pool)
+                .await?;
+        assert_eq!(row, (true, 10, 50));
+        Ok(())
     }
 
     /// Needs PostgreSQL at `DATABASE_URL`.
