@@ -1,124 +1,61 @@
 use std::net::Ipv4Addr;
 use std::ops::Deref;
-use std::sync::Mutex;
 
 use byteorder::{BigEndian, ByteOrder};
 use bytes::{Bytes, BytesMut};
 
-use crate::node::flow;
-use crate::node::{FlowId, RECEIVE_BUF_SIZE};
-
-static PACKET_BUFFER_POOL: Mutex<Vec<BytesMut>> = Mutex::new(Vec::new());
+use crate::node::{FlowId, flow};
 
 /// Maximum serialized IPv4 packet size supported by the packet envelope.
 pub(crate) const MAX_FRAMED_PACKET_SIZE: usize = u16::MAX as usize;
 /// IPv4, TCP, and private lossless-option bytes around a lossless frame.
 pub(crate) const LOSSLESS_TRANSPORT_OVERHEAD: usize = 20 + 20 + 16;
 
-/// A reusable packet buffer backed by a global pool.
-#[derive(Debug)]
-pub struct PacketBuf {
-    buf: Option<BytesMut>,
-    pooled: bool,
-}
-
-impl Default for PacketBuf {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Debug, Default)]
+pub struct PacketBuf(BytesMut);
 
 impl PacketBuf {
-    /// Acquires a buffer from the global pool, allocating on demand.
     pub fn new() -> Self {
-        let mut pool = PACKET_BUFFER_POOL.lock().unwrap();
-        let mut buf = pool
-            .pop()
-            .unwrap_or_else(|| BytesMut::with_capacity(RECEIVE_BUF_SIZE));
-        buf.truncate(0);
-        PacketBuf {
-            buf: Some(buf),
-            pooled: true,
-        }
+        Self::default()
     }
 
     /// Wraps an existing vector without copying the contents.
     pub fn from_vec(vec: Vec<u8>) -> Self {
-        let bytes = Bytes::from(vec);
-        PacketBuf {
-            buf: Some(BytesMut::from(bytes)),
-            pooled: false,
-        }
+        Self(BytesMut::from(Bytes::from(vec)))
     }
 
-    /// Wraps an existing BytesMut (used internally for zero-copy splits).
     pub fn from_bytes_mut(bytes: BytesMut) -> Self {
-        PacketBuf {
-            buf: Some(bytes),
-            pooled: false,
-        }
+        Self(bytes)
     }
 
-    /// Ensures the buffer has space for `len` bytes and exposes them as a slice.
-    /// The returned slice may contain uninitialised data; callers must fully
-    /// overwrite it before using.
+    /// Prepares a writable slice of the requested size for the next read.
     pub fn prepare_uninit(&mut self, len: usize) -> &mut [u8] {
-        let buf = self.buf.as_mut().expect("packet buffer already released");
-        if buf.capacity() < len {
-            // BytesMut::reserve() grows relative to the current length, not the
-            // current capacity.
-            buf.reserve(len.saturating_sub(buf.len()));
-        }
-        let current_len = buf.len();
-        if len > current_len {
-            unsafe {
-                buf.set_len(len);
-            }
-        } else {
-            buf.truncate(len);
-        }
-        buf.as_mut()
+        self.0.resize(len, 0);
+        &mut self.0
     }
 
-    /// Shrinks the logical length to `len`.
     pub fn truncate(&mut self, len: usize) {
-        if let Some(buf) = self.buf.as_mut() {
-            buf.truncate(len);
-        }
+        self.0.truncate(len);
     }
 
-    /// Consumes the buffer and freezes its contents into shared `Bytes`.
-    ///
-    /// A pooled buffer is detached from the pool: it is not returned on drop, so the pool
-    /// allocates a replacement on demand and never hands out storage the `Bytes` still views.
-    pub fn into_bytes(mut self) -> Bytes {
-        self.buf
-            .take()
-            .expect("packet buffer already released")
-            .freeze()
+    pub fn into_bytes(self) -> Bytes {
+        self.0.freeze()
     }
 
-    /// Returns the current length of valid data.
     pub fn len(&self) -> usize {
-        self.buf.as_ref().map(|b| b.len()).unwrap_or(0)
+        self.0.len()
     }
 
-    /// Indicates whether the buffer currently holds any bytes.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.0.is_empty()
     }
 
-    /// Provides read-only access to the stored bytes.
     pub fn as_slice(&self) -> &[u8] {
-        self.deref()
+        &self.0
     }
 
-    /// Provides mutable access to the currently initialised bytes.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.buf
-            .as_mut()
-            .expect("packet buffer already released")
-            .as_mut()
+        &mut self.0
     }
 }
 
@@ -126,7 +63,7 @@ impl Deref for PacketBuf {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        self.buf.as_ref().map(|b| b.as_ref()).unwrap_or(&[])
+        &self.0
     }
 }
 
@@ -134,20 +71,6 @@ impl Deref for PacketBuf {
 impl AsRef<[u8]> for PacketBuf {
     fn as_ref(&self) -> &[u8] {
         self.deref()
-    }
-}
-
-impl Drop for PacketBuf {
-    fn drop(&mut self) {
-        if self.pooled
-            && let Some(mut buf) = self.buf.take()
-        {
-            buf.truncate(0);
-            if buf.capacity() > RECEIVE_BUF_SIZE * 4 {
-                buf = BytesMut::with_capacity(RECEIVE_BUF_SIZE);
-            }
-            PACKET_BUFFER_POOL.lock().unwrap().push(buf);
-        }
     }
 }
 
@@ -183,7 +106,7 @@ pub struct Packet {
 }
 
 /// QUIC provides immutable slices that can outlive the stream read. The other
-/// readers still fill a writable buffer and keep its original pool lifetime.
+/// readers fill a writable buffer.
 #[derive(Debug)]
 enum PacketData {
     Buffer(PacketBuf),
@@ -334,7 +257,7 @@ impl Packet {
     pub fn into_bytes(self) -> Bytes {
         let packet_size = self.packet_size;
         let bytes = match self.buffer {
-            PacketData::Buffer(buf) => Bytes::from_owner(buf),
+            PacketData::Buffer(buf) => buf.into_bytes(),
             PacketData::Shared(bytes) => bytes,
         };
         if bytes.len() > packet_size {
@@ -559,8 +482,9 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn existing_packet_buffers_remain_writable() {
+    fn new_and_existing_packet_buffers_are_writable() {
         for mut buf in [
+            PacketBuf::new(),
             PacketBuf::from_vec(vec![1, 2]),
             PacketBuf::from_bytes_mut(BytesMut::from(&[3, 4][..])),
         ] {
@@ -620,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn into_tcp_payload_bytes_returns_payload_of_unpooled_packet() {
+    fn into_tcp_payload_bytes_returns_payload_of_a_vector() {
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
@@ -633,13 +557,13 @@ mod tests {
     }
 
     #[test]
-    fn into_tcp_payload_bytes_survives_pool_reuse_for_pooled_packets() {
+    fn into_tcp_payload_bytes_keeps_the_receive_buffer_alive() {
         let wire = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
             Ipv4Addr::new(10, 0, 0, 2),
             5000,
-            b"pooled payload",
+            b"receive payload",
         );
         let mut buf = PacketBuf::new();
         buf.prepare_uninit(wire.packet_size)
@@ -648,12 +572,13 @@ mod tests {
             .into_tcp_payload_bytes()
             .expect("tcp payload");
 
-        // Churn the pool: a buffer wrongly returned to it would be handed out and overwritten.
         for _ in 0..4 {
             let mut churn = PacketBuf::new();
-            churn.prepare_uninit(RECEIVE_BUF_SIZE).fill(0xFF);
+            churn
+                .prepare_uninit(crate::node::RECEIVE_BUF_SIZE)
+                .fill(0xFF);
         }
-        assert_eq!(&payload[..], b"pooled payload");
+        assert_eq!(&payload[..], b"receive payload");
     }
 
     #[test]
