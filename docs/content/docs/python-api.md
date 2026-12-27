@@ -19,7 +19,7 @@ pip install target/wheels/nextmini_py-*.whl
 
 ## Start a dataplane object
 
-The constructor takes a node TOML path and returns a live runtime handle.
+The constructor takes a node TOML path and returns a live runtime handle. It raises `RuntimeError` if the controller's first message is not the reply to the node's start-up request, or if the controller closes the connection without a reply.
 
 ```python
 import nextmini_py as nm
