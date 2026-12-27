@@ -1,12 +1,12 @@
 use ahash::AHashMap;
-use tokio;
 #[cfg(not(target_os = "linux"))]
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 #[cfg(target_os = "linux")]
 use tokio_splice::zero_copy_bidirectional;
-use tracing::{error, info};
+use tracing::{debug, error, info, warn};
 
 use nextmini_messages::RoutingTableEntry;
 
@@ -16,8 +16,10 @@ use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorPacket;
 use crate::node::route::RoutingTable;
-use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::{FlowId, FlowIdExt, NodeId};
+
+/// How many packets the connector handles before it looks at its messages again.
+const PACKET_BATCH: usize = 64;
 
 pub enum ConnectorMessage {
     AddNodeAddress(NodeId, String),
@@ -27,6 +29,9 @@ pub enum ConnectorMessage {
     SetFlowStatsReporter(Box<FlowStatsReporterHandle>),
 }
 
+/// Assigns packets and incoming connections to flows in max mode. Each flow has a task that owns
+/// its connection. The connector never waits for the network, except for the queue of a connected
+/// flow when backpressure is on.
 pub struct Connector {
     /// receives packets from the processor handle at the src node in max mode
     packet_receiver: mpsc::Receiver<ProcessorPacket>,
@@ -43,8 +48,14 @@ pub struct Connector {
     /// the remote node addresses
     node_addresses: AHashMap<NodeId, String>,
 
-    /// a hashmap for the schedulers in max mode
-    schedulers: AHashMap<FlowId, SchedulerHandle>,
+    /// the queues of the flows that start or end at this node
+    flows: AHashMap<FlowId, mpsc::Sender<Packet>>,
+
+    /// one task for each connection, which returns the flow that it served
+    tasks: JoinSet<FlowId>,
+
+    /// if true, waits for space in the queue of a flow instead of dropping the packet
+    backpressure: bool,
 
     /// optional flow stats reporter for route reporting
     flowstats_reporter: Option<FlowStatsReporterHandle>,
@@ -60,35 +71,36 @@ impl Connector {
             packet_receiver,
             message_receiver,
             tcp_max_client: None,
+            backpressure: config.channel_backpressure,
             routing_table: RoutingTable::new(config),
             node_addresses: AHashMap::new(),
-            schedulers: AHashMap::new(),
+            flows: AHashMap::new(),
+            tasks: JoinSet::new(),
             flowstats_reporter: None,
         }
     }
 
     pub async fn run(&mut self) {
+        let mut batch = Vec::with_capacity(PACKET_BATCH);
         loop {
             tokio::select! {
-                // waits for a first packet or a message
-                Some(msg) = self.packet_receiver.recv() => {
-                    match msg {
-                        // starts a batch with the first packet
-                        ProcessorPacket::ProcessPacket(first_packet) => {
-                            self.process_packet(first_packet).await;
-
-                            // starts processing packets in batches
-                            while let Ok(ProcessorPacket::ProcessPacket(packet)) =
-                                self.packet_receiver.try_recv()
-                            {
-                                self.process_packet(packet).await;
-                            }
+                1.. = self.packet_receiver.recv_many(&mut batch, PACKET_BATCH) => {
+                    for message in batch.drain(..) {
+                        if let ProcessorPacket::ProcessPacket(packet) = message {
+                            self.process_packet(packet).await;
                         }
-                        ProcessorPacket::SendLinkProbePackets { .. } => {}
                     }
                 }
                 Some(msg) = self.message_receiver.recv() => {
-                    self.handle_message(msg).await;
+                    self.handle_message(msg);
+                }
+                Some(ended) = self.tasks.join_next() => {
+                    // A newer connection may carry the same flow by now.
+                    if let Ok(flow_id) = ended
+                        && self.flows.get(&flow_id).is_some_and(|queue| queue.is_closed())
+                    {
+                        self.flows.remove(&flow_id);
+                    }
                 }
                 else => {
                     info!("Connector channels closed; connector task exiting.");
@@ -98,7 +110,7 @@ impl Connector {
         }
     }
 
-    async fn handle_message(&mut self, msg: ConnectorMessage) {
+    fn handle_message(&mut self, msg: ConnectorMessage) {
         match msg {
             ConnectorMessage::ConnectTcpMaxClient(tcp_max_client) => {
                 self.tcp_max_client = Some(*tcp_max_client);
@@ -110,7 +122,7 @@ impl Connector {
                 self.routing_table.install_routes(routes);
             }
             ConnectorMessage::InboundMaxRequest(flow_id, stream) => {
-                self.handle_inbound_request(flow_id, stream).await;
+                self.handle_inbound_request(flow_id, stream);
             }
             ConnectorMessage::SetFlowStatsReporter(flowstats_reporter) => {
                 self.flowstats_reporter = Some(*flowstats_reporter);
@@ -118,75 +130,13 @@ impl Connector {
         }
     }
 
-    /// Processes packets at the source node.
+    /// Sends a packet of this node on the connection of its flow, or opens one for it.
     async fn process_packet(&mut self, packet: Packet) {
         let flow_id = packet.flow_id;
+        let Some(packet) = self.enqueue(packet).await else {
+            return;
+        };
 
-        // sends directly when the TCP max connection is already established, or initiates a new connection
-        if let Some(scheduler) = self.schedulers.get(&flow_id) {
-            // if the scheduler is already initialized at the source node, sends the packet to the next hop directly
-            scheduler.send(packet).await;
-        } else {
-            // if the scheduler is not initialized, initiates a new connection for the first packet of the flow
-
-            // obtains the next hop id from the routing table
-            let next_hop_id = match self
-                .routing_table
-                .get_next_hop_by_flow(flow_id, self.flowstats_reporter.as_ref())
-            {
-                Ok(next_hop_id) => next_hop_id,
-                Err(e) => {
-                    error!("Error getting the next hop: {}", e);
-                    return;
-                }
-            };
-
-            if next_hop_id == self.routing_table.local_id {
-                error!(
-                    "Connector received a flow {} destined for the local node; dropping packet.",
-                    flow_id
-                );
-                return;
-            }
-
-            // obtains the remote address for the next hop node
-            let remote_addr = match self.node_addresses.get(&next_hop_id) {
-                Some(addr) => addr.clone(),
-                None => {
-                    error!("No remote address found for node id: {}", next_hop_id);
-                    return;
-                }
-            };
-
-            let tcp_max_client = match self.tcp_max_client.as_ref() {
-                Some(client) => client,
-                None => {
-                    error!(
-                        "TCP Max client not yet connected; dropping packet for {}.",
-                        flow_id
-                    );
-                    return;
-                }
-            };
-
-            // establishes a TCP max connection to the next-hop node
-            let stream = tcp_max_client.connect(packet.flow_id, &remote_addr).await;
-
-            // initializes a scheduler which is then stored and used for all subsequent packets in that flow
-            let scheduler = tcp_max_client
-                .initialize_scheduler(stream, next_hop_id)
-                .await;
-
-            // sends the first packet of the flow with the new scheduler
-            scheduler.send(packet).await;
-
-            // stores the flow id to the scheduler into hashmap for sending subsequent packets
-            self.schedulers.insert(flow_id, scheduler);
-        }
-    }
-
-    /// Handles an inbound request as the destination node or as a relay node.
-    async fn handle_inbound_request(&mut self, flow_id: FlowId, mut inbound_stream: TcpStream) {
         let next_hop_id = match self
             .routing_table
             .get_next_hop_by_flow(flow_id, self.flowstats_reporter.as_ref())
@@ -198,61 +148,128 @@ impl Connector {
             }
         };
 
-        let tcp_max_client = self.tcp_max_client.as_ref().unwrap();
-
-        // handles flows where this node is the final destination
         if next_hop_id == self.routing_table.local_id {
-            // creates a new scheduler for response packets
-            let scheduler = tcp_max_client
-                .initialize_scheduler(inbound_stream, next_hop_id)
+            error!(
+                "Connector received a flow {} destined for the local node; dropping packet.",
+                flow_id
+            );
+            return;
+        }
+
+        // obtains the remote address for the next hop node
+        let Some(remote_addr) = self.node_addresses.get(&next_hop_id).cloned() else {
+            error!("No remote address found for node id: {}", next_hop_id);
+            return;
+        };
+
+        let connect = async move { TcpMaxClient::connect(flow_id, &remote_addr).await };
+        self.start_flow(flow_id, next_hop_id, connect, Some(packet));
+    }
+
+    /// Returns the packet if its flow has no connection, or only one that has ended.
+    async fn enqueue(&self, packet: Packet) -> Option<Packet> {
+        let Some(queue) = self.flows.get(&packet.flow_id) else {
+            return Some(packet);
+        };
+        if self.backpressure {
+            return queue.send(packet).await.err().map(|error| error.0);
+        }
+        match queue.try_send(packet) {
+            Ok(()) => None,
+            Err(mpsc::error::TrySendError::Full(packet)) => {
+                debug!(packet.flow_id, "The queue of a max-mode flow is full");
+                None
+            }
+            Err(mpsc::error::TrySendError::Closed(packet)) => Some(packet),
+        }
+    }
+
+    /// Starts the task of a flow. If the flow already has a connection, that one only receives
+    /// from now on: the peer may have opened the new one because the old one is broken.
+    fn start_flow(
+        &mut self,
+        flow_id: FlowId,
+        remote_node_id: NodeId,
+        connect: impl Future<Output = std::io::Result<TcpStream>> + Send + 'static,
+        first: Option<Packet>,
+    ) {
+        let Some(client) = self.tcp_max_client.clone() else {
+            error!(
+                "TCP Max client not yet connected; dropping packet for {}.",
+                flow_id
+            );
+            return;
+        };
+        let (queue, packets) = client.queue();
+        if let Some(packet) = first {
+            let _ = queue.try_send(packet);
+        }
+        self.flows.insert(flow_id, queue);
+        self.tasks.spawn(async move {
+            client
+                .carry(flow_id, remote_node_id, connect, packets)
                 .await;
+            flow_id
+        });
+    }
 
-            // reverses the flow ID and stores it in a hashmap from flow IDs to schedulers. This is for sending
-            // response packets from the destination node to the source node
-            self.schedulers.insert(flow_id.reverse(), scheduler);
+    /// Handles an inbound request as the destination node or as a relay node.
+    fn handle_inbound_request(&mut self, flow_id: FlowId, stream: TcpStream) {
+        let next_hop_id = match self
+            .routing_table
+            .get_next_hop_by_flow(flow_id, self.flowstats_reporter.as_ref())
+        {
+            Ok(next_hop_id) => next_hop_id,
+            Err(e) => {
+                error!("Error getting the next hop: {}", e);
+                return;
+            }
+        };
+
+        if next_hop_id == self.routing_table.local_id {
+            // The flow ends here. Response packets have the reversed flow ID and go back on the
+            // same connection.
+            let connected = std::future::ready(Ok(stream));
+            self.start_flow(flow_id.reverse(), next_hop_id, connected, None);
         } else {
-            // handles flows that need to be forwarded to the next hop as a relay node
-
-            // obtains the next hop address from the hashmap of node addresses (only stored for dataplane nodes)
-            let next_hop_addr = match self.node_addresses.get(&next_hop_id) {
-                Some(addr) => addr.clone(),
-                // redirects to the external server if the next hop is not a registered node (for sending external traffic)
-                None => {
-                    let external_server_addr =
-                        format!("{}:{}", flow_id.dst_ip(), flow_id.dst_port());
-
-                    info!(
-                        "No remote address found for node id: {}, redirecting to external server: {}",
-                        next_hop_id, external_server_addr
-                    );
-
-                    external_server_addr
-                }
-            };
-
-            // connect to next hop. For external servers, skip sending max header.
-            let mut outbound_stream = if self.node_addresses.contains_key(&next_hop_id) {
-                // obtains the [0x06] + flow_id stream to the next hop
-                tcp_max_client.connect(flow_id, &next_hop_addr).await
-            } else {
-                // for external servers, skip sending max header and flow id
-                tcp_max_client.connect_without_header(&next_hop_addr).await
-            };
-
-            // spawns a task to splice data between inbound and outbound streams (zero-copy on Linux)
-            tokio::spawn(async move {
-                match splice_bidirectional(&mut inbound_stream, &mut outbound_stream).await {
-                    Ok((upstream_bytes, downstream_bytes)) => {
-                        info!(
-                            "Spliced connection for flow {} to {} (upstream: {} bytes, downstream: {} bytes).",
-                            flow_id, next_hop_addr, upstream_bytes, downstream_bytes
-                        );
-                    }
-                    Err(e) => {
-                        error!("Error during splicing for flow {}: {}.", flow_id, e);
-                    }
-                }
+            // Addresses are stored only for dataplane nodes. Any other next hop is an external
+            // server.
+            let next_hop_addr = self.node_addresses.get(&next_hop_id).cloned();
+            self.tasks.spawn(async move {
+                relay(flow_id, stream, next_hop_addr).await;
+                flow_id
             });
+        }
+    }
+}
+
+/// Connects to the next hop and joins the two connections until both directions have ended.
+async fn relay(flow_id: FlowId, mut inbound: TcpStream, next_hop_addr: Option<String>) {
+    let (addr, connected) = match next_hop_addr {
+        Some(addr) => {
+            let connected = TcpMaxClient::connect(flow_id, &addr).await;
+            (addr, connected)
+        }
+        None => {
+            let addr = format!("{}:{}", flow_id.dst_ip(), flow_id.dst_port());
+            let connected = TcpMaxClient::connect_external(&addr).await;
+            (addr, connected)
+        }
+    };
+    let mut outbound = match connected {
+        Ok(stream) => stream,
+        // Closing the inbound connection tells the previous hop.
+        Err(error) => return warn!(flow_id, addr, %error, "Failed to connect a relayed flow"),
+    };
+    match splice_bidirectional(&mut inbound, &mut outbound).await {
+        Ok((upstream_bytes, downstream_bytes)) => {
+            info!(
+                "Spliced connection for flow {} to {} (upstream: {} bytes, downstream: {} bytes).",
+                flow_id, addr, upstream_bytes, downstream_bytes
+            );
+        }
+        Err(e) => {
+            error!("Error during splicing for flow {}: {}.", flow_id, e);
         }
     }
 }
@@ -271,4 +288,306 @@ async fn splice_bidirectional(
     outbound_stream: &mut TcpStream,
 ) -> std::io::Result<(u64, u64)> {
     copy_bidirectional(inbound_stream, outbound_stream).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use nextmini_messages::RouteForwardingMode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::node::controller::interface::ControllerInterfaceHandle;
+    use crate::node::controller::reporter::ControllerReporterHandle;
+    use crate::node::network::framing;
+    use crate::node::processor::ProcessorHandle;
+
+    const WAIT: Duration = Duration::from_secs(5);
+    const FIN: u8 = 0x11;
+    const ACK: u8 = 0x10;
+    const RST: u8 = 0x04;
+
+    /// Node 1 in max mode. The other nodes are sockets of the test.
+    struct Node {
+        packets: mpsc::Sender<ProcessorPacket>,
+        messages: mpsc::Sender<ConnectorMessage>,
+        delivered: mpsc::Receiver<ProcessorPacket>,
+    }
+
+    impl Node {
+        /// Each neighbour is the next hop for its own address.
+        async fn new(config: LocalConfig, neighbours: &[(NodeId, SocketAddr)]) -> Self {
+            let config = LocalConfig {
+                node_id: 1,
+                ..config
+            };
+            let (packets, packet_receiver) = mpsc::channel(config.channel_capacity);
+            let (messages, message_receiver) = mpsc::channel(config.channel_capacity);
+            let mut connector = Connector::new(packet_receiver, message_receiver, config.clone());
+            tokio::spawn(async move { connector.run().await });
+
+            let (processors, delivered) =
+                ProcessorHandle::new_sequential_stub_for_test(config.clone());
+            let (controller, _reports) = ControllerInterfaceHandle::test_handle();
+            let reporter = ControllerReporterHandle::new(controller, 60);
+            let client = TcpMaxClient::new(config, processors, reporter);
+            let mut setup = vec![ConnectorMessage::ConnectTcpMaxClient(Box::new(client))];
+            let route = |route_id, src_node_id, dst_node_id, next_hop| RoutingTableEntry {
+                route_id,
+                next_hops: vec![next_hop],
+                src_node_id,
+                dst_node_id,
+                forward_mode: RouteForwardingMode::Unicast,
+            };
+            let mut routes = Vec::new();
+            for &(id, address) in neighbours {
+                setup.push(ConnectorMessage::AddNodeAddress(id, address.to_string()));
+                routes.push(route(10 * id, 1, id, id));
+                routes.push(route(10 * id + 1, 9, id, id));
+                routes.push(route(10 * id + 2, id, 1, 1));
+            }
+            setup.push(ConnectorMessage::UpdateRoutingTable(routes));
+            for message in setup {
+                messages.send(message).await.unwrap();
+            }
+            // The connector takes packets and messages in any order.
+            while messages.capacity() < messages.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+            Self {
+                packets,
+                messages,
+                delivered,
+            }
+        }
+
+        async fn send(&self, packet: Packet) {
+            self.packets
+                .send(ProcessorPacket::ProcessPacket(packet))
+                .await
+                .unwrap();
+        }
+
+        async fn delivered(&mut self) -> Packet {
+            match timeout(WAIT, self.delivered.recv()).await {
+                Ok(Some(ProcessorPacket::ProcessPacket(packet))) => packet,
+                _ => panic!("no packet was delivered"),
+            }
+        }
+
+        /// Hands over a connection that a peer opened for this flow, and returns the peer's end.
+        async fn inbound(&self, flow_id: FlowId) -> TcpStream {
+            let (peer, stream) = connected().await;
+            self.messages
+                .send(ConnectorMessage::InboundMaxRequest(flow_id, stream))
+                .await
+                .unwrap();
+            peer
+        }
+    }
+
+    async fn listen() -> (TcpListener, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    async fn connected() -> (TcpStream, TcpStream) {
+        let (listener, address) = listen().await;
+        let (peer, stream) = tokio::join!(TcpStream::connect(address), listener.accept());
+        (peer.unwrap(), stream.unwrap().0)
+    }
+
+    /// Nothing listens here.
+    async fn dead_address() -> SocketAddr {
+        listen().await.1
+    }
+
+    fn packet(src: u8, dst: u8, flags: u8, data: &[u8]) -> Packet {
+        let packet = Packet::build_ipv4_tcp_packet(
+            Ipv4Addr::new(10, 0, 0, src),
+            4000,
+            Ipv4Addr::new(10, 0, 0, dst),
+            5000,
+            data,
+        );
+        let mut bytes = packet.bytes().to_vec();
+        bytes[33] = flags;
+        Packet::from_vec(bytes)
+    }
+
+    /// The reply to `packet(dst, src)`.
+    fn reply(src: u8, dst: u8, flags: u8) -> Packet {
+        let mut bytes = packet(src, dst, flags, b"").bytes().to_vec();
+        bytes[20..24].copy_from_slice(&[0x13, 0x88, 0x0f, 0xa0]); // port 5000 to 4000
+        Packet::from_vec(bytes)
+    }
+
+    async fn accept(listener: &TcpListener) -> (FlowId, TcpStream) {
+        let (mut stream, _) = timeout(WAIT, listener.accept())
+            .await
+            .expect("no connection for the flow")
+            .unwrap();
+        assert_eq!(timeout(WAIT, stream.read_u8()).await.unwrap().unwrap(), 6);
+        let flow_id = timeout(WAIT, stream.read_u128()).await.unwrap().unwrap();
+        (flow_id, stream)
+    }
+
+    async fn expect_packet(stream: &mut TcpStream, packet: &Packet) {
+        let received = timeout(WAIT, framing::read_packet(stream))
+            .await
+            .expect("no packet arrived")
+            .unwrap();
+        assert_eq!(received.bytes(), packet.bytes());
+    }
+
+    async fn expect_closed(stream: &mut TcpStream) {
+        let read = timeout(WAIT, stream.read(&mut [0]))
+            .await
+            .expect("the connection stays open");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    }
+
+    async fn write(stream: &mut TcpStream, packet: Packet) {
+        framing::write_packets(stream, &[packet]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dead_next_hop_does_not_delay_a_flow_to_another_node() {
+        let (alive, address) = listen().await;
+        let node = Node::new(
+            LocalConfig::default(),
+            &[(2, dead_address().await), (3, address)],
+        )
+        .await;
+        node.send(packet(1, 2, ACK, b"")).await;
+        let first = packet(1, 3, ACK, b"hello");
+        node.send(first.clone()).await;
+        let (flow_id, mut stream) = accept(&alive).await;
+        assert_eq!(flow_id, first.flow_id);
+        expect_packet(&mut stream, &first).await;
+    }
+
+    #[tokio::test]
+    async fn packets_for_a_dead_next_hop_do_not_block_the_connector_with_backpressure() {
+        let (alive, address) = listen().await;
+        let config = LocalConfig {
+            channel_backpressure: true,
+            queue_capacity: 4,
+            channel_capacity: 4,
+            ..Default::default()
+        };
+        let node = Node::new(config, &[(2, dead_address().await), (3, address)]).await;
+        for _ in 0..100 {
+            timeout(WAIT, node.send(packet(1, 2, ACK, b"")))
+                .await
+                .expect("the connector waits for the dead node");
+        }
+        node.send(packet(1, 3, ACK, b"")).await;
+        accept(&alive).await;
+    }
+
+    #[tokio::test]
+    async fn a_relay_opens_other_flows_while_one_next_hop_is_dead() {
+        let (alive, address) = listen().await;
+        let node = Node::new(
+            LocalConfig::default(),
+            &[(2, dead_address().await), (3, address)],
+        )
+        .await;
+        let _stuck = node.inbound(packet(9, 2, 0, b"").flow_id).await;
+        let flow_id = packet(9, 3, 0, b"").flow_id;
+        let mut peer = node.inbound(flow_id).await;
+        let (forwarded, mut stream) = accept(&alive).await;
+        assert_eq!(forwarded, flow_id);
+        peer.write_all(b"ping").await.unwrap();
+        let mut data = [0; 4];
+        timeout(WAIT, stream.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data, b"ping");
+        // The relay closes both sides when one end does.
+        drop(stream);
+        expect_closed(&mut peer).await;
+    }
+
+    #[tokio::test]
+    async fn a_finished_flow_closes_and_the_same_ports_work_again() {
+        let (peer, address) = listen().await;
+        let mut node = Node::new(LocalConfig::default(), &[(2, address)]).await;
+        for _ in 0..2 {
+            let first = packet(1, 2, ACK, b"hello");
+            node.send(first.clone()).await;
+            let (_, mut stream) = accept(&peer).await;
+            expect_packet(&mut stream, &first).await;
+            for flags in [ACK, FIN] {
+                write(&mut stream, reply(2, 1, flags)).await;
+                node.delivered().await;
+            }
+            let last = packet(1, 2, FIN, b"");
+            node.send(last.clone()).await;
+            expect_packet(&mut stream, &last).await;
+            expect_closed(&mut stream).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_closes_its_flow() {
+        let (peer, address) = listen().await;
+        let node = Node::new(LocalConfig::default(), &[(2, address)]).await;
+        node.send(packet(1, 2, ACK, b"")).await;
+        let (_, mut stream) = accept(&peer).await;
+        framing::read_packet(&mut stream).await.unwrap();
+        write(&mut stream, reply(2, 1, RST)).await;
+        expect_closed(&mut stream).await;
+    }
+
+    #[tokio::test]
+    async fn a_broken_flow_opens_a_new_connection() {
+        let (peer, address) = listen().await;
+        let node = Node::new(LocalConfig::default(), &[(2, address)]).await;
+        node.send(packet(1, 2, ACK, b"")).await;
+        drop(accept(&peer).await);
+        // The connector learns about the end on its own time. The application sends again.
+        let accepted = timeout(WAIT, async {
+            tokio::select! {
+                accepted = accept(&peer) => accepted,
+                () = async {
+                    loop {
+                        node.send(packet(1, 2, ACK, b"again")).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => unreachable!(),
+            }
+        })
+        .await
+        .expect("the flow never recovered");
+        assert_eq!(accepted.0, packet(1, 2, 0, b"").flow_id);
+    }
+
+    #[tokio::test]
+    async fn a_destination_replies_on_the_newest_connection_and_reads_from_both() {
+        let mut node = Node::new(LocalConfig::default(), &[(2, dead_address().await)]).await;
+        let flow_id = packet(2, 1, 0, b"").flow_id;
+        let mut old = node.inbound(flow_id).await;
+        write(&mut old, packet(2, 1, ACK, b"old")).await;
+        node.delivered().await;
+        let mut new = node.inbound(flow_id).await;
+        write(&mut new, packet(2, 1, ACK, b"new")).await;
+        node.delivered().await;
+
+        let answer = reply(1, 2, ACK);
+        node.send(answer.clone()).await;
+        expect_packet(&mut new, &answer).await;
+        write(&mut old, packet(2, 1, ACK, b"late")).await;
+        assert_eq!(node.delivered().await.tcp_payload(), Some(&b"late"[..]));
+        // The destination lets go of a connection that its peer closed.
+        new.shutdown().await.unwrap();
+        expect_closed(&mut new).await;
+    }
 }
