@@ -58,4 +58,5 @@ python-extension = ["dep:hex", "dep:sha2"]
 
 [[example]]
 name = "split-t1"
+path = "examples/split-t1/main.rs"
 test = true
