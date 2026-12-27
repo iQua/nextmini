@@ -233,6 +233,7 @@ async fn free_name(db: &mut PgConnection, host: &str, own_id: i64) -> Result<Str
 
 pub enum Registration {
     Known(Device),
+    Renewed(Device),
     Created(Device),
     Refused,
     WrongMachine,
@@ -256,6 +257,25 @@ pub async fn register(
             } else {
                 WrongMachine
             });
+        }
+        if req.old_node_key != NodeKey::default() {
+            let renewal = sqlx::query(
+                "UPDATE tailnet_nodes SET node_key = $1
+                 WHERE node_key = $2 AND machine_key = $3 RETURNING *",
+            )
+            .bind(req.node_key.0)
+            .bind(req.old_node_key.0)
+            .bind(machine.0)
+            .fetch_optional(&mut *tx)
+            .await;
+            if matches!(&renewal, Err(sqlx::Error::Database(e)) if e.is_unique_violation()) {
+                continue;
+            }
+            if let Some(row) = renewal? {
+                let node = device(row)?;
+                tx.commit().await?;
+                return Ok(Renewed(node));
+            }
         }
         let Some(auth) = &req.auth else {
             return Ok(Refused);
@@ -434,6 +454,39 @@ mod postgres_tests {
     }
 
     #[sqlx::test]
+    async fn only_the_owner_can_reconnect_or_renew_after_reload(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        let key = issue(&pool, "alice").await?;
+        let mut req = request(1, &key);
+        let Created(original) = join(&pool, 1, &req).await? else {
+            panic!()
+        };
+        create_tables(&pool).await?;
+        let nodes = load_nodes(&pool).await?;
+        assert_eq!(nodes.len(), 1);
+        let Known(known) = join(&pool, 1, &req).await? else {
+            panic!()
+        };
+        assert_eq!(known.addresses, nodes[0].addresses);
+        assert_eq!(known.addresses, original.addresses);
+        assert!(matches!(join(&pool, 2, &req).await?, WrongMachine));
+        req.old_node_key = req.node_key;
+        req.node_key = NodeKey([3; 32]);
+        assert!(matches!(join(&pool, 2, &req).await?, Refused));
+        req.auth = None;
+        let Renewed(new) = join(&pool, 1, &req).await? else {
+            panic!()
+        };
+        assert_eq!(
+            (new.id, new.name, new.addresses),
+            (original.id, original.name, original.addresses)
+        );
+        assert_eq!(load_nodes(&pool).await?[0].node_key, req.node_key);
+        assert!(matches!(join(&pool, 1, &request(1, &key)).await?, Refused));
+        Ok(())
+    }
+
+    #[sqlx::test]
     async fn failed_creation_leaves_the_join_key_usable_and_private(pool: PgPool) -> Result<()> {
         create_tables(&pool).await?;
         let key = issue(&pool, "alice").await?;
@@ -450,6 +503,26 @@ mod postgres_tests {
             .execute(&pool)
             .await?;
         assert!(matches!(join(&pool, 1, &req).await?, Created(_)));
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn node_ownership_takes_priority_over_a_fresh_join_key(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        let a = issue(&pool, "alice").await?;
+        let b = issue(&pool, "bob").await?;
+        assert!(matches!(join(&pool, 1, &request(0, &a)).await?, Refused));
+        assert!(matches!(
+            join(&pool, 1, &request(1, "invalid")).await?,
+            Refused
+        ));
+        assert!(matches!(join(&pool, 1, &request(1, &a)).await?, Created(_)));
+        assert!(matches!(join(&pool, 1, &request(1, &b)).await?, Known(_)));
+        assert!(matches!(
+            join(&pool, 2, &request(1, &b)).await?,
+            WrongMachine
+        ));
+        assert!(matches!(join(&pool, 2, &request(2, &b)).await?, Created(_)));
         Ok(())
     }
 
