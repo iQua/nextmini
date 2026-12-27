@@ -54,9 +54,9 @@ If resolution fails, the packet is intentionally dropped with a clear error path
 
 In normal mode, every node on a path reads each packet and schedules it on a shared link to the next hop. In max mode, the source opens a TCP connection of its own for each flow. Each relay accepts it, opens a connection to its next hop and joins the two. The relay then moves bytes and never looks at packets. On Linux it uses `splice(2)`, so the data stays in the kernel. Other systems copy the data through the process.
 
-A flow is one set of source and destination addresses and ports. Packets without ports, such as pings and later IP fragments, share one flow for each pair of addresses. The replies return on the same connection if the destination node is also in max mode. A destination in normal mode sends them over the shared links.
+A flow is one set of source and destination addresses and ports. Pings and all IPv4 fragments, including the first fragment, share one flow for each pair of addresses. The replies return on the same connection if the destination node is also in max mode. A destination in normal mode sends them over the shared links.
 
-Each flow has its own task and queue of `queue_capacity` packets. A node that cannot be reached therefore delays only its own flows. When the queue is full, the packet is dropped, or the connector waits if `channel_backpressure` is on. In that case a slow flow also delays the other flows of its source. A connection attempt may take 10 seconds. After that, the waiting packets are dropped and the next packet of the flow tries again.
+Each flow has its own task and queue of `queue_capacity` packets. A node that cannot be reached therefore delays only its own flows. The source bypasses the scheduler, so `Red` has no effect. A full queue drops the newest packet. With `channel_backpressure` on, the connector waits for space instead, so a slow flow also delays the other flows of its source. A connection attempt may take 10 seconds. After that, the waiting packets are dropped and the next packet of the flow tries again.
 
 The source and the destination close the connection of a flow when it has been silent for a while:
 
@@ -66,7 +66,9 @@ The source and the destination close the connection of a flow when it has been s
 | Open TCP that uses the connection in both directions | 2 hours and 4 minutes |
 | Everything else, including UDP, ping and TCP without a reply on this connection | 60 seconds |
 
-If the connection breaks, both ends forget it at once. The next packet of the flow opens a new one, so a TCP transfer continues after a relay has restarted. A relay closes both of its connections as soon as either breaks.
+If the peer's machine disappears while data is in flight, an open flow can stall for up to about 15 minutes while TCP retries. Keepalive probes run only when the connection is idle.
+
+Once TCP reports a broken connection, both ends forget it. The next packet of the flow opens a new one, so a TCP transfer continues after a relay has restarted. A relay closes both of its connections as soon as either breaks.
 
 Max mode has these limits:
 

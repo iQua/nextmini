@@ -70,7 +70,7 @@ The [controller](/docs/config/controller) selects the link protocol and scheduli
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
 | `quic_congestion_control` | `CongestionControl` | `bbr` | `--quic-congestion-control` | QUIC server congestion control, either `bbr` or `cubic`. |
-| `scheduler_drop_strategy` | `DropStrategy` | `TailDrop` | `--scheduler-drop-strategy` | Use `TailDrop` or `Red` in TOML and `tail-drop` or `red` on the command line. |
+| `scheduler_drop_strategy` | `DropStrategy` | `TailDrop` | `--scheduler-drop-strategy` | Use `TailDrop` or `Red` in TOML and `tail-drop` or `red` on the command line. At the source of a max-mode flow, `Red` has no effect. A full queue drops the newest packet unless backpressure is enabled. |
 
 ## Processing Mode
 

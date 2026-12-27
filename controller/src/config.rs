@@ -234,6 +234,10 @@ pub fn get_config(filename: &str) -> Result<Config> {
     }
     if max_node.is_none() && !config.uses_proxy() {
         config.max_server_port = 0;
+        info!(
+            filename,
+            "Disabled the max and SOCKS5 port because no node uses max mode and no route reaches outside the topology."
+        );
     }
     info!(
         filename,
