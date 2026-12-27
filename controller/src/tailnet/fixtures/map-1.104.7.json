@@ -1,0 +1,36 @@
+{
+  "Compress": "zstd",
+  "DiscoKey": "discokey:3333333333333333333333333333333333333333333333333333333333333333",
+  "Hostinfo": {
+    "AppConnector": false,
+    "BackendLogID": "redacted",
+    "Container": true,
+    "Desktop": false,
+    "Distro": "debian",
+    "DistroCodeName": "trixie",
+    "DistroVersion": "13.8",
+    "GoArch": "arm64",
+    "GoArchVar": "redacted",
+    "GoVersion": "go1.27.4",
+    "Hostname": "node1",
+    "IPNVersion": "1.104.7-tcbc74fe48",
+    "Machine": "redacted",
+    "NoLogsNoSupport": true,
+    "OS": "linux",
+    "OSVersion": "7.2.12-orbstack-00394-gbecdd6130068",
+    "Package": "container",
+    "Services": [
+      {
+        "Port": 1,
+        "Proto": "redacted"
+      }
+    ],
+    "StateEncrypted": false,
+    "Userspace": false,
+    "UserspaceRouter": false
+  },
+  "KeepAlive": true,
+  "NodeKey": "nodekey:1111111111111111111111111111111111111111111111111111111111111111",
+  "Stream": true,
+  "Version": 148
+}

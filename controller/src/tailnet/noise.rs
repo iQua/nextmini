@@ -153,7 +153,9 @@ pub(super) mod tests {
     use x25519_dalek::StaticSecret;
 
     fn key(start: u8) -> ServerKey {
-        ServerKey(StaticSecret::from(std::array::from_fn(|i| start + i as u8)))
+        ServerKey(StaticSecret::from(std::array::from_fn(|i| {
+            start.wrapping_add(i as u8)
+        })))
     }
 
     fn hex<const N: usize>(text: &str) -> [u8; N] {

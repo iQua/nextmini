@@ -116,7 +116,7 @@ pub async fn create_key(db: impl PgExecutor<'_>, options: KeyOptions<'_>) -> Res
     Ok(JoinKey(text))
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Reported {
     pub cap: u16,
@@ -126,6 +126,23 @@ pub struct Reported {
 }
 
 impl Reported {
+    pub(super) fn updated(&self, cap: u16, req: &MapRequest) -> Result<Self, StoreError> {
+        let mut hostinfo = req.hostinfo.as_ref().unwrap_or(&self.hostinfo).clone();
+        check_host(&hostinfo)?;
+        // A new control client may report before its first network check.
+        if hostinfo.net_info.is_none() {
+            hostinfo.net_info.clone_from(&self.hostinfo.net_info);
+        }
+        Ok(Self {
+            cap,
+            disco_key: (req.disco_key != DiscoKey::default())
+                .then_some(req.disco_key)
+                .or(self.disco_key),
+            endpoints: req.endpoints.iter().take(MAX_ENDPOINTS).copied().collect(),
+            hostinfo,
+        })
+    }
+
     pub fn home_derp(&self) -> i64 {
         self.hostinfo
             .net_info
@@ -134,14 +151,23 @@ impl Reported {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum StoreError {
     #[error("invalid tailnet host information")]
     InvalidHost,
     #[error("tailnet database operation failed")]
     Database(#[from] sqlx::Error),
+    #[error("tailnet transaction commit failed")]
+    Commit(#[source] sqlx::Error),
     #[error("invalid stored tailnet node")]
     Data(#[from] anyhow::Error),
+}
+
+// SQLx's Debug includes PostgreSQL DETAIL, which can contain an entire rejected row.
+impl fmt::Debug for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 fn check_host(host: &Hostinfo) -> Result<(), StoreError> {
@@ -181,7 +207,7 @@ fn node_name(host: &str, number: u32) -> String {
     format!("{base}{suffix}")
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Device {
     pub id: i64,
     pub addresses: (Ipv4Addr, Ipv6Addr),
@@ -416,26 +442,18 @@ pub async fn update_reported(
         if req.stream {
             return Ok(Some(node));
         }
-        let report = &mut node.reported;
-        report.cap = cap;
-        if let Some(host) = &req.hostinfo {
-            check_host(host)?;
-            if host.hostname != report.hostinfo.hostname {
-                node.name = free_name(&mut tx, &host.hostname, node.id).await?;
-            }
-            // A new control client can report its host before its first network check.
-            let relay = report.hostinfo.net_info.take();
-            report.hostinfo.clone_from(host);
-            report.hostinfo.net_info = report.hostinfo.net_info.take().or(relay);
+        let report = node.reported.updated(cap, req)?;
+        if report == node.reported {
+            return Ok(Some(node));
         }
-        if req.disco_key != DiscoKey::default() {
-            report.disco_key = Some(req.disco_key);
+        if report.hostinfo.hostname != node.reported.hostinfo.hostname {
+            node.name = free_name(&mut tx, &report.hostinfo.hostname, node.id).await?;
         }
-        report.endpoints = req.endpoints.iter().take(MAX_ENDPOINTS).copied().collect();
+        node.reported = report;
         if !save_report(&mut tx, &node).await? {
             continue;
         }
-        tx.commit().await?;
+        tx.commit().await.map_err(StoreError::Commit)?;
         return Ok(Some(node));
     }
 }
@@ -767,6 +785,49 @@ mod postgres_tests {
             join(&pool, 1, &req).await,
             Err(StoreError::Database(_))
         ));
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn rejected_rows_do_not_leak_wire_keys_through_debug(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        sqlx::query("ALTER TABLE tailnet_nodes ADD CHECK (id < 0)")
+            .execute(&pool)
+            .await?;
+        let key = issue(&pool, "alice").await?;
+        let Err(error) = join(&pool, 17, &request(34, &key)).await else {
+            panic!()
+        };
+        let text = format!("{error:?} {error}");
+        assert!(
+            !text.contains(&key)
+                && !text.contains(&"11".repeat(16))
+                && !text.contains(&"22".repeat(16))
+        );
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn a_duplicate_short_report_never_rewrites_the_row(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        let req = request(1, &issue(&pool, "alice").await?);
+        let Created(node, _) = join(&pool, 1, &req).await? else {
+            panic!()
+        };
+        let mut report: MapRequest = serde_json::from_value(serde_json::json!({
+            "NodeKey":node.node_key, "OmitPeers":true, "DiscoKey": DiscoKey([4; 32]),
+            "Hostinfo":{"Hostname":"box","NetInfo":{"PreferredDERP":999}},
+            "Endpoints":["192.0.2.10:1234"]
+        }))?;
+        update_reported(&pool, node.machine_key, 148, &report).await?;
+        // Omitting NetInfo retains the same snapshot.
+        report.hostinfo.as_mut().unwrap().net_info = None;
+        let revision = || {
+            sqlx::query_scalar::<_, String>("SELECT xmin::text FROM tailnet_nodes").fetch_one(&pool)
+        };
+        let before = revision().await?;
+        update_reported(&pool, node.machine_key, 148, &report).await?;
+        assert_eq!(revision().await?, before);
         Ok(())
     }
 

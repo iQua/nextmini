@@ -2,10 +2,11 @@ use super::handshake_tests::upgrade_request;
 use super::*;
 use crate::tailnet::noise::tests::client_handshake;
 use crate::tailnet::{
-    keys::NodeKey,
+    frame,
+    keys::{DiscoKey, NodeKey},
     store::{self, KeyOptions},
 };
-use h2::client::SendRequest;
+use h2::{RecvStream, client::SendRequest};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use tokio::io::AsyncReadExt;
@@ -21,12 +22,15 @@ async fn listen_with_capacity(pool: &PgPool, capacity: usize) -> (SocketAddr, Ma
     let addr = listener.local_addr().unwrap();
     let key = Arc::new(ServerKey::generate().unwrap());
     let public = key.public();
-    let state = Tailnet::start(pool.clone()).await.unwrap();
+    let state = Tailnet::start(pool.clone(), Default::default())
+        .await
+        .unwrap();
     tokio::spawn(
         Server {
             listener,
             tls: None,
             key,
+            relays: Default::default(),
         }
         .run(state, capacity),
     );
@@ -82,7 +86,7 @@ async fn upgrade_client(
     (io, finish(&response))
 }
 
-async fn post(client: &SendRequest<Bytes>, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+async fn send(client: &SendRequest<Bytes>, path: &str, body: Vec<u8>) -> Response<RecvStream> {
     let request = Request::post(format!("https://local{path}"))
         .body(())
         .unwrap();
@@ -94,7 +98,11 @@ async fn post(client: &SendRequest<Bytes>, path: &str, body: Vec<u8>) -> (Status
         .send_request(request, false)
         .unwrap();
     tx.send_data(body.into(), true).unwrap();
-    let mut answer = answer.await.unwrap();
+    answer.await.unwrap()
+}
+
+async fn post(client: &SendRequest<Bytes>, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+    let mut answer = send(client, path, body).await;
     let mut response = Vec::new();
     while let Some(data) = answer.body_mut().data().await {
         response.extend_from_slice(&data.unwrap());
@@ -119,6 +127,341 @@ async fn register(client: &SendRequest<Bytes>, request: Value, code: StatusCode)
     } else {
         Value::Null
     }
+}
+
+const MAP: &str = "/machine/map";
+
+async fn join(
+    pool: &PgPool,
+    endpoint: (SocketAddr, MachineKey),
+    n: u8,
+    user: &str,
+) -> SendRequest<Bytes> {
+    let key = store::create_key(pool, KeyOptions::new(user))
+        .await
+        .unwrap()
+        .into_string();
+    let c = client(endpoint, n).await;
+    assert_eq!(
+        register(&c, request(n, &key), StatusCode::OK).await["MachineAuthorized"],
+        true
+    );
+    c
+}
+
+async fn maps(client: &SendRequest<Bytes>, n: u8) -> RecvStream {
+    let request =
+        json!({"NodeKey": NodeKey([n; 32]), "Stream":true, "KeepAlive":true, "Compress":"zstd"});
+    let answer = send(client, MAP, serde_json::to_vec(&request).unwrap()).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    answer.into_body()
+}
+
+// Reassemble a map frame across DATA fragments. These test maps fit in one raw block.
+async fn read_map(body: &mut RecvStream) -> Value {
+    let mut wire = Vec::new();
+    while wire.len() < 4
+        || wire.len() < 4 + u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize
+    {
+        let chunk = body.data().await.unwrap().unwrap();
+        body.flow_control().release_capacity(chunk.len()).unwrap();
+        wire.extend_from_slice(&chunk);
+    }
+    let data = &wire[16..];
+    assert!(wire == frame::encode(data).unwrap());
+    serde_json::from_slice(data).unwrap()
+}
+
+async fn report(c: &SendRequest<Bytes>, relay: i64) {
+    let endpoints: Vec<_> = (1..=64).map(|port| format!("192.0.2.2:{port}")).collect();
+    let req = json!({
+        "NodeKey":NodeKey([2;32]), "DiscoKey":DiscoKey([3;32]), "OmitPeers":true,
+        "Endpoints": endpoints, "Hostinfo":{"Hostname":"travel", "OS":"linux",
+        "NetInfo":{"PreferredDERP":relay}, "BackendLogID":"private"}
+    });
+    let (status, body) = post(c, MAP, serde_json::to_vec(&req).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+}
+
+// The client accepts headers but grants no DATA credit until the test resumes it.
+async fn stalled(
+    endpoint: (SocketAddr, MachineKey),
+    n: u8,
+) -> (SendRequest<Bytes>, RecvStream, oneshot::Sender<()>) {
+    let (io, records) = upgrade_client(endpoint.0, endpoint.1, n).await;
+    io.set_nodelay(true).unwrap();
+    let (c, mut conn) = h2::client::Builder::new()
+        .initial_window_size(0)
+        .handshake(NoiseStream::new(io, records))
+        .await
+        .unwrap();
+    let (resume, ready) = oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut conn => return,
+            result = ready => if result.is_err() { return; }
+        }
+        conn.set_initial_window_size(65535).unwrap();
+        let _ = conn.await;
+    });
+    let stream = maps(&c, n).await;
+    (c, stream, resume)
+}
+
+#[sqlx::test]
+async fn a_stalled_reader_catches_up_in_one_answer_while_others_keep_receiving_changes(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let b = join(&pool, endpoint, 2, "bob").await;
+    let c = join(&pool, endpoint, 3, "carol").await;
+    let mut fast = maps(&c, 3).await;
+    read_map(&mut fast).await;
+    drop(a);
+    let (_a, mut slow, resume) = stalled(endpoint, 1).await;
+    assert_eq!(read_map(&mut fast).await["PeersChanged"][0]["ID"], 1);
+    for relay in 1..=8 {
+        report(&b, relay).await;
+        assert_eq!(
+            read_map(&mut fast).await["PeersChanged"][0]["HomeDERP"],
+            relay
+        );
+    }
+    assert_eq!(slow.flow_control().used_capacity(), 0);
+    resume.send(()).unwrap();
+    read_map(&mut slow).await;
+    let latest = read_map(&mut slow).await;
+    assert_eq!(latest["PeersChanged"].as_array().unwrap().len(), 1);
+    assert_eq!(latest["PeersChanged"][0]["HomeDERP"], 8);
+
+    // Keep both reports in one batch even if a socket or PostgreSQL takes time.
+    let (resume, wait) = oneshot::channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || wait.blocking_recv());
+    tokio::time::pause();
+    report(&b, 9).await;
+    report(&b, 10).await;
+    tokio::time::resume();
+    resume.send(()).unwrap();
+    hold.await??;
+    for stream in [&mut fast, &mut slow] {
+        assert_eq!(read_map(stream).await["PeersChanged"][0]["HomeDERP"], 10);
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+async fn two_hundred_fifty_known_clients_can_return_directly_to_map_from_one_address(
+    pool: PgPool,
+) -> Result<()> {
+    let original = listen(&pool).await;
+    let mut options = KeyOptions::new("alice");
+    options.reusable = true;
+    let key = store::create_key(&pool, options).await?.into_string();
+    for n in 1..=250 {
+        let c = client(original, n).await;
+        let mut req = request(n, &key);
+        req["Hostinfo"]["Hostname"] = json!(format!("box{n}"));
+        assert_eq!(
+            register(&c, req, StatusCode::OK).await["MachineAuthorized"],
+            true
+        );
+    }
+    let restarted = listen(&pool).await;
+    let mut open = Vec::new();
+    for n in 1..=250 {
+        open.push(stalled(restarted, n).await);
+    }
+    // A response on each original connection proves none was displaced at 201.
+    for (c, stream, _) in &open {
+        assert_eq!(
+            post(c, "/other", vec![]).await.0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert!(!stream.is_end_stream());
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+async fn the_first_returning_machine_gets_a_complete_map_with_stored_peers(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let b = join(&pool, endpoint, 2, "bob").await;
+    report(&b, 999).await;
+    drop((a, b));
+
+    let a = client(listen(&pool).await, 1).await;
+    let first = read_map(&mut maps(&a, 1).await).await;
+    let peer = &first["Peers"][0];
+    assert_eq!(first["Peers"].as_array().unwrap().len(), 1);
+    let profiles = first["UserProfiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2);
+    for (node, stored) in [&first["Node"], peer]
+        .into_iter()
+        .zip(store::load_nodes(&pool).await?)
+    {
+        let user = user_id(&stored.user_name);
+        let (v4, v6) = stored.addresses;
+        assert_eq!(node["ID"], stored.id);
+        assert!(!node["StableID"].as_str().unwrap().is_empty());
+        assert_eq!(node["Name"], format!("{}.tailnet.internal.", stored.name));
+        assert_eq!(node["User"], user);
+        assert!(node["Key"] == stored.node_key.to_string());
+        assert!(node["Machine"] == stored.machine_key.to_string());
+        assert_eq!(
+            node["Addresses"],
+            json!([format!("{v4}/32"), format!("{v6}/128")])
+        );
+        assert_eq!(node["Cap"], 148);
+        assert_eq!(node["MachineAuthorized"], true);
+        assert_eq!(
+            time::OffsetDateTime::parse(
+                node["Created"].as_str().unwrap(),
+                &time::format_description::well_known::Rfc3339
+            )?,
+            stored.created_at
+        );
+        assert!(profiles.iter().any(|p| p["ID"] == user
+            && p["LoginName"] == stored.user_name
+            && p["DisplayName"] == stored.user_name));
+    }
+    assert_eq!(peer["Online"], false);
+    assert_eq!(peer["HomeDERP"], 999);
+    assert_eq!(peer["Hostinfo"]["OS"], "linux");
+    assert!(peer["Hostinfo"].get("BackendLogID").is_none());
+    assert!(peer["DiscoKey"] == DiscoKey([3; 32]).to_string());
+    assert_eq!(peer["Endpoints"].as_array().unwrap().len(), 64);
+    assert_eq!(peer["Endpoints"][63], "192.0.2.2:64");
+    assert_eq!(first["Domain"], "tailnet.internal");
+    assert_eq!(first["DERPMap"]["Regions"], json!({}));
+    assert_eq!(first["Debug"]["DisableLogTail"], true);
+    assert!(first.get("DNSConfig").is_none());
+    assert_eq!(
+        first["PacketFilters"]["base"],
+        json!([{
+            "SrcIPs":["*"], "DstPorts":[{"IP":"*", "Ports":{"First":0, "Last":65535}}]
+        }])
+    );
+    Ok(())
+}
+
+#[sqlx::test]
+async fn replacing_a_stream_preserves_online_status_until_the_last_stream_closes(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let mut changes = maps(&a, 1).await;
+    read_map(&mut changes).await;
+    let b = join(&pool, endpoint, 2, "bob").await;
+    let added = read_map(&mut changes).await;
+    assert_eq!(added["PeersChanged"][0]["ID"], 2);
+    assert_eq!(added["PeersChanged"][0]["Online"], false);
+    assert!(
+        added["UserProfiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["ID"] == user_id("bob"))
+    );
+    let mut old = maps(&b, 2).await;
+    read_map(&mut old).await;
+    assert_eq!(
+        read_map(&mut changes).await["PeersChanged"][0]["Online"],
+        true
+    );
+    let mut new = maps(&b, 2).await;
+    read_map(&mut new).await;
+    while let Some(data) = timeout(Duration::from_secs(5), old.data()).await? {
+        assert!(data?.is_empty());
+    }
+    report(&b, 999).await;
+    let changed = read_map(&mut changes).await;
+    let peer = &changed["PeersChanged"][0];
+    assert_eq!(peer["Online"], true);
+    assert_eq!(peer["Name"], "travel.tailnet.internal.");
+    assert_eq!(peer["HomeDERP"], 999);
+    assert_eq!(peer["Endpoints"].as_array().unwrap().len(), 64);
+    drop(new);
+    assert_eq!(
+        read_map(&mut changes).await["PeersChanged"][0]["Online"],
+        false
+    );
+    let logout = json!({"NodeKey":NodeKey([2;32]), "Expiry":"1970-01-01T00:00:01Z"});
+    register(&b, logout, StatusCode::OK).await;
+    let removed = read_map(&mut changes).await;
+    assert_eq!(removed["PeersRemoved"], json!([2]));
+    assert!(removed.get("Peers").is_none());
+    Ok(())
+}
+
+#[sqlx::test]
+async fn maps_delay_and_refuse_foreign_and_unknown_node_keys(pool: PgPool) {
+    let endpoint = listen(&pool).await;
+    let _owner = join(&pool, endpoint, 1, "alice").await;
+    let other = client(endpoint, 2).await;
+    for n in [1, 3] {
+        for stream in [true, false] {
+            let req = json!({"NodeKey":NodeKey([n; 32]), "Stream":stream, "OmitPeers":!stream});
+            let start = Instant::now();
+            let answer = send(&other, MAP, serde_json::to_vec(&req).unwrap()).await;
+            assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+            assert!(start.elapsed() >= Duration::from_secs(1));
+        }
+    }
+}
+
+#[sqlx::test]
+async fn an_idle_map_stream_sends_a_framed_keep_alive(pool: PgPool) -> Result<()> {
+    let c = join(&pool, listen(&pool).await, 1, "alice").await;
+    let start = Instant::now();
+    let mut stream = maps(&c, 1).await;
+    read_map(&mut stream).await;
+    tokio::time::pause();
+    let answer = timeout(Duration::from_secs(59), read_map(&mut stream)).await?;
+    assert!((50..=58).contains(&start.elapsed().as_secs()));
+    assert!(answer == json!({"KeepAlive":true}));
+    tokio::time::resume();
+    Ok(())
+}
+
+#[sqlx::test]
+async fn relay_admission_only_confirms_current_node_keys(pool: PgPool) {
+    let endpoint = listen(&pool).await;
+    let c = join(&pool, endpoint, 1, "alice").await;
+    let node = |n| json!({"NodePublic": NodeKey([n; 32]), "Source":"192.0.2.1"}).to_string();
+    let verify = async |body: String, allow: bool| {
+        let req = format!(
+            "POST /verify HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let answer = outer(endpoint.0, &req).await;
+        assert!(answer.starts_with("HTTP/1.1 200"));
+        let reply: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert!(reply == json!({"Allow":allow}));
+    };
+    verify(node(1), true).await;
+    let oversized = "POST /verify HTTP/1.1\r\nHost: local\r\nContent-Length: 65537\r\n\r\n";
+    assert!(
+        outer(endpoint.0, oversized)
+            .await
+            .starts_with("HTTP/1.1 413")
+    );
+    for wrong in [
+        node(2),
+        "{}".into(),
+        "{".into(),
+        r#"{"NodePublic":"bad"}"#.into(),
+    ] {
+        verify(wrong, false).await;
+    }
+    let logout = json!({"NodeKey":NodeKey([1;32]), "Expiry":"1970-01-01T00:00:01Z"});
+    register(&c, logout, StatusCode::OK).await;
+    verify(node(1), false).await;
 }
 
 #[sqlx::test]
@@ -148,9 +491,15 @@ async fn stock_paths_register_reconnect_rotate_and_log_out(pool: PgPool) -> anyh
     );
     assert_eq!(response["Login"]["LoginName"], "alice");
     assert_eq!(a.current_max_send_streams(), 16);
-    let (code, body) = post(&a, "/machine/map", b"{}".to_vec()).await;
-    assert_eq!(code, StatusCode::NOT_IMPLEMENTED);
-    assert!(String::from_utf8(body)?.contains("map"));
+    assert_eq!(
+        post(&a, MAP, b"{}".to_vec()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let unsupported = serde_json::to_vec(&json!({"NodeKey": NodeKey([1; 32])}))?;
+    assert_eq!(
+        post(&a, MAP, unsupported).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
     assert_eq!(
         post(&a, "/key", vec![]).await.0,
         StatusCode::NOT_IMPLEMENTED
@@ -209,6 +558,49 @@ async fn one_grant_wins_and_all_bad_keys_get_the_same_delayed_error(
     Ok(())
 }
 
+async fn wait_for_blocked_write(lock: &mut sqlx::PgConnection) -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *lock)
+        .await?
+        {}
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+
+    Ok(())
+}
+
+#[sqlx::test]
+async fn a_returning_client_is_protected_while_its_first_short_report_is_saving(
+    pool: PgPool,
+) -> Result<()> {
+    drop(join(&pool, listen(&pool).await, 2, "alice").await);
+    let endpoint = listen_with_capacity(&pool, 1).await;
+    let returning = client(endpoint, 2).await;
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE tailnet_nodes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let saving = report(&returning, 999);
+    tokio::pin!(saving);
+    tokio::select! {
+        result = wait_for_blocked_write(&mut lock) => result?,
+        _ = &mut saving => panic!("the report did not reach PostgreSQL"),
+    }
+    let mut extra = TcpStream::connect(endpoint.0).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), extra.read(&mut [0])).await??,
+        0
+    );
+    lock.rollback().await?;
+    saving.await;
+    Ok(())
+}
+
 #[sqlx::test]
 async fn cancelling_a_busy_registration_delays_the_next_on_that_connection(
     pool: PgPool,
@@ -222,17 +614,7 @@ async fn cancelling_a_busy_registration_delays_the_next_on_that_connection(
     let (_pending, mut body) = client.send_request(req, false)?;
     let join = json!({"NodeKey":NodeKey([1;32])});
     body.send_data(serde_json::to_vec(&join)?.into(), true)?;
-    timeout(Duration::from_secs(5), async {
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
-             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-        )
-        .fetch_one(&mut *lock)
-        .await?
-        {}
-        Ok::<_, sqlx::Error>(())
-    })
-    .await??;
+    wait_for_blocked_write(&mut lock).await?;
 
     // The first write still holds the machine busy, so the next reply has no delay of its own.
     tokio::time::pause();
@@ -280,7 +662,7 @@ async fn cut(pool: PgPool, during_commit: bool) -> anyhow::Result<()> {
     let state = actor.clone();
     let connection = tokio::spawn(async move {
         let (io, _) = listener.accept().await.unwrap();
-        let session = accept(io, None, &server).await.unwrap().unwrap();
+        let session = accept(io, None, &server, &state).await.unwrap().unwrap();
         serve(session, state, mpsc::channel(1).0).await;
     });
     let (io, records) = upgrade_client(endpoint.0, endpoint.1, 1).await;
@@ -389,10 +771,12 @@ async fn handshake_and_http_limits_leave_the_listener_usable(pool: PgPool) -> an
         post(&a, path, vec![0; 64 * 1024 + 1]).await.0,
         StatusCode::PAYLOAD_TOO_LARGE
     );
+    let start = Instant::now();
     assert_eq!(
         post(&a, path, vec![0; 64 * 1024]).await.0,
         StatusCode::BAD_REQUEST
     );
+    assert!(start.elapsed() >= Duration::from_secs(1));
     let mut invalid = request(1, "invalid");
     invalid["Hostinfo"]["Hostname"] = Value::String("x".repeat(256));
     register(&a, invalid, StatusCode::BAD_REQUEST).await;

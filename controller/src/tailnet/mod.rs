@@ -1,6 +1,6 @@
-//! Tailscale auth-key registration, following v1.104.7 (capability 148).
-//! The Noise server accepts capability 148 and up. Peer maps, browser login
-//! and MagicDNS are not served yet.
+//! Tailscale registration and peer maps, following v1.104.7 (capability 148).
+//! The Noise server accepts capability 148 and up. Browser login and MagicDNS
+//! are not served.
 //!
 //! Limit HTTP/2 request bodies to 64 KiB. The store limits host names to
 //! 255 bytes and rejects NUL in host and user names. Streaming map requests
@@ -13,6 +13,7 @@
 pub mod address;
 pub mod frame;
 pub mod keys;
+mod map;
 pub mod messages;
 pub mod noise;
 pub mod record;
