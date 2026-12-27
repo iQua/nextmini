@@ -22,4 +22,6 @@ For QUIC links, each server uses BBR by default. To select CUBIC, put the follow
 quic_congestion_control = "cubic"
 ```
 
+Each QUIC socket asks for a receive buffer of 4 MiB, because bursts overflow the usual default of Linux. A node with `CAP_NET_ADMIN` always gets this size. Other nodes get at most `net.core.rmem_max`, and a warning in the log gives the size that the host granted.
+
 The QUIC client trusts the certificate in its local `server_cert.pem`. Separate dataplane image builds generate different self-signed certificates. For an isolated experiment, run all nodes from the same image build. If a connection fails, check the dataplane logs for the peer address and TLS error. The client makes up to ten connection attempts.

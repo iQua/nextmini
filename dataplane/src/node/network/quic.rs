@@ -4,13 +4,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncRead;
-use tokio::io::Result;
+use tokio::io::{AsyncRead, Result};
 
-use s2n_quic::provider::congestion_controller;
+use s2n_quic::provider::{congestion_controller, io};
 use s2n_quic::stream::BidirectionalStream;
 use s2n_quic::stream::{ReceiveStream, SendStream};
 use s2n_quic::{Client, Server, client};
+use socket2::SockRef;
 use tracing::{debug, info, warn};
 
 use crate::node::config::CongestionControl;
@@ -22,6 +22,46 @@ use crate::node::network::listener::{Handshakes, IncomingLinks, startup_failed};
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
+
+/// The receive buffer to ask for on each QUIC socket. The default of about 208 KiB on Linux
+/// overflows whenever the socket task waits for a turn, and every overflow costs a retransmission.
+const RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+fn bind_socket(addr: SocketAddr) -> Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(addr)?;
+
+    // A node that may configure the network can exceed the limit for ordinary processes.
+    #[cfg(target_os = "linux")]
+    let forced = {
+        use nix::sys::socket::{setsockopt, sockopt};
+        setsockopt(&socket, sockopt::RcvBufForce, &RECEIVE_BUFFER_BYTES).is_ok()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let forced = false;
+
+    let options = SockRef::from(&socket);
+    if !forced && let Err(error) = options.set_recv_buffer_size(RECEIVE_BUFFER_BYTES) {
+        warn!(%addr, %error, "Could not set the QUIC receive buffer");
+    }
+
+    // Linux caps a request without an error, so only the size in use tells.
+    let granted = options.recv_buffer_size()?;
+    if granted < RECEIVE_BUFFER_BYTES {
+        warn!(
+            %addr,
+            granted,
+            requested = RECEIVE_BUFFER_BYTES,
+            "The host limits the QUIC receive buffer. Bursts may be lost and sent again"
+        );
+    }
+    Ok(socket)
+}
+
+fn socket_io(addr: SocketAddr) -> Result<io::Default> {
+    io::Default::builder()
+        .with_rx_socket(bind_socket(addr)?)?
+        .build()
+}
 
 pub struct QuicServer(Arc<IncomingLinks>);
 
@@ -47,7 +87,7 @@ impl QuicServer {
     ) -> std::result::Result<Server, Box<dyn std::error::Error + Send + Sync>> {
         let builder = Server::builder()
             .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))?
-            .with_io(addr.parse::<SocketAddr>()?)?;
+            .with_io(socket_io(addr.parse()?)?)?;
         Ok(match self.0.config.quic_congestion_control {
             CongestionControl::Cubic => builder
                 .with_congestion_controller(congestion_controller::Cubic::default())?
@@ -95,8 +135,10 @@ impl QuicClient {
         let client = Client::builder()
             .with_tls(Path::new("server_cert.pem"))
             .expect("Failed to set TLS configuration")
-            .with_io("0.0.0.0:0")
-            .expect("Failed to bind the client")
+            .with_io(
+                socket_io(SocketAddr::from(([0, 0, 0, 0], 0))).expect("Failed to bind the client"),
+            )
+            .expect("Failed to set the client socket")
             .start()
             .expect("Failed to start client");
 
@@ -212,6 +254,16 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    #[test]
+    fn quic_sockets_get_a_larger_receive_buffer_than_the_host_default() {
+        let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+        let default = std::net::UdpSocket::bind(any_port).unwrap();
+        let default = SockRef::from(&default).recv_buffer_size().unwrap();
+        let socket = bind_socket(any_port).unwrap();
+        let granted = SockRef::from(&socket).recv_buffer_size().unwrap();
+        assert!(granted > default, "{granted} bytes, default {default}");
+    }
 
     async fn assert_reader_stops_after(input: &[u8]) {
         let (mut writer, stream) = duplex(64);
