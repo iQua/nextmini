@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::Duration;
 
 use nextmini_messages::{DataplaneToController, FlowLen, FlowSpec, FlowTransport};
 use tokio::sync::broadcast;
@@ -381,4 +382,32 @@ async fn invalid_destination_does_not_block_a_valid_flow() {
     let (id, _) = client.sender().await;
     assert_eq!(id.src_ip().octets(), [192, 168, 0, 2]);
     assert!(client.events.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trickling_processor_cannot_keep_a_vanished_peer_alive() {
+    let mut cfg = config(1);
+    cfg.channel_capacity = 1;
+    cfg.channel_backpressure = true;
+    let mut f = flow();
+    f.flow_spec.flow_len = FlowLen::Bytes(1_000_000);
+    f.flow_spec.flow_rate = None;
+    let mut c = Client::new(cfg, vec![f]);
+    let (id, sender) = c.sender().await;
+    let (local, peer) = addresses(id.reverse());
+    let mut server = Endpoint::listen(local, peer, 1400).unwrap();
+    assert!(server.receive(Duration::ZERO, c.packet().await.bytes()));
+    let syn_ack = server.take_packet(Duration::ZERO).unwrap().unwrap();
+    sender.send(Packet::from_vec(syn_ack)).await.unwrap();
+    let _ = c.packet().await;
+    tokio::task::yield_now().await;
+    for _ in 0..2 {
+        advance(Duration::from_secs(12)).await;
+        assert!(!sender.is_closed());
+        let _ = c.packet().await;
+        tokio::task::yield_now().await;
+    }
+    timeout(Duration::from_secs(7), sender.closed())
+        .await
+        .expect("waiting for queue space reset the peer timeout");
 }

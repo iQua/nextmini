@@ -4,16 +4,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netstack3_base::{
-    InspectableValue, Inspector, Instant, Mss, SeqNum, Timestamp, sync::ResourceTokenValue,
+    Control, InspectableValue, Inspector, Instant, Mss, Segment, SeqNum, Timestamp,
+    sync::ResourceTokenValue,
 };
 use netstack3_trace::TraceResourceId;
 
 use super::base::{BufferSizes, ConnectionError, SocketOptions};
 use super::buffer::ReceiveBuffer;
 use super::counters::{TcpCountersRefs, TcpCountersWithSocketInner};
-use super::ring::{Buffers, Ring, Tail};
+use super::ring::{Ring, Tail};
 use super::state::{CloseReason, Closed, DataAcked, Initial, State as Tcp, StateMachineDebugId};
-use super::wire::{Address, Wire};
+use super::wire::Wire;
 
 const SIZES: BufferSizes = BufferSizes {
     send: 1 << 20,
@@ -45,12 +46,9 @@ impl Instant for Time {
     }
 }
 
-#[derive(Debug, Default)]
-struct Id(ResourceTokenValue);
-
-impl StateMachineDebugId for Id {
+impl StateMachineDebugId for ResourceTokenValue {
     fn trace_id(&self) -> TraceResourceId<'_> {
-        TraceResourceId::new(self.0.token())
+        TraceResourceId::new(self.token())
     }
 }
 
@@ -73,7 +71,7 @@ pub enum State {
     PeerClosed,
     Closing,
     Finished,
-    Failed,
+    Failed(ErrorKind),
 }
 
 /// Times are elapsed since creation. Drain `take_packet` after each event,
@@ -81,13 +79,13 @@ pub enum State {
 /// retransmitted FIN while it is in TIME-WAIT.
 pub struct Endpoint {
     wire: Wire,
-    tcp: Tcp<Time, Ring, Ring, Buffers>,
+    tcp: Tcp<Time, Ring, Ring, Tail>,
     options: SocketOptions,
-    id: Id,
+    id: ResourceTokenValue,
     counters: Counters,
     tail: Tail,
-    pending: Option<Vec<u8>>,
-    final_ack: Option<netstack3_base::Segment<()>>,
+    pending: Option<Segment<()>>,
+    final_ack: Option<Segment<()>>,
     expires: Duration,
 }
 
@@ -101,43 +99,30 @@ impl Endpoint {
     }
 
     fn new(local: SocketAddrV4, peer: SocketAddrV4, mtu: u16, active: bool) -> Option<Self> {
-        let wire = Wire(Address::new(local)?, Address::new(peer)?, mtu);
+        let wire = Wire::new(local, peer, mtu)?;
         let mss = Mss::new(mtu.checked_sub(40)?)?;
         let options = SocketOptions::default();
         let seq = SeqNum::new(rand::random());
         let stamp = Timestamp::new(rand::random());
+        let fallback = Mss::DEFAULT_IPV4;
         let tail = Tail::default();
         let (tcp, pending) = if active {
+            let now = Time(Duration::ZERO);
+            let buffers = tail.clone();
             let (connection, syn) = Closed::<Initial>::connect(
-                seq,
-                stamp,
-                Time(Duration::ZERO),
-                Buffers(tail.clone()),
-                SIZES,
-                mss,
-                Mss::DEFAULT_IPV4,
-                &options,
+                seq, stamp, now, buffers, SIZES, mss, fallback, &options,
             );
-            (
-                Tcp::SynSent(connection),
-                Some(wire.encode(syn.into_empty::<&[u8]>())?),
-            )
+            (Tcp::SynSent(connection), Some(syn))
         } else {
-            let listener = Closed::<Initial>::listen(
-                seq,
-                stamp,
-                SIZES,
-                mss,
-                Mss::DEFAULT_IPV4,
-                options.user_timeout,
-            );
+            let timeout = options.user_timeout;
+            let listener = Closed::<Initial>::listen(seq, stamp, SIZES, mss, fallback, timeout);
             (Tcp::Listen(listener), None)
         };
         Some(Self {
             wire,
             tcp,
             options,
-            id: Id::default(),
+            id: ResourceTokenValue::default(),
             counters: Counters::default(),
             tail,
             pending,
@@ -151,7 +136,11 @@ impl Endpoint {
             Tcp::Listen(_) | Tcp::SynSent(_) | Tcp::SynRcvd(_) => State::Connecting,
             Tcp::Established(_) => State::Established,
             Tcp::CloseWait(_) => State::PeerClosed,
-            Tcp::Closed(Closed { reason: Some(_) }) => State::Failed,
+            Tcp::Closed(Closed { reason: Some(e) }) => State::Failed(match e {
+                ConnectionError::TimedOut => ErrorKind::TimedOut,
+                ConnectionError::ConnectionRefused => ErrorKind::ConnectionRefused,
+                _ => ErrorKind::ConnectionReset,
+            }),
             Tcp::TimeWait(_) | Tcp::Closed(_) => State::Finished,
             _ => State::Closing,
         }
@@ -159,50 +148,45 @@ impl Endpoint {
 
     /// Check the first packet before reserving a server slot.
     pub fn accepts_syn(&self, bytes: &[u8]) -> bool {
-        self.wire.decode(bytes, |segment| {
-            segment.header().control == Some(netstack3_base::Control::SYN)
-                && segment.header().ack.is_none()
-        }) == Some(true)
+        self.wire.decode(bytes).is_some_and(|s| {
+            s.control() == Some(Control::SYN) && s.tcp_segment().ack_num().is_none()
+        })
     }
 
     pub fn receive(&mut self, now: Duration, bytes: &[u8]) -> bool {
-        let previous = std::mem::discriminant(&self.tcp);
-        let mut duplicate_fin = false;
-        let Some((mut reply, tail, acked, _)) = self.wire.decode(bytes, |segment| {
-            let h = segment.header();
-            duplicate_fin = h.control == Some(netstack3_base::Control::FIN)
-                && self.final_ack.as_ref().is_some_and(|ack| {
-                    h.ack == Some(ack.header().seq)
-                        && ack.header().ack == Some(h.seq + segment.len())
-                });
-            self.tcp.on_segment::<_, Buffers>(
-                &self.id,
-                &self.counters.refs(),
-                segment,
-                Time(now),
-                &self.options,
-                false,
-            )
-        }) else {
+        let Some(packet) = self.wire.decode(bytes) else {
             return false;
         };
+        let segment = Segment::from(&packet);
+        let h = segment.header();
+        let duplicate_fin = h.control == Some(Control::FIN)
+            && self.final_ack.as_ref().is_some_and(|ack| {
+                h.ack == Some(ack.header().seq) && ack.header().ack == Some(h.seq + segment.len())
+            });
+        let previous = std::mem::discriminant(&self.tcp);
+        let ctx = self.counters.refs();
+        let at = Time(now);
+        let (mut reply, tail, acked, _) =
+            self.tcp
+                .on_segment::<_, Tail>(&self.id, &ctx, segment, at, &self.options, false);
         if let Some(tail) = tail {
             self.tail = tail;
         }
-        if acked == DataAcked::Yes || previous != std::mem::discriminant(&self.tcp) {
+        let changed = previous != std::mem::discriminant(&self.tcp);
+        if acked == DataAcked::Yes || changed {
             self.expires = now + TIMEOUT;
         }
         // Netstack3 trims an already consumed FIN to empty text. Replay its
         // original ACK only for that FIN, after full packet validation.
         if matches!(self.tcp, Tcp::TimeWait(_)) {
-            if previous != std::mem::discriminant(&self.tcp) {
+            if changed {
                 self.final_ack = reply.clone();
             } else if duplicate_fin && reply.is_none() {
                 reply = self.final_ack.clone();
             }
         }
-        if let Some(reply) = reply {
-            self.pending = self.wire.encode(reply.into_empty::<&[u8]>());
+        if reply.is_some() {
+            self.pending = reply;
         }
         true
     }
@@ -211,30 +195,25 @@ impl Endpoint {
         if now >= self.expires && self.state() != State::Finished {
             return Err(ErrorKind::TimedOut.into());
         }
-        if let Some(packet) = self.pending.take() {
-            return Ok(Some(packet));
-        }
-        if let Ok(seg) =
+        let ctx = self.counters.refs();
+        let segment = self.pending.take().map(Segment::into_empty).or_else(|| {
             self.tcp
-                .poll_send(&self.id, &self.counters.refs(), Time(now), &self.options)
-        {
-            return self
-                .wire
-                .encode(seg)
-                .map(Some)
-                .ok_or_else(|| ErrorKind::InvalidData.into());
+                .poll_send(&self.id, &ctx, Time(now), &self.options)
+                .ok()
+        });
+        if let Some(segment) = segment {
+            let bytes = self.wire.encode(segment).ok_or(ErrorKind::InvalidData)?;
+            return Ok(Some(bytes));
         }
-        match self.tcp {
-            Tcp::Closed(Closed {
-                reason: Some(error),
-            }) => Err(match error {
-                ConnectionError::TimedOut => ErrorKind::TimedOut,
-                ConnectionError::ConnectionRefused => ErrorKind::ConnectionRefused,
-                _ => ErrorKind::ConnectionReset,
-            }
-            .into()),
+        match self.state() {
+            State::Failed(error) => Err(error.into()),
             _ => Ok(None),
         }
+    }
+
+    /// A blocked packet sink must not extend the connection's progress timeout.
+    pub fn expires_at(&self) -> Duration {
+        self.expires
     }
 
     pub fn deadline(&self) -> Option<Duration> {
@@ -277,7 +256,7 @@ impl Endpoint {
         if n != 0 {
             self.expires = now + TIMEOUT;
             if let Some(ack) = self.tcp.poll_receive_data_dequeued(Time(now)) {
-                self.pending = self.wire.encode(ack.into_empty::<&[u8]>());
+                self.pending = Some(ack);
             }
         }
         n
@@ -285,11 +264,8 @@ impl Endpoint {
 
     pub fn close(&mut self, now: Duration) {
         if matches!(self.tcp, Tcp::Established(_) | Tcp::CloseWait(_)) {
-            let _ = self.tcp.close(
-                &self.counters.refs(),
-                CloseReason::Close { now: Time(now) },
-                &self.options,
-            );
+            let reason = CloseReason::Close { now: Time(now) };
+            let _ = self.tcp.close(&self.counters.refs(), reason, &self.options);
         }
     }
 }

@@ -7,17 +7,8 @@ macro_rules! upstream {
     )*};
 }
 
-upstream!(
-    base,
-    buffer,
-    congestion,
-    counters,
-    rtt,
-    sack_scoreboard,
-    seq_ranges,
-    state,
-    timestamp
-);
+upstream!(base, buffer, counters, state);
+upstream!(congestion, rtt, sack_scoreboard, seq_ranges, timestamp);
 
 pub(super) mod endpoint;
 mod ring;

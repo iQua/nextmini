@@ -5,14 +5,13 @@ mod tests;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddrV4;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use ahash::AHashMap;
 use nextmini_messages::Flow;
 use nextmini_tcp::{Endpoint, State};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -216,7 +215,7 @@ impl UserSpaceServer {
             }
             while let Some(bytes) = tcp.take_packet(now)? {
                 let send = self.processors.process_packet(Packet::from_vec(bytes));
-                timeout(Duration::from_secs(30), send).await?;
+                timeout_at(start + tcp.expires_at(), send).await?;
             }
             if tcp.state() == State::Finished
                 && let Some(c) = client.take()

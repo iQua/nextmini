@@ -112,27 +112,23 @@ impl SendBuffer for Ring {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct Buffers(pub Tail);
-
-impl IntoBuffers<Ring, Ring> for Buffers {
+impl IntoBuffers<Ring, Ring> for Tail {
     fn into_buffers(self, sizes: BufferSizes) -> (Ring, Ring) {
         let mut receive = Ring::default();
         receive.capacity = sizes.receive;
-        receive.tail = Some(self.0);
+        receive.tail = Some(self);
         let mut send = Ring::default();
         send.capacity = sizes.send;
         (receive, send)
     }
 }
 
-impl BufferProvider<Ring, Ring> for Buffers {
-    type ActiveOpen = Buffers;
+impl BufferProvider<Ring, Ring> for Tail {
+    type ActiveOpen = Tail;
     type PassiveOpen = Tail;
     fn new_passive_open_buffers(sizes: BufferSizes) -> (Ring, Ring, Tail) {
-        let buffers = Self::default();
-        let tail = buffers.0.clone();
-        let (r, s) = buffers.into_buffers(sizes);
+        let tail = Tail::default();
+        let (r, s) = tail.clone().into_buffers(sizes);
         (r, s, tail)
     }
 }

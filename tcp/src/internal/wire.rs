@@ -9,7 +9,7 @@ use net_types::ip::Ipv4Addr;
 use netstack3_base::{Control, Payload, Segment, VerifiedTcpSegment};
 use packet::{
     InnerPacketBuilder, NestablePacketBuilder, NestableSerializer, NoOpSerializationContext,
-    ParseBuffer, Serializer,
+    ParsablePacket, Serializer,
 };
 use packet_formats::ip::{FragmentOffset, IpProto, Ipv4Proto};
 use packet_formats::ipv4::{Ipv4Header, Ipv4Packet, Ipv4PacketBuilder};
@@ -19,34 +19,24 @@ use packet_formats::tcp::{
 
 const TCP: Ipv4Proto = Ipv4Proto::Proto(IpProto::Tcp);
 
-#[derive(Clone, Copy)]
-pub(super) struct Address(Ipv4Addr, NonZeroU16);
-
-impl Address {
-    pub fn new(addr: SocketAddrV4) -> Option<Self> {
-        Some(Self(
-            Ipv4Addr::new(addr.ip().octets()),
-            NonZeroU16::new(addr.port())?,
-        ))
-    }
-}
+type Address = (Ipv4Addr, NonZeroU16);
 
 #[derive(Clone, Copy)]
-pub(super) struct Wire(pub Address, pub Address, pub u16);
+pub(super) struct Wire(Address, Address, u16);
 
 impl Wire {
+    pub fn new(local: SocketAddrV4, peer: SocketAddrV4, mtu: u16) -> Option<Self> {
+        fn address(a: SocketAddrV4) -> Option<Address> {
+            Some((Ipv4Addr::new(a.ip().octets()), NonZeroU16::new(a.port())?))
+        }
+        Some(Self(address(local)?, address(peer)?, mtu))
+    }
+
     pub fn encode<P: Payload + InnerPacketBuilder>(self, segment: Segment<P>) -> Option<Vec<u8>> {
-        let Self(Address(src, sp), Address(dst, dp), _) = self;
+        let Self((src, sp), (dst, dp), _) = self;
         let (h, data) = segment.into_parts();
-        let mut tcp = TcpSegmentBuilder::new(
-            src,
-            dst,
-            sp,
-            dp,
-            h.seq.into(),
-            h.ack.map(Into::into),
-            h.wnd.into(),
-        );
+        let (seq, ack) = (h.seq.into(), h.ack.map(Into::into));
+        let mut tcp = TcpSegmentBuilder::new(src, dst, sp, dp, seq, ack, h.wnd.into());
         tcp.psh(h.push);
         match h.control {
             Some(Control::SYN) => tcp.syn(true),
@@ -65,16 +55,12 @@ impl Wire {
         )
     }
 
-    pub fn decode<T>(
-        self,
-        mut bytes: &[u8],
-        accept: impl FnOnce(Segment<&[u8]>) -> T,
-    ) -> Option<T> {
-        let Self(Address(dst, dp), Address(src, sp), mtu) = self;
+    pub fn decode(self, mut bytes: &[u8]) -> Option<VerifiedTcpSegment<'_>> {
+        let Self((dst, dp), (src, sp), mtu) = self;
         if bytes.len() > usize::from(mtu) || bytes.len() < 40 || bytes[0] >> 4 != 4 {
             return None;
         }
-        let ip = bytes.parse::<Ipv4Packet<_>>().ok()?;
+        let ip = Ipv4Packet::parse(&mut bytes, ()).ok()?;
         if ip.src_ip() != src
             || ip.dst_ip() != dst
             || ip.proto() != TCP
@@ -83,15 +69,11 @@ impl Wire {
         {
             return None;
         }
-        let mut body = ip.body();
-        let tcp = body
-            .parse_with::<_, TcpSegment<_>>(TcpParseArgs::new(src, dst))
-            .ok()?;
+        // The IPv4 parser leaves just the payload in the slice, excluding padding.
+        let tcp = TcpSegment::parse(&mut bytes, TcpParseArgs::new(src, dst)).ok()?;
         if tcp.src_port() != sp || tcp.dst_port() != dp {
             return None;
         }
-        Some(accept(Segment::from(
-            &VerifiedTcpSegment::try_from(tcp).ok()?,
-        )))
+        VerifiedTcpSegment::try_from(tcp).ok()
     }
 }
