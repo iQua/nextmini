@@ -45,10 +45,8 @@ RUN apt-get update && \
     openmpi-bin \
     libopenmpi-dev && \
     rm -rf /var/lib/apt/lists/* && \
-    apt-get clean
-
-# Generate ssh host keys in /etc/ssh and start the sshd service
-RUN ssh-keygen -A
+    apt-get clean && \
+    rm -f /etc/ssh/ssh_host_*
 
 # Install uv using the official installer
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -63,3 +61,5 @@ WORKDIR /var/nextmini
 COPY --from=build /var/nextmini/target/release/nextmini /var/nextmini/nextmini
 COPY --from=build /var/nextmini/server_cert.pem /var/nextmini/server_cert.pem
 COPY --from=build /var/nextmini/server_key.pem /var/nextmini/server_key.pem
+
+COPY examples/pytorch/config.toml examples/pytorch/pyproject.toml examples/pytorch/*.py examples/pytorch/*.sh ./

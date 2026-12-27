@@ -1,15 +1,17 @@
 ---
 title: "SBA Compose Deployment"
-description: "Deploy Nextmini across Sim/Boston/Arbutus-style VMs with host-network dataplanes and explicit controller public-IP wiring."
+description: "Deploy Nextmini across three Linux hosts with host-network dataplanes and explicit controller public-IP wiring."
 ---
 
 Use `examples/sba-compose/` when you want a manual, per-VM Compose deployment across separate public-networked machines.
+
+The three-host deployment has not been run here. Use dedicated Linux test VMs and restrict the controller and dataplane listeners to your lab. Only the controller VM publishes PostgreSQL, on loopback. The example addresses in `192.0.2.0/24` are placeholders.
 
 ## VM Role Split
 
 | VM role | Runs | Files on that VM |
 | --- | --- | --- |
-| Controller VM (for example Arbutus) | `controller` + `postgres` | `controller-docker-compose.yml`, `controller-config.toml` |
+| Controller VM | `controller` + `postgres` | `controller-docker-compose.yml`, `controller-config.toml` |
 | Node 1 VM (for example Sim) | `node1` dataplane | `node1-docker-compose.yml`, `node1-config.toml` |
 | Node 2 VM (for example Boston) | `node2` dataplane | `node2-docker-compose.yml`, `node2-config.toml` |
 
@@ -23,77 +25,48 @@ network_mode: host
 
 This is required because the dataplane config references host NIC names such as `enp0s31f6` and `eno2`. Bridge networking hides those host interfaces and breaks public-interface binding.
 
-## Controller Address Wiring
+## Set the addresses
 
-`node1-docker-compose.yml` and `node2-docker-compose.yml` launch dataplanes with a websocket endpoint:
+On each dataplane VM, set `public_network_addr` and `public_network_interface` in that node's TOML file to the reachable IPv4 address and local interface. Check the interface names with `ip -4 addr`. Both node services require `CONTROLLER_IP` in the shell. Replace `192.0.2.1` below with your controller's address.
 
-```bash
-/var/nextmini/nextmini ws://206.12.89.244:3000
-```
+## Start the controller
 
-If your controller VM IP is different, rewrite both files before startup.
-
-## Startup Order (Reproducible)
-
-### 1) Controller VM
+From the repository root on the controller VM, run the following commands.
 
 ```bash
-cd ~/nextmini/examples/sba-compose
+cd examples/sba-compose
 docker compose -f controller-docker-compose.yml up -d --build
-docker compose -f controller-docker-compose.yml ps
+docker compose -f controller-docker-compose.yml logs --tail 100 controller
 ```
 
-### 2) Node 1 VM
+Wait for the controller to listen on TCP port `3000`.
+
+## Start the nodes
+
+From the repository root on node 1, run the following commands. On the second VM use `node2-docker-compose.yml` and the service name `node2`.
 
 ```bash
-cd ~/nextmini/examples/sba-compose
-export CONTROLLER_IP=<controller_public_ip>
-sed -i "s#ws://[^:]*:3000#ws://${CONTROLLER_IP}:3000#g" node1-docker-compose.yml
-grep -n "ws://" node1-docker-compose.yml
+cd examples/sba-compose
+export CONTROLLER_IP=192.0.2.1
 docker compose -f node1-docker-compose.yml up -d --build
-docker compose -f node1-docker-compose.yml ps
+docker compose -f node1-docker-compose.yml logs --tail 100 node1
 ```
 
-### 3) Node 2 VM
+Check that both nodes registered with the controller. From node 1, test the overlay.
 
 ```bash
-cd ~/nextmini/examples/sba-compose
-export CONTROLLER_IP=<controller_public_ip>
-sed -i "s#ws://[^:]*:3000#ws://${CONTROLLER_IP}:3000#g" node2-docker-compose.yml
-grep -n "ws://" node2-docker-compose.yml
-docker compose -f node2-docker-compose.yml up -d --build
-docker compose -f node2-docker-compose.yml ps
+docker compose -f node1-docker-compose.yml exec node1 ping -I utun -c 3 10.0.0.2
 ```
 
-### 4) Quick health checks (any VM)
+## Stop the deployment
+
+In the same shells, run only the command for that VM. Stop the two nodes before the controller.
 
 ```bash
-docker logs --tail 100 controller
-docker logs --tail 100 node1
-docker logs --tail 100 node2
+# Node 1
+docker compose -f node1-docker-compose.yml down
+# Node 2
+docker compose -f node2-docker-compose.yml down
+# Controller
+docker compose -f controller-docker-compose.yml down
 ```
-
-## Cleanup (Reverse Order)
-
-### Node 1 VM
-
-```bash
-cd ~/nextmini/examples/sba-compose
-docker compose -f node1-docker-compose.yml down --remove-orphans
-```
-
-### Node 2 VM
-
-```bash
-cd ~/nextmini/examples/sba-compose
-docker compose -f node2-docker-compose.yml down --remove-orphans
-```
-
-### Controller VM
-
-```bash
-cd ~/nextmini/examples/sba-compose
-docker compose -f controller-docker-compose.yml down --remove-orphans
-```
-
-For a full reset of controller database data, run the last command with `-v`.

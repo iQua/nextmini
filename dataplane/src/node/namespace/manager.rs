@@ -1,26 +1,32 @@
+use std::error::Error;
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
-use std::time;
+use std::time::Duration;
 
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use nix::errno::Errno;
+use nix::libc;
 use nix::sched::*;
 use nix::sys::mman::{MapFlags, ProtFlags, mmap_anonymous, munmap};
-use nix::sys::signal::{Signal, kill};
+use nix::sys::prctl;
+use nix::sys::signal::{SigSet, Signal, kill};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd;
-use nix::unistd::Pid;
+use nix::unistd::{ForkResult, Pid};
+use tokio::io::AsyncReadExt;
+use tokio::io::unix::AsyncFd;
+use tokio::net::unix::pipe::Receiver;
 use tokio::runtime;
+use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 use url::Url;
 
 use crate::node::conductor::Conductor;
 use crate::node::config::LocalConfig;
 use crate::node::namespace::network::{
-    add_default_route, bring_up_master_veth, delete_link_by_name, delete_namespace,
-    ensure_forward_rules, ensure_ip_forward_enabled, ensure_nat_masquerade, join_veth_to_ns,
-    prepare_net, setup_veth_peer, wait_for_veth_carrier,
+    RunNetwork, add_default_route, outbound_interface, setup_veth_peer,
 };
 
 const STACK_SIZE: usize = 1024 * 1024;
@@ -40,18 +46,6 @@ fn bridge_name_for_shard(base: &str, shard: usize) -> String {
         format!("{base}{shard}")
     } else {
         format!("{prefix}{shard}")
-    }
-}
-
-fn is_bridge_full_error(err: &crate::node::namespace::network::NetworkError) -> bool {
-    match err {
-        crate::node::namespace::network::NetworkError::OperationError(msg) => {
-            msg.contains("Exchange full") || msg.contains("os error 54")
-        }
-        crate::node::namespace::network::NetworkError::ConnectionError(e) => {
-            e.to_string().contains("Exchange full") || e.to_string().contains("os error 54")
-        }
-        _ => false,
     }
 }
 
@@ -136,434 +130,306 @@ impl NamespaceManager {
         Some(format!("{}/{}", network, self.config.subnet))
     }
 
-    // Spawns all namespaces and waits for shutdown.
     pub fn spawn_all_nodes(&mut self) {
+        if let Err(e) = self.launch() {
+            error!("Namespace manager failed: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    // SIGKILL cannot run a handler. Keep the user-facing PID as a small launcher
+    // and let its child own the network until teardown, even if the launcher dies.
+    fn launch(&self) -> Result<(), Box<dyn Error>> {
+        let launcher = unistd::getpid();
+        let mut signals = SigSet::empty();
+        signals.add(Signal::SIGINT);
+        signals.add(Signal::SIGTERM);
+        // Blocking an ignored SIGHUP would make sigwait receive it even under nohup.
+        let mut action = std::mem::MaybeUninit::uninit();
+        // SAFETY: a null new action only queries the disposition. Success initializes action.
+        let hup = unsafe {
+            Errno::result(libc::sigaction(
+                libc::SIGHUP,
+                std::ptr::null(),
+                action.as_mut_ptr(),
+            ))?;
+            action.assume_init()
+        };
+        if hup.sa_sigaction != libc::SIG_IGN {
+            signals.add(Signal::SIGHUP);
+        }
+        signals.add(Signal::SIGCHLD);
+        signals.thread_block()?;
+
+        // SAFETY: namespace mode runs before main has started any runtime or threads.
+        match unsafe { unistd::fork()? } {
+            ForkResult::Parent { child } => loop {
+                match signals.wait()? {
+                    Signal::SIGCHLD => match waitpid(child, Some(WaitPidFlag::WNOHANG))? {
+                        WaitStatus::Exited(_, 0) => return Ok(()),
+                        WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                            return Err("namespace supervisor exited unsuccessfully".into());
+                        }
+                        _ => continue,
+                    },
+                    signal => {
+                        // An unreaped child PID cannot be recycled.
+                        if let Err(e) = kill(child, signal)
+                            && e != Errno::ESRCH
+                        {
+                            return Err(e.into());
+                        }
+                    }
+                }
+            },
+            ForkResult::Child => {
+                prctl::set_pdeathsig(Signal::SIGTERM)?;
+                if unistd::getppid() != launcher {
+                    return Ok(());
+                }
+                signals.remove(Signal::SIGCHLD);
+                let mut child_signal = SigSet::empty();
+                child_signal.add(Signal::SIGCHLD);
+                child_signal.thread_unblock()?;
+                self.supervise(launcher, signals)
+            }
+        }
+    }
+
+    fn supervise(&self, launcher: Pid, signals: SigSet) -> Result<(), Box<dyn Error>> {
         let rt = runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("Failed to create the Tokio runtime.");
+            .build()?;
+        let fd = SignalFd::with_flags(&signals, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
+        let (shutdown, mut network) = {
+            let _guard = rt.enter();
+            // SAFETY: SignalFd owns one descriptor for the lifetime of this registration.
+            (
+                unsafe { AsyncFd::register(fd)? },
+                RunNetwork::new(launcher)?,
+            )
+        };
+        let mut children = Vec::new();
+        let result = self.spawn_nodes(&rt, launcher, &shutdown, &mut network, &mut children);
+        rt.block_on(async {
+            stop_children(children).await;
+            network.cleanup().await;
+        });
+        result
+    }
 
-        // The parent process passes the controller address directly to the child, which will then
-        // be responsible for resolving loopback hosts (127.0.0.1 / localhost / ::1) to the gateway
-        // when running inside an isolated namespace.
-        let controller_addr = self.config.controller_addr.clone();
-        info!(
-            "The controller address has been set to {}.",
-            controller_addr
-        );
-
-        // sets up host forwarding/NAT if configured
-        if self.config.auto_enable_ip_forward
-            && let Err(e) = ensure_ip_forward_enabled()
-        {
-            error!("Failed to enable ip_forward: {}", e);
-        }
-        if self.config.auto_add_forward_rules || self.config.auto_add_nat {
-            // detects outbound interface
-            let out_if = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg("ip route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i==\"dev\") {print $(i+1); exit}}'")
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_else(|_| "ens3".to_string());
-
-            if self.config.auto_add_forward_rules
-                && let Err(e) = ensure_forward_rules(&self.config.bridge_name, &out_if)
-            {
-                error!("Failed to add FORWARD rules: {}.", e);
-            }
-            if self.config.auto_add_nat
-                && let Some(cidr) = self.namespace_subnet_cidr()
-                && let Err(e) = ensure_nat_masquerade(&cidr, &out_if)
-            {
-                error!("Failed to add MASQUERADE for {}: {}.", cidr, e);
-            }
-        }
-
-        let Ok(base_gateway_ip) = self.config.bridge_ip.parse::<Ipv4Addr>() else {
-            error!(
-                "Invalid bridge_ip '{}' for namespace configuration.",
+    fn spawn_nodes(
+        &self,
+        rt: &runtime::Runtime,
+        launcher: Pid,
+        shutdown: &AsyncFd<SignalFd>,
+        network: &mut RunNetwork,
+        children: &mut Vec<Pid>,
+    ) -> Result<(), Box<dyn Error>> {
+        const SHARD_SIZE: u32 = 1 << (32 - BRIDGE_SHARD_SUBNET);
+        const MAX_NODES: u32 = SHARD_SIZE - BRIDGE_NODE_OFFSET - 2;
+        let gateway = u32::from(self.config.bridge_ip.parse::<Ipv4Addr>()?);
+        let gateway_offset = gateway % SHARD_SIZE;
+        if gateway_offset == 0 || gateway_offset == SHARD_SIZE - 1 {
+            return Err(format!(
+                "Invalid /{BRIDGE_SHARD_SUBNET} gateway {}",
                 self.config.bridge_ip
-            );
-            return;
-        };
-
-        let subnet_mask = if BRIDGE_SHARD_SUBNET == 0 {
-            0
-        } else {
-            (!0u32) << (32 - BRIDGE_SHARD_SUBNET)
-        };
-        let gateway_u32 = u32::from(base_gateway_ip);
-        let shard_network_base = gateway_u32 & subnet_mask;
-        let shard_size: u32 = if BRIDGE_SHARD_SUBNET == 32 {
-            1
-        } else {
-            1u32 << (32 - BRIDGE_SHARD_SUBNET)
-        };
-        let gateway_offset = gateway_u32.saturating_sub(shard_network_base);
-
-        if gateway_offset == 0 || gateway_offset >= shard_size.saturating_sub(1) {
-            error!(
-                "bridge_ip '{}' is invalid for /{} sharded namespace mode.",
-                self.config.bridge_ip, BRIDGE_SHARD_SUBNET
-            );
-            return;
+            )
+            .into());
         }
-
-        // Allow for the worst case where we skip over the gateway offset when assigning node IPs.
-        let max_nodes_per_shard = shard_size
-            .saturating_sub(BRIDGE_NODE_OFFSET)
-            .saturating_sub(2) as usize;
-        if max_nodes_per_shard == 0 {
-            error!(
-                "bridge subnet /{} is too small for namespace nodes.",
-                BRIDGE_SHARD_SUBNET
-            );
-            return;
+        let poll_ms = self.config.carrier_poll_interval_ms;
+        if poll_ms == 0 {
+            return Err("carrier_poll_interval_ms must be positive".into());
         }
-
-        let mut child_pids = Vec::with_capacity(self.config.n_nodes);
-        let mut bridge_indices: Vec<u32> = Vec::new();
-
-        let mut shard: usize = 0;
-        let mut shard_node_idx: usize = 0;
-        let mut spawn_failed = false;
-
-        // spawns each namespace
-        'spawn: for idx in 0..self.config.n_nodes {
-            let veth_name = format!("veth{}a", idx);
-
-            // prepares bridge shard + a fresh veth pair (bridge creation is idempotent)
-            let mut attempts: u32 = 0;
-            let prepared = loop {
-                if shard_node_idx >= max_nodes_per_shard {
+        let outbound = if self.config.auto_add_forward_rules || self.config.auto_add_nat {
+            outbound_interface()?
+        } else {
+            String::new()
+        };
+        let prefix = format!("nm{:x}-", launcher.as_raw());
+        let base = if self.config.bridge_name == "isobr0" {
+            format!("{prefix}br0")
+        } else {
+            self.config.bridge_name.clone()
+        };
+        let mut shard = 0;
+        let mut shard_base = gateway - gateway_offset;
+        let mut bridge = None;
+        let mut position = 0;
+        for idx in 0..self.config.n_nodes {
+            let (bridge_ip, ns_ip, master, peer) = loop {
+                // Finish and record each exclusive add before checking for shutdown.
+                if shutdown.get_ref().read_signal()?.is_some() {
+                    return Ok(());
+                }
+                if position == MAX_NODES {
                     shard += 1;
-                    shard_node_idx = 0;
+                    shard_base = shard_base
+                        .checked_add(SHARD_SIZE)
+                        .ok_or("Out of bridge addresses")?;
+                    bridge = None;
+                    position = 0;
                 }
-
-                let shard_base = shard_network_base as u64 + (shard as u64) * (shard_size as u64);
-                if shard_base.saturating_add(shard_size as u64) > u32::MAX as u64 {
-                    error!("Out of address space: increase bridge_ip range or reduce n_nodes.");
-                    spawn_failed = true;
-                    break None;
-                }
-
-                let bridge_name = bridge_name_for_shard(&self.config.bridge_name, shard);
-                let bridge_ip = Ipv4Addr::from((shard_base + gateway_offset as u64) as u32);
-
-                let mut host_offset = BRIDGE_NODE_OFFSET + shard_node_idx as u32;
-                if gateway_offset >= BRIDGE_NODE_OFFSET && host_offset >= gateway_offset {
-                    host_offset = host_offset.saturating_add(1);
-                }
-                let ns_ip = Ipv4Addr::from((shard_base + host_offset as u64) as u32);
-
-                match rt.block_on(prepare_net(
-                    bridge_name.clone(),
-                    &bridge_ip.to_string(),
-                    BRIDGE_SHARD_SUBNET,
-                    idx,
-                )) {
-                    Ok((bridge_idx_val, veth_index, veth2_index)) => {
-                        break Some((
-                            bridge_ip.to_string(),
-                            ns_ip.to_string(),
-                            bridge_idx_val,
-                            veth_index,
-                            veth2_index,
-                        ));
+                let bridge_ip = Ipv4Addr::from(shard_base + gateway_offset);
+                let bridge_index = match bridge {
+                    Some(index) => index,
+                    None => {
+                        let name = bridge_name_for_shard(&base, shard);
+                        let index = rt.block_on(network.create_bridge(
+                            &name,
+                            bridge_ip,
+                            BRIDGE_SHARD_SUBNET,
+                        ))?;
+                        if shard == 0 && self.config.auto_enable_ip_forward {
+                            network.enable_forwarding()?;
+                        }
+                        if self.config.auto_add_forward_rules {
+                            network.add_forward_rules(&name, &outbound)?;
+                        }
+                        if shard == 0 && self.config.auto_add_nat {
+                            let cidr = self.namespace_subnet_cidr().ok_or("Invalid NAT subnet")?;
+                            network.add_nat(&cidr, &outbound)?;
+                        }
+                        bridge = Some(index);
+                        index
                     }
-                    Err(e) => {
-                        attempts += 1;
-                        error!(
-                            "Failed to prepare network for node {} (attempt {}): {}.",
-                            idx, attempts, e
-                        );
-
-                        if let Err(e) = rt.block_on(async { delete_link_by_name(&veth_name).await })
-                        {
-                            error!("Failed to delete veth '{}': {}.", veth_name, e);
-                        }
-
-                        if is_bridge_full_error(&e) {
-                            shard += 1;
-                            shard_node_idx = 0;
-                            attempts = 0;
-                            continue;
-                        }
-
-                        if attempts >= 10 {
-                            error!(
-                                "Giving up preparing network for node {} after {} attempts.",
-                                idx, attempts
-                            );
-                            spawn_failed = true;
-                            break None;
-                        }
-
-                        rt.block_on(async {
-                            tokio::time::sleep(time::Duration::from_millis(20 * attempts as u64))
-                                .await;
-                        });
+                };
+                let pair = rt.block_on(network.create_veth(
+                    bridge_index,
+                    &format!("{prefix}{idx}a"),
+                    &format!("{prefix}{idx}b"),
+                ))?;
+                let Some((master, peer)) = pair else {
+                    if position == 0 {
+                        return Err("Cannot attach a veth to an empty bridge".into());
                     }
-                }
-            };
-
-            let Some((bridge_ip, ns_ip, bridge_idx_val, veth_idx, veth2_idx)) = prepared else {
-                spawn_failed = true;
-                break 'spawn;
-            };
-
-            if !bridge_indices.contains(&bridge_idx_val) {
-                bridge_indices.push(bridge_idx_val);
-            }
-
-            // prepares child process
-            let node_id_offset = self.config.node_id_offset;
-            let mut child_config = self.config.clone();
-            child_config.n_nodes = 1;
-            child_config.node_id = idx + node_id_offset + 1;
-            child_config.subnet = BRIDGE_SHARD_SUBNET;
-            let mut child_config = Some(child_config);
-
-            // create a pipe for handshake (child signals network ready)
-            let (read_fd, write_fd) = nix::unistd::pipe().expect("pipe failed");
-            // set read end non-blocking so we can implement timeout polling
-            let _ = fcntl(&read_fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK));
-            let write_fd_raw: RawFd = write_fd.as_raw_fd();
-
-            let cb = Box::new(move || {
-                let config = child_config
-                    .take()
-                    .expect("Child config consumed more than once");
-                child_process(ChildProcessArgs {
-                    config,
-                    ns_ip: ns_ip.clone(),
-                    veth_peer_idx: veth2_idx,
-                    handshake_fd: Some(write_fd_raw),
-                    bridge_ip: bridge_ip.clone(),
-                })
-            });
-
-            let mut tmp_stack = match MmapStack::new(STACK_SIZE) {
-                Ok(stack) => stack,
-                Err(e) => {
-                    error!("Failed to allocate child stack: {}. Retrying...", e);
+                    position = MAX_NODES;
                     continue;
-                }
+                };
+                let host = BRIDGE_NODE_OFFSET + position;
+                let ip = Ipv4Addr::from(
+                    shard_base
+                        + host
+                        + u32::from(host >= gateway_offset && gateway_offset >= BRIDGE_NODE_OFFSET),
+                );
+                break (bridge_ip, ip, master, peer);
             };
-            let child_pid = unsafe {
-                clone(
-                    cb,
-                    tmp_stack.as_mut_slice(),
-                    CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWUTS,
-                    Some(Signal::SIGCHLD as i32),
-                )
-            }
-            .expect("Clone failed");
 
-            // Close the write end in the parent so the read side can observe EOF when the child exits.
-            drop(write_fd);
+            let mut config = self.config.clone();
+            config.n_nodes = 1;
+            config.node_id = self
+                .config
+                .node_id_offset
+                .checked_add(idx + 1)
+                .ok_or("Node ID overflow")?;
+            config.subnet = BRIDGE_SHARD_SUBNET;
+            let (read_fd, write_fd) = unistd::pipe()?;
+            let child = spawn_child(ChildProcessArgs {
+                config,
+                ns_ip: ns_ip.to_string(),
+                veth_peer_idx: peer,
+                handshake_fd: write_fd,
+                bridge_ip: bridge_ip.to_string(),
+            })?;
+            children.push(child);
+            rt.block_on(network.join_veth_to_ns(peer, child.as_raw() as u32))?;
 
-            // Keep track of children so we can terminate and reap them on shutdown.
-            child_pids.push(child_pid);
-
-            // moves veth peer into child's netns
-            if let Err(e) =
-                rt.block_on(async { join_veth_to_ns(veth2_idx, child_pid.as_raw() as u32).await })
-            {
-                error!("Failed to join veth to namespace: {}. Retrying...", e);
-                let _ = kill(child_pid, Signal::SIGKILL);
-                let _ = waitpid(child_pid, None);
-                child_pids.pop();
-                if let Err(e) = rt.block_on(async { delete_link_by_name(&veth_name).await }) {
-                    error!("Failed to delete veth '{}': {}.", veth_name, e);
-                }
-                continue;
-            }
-
-            // gives the child process time to start and configure its peer interface
-            // adds an initial, configurable small sleep to let child process start
-            rt.block_on(async {
-                tokio::time::sleep(time::Duration::from_millis(
-                    self.config.child_start_delay_ms,
-                ))
-                .await;
-            });
-
-            // waits for child handshake that peer interface is configured before bringing up master
-            let handshake_deadline = time::Instant::now()
-                + time::Duration::from_millis(self.config.handshake_timeout_ms);
-            let mut handshake_ok = false;
-
-            while time::Instant::now() < handshake_deadline {
-                let mut buf = [0u8; 1];
-
-                match nix::unistd::read(&read_fd, &mut buf) {
-                    Ok(1) => {
-                        handshake_ok = true;
-                        break;
+            let ready = rt.block_on(async {
+                tokio::select! {
+                    result = shutdown.readable() => {
+                        let _ready = result?;
+                        Ok(false)
                     }
-                    Ok(0) => {
-                        // pipe closed unexpectedly
-                        break;
-                    }
-                    Ok(2..) => break,
-                    Err(nix::errno::Errno::EAGAIN) => {
-                        rt.block_on(async {
-                            tokio::time::sleep(time::Duration::from_millis(10)).await
-                        });
-                        continue;
-                    }
-                    Err(_) => {
-                        break;
-                    }
+                    result = self.wait_for_node(network, master, read_fd) => result.map(|()| true),
                 }
+            })?;
+            if !ready {
+                return Ok(());
             }
-
-            if !handshake_ok {
-                error!(
-                    "Handshake timeout waiting for child {} network setup. \
-                    Consider increasing handshake_timeout_ms in the local configuration.",
-                    idx
-                );
-                let _ = kill(child_pid, Signal::SIGKILL);
-                let _ = waitpid(child_pid, None);
-                child_pids.pop();
-                if let Err(e) = rt.block_on(async { delete_link_by_name(&veth_name).await }) {
-                    error!("Failed to delete veth '{}': {}.", veth_name, e);
-                }
-                continue;
-            }
-
-            drop(read_fd); // success cleanup
-
-            // now brings up the master veth
-            if let Err(e) = rt.block_on(async { bring_up_master_veth(veth_idx).await }) {
-                error!("Failed to bring up master veth: {}. Retrying...", e);
-                let _ = kill(child_pid, Signal::SIGKILL);
-                let _ = waitpid(child_pid, None);
-                child_pids.pop();
-                if let Err(e) = rt.block_on(async { delete_link_by_name(&veth_name).await }) {
-                    error!("Failed to delete veth '{}': {}.", veth_name, e);
-                }
-                continue;
-            }
-
-            // waits and verifies that the veth pair link is established (has carrier)
-            // uses configurable retry parameters
-            let max_retries =
-                (self.config.carrier_max_wait_ms / self.config.carrier_poll_interval_ms) as u32;
-            let wait_result = rt.block_on(async {
-                wait_for_veth_carrier(veth_idx, max_retries, self.config.carrier_poll_interval_ms)
-                    .await
-            });
-
-            if let Err(e) = wait_result {
-                error!(
-                    "Veth pair {} (ifindex {}) failed to establish carrier: {}. Giving up after {} ms.",
-                    idx, veth_idx, e, self.config.carrier_max_wait_ms
-                );
-                let _ = kill(child_pid, Signal::SIGKILL);
-                let _ = waitpid(child_pid, None);
-                child_pids.pop();
-                if let Err(e) = rt.block_on(async { delete_link_by_name(&veth_name).await }) {
-                    error!("Failed to delete veth '{}': {}.", veth_name, e);
-                }
-                continue;
-            }
-
-            // sleeps between node creation to prevent overwhelming the system
-            rt.block_on(async {
-                tokio::time::sleep(time::Duration::from_millis(
-                    self.config.interval_between_spawn,
-                ))
-                .await;
-            });
-
-            shard_node_idx += 1;
+            position += 1;
         }
-
-        if spawn_failed {
-            rt.block_on(self.cleanup(bridge_indices, child_pids));
-            return;
-        }
-
-        // waits for shutdown signal
-        rt.block_on(self.wait_for_shutdown(bridge_indices, child_pids));
+        let _ready = rt.block_on(shutdown.readable())?;
+        Ok(())
     }
 
-    // Waits for the Ctrl + C shutdown signal.
-    async fn wait_for_shutdown(&self, bridge_indices: Vec<u32>, child_pids: Vec<Pid>) {
-        match tokio::signal::ctrl_c().await {
-            Ok(_) => {
-                info!("Received Ctrl + C. Shutting down Nextmini gracefully...");
-            }
-            Err(e) => {
-                error!("Failed to listen for Ctrl+C: {}", e);
-            }
-        }
-
-        self.cleanup(bridge_indices, child_pids).await;
-    }
-
-    async fn cleanup(&self, bridge_indices: Vec<u32>, child_pids: Vec<Pid>) {
-        // terminates child processes (best effort)
-        if !child_pids.is_empty() {
-            info!(
-                "Sending SIGTERM to {} namespace children...",
-                child_pids.len()
+    async fn wait_for_node(
+        &self,
+        network: &RunNetwork,
+        master: u32,
+        read_fd: OwnedFd,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut pipe = Receiver::from_owned_fd(read_fd)?;
+        sleep(Duration::from_millis(self.config.child_start_delay_ms)).await;
+        let limit = Duration::from_millis(self.config.handshake_timeout_ms);
+        if limit.is_zero() {
+            return Err(
+                format!("Timed out waiting for namespace handshake on ifindex {master}").into(),
             );
-            for pid in &child_pids {
-                let _ = kill(*pid, Signal::SIGTERM);
-            }
+        }
+        timeout(limit, pipe.read_u8()).await.map_err(|_| {
+            format!("Timed out waiting for namespace handshake on ifindex {master}")
+        })??;
+        network.bring_up(master).await?;
+        let poll_ms = self.config.carrier_poll_interval_ms;
+        let retries = self.config.carrier_max_wait_ms / poll_ms;
+        network
+            .wait_for_veth_carrier(master, retries.try_into()?, poll_ms)
+            .await?;
+        sleep(Duration::from_millis(self.config.interval_between_spawn)).await;
+        Ok(())
+    }
+}
 
-            // Wait briefly and then SIGKILL any remaining children.
-            let deadline = time::Instant::now() + time::Duration::from_secs(2);
-            let mut remaining = child_pids.clone();
-            while !remaining.is_empty() && time::Instant::now() < deadline {
-                remaining.retain(|pid| match waitpid(*pid, Some(WaitPidFlag::WNOHANG)) {
-                    Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => false,
-                    Ok(WaitStatus::StillAlive) => true,
-                    Ok(_) => true,
-                    Err(_) => false,
+fn spawn_child(args: ChildProcessArgs) -> nix::Result<Pid> {
+    let supervisor = unistd::getpid();
+    let mut args = Some(args);
+    let cb = Box::new(move || {
+        // Close the race where the supervisor dies just before prctl.
+        if prctl::set_pdeathsig(Signal::SIGKILL).is_err()
+            || unistd::getppid() != supervisor
+            || SigSet::empty().thread_set_mask().is_err()
+        {
+            return 1;
+        }
+        child_process(args.take().expect("clone callback runs once"))
+    });
+    let mut stack = MmapStack::new(STACK_SIZE)?;
+    // SAFETY: the supervisor is single-threaded and outside the Tokio runtime.
+    // The child gets a private copy of the stack and descriptors (no CLONE_VM/FILES).
+    unsafe {
+        clone(
+            cb,
+            stack.as_mut_slice(),
+            CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWUTS,
+            Some(Signal::SIGCHLD as i32),
+        )
+    }
+}
+
+async fn stop_children(mut children: Vec<Pid>) {
+    let mut exited = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
+    for pid in &children {
+        let _ = kill(*pid, Signal::SIGTERM);
+    }
+    if let Some(ref mut exited) = exited {
+        let _ = timeout(Duration::from_secs(2), async {
+            loop {
+                children.retain(|pid| {
+                    !matches!(
+                        waitpid(*pid, Some(WaitPidFlag::WNOHANG)),
+                        Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(Errno::ECHILD)
+                    )
                 });
-
-                if remaining.is_empty() {
+                if children.is_empty() || exited.recv().await.is_none() {
                     break;
                 }
-                tokio::time::sleep(time::Duration::from_millis(50)).await;
             }
-
-            if !remaining.is_empty() {
-                info!(
-                    "Sending SIGKILL to {} namespace children that did not exit in time...",
-                    remaining.len()
-                );
-                for pid in &remaining {
-                    let _ = kill(*pid, Signal::SIGKILL);
-                }
-            }
-
-            // Reap all children to avoid zombies.
-            for pid in child_pids {
-                let _ = waitpid(pid, None);
-            }
-        }
-
-        // best-effort cleanup of host veth devices created for namespace nodes
-        for idx in 0..self.config.n_nodes {
-            let veth_name = format!("veth{}a", idx);
-            if let Err(e) = delete_link_by_name(&veth_name).await {
-                error!("Failed to delete veth '{}': {}.", veth_name, e);
-            }
-        }
-
-        // cleans up bridges
-        for bridge_idx in bridge_indices {
-            if let Err(e) = delete_namespace(bridge_idx).await {
-                error!("Failed to delete namespace bridge {}: {}", bridge_idx, e);
-            }
-        }
+        })
+        .await;
+    }
+    for pid in children {
+        let _ = kill(pid, Signal::SIGKILL);
+        let _ = waitpid(pid, None);
     }
 }
 
@@ -572,7 +438,7 @@ struct ChildProcessArgs {
     config: LocalConfig,
     ns_ip: String,
     veth_peer_idx: u32,
-    handshake_fd: Option<RawFd>,
+    handshake_fd: OwnedFd,
     bridge_ip: String,
 }
 
@@ -629,10 +495,8 @@ fn child_process(args: ChildProcessArgs) -> isize {
         setup_veth_peer(veth_peer_idx, &ns_ip, config.subnet).await?;
 
         // signal parent that peer interface is configured
-        if let Some(raw_fd) = handshake_fd {
-            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-            let _ = nix::unistd::write(&fd, &[1u8]);
-        }
+        nix::unistd::write(&handshake_fd, &[1u8])?;
+        drop(handshake_fd);
 
         // namespace nodes should advertise their namespace IPs to the controller
         config.private_network_addr = ns_ip.clone();

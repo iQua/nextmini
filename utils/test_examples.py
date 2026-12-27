@@ -1,0 +1,43 @@
+"""Offline safety checks. Run with python3 -m unittest utils.test_examples."""
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLES = ROOT / "examples"
+PAGES = ROOT / "docs/content/docs/examples"
+
+
+class ExampleSafety(unittest.TestCase):
+    def test_examples_do_not_ship_ssh_credentials(self):
+        for directory in EXAMPLES.rglob("ssh"):
+            with self.subTest(example=directory.parent.name):
+                for key in directory.glob("id_*"):
+                    self.assertFalse(key.read_bytes().startswith((b"-----BEGIN ", b"ssh-")))
+                self.assertFalse((directory / "authorized_keys").exists())
+
+    def test_postgres_is_private_to_the_compose_network_or_loopback(self):
+        for path in EXAMPLES.rglob("*.yml"):
+            for line in path.read_text().splitlines():
+                port = line.partition("#")[0].strip().removeprefix("- ").strip("\"'")
+                if port.endswith(":5432"):
+                    with self.subTest(example=str(path.relative_to(ROOT))):
+                        self.assertTrue(port.startswith("127.0.0.1:"), port)
+
+    def test_cleanup_does_not_target_host_resources_by_pattern(self):
+        # Do not run cleanup commands, even on a test host.
+        unsafe = re.compile(
+            r"docker (?:system|image|volume|container|network) prune\b"
+            r"|docker rm .*\$\(docker ps\b"
+            r"|docker rm -f \"\$name\""
+            r"|ip link (?:del|delete)\b"
+        )
+        for path in (*PAGES.rglob("*.md"), *EXAMPLES.rglob("*.sh")):
+            with self.subTest(example=str(path.relative_to(ROOT))):
+                match = unsafe.search(path.read_text())
+                self.assertIsNone(match)
+
+
+if __name__ == "__main__":
+    unittest.main()

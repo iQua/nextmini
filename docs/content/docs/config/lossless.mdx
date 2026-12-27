@@ -1,100 +1,53 @@
 ---
 title: "Lossless Session Configuration"
-description: "Defines block-first lossless session defaults and runtime preflight behavior."
+description: "Configure block transfers, forward error correction and Cloudcast striping."
 ---
 
-`LosslessConfig` in `dataplane/src/node/config.rs` owns the runtime defaults for
-the block-first lossless session subsystem.
-
-## Status
-
-This page documents the current shipped implementation.
-
-The design reference for the rewrite lives in
-`plans/fec-lossless-design.md`.
-
-## Glossary
-
-| Term | Meaning |
-|------|---------|
-| `Session` | One sender/receiver transfer identified by `session_id`. |
-| `Block` | The canonical transfer unit in both plain and FEC modes. |
-| `Symbol` | A FEC payload fragment within a block. Plain mode does not use symbols. |
-| `Manifest` | Startup metadata that fixes `block_size`, `total_bytes`, `total_blocks`, and mode. |
-| `BlockAck` | Receiver acknowledgement for one completed block. |
-| `BlockStatus` | Receiver request for additional FEC symbols for one incomplete block. |
+Set these options in the dataplane's `[lossless_runtime_config]` table. If you omit the table, the runtime uses its defaults. If you include it, supply `default_block_size` even when changing only one other option.
 
 ## Fields
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `default_block_size` | `8500` | Default transfer block size in bytes. |
-| `data_bucket` | `None` | Optional token bucket for sender pacing. |
-| `ready_grace_ms` | `1500` | Grace window before the sender opens the data gate when not all receivers have sent `Ready`. |
-| `fec_enabled` | `false` | Global FEC enable switch. Plain mode remains the default. |
-| `fec_default_symbols_per_block` | `32` | Default `symbols_per_block` for runtime-derived FEC manifests. Must be greater than zero. |
-| `fec_default_tree_ids` | `[0]` | Ordered unique tree ID list used for FEC symbol striping. Must be non-empty. |
-
-## Runtime Behavior
-
-### Plain Mode
-
-Plain mode is the default. The sender emits `BlockData` on a single tree and
-the receiver completes each block with `BlockAck`.
-
-There is no cumulative ACK state, no sliding window, and no sender-side ACK
-timeout.
-
-### FEC Mode
-
-FEC is optional. When enabled, the sender emits `BlockSymbol` packets for each
-block using the manifest’s `symbols_per_block`.
-
-The scheduler is source-first:
-
-- it sends the next source symbol before any extra symbol
-- it sends extra symbols only after the receiver reports `BlockStatus`
-- extra output stays `BlockSymbol`; there is no separate repair frame
-
-The receiver sends:
-
-- `Ready` after a valid manifest
-- `BlockAck` when a block is reconstructed
-- `BlockStatus` when `Eot` arrives and a block still needs symbols
-
-## Multi-Tree And Backpressure
-
-`tree_id` is part of the FEC symbol wire format, but sender-local tree lanes are
-not part of the design.
-
-For FEC senders:
-
-- tree IDs must already be configured as a sorted unique set
-- multi-tree mode requires `Feature::Sequential`
-- multi-tree mode requires `channel_backpressure=true`
-- backpressure is observed at processor ingress via non-blocking submission
-
-When a symbol submission for a tree returns `WouldBlock`, that tree is treated
-as backpressured for that send attempt and the sender tries another configured
-tree.
+| `default_block_size` | `8500` | Transfer block size in bytes. Required when the table is present. |
+| `session_mode` | `"plain"` | Cloudcast (`"cloudcast"`) stripes plain blocks across trees. With `"plain"` or `"fec"`, the `fec_enabled` flag selects the wire mode. |
+| `data_bucket` | Omitted | Optional pacing table with `rate` in bytes per second and `bucket_size` in bytes. |
+| `ready_grace_ms` | `1500` | Maximum wait for configured receivers to send `Ready` before the sender fixes the participant list. |
+| `peer_report_timeout_ms` | `15000` | Time in milliseconds before the sender aborts a round with missing receiver reports. |
+| `fec_enabled` | `false` | Enable RaptorQ forward error correction (FEC) on senders and receivers. A receiver with this disabled rejects FEC manifests. |
+| `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block. Must be positive. |
+| `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs in ascending order. |
+| `fec_default_tree_weights` | `[]` | Relative weights for Cloudcast, in tree ID order. The runtime uses equal weights if the number of weights differs from the number of trees. |
+| `cloudcast_stripes` | `0` | Number of stripes for the weighted tree assignment. Zero uses the number of trees. |
+| `cloudcast_stripe_tree_ids` | `[]` | Explicit tree ID for each stripe. The runtime keeps IDs in `fec_default_tree_ids` and uses the weighted assignment if none remain. |
 
 ## Example
+
+To use FEC on a single tree, enable it on the sender and receivers. This example paces the sender at 50 million bytes per second. A controller-managed unicast flow with an explicit `flow_rate` uses that rate in place of `data_bucket`.
 
 ```toml
 [lossless_runtime_config]
 default_block_size = 8500
-ready_grace_ms = 1500
-fec_enabled = false
+session_mode = "fec"
+fec_enabled = true
 fec_default_symbols_per_block = 32
 fec_default_tree_ids = [0]
 
-# Optional pacing
-# [lossless_runtime_config.data_bucket]
-# rate = 50_000_000
-# bucket_size = 200_000
+[lossless_runtime_config.data_bucket]
+rate = 50_000_000
+bucket_size = 200_000
 ```
 
-## Notes
+For a multi-tree example, see [ns-lossless](/docs/examples/networking/ns-lossless). Its generator uses sequential processing and enables channel backpressure so a full channel can slow a sender.
 
-Tune `default_block_size` alongside MTU and pacing constraints. The shipped
-default of `8500` bytes targets jumbo-frame environments.
+## Session protocol
+
+Version 8 uses four control messages, defined in `messages/src/lossless_session/types.rs`.
+
+1. The sender advertises a `Manifest` with the block size, total bytes, block count and wire mode. Each receiver that accepts it replies with `Ready`.
+2. The sender begins once all configured receivers are ready or the grace period expires. Only receivers that replied in time participate in feedback for the session.
+3. The sender transmits `BlockData` in plain and Cloudcast sessions, or `BlockSymbol` in FEC sessions. It marks the end of the round with `SourceDone` and a round ID.
+4. Each participating receiver replies with `Need` for that round. It reports completion, missing block ranges for plain data, or the number of additional symbols needed per FEC block.
+5. Plain and FEC senders run repair rounds until receivers report completion. A missing report can trigger another `SourceDone` before the timeout.
+
+Cloudcast sends each block once. Its receivers report only completion. Missing blocks can cause a timeout.

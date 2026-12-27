@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,7 +19,7 @@ struct Args {
     #[arg(long)]
     rank: usize,
 
-    /// Path to a file containing one "ip:port" per line in ring order.
+    /// Path to a file containing one "host:port" per line in ring order.
     #[arg(long, value_name = "FILE")]
     ring: PathBuf,
 
@@ -214,7 +214,7 @@ async fn reduce_scatter(
             chunk_idx: send_idx as u32,
             payload,
         };
-        
+
         // Concurrently send and receive to avoid deadlock
         let send_future = send_msg(right, &msg);
         let recv_future = recv_msg(left);
@@ -269,7 +269,7 @@ async fn all_gather(
             chunk_idx: send_idx as u32,
             payload,
         };
-        
+
         // Concurrently send and receive to avoid deadlock
         let send_future = send_msg(right, &msg);
         let recv_future = recv_msg(left);
@@ -440,10 +440,33 @@ fn load_ring(path: &PathBuf) -> Result<Vec<SocketAddr>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let addr: SocketAddr = line
-            .parse()
-            .with_context(|| format!("invalid addr on line {}: '{}'", lineno + 1, line))?;
+        let addr = line
+            .to_socket_addrs()
+            .with_context(|| format!("invalid addr on line {}: '{}'", lineno + 1, line))?
+            .next()
+            .with_context(|| format!("no address for '{line}' on line {}", lineno + 1))?;
         out.push(addr);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_ring;
+    use std::io::Write;
+    use std::{env, fs};
+
+    #[test]
+    fn accepts_hostnames_and_literal_addresses_in_the_same_ring() {
+        let path = env::temp_dir().join(format!("nextmini-ring-{}.txt", std::process::id()));
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"localhost:0\n127.0.0.1:0\n")
+            .unwrap();
+        let ring = load_ring(&path);
+        fs::remove_file(path).unwrap();
+        let ring = ring.unwrap();
+        assert_eq!(ring.len(), 2);
+        assert!(ring.iter().all(|addr| addr.ip().is_loopback()));
+    }
 }

@@ -32,6 +32,8 @@ This file defines network topology, routing, flows, and database settings.
 
 ## Protocol Settings
 
+Set these fields at the top of the controller file, before any TOML table. The controller sends `protocol` and `scheduler_type` to each node in its `StartUp` message.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `protocol` | `Protocol` | `tcp` | Transport protocol: `tcp`, `udp`, or `quic`. |
@@ -126,11 +128,13 @@ bucket_size = 312_000_000  # token bucket size in bytes
 
 ## Flow Configuration
 
+The controller uses the top-level `flow_transport` for all configured flows. Run separate experiments to compare `tcp` and `lossless_unicast`.
+
 ```toml
 [[flows]]
 src_node_id = 1
 dst_node_id = 2
-flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_weight = 1, transport = "tcp" }
+flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_weight = 1 }
 ```
 
 ### FlowSpec Fields
@@ -140,7 +144,6 @@ flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_we
 | `flow_len` | `FlowLen` | `{ Bytes = n }` or `{ Duration = seconds }` |
 | `flow_rate` | `Option<usize>` | Rate in bytes per second (required for Duration flows with lossless_unicast). |
 | `flow_weight` | `Option<usize>` | Weight for weighted round-robin scheduling. |
-| `transport` | `FlowTransport` | `tcp` or `lossless_unicast`. |
 
 ## Node Specifications
 

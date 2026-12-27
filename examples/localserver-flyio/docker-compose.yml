@@ -3,7 +3,7 @@ volumes:
 
 services:
   postgres:
-    image: postgres:alpine
+    image: postgres:17-alpine
     hostname: postgres
     environment:
       POSTGRES_USER: pgusr

@@ -1,19 +1,10 @@
 #!/bin/bash
-INTERACTIVE=${1:-}  # -i for interactive mode
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-echo "Stopping all nodes..."
-mapfile -t NODE_LINES < <(grep -E '^[0-9]+' "$SCRIPT_DIR/hosts.txt")
-
-for node in "${NODE_LINES[@]}"; do
-    IFS='|' read -r _ HOST _ <<< "$node"
-    if [ "$INTERACTIVE" = "-i" ]; then
-        ssh -t -o StrictHostKeyChecking=no "$HOST" "sudo pkill -f 'nextmini --config'"
-    else
-        ssh -o StrictHostKeyChecking=no "$HOST" "sudo pkill -f 'nextmini --config'" &
-    fi
+set -eu
+cd "$(dirname "$0")"
+ssh_opts=(-n)
+[[ ${1:-} != -i ]] || ssh_opts=(-t)
+mapfile -t nodes < <(grep -E '^[0-9]+' hosts.txt)
+for node in "${nodes[@]}"; do
+    IFS='|' read -r _ host _ <<< "$node"
+    ssh "${ssh_opts[@]}" -- "$host" 'cd ~/nextmini-node && sudo bash ./process.sh stop ./nextmini'
 done
-
-[ "$INTERACTIVE" != "-i" ] && wait
-
-echo "Done."

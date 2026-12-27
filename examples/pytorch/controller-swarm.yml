@@ -12,7 +12,7 @@ services:
       POSTGRES_PASSWORD: pgpwrd
       POSTGRES_DB: nextmini
     ports:
-      - "0.0.0.0:5432:5432" # Binds to all interfaces for external access.
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "pgusr", "-d", "nextmini"]
       interval: 5s

@@ -7,10 +7,10 @@
 # Example:
 #   cargo build --release
 #   python3 launch_ring.py \
-#     --ring ./hosts.txt \
-#     --bin ./target/release/ringallreduce \
+#     --ring ./ring.txt \
+#     --bin ./target/release/ringallreduce-routes \
 #     --len 1000000 --init rank --verify \
-#     --remote-dir ~/ringallreduce_run
+#     --remote-dir '~/nextmini-ring'
 #
 # If SSH endpoints differ from the ring bind IPs, provide:
 #   --ssh-hosts ./ssh_hosts.txt     # one host (or user@host) per line, in rank order
@@ -125,7 +125,7 @@ async def main():
                     help="Path to ring file with IP:port per line (bind addresses).")
     ap.add_argument("--bin", type=pathlib.Path, required=True,
                     help="Local path to compiled ringallreduce binary (cargo build --release).")
-    ap.add_argument("--remote-dir", type=str, default="~/ringallreduce_run",
+    ap.add_argument("--remote-dir", type=str, default="~/nextmini-ring",
                     help="Remote working directory on each host (default: %(default)s).")
     ap.add_argument("--ssh-hosts", type=pathlib.Path, default=None,
                     help="Optional: file with SSH targets (one per line, user@host), in rank order.")
@@ -211,7 +211,9 @@ async def main():
         verify_flag = "--verify" if args.verify else ""
         # Build the command to run on the remote host
         # Use cd to ensure we're in the right directory, then run the binary
-        cmdline = f"cd {remote_dir_clean} && {remote_bin_path} --ring {remote_ring_path} " \
+        cmdline = f"cd {remote_dir_clean} && " \
+                  f"echo $$ $(cut -d' ' -f22 /proc/$$/stat) > {remote_bin_name}.pid && " \
+                  f"exec ./{remote_bin_name} --ring {args.remote_ring_name} " \
                   f"--rank {rank} --len {args.length} --init {args.init} --reps {args.reps} {verify_flag}"
 
         # Debug print of the exact command per host

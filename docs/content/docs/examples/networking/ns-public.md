@@ -3,7 +3,7 @@ title: "Namespace Public Multi-Host Example"
 description: "Run namespace dataplane nodes on two Linux VMs against one public controller endpoint."
 ---
 
-This example splits namespace dataplane nodes across two Linux hosts while the controller and Postgres run on a third host. It uses the checked-in config set under `examples/ns-public/`.
+This example splits namespace dataplane nodes across two Linux hosts while the controller and Postgres run on a third host. The files under `examples/ns-public/` provide a ten-node registration test. The three-host run and cross-host packet delivery have not been verified.
 
 ## Linux prerequisites
 
@@ -12,17 +12,16 @@ This example splits namespace dataplane nodes across two Linux hosts while the c
   - VM1 dataplane host
   - VM2 dataplane host
 - Controller host: Docker Engine + `docker compose`.
-- VM1/VM2 hosts: `sudo`, `iproute2`, and either `cargo` or a prebuilt `nextmini` binary.
+- VM1/VM2 hosts: `sudo`, `iproute2`, `iptables`, and either `cargo` or a prebuilt `nextmini` binary.
 - Network reachability from VM1/VM2 to `controller_addr` on TCP port `3000`.
 
-Namespace-specific behavior from this example:
+Use dedicated test VMs on a trusted network. The dataplanes can enable IPv4 forwarding and install forwarding and masquerade rules on their hosts.
 
 - `VM1-config.toml` and `VM2-config.toml` both enable:
   - `auto_enable_ip_forward = true`
   - `auto_add_forward_rules = true`
   - `auto_add_nat = true`
 - `VM2-config.toml` sets `node_id_offset = 5` so VM2 node IDs do not overlap VM1.
-- `cleanup.sh` removes host veth interfaces; run it only on the dataplane hosts used for this test.
 
 ## 1. Prepare config files on each host
 
@@ -35,7 +34,7 @@ On VM1 and VM2, update both interface names and controller endpoint in:
 - `examples/ns-public/VM1-config.toml`
 - `examples/ns-public/VM2-config.toml`
 
-By default these files assume `public_network_interface = "ens3"` and `controller_addr = "206.12.95.232:3000"`.
+Replace `ens3` with the VM's interface name and `192.0.2.1:3000` with the controller's reachable IPv4 address and port. The placeholder address is reserved for documentation.
 
 ## 2. Start controller and Postgres (controller host)
 
@@ -55,7 +54,7 @@ This launches:
 From repository root on VM1:
 
 ```bash
-cargo build -p nextmini --release
+cargo build --locked -p nextmini --release
 sudo -E env RUST_LOG=info ./target/release/nextmini --config-path examples/ns-public/VM1-config.toml
 ```
 
@@ -64,7 +63,7 @@ sudo -E env RUST_LOG=info ./target/release/nextmini --config-path examples/ns-pu
 From repository root on VM2:
 
 ```bash
-cargo build -p nextmini --release
+cargo build --locked -p nextmini --release
 sudo -E env RUST_LOG=info ./target/release/nextmini --config-path examples/ns-public/VM2-config.toml
 ```
 
@@ -75,11 +74,11 @@ Because `VM2-config.toml` uses `node_id_offset = 5`, VM2 contributes nodes `6..1
 On the controller host, verify all namespace nodes registered:
 
 ```bash
-docker exec postgres psql -U pgusr -d nextmini -c \
-  "SELECT COUNT(*) AS nodes_connected, COUNT(DISTINCT node_id) AS unique_nodes FROM nodes;"
+docker compose -f examples/ns-public/docker-compose.yml exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT COUNT(*) AS nodes_registered, COUNT(DISTINCT id) AS unique_nodes FROM nodes;"
 ```
 
-For the default configs, expect `10` connected and `10` unique nodes.
+For the default configs, expect `10` registered rows and `10` unique IDs in a fresh database. The query counts registrations, so check the controller logs for live connections.
 
 You can also watch controller logs:
 
@@ -89,14 +88,7 @@ docker compose -f examples/ns-public/docker-compose.yml logs -f controller
 
 ## 6. Cleanup
 
-On VM1 and VM2:
-
-1. Stop dataplane processes with `Ctrl+C`.
-2. Run veth cleanup:
-
-```bash
-./examples/ns-public/cleanup.sh
-```
+Press `Ctrl+C` in each VM's dataplane terminal and wait for the namespace manager to exit. It stops its children and removes its own network devices.
 
 On the controller host, stop controller and Postgres:
 
