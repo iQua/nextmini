@@ -1,9 +1,9 @@
-import shutil
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 
 from .lab import Lab, run
+from .postgres import Postgres
 
 
 class Direct:
@@ -128,7 +128,7 @@ class Nextmini(Direct):
                     "iptables", "-A", "OUTPUT", "-d", self.underlay[2 - i], "-j", "DROP"
                 )
 
-        self._postgres()
+        self.db = Postgres(self.control)
         self.port = self.control.port()
         ids = range(1, self.size + 1)
         edges = [list(edge) for edge in (combinations(ids, 2) if self.mesh else zip(ids, ids[1:]))]
@@ -144,43 +144,11 @@ n_nodes = {self.size}
 edges = {edges}
 [routing]
 protocol = "shortest_path"
-[db]
-host = "127.0.0.1"
-port = "{self.db_port}"
-database = "postgres"
-user = "postgres"
-password = ""
-{modes}""")
+{self.db.config}{modes}""")
         if self.protocol == "quic":
             run("cert-gen", cwd=self.lab.path)
         self.start_controller()
         self._start_nodes([None] * self.size)
-
-    def _postgres(self):
-        # Only this namespace can reach the temporary trust-authenticated cluster.
-        self.lab.path.chmod(0o711)
-        data = self.lab.path / "db"
-        data.mkdir(mode=0o700)
-        shutil.chown(data, "postgres", "postgres")
-        as_pg = ("setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups")
-        self.control.run(*as_pg, "initdb", "-D", data, "-N", "-A", "trust", "--no-locale")
-        self.db_port = self.control.port()
-        db = self.control.start(
-            "postgres",
-            *as_pg,
-            "postgres",
-            "-D",
-            data,
-            "-k",
-            data,
-            "-h",
-            "127.0.0.1",
-            "-p",
-            str(self.db_port),
-            "-c",
-            "timezone=UTC",
-        )
-        db.wait_for(lambda: "ready to accept connections" in db.logs(), "Postgres")
 
     def start_controller(self):
         self.controller = self.control.start("controller", "controller")
@@ -237,17 +205,7 @@ tun_interface_name = "nm0"
         return len(sessions.splitlines())
 
     def query(self, sql):
-        return self.control.run(
-            "psql",
-            "-h",
-            "127.0.0.1",
-            "-p",
-            str(self.db_port),
-            "-U",
-            "postgres",
-            "-qAtc",
-            sql,
-        )
+        return self.db.query(sql)
 
     def registered_ids(self):
         rows = self.query("SELECT id FROM nodes ORDER BY id")
