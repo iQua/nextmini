@@ -264,7 +264,10 @@ async fn serve((stream, machine, cap): Session, state: Tailnet, changes: mpsc::S
     let registrations = async {
         while let Some((req, mut reply)) = calls.recv().await {
             let answer = tokio::select! {
-                _ = reply.closed() => continue,
+                _ = reply.closed() => {
+                    sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
                 answer = state.register(machine, cap, req) => answer,
             };
             if matches!(answer, Answer::Registered(_) | Answer::LoggedOut) {
@@ -337,7 +340,7 @@ async fn inner(req: Request<Incoming>, tx: mpsc::Sender<Call>) -> Reply {
 async fn registration(answer: Answer) -> Reply {
     if matches!(
         answer,
-        Answer::Refused | Answer::MissingKey | Answer::NotFound
+        Answer::Refused | Answer::MissingKey | Answer::NotFound | Answer::Failed
     ) {
         sleep(Duration::from_secs(1)).await;
     }
@@ -405,19 +408,20 @@ mod handshake_tests {
     use tokio::time::Instant;
 
     #[tokio::test(start_paused = true)]
-    async fn missing_keys_and_wrong_machines_wait_like_refused_keys() {
+    async fn missing_keys_wrong_machines_and_failures_wait_like_refused_keys() {
         let mut delays = Vec::new();
         for (answer, status) in [
             (Answer::MissingKey, StatusCode::OK),
             (Answer::NotFound, StatusCode::NOT_FOUND),
             (Answer::Refused, StatusCode::OK),
+            (Answer::Failed, StatusCode::INTERNAL_SERVER_ERROR),
         ] {
             let start = Instant::now();
             let reply = registration(answer).await;
             assert_eq!(reply.status(), status);
             delays.push(start.elapsed());
         }
-        assert_eq!(delays, [Duration::from_secs(1); 3]);
+        assert_eq!(delays, [Duration::from_secs(1); 4]);
         let start = Instant::now();
         let busy = registration(Answer::Busy).await;
         assert_eq!(start.elapsed(), Duration::ZERO);

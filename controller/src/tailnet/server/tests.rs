@@ -209,6 +209,43 @@ async fn one_grant_wins_and_all_bad_keys_get_the_same_delayed_error(
     Ok(())
 }
 
+#[sqlx::test]
+async fn cancelling_a_busy_registration_delays_the_next_on_that_connection(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let mut client = client(listen(&pool).await, 1).await;
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE tailnet_nodes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let req = Request::post("https://local/machine/register").body(())?;
+    let (_pending, mut body) = client.send_request(req, false)?;
+    let join = json!({"NodeKey":NodeKey([1;32])});
+    body.send_data(serde_json::to_vec(&join)?.into(), true)?;
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *lock)
+        .await?
+        {}
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+
+    // The first write still holds the machine busy, so the next reply has no delay of its own.
+    tokio::time::pause();
+    let start = Instant::now();
+    body.send_reset(h2::Reason::CANCEL);
+    register(&client, join, StatusCode::SERVICE_UNAVAILABLE).await;
+    // The clock can pause between Tokio's millisecond timer ticks.
+    assert_eq!(start.elapsed().as_millis(), 1_000);
+    tokio::time::resume();
+    lock.rollback().await?;
+    Ok(())
+}
+
 // Block either the INSERT or the COMMIT, and close the TCP connection while
 // PostgreSQL is still processing it. No scheduler timing decides the outcome.
 async fn cut(pool: PgPool, during_commit: bool) -> anyhow::Result<()> {
