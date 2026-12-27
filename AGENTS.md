@@ -23,6 +23,7 @@
 - Follow `rustfmt` defaults (4-space indentation, trailing commas, alphabetical imports); never hand-edit formatting that the formatter will revert.
 - Modules, files, and functions use `snake_case`; types and traits use `UpperCamelCase`. Constants stay `SCREAMING_SNAKE_CASE`.
 - Add tracing via `tracing::{debug, info, warn, error}` instead of `println!`, and keep messages actionable (flow IDs, node IDs, controller IDs).
+- Actors own their state and communicate only over channels. Don't share state between tasks with locks or atomics.
 
 ## Testing Guidelines
 
