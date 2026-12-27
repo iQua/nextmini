@@ -173,6 +173,8 @@ port = "5432"
 
 ### Restarts and new experiments
 
+Update the controller and all nodes together.
+
 The controller keeps the experiment by default. It loads configured routes, generated routes and flows only when **both** `routes` and `flows` are empty.
 
 If either table contains a row, the controller keeps the stored routes, flow IDs, completion state and metrics. It warns once if it skips configured routes or flows. The links and expected node count still come from the current configuration.
