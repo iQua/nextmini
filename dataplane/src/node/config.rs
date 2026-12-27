@@ -639,15 +639,16 @@ impl LocalConfig {
         self.lossless_runtime_config.session_inbox_capacity = self.channel_capacity.max(1);
     }
 
-    pub fn update(&mut self, response: Result<Message, Error>) {
+    /// Applies the controller's start-up reply. Any other message is an error, because a node
+    /// without the controller's settings would run with the wrong address and protocol.
+    pub fn update(&mut self, response: Result<Message, Error>) -> Result<(), String> {
         match response {
             Ok(Message::Binary(data)) => {
                 let controller_response =
                     match rmp_serde::from_slice::<ControllerToDataplane>(&data) {
                         Ok(response) => response,
                         Err(e) => {
-                            error!("Failed to parse a message from the controller: {}", e);
-                            return;
+                            return Err(format!("cannot parse the controller's reply: {e}"));
                         }
                     };
 
@@ -679,25 +680,21 @@ impl LocalConfig {
                         self.operating_mode = node_spec.operating_mode;
                     }
 
-                    // Adds flows message.
-                    ControllerToDataplane::AddFlows { flows } => {
-                        self.flow = flows;
-                    }
-
-                    _ => {
-                        error!(
-                            "A message with an unexpected type has been received from the controller."
-                        );
+                    other => {
+                        return Err(format!(
+                            "expected StartUp from the controller, got {other:?}"
+                        ));
                     }
                 }
             }
-            Ok(_) => warn!(
-                "Received a message that is not a binary or a ping message. Something may be wrong."
-            ),
-            Err(e) => {
-                error!("Error receiving the message: {}", e);
+            Ok(other) => {
+                return Err(format!(
+                    "expected StartUp from the controller, got {other:?}"
+                ));
             }
+            Err(e) => return Err(format!("cannot receive the controller's reply: {e}")),
         }
+        Ok(())
     }
 }
 

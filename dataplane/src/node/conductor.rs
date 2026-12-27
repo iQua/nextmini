@@ -44,10 +44,10 @@ pub struct Conductor {
 }
 
 impl Conductor {
-    pub async fn new(config: LocalConfig) -> Self {
+    pub async fn new(config: LocalConfig) -> Result<Self, String> {
         // connects the processors with its downstream local interface writers to send packets out
         let (controller_interface, lossless_runtime, reporter, flowstats_reporter) =
-            ControllerInterfaceHandle::new(config.clone()).await;
+            ControllerInterfaceHandle::new(config.clone()).await?;
 
         #[cfg(not(feature = "python-extension"))]
         let _ = lossless_runtime;
@@ -74,7 +74,7 @@ impl Conductor {
             );
         }
 
-        Conductor {
+        Ok(Conductor {
             config,
             local_interface,
             processors,
@@ -83,7 +83,7 @@ impl Conductor {
             controller: controller_interface,
             #[cfg(feature = "python-extension")]
             lossless_runtime,
-        }
+        })
     }
 
     pub async fn run(&self) {
