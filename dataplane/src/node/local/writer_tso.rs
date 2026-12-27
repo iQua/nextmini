@@ -1,6 +1,8 @@
 use std::io;
 
+use nix::libc;
 use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+use tracing::warn;
 use tun_rs::{AsyncDevice, GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN, VirtioNetHdr};
 
 use crate::node::packet::{MAX_FRAMED_PACKET_SIZE, Packet};
@@ -14,6 +16,8 @@ const BUFFER_CAPACITY: usize = MAX_FRAMED_PACKET_SIZE + 2 * VIRTIO_NET_HDR_LEN;
 pub(super) struct GroBatch {
     table: Box<GROTable>,
     buffers: Vec<Vec<u8>>,
+    // Cleared for good once the kernel refuses a merged frame.
+    merge: bool,
 }
 
 impl GroBatch {
@@ -21,7 +25,22 @@ impl GroBatch {
         Self {
             table: Box::new(GROTable::new()),
             buffers: Vec::with_capacity(IDEAL_BATCH_SIZE),
+            merge: true,
         }
+    }
+
+    /// Counts the leading packets to write as one run.
+    ///
+    /// GRO can prepend late TCP data or append across an intervening pure ACK.
+    /// Keep each run in arrival order and leave checksum and flag checks to tun-rs.
+    pub(super) fn run_len(&self, packets: &[Packet]) -> usize {
+        if !self.merge {
+            return packets.len().min(1);
+        }
+        packets[..packets.len().min(IDEAL_BATCH_SIZE)]
+            .chunk_by(can_follow)
+            .next()
+            .map_or(0, <[Packet]>::len)
     }
 
     pub(super) async fn send(
@@ -33,16 +52,26 @@ impl GroBatch {
         let result = device
             .send_multiple(&mut self.table, buffers, VIRTIO_NET_HDR_LEN)
             .await;
+        self.finish(packets, result)
+    }
+
+    // Some stable kernels from 2023 and 2024 answer valid merged frames with
+    // EINVAL. Without this, every later run on the queue would be lost too.
+    fn finish(&mut self, packets: &[Packet], result: io::Result<usize>) -> io::Result<()> {
+        let buffers = &self.buffers[..packets.len()];
+        if let Err(error) = &result
+            && error.raw_os_error() == Some(libc::EINVAL)
+            && buffers.iter().any(|buf| is_merged(buf))
+        {
+            self.merge = false;
+            warn!(flow_id = %packets[0].flow_id, "The kernel refused a merged TUN write. Later packets on this queue are sent unmerged");
+        }
         finish_write(packets, buffers, result)
     }
 }
 
-// GRO can prepend late TCP data or append across an intervening pure ACK.
-// Keep each run in arrival order and leave checksum and flag checks to tun-rs.
-pub(super) fn batches(packets: &[Packet]) -> impl Iterator<Item = &[Packet]> {
-    packets
-        .chunks(IDEAL_BATCH_SIZE)
-        .flat_map(|batch| batch.chunk_by(can_follow))
+fn is_merged(buf: &[u8]) -> bool {
+    VirtioNetHdr::decode(buf).is_ok_and(|hdr| hdr.gso_size != 0)
 }
 
 fn can_follow(a: &Packet, b: &Packet) -> bool {
@@ -208,7 +237,7 @@ mod tests {
         let mut pool = Vec::new();
         let pair = [datagram(b"first"), datagram(b"last")];
         let mut outputs = 0;
-        for run in batches(&pair) {
+        for run in runs(&GroBatch::new(), &pair) {
             let bufs = prepare_buffers(&mut pool, run);
             let indices = gro_indices(bufs);
             outputs += indices.len();
@@ -220,10 +249,48 @@ mod tests {
         assert_unmerged(&packets);
     }
 
+    fn runs<'a>(gro: &GroBatch, mut packets: &'a [Packet]) -> Vec<&'a [Packet]> {
+        let mut runs = Vec::new();
+        while !packets.is_empty() {
+            let (run, rest) = packets.split_at(gro.run_len(packets));
+            runs.push(run);
+            packets = rest;
+        }
+        runs
+    }
+
+    #[test]
+    fn sends_unmerged_packets_after_the_kernel_refuses_a_merged_frame() {
+        let packets = [
+            segment(1, b"first", 1234, 0x10),
+            segment(6, b"last", 1234, 0x10),
+        ];
+        let fail = |gro: &mut GroBatch, packets: &[Packet], errno| {
+            gro_indices(prepare_buffers(&mut gro.buffers, packets));
+            let error = io::Error::from_raw_os_error(errno);
+            let error = gro.finish(packets, Err(error)).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(errno));
+        };
+
+        let lengths = |gro: &GroBatch| -> Vec<usize> {
+            runs(gro, &packets).iter().map(|run| run.len()).collect()
+        };
+
+        // Neither another error nor a refused single packet says anything about merging.
+        let mut gro = GroBatch::new();
+        fail(&mut gro, &packets, libc::EIO);
+        fail(&mut gro, &packets[..1], libc::EINVAL);
+        assert_eq!(lengths(&gro), [2]);
+
+        fail(&mut gro, &packets, libc::EINVAL);
+        assert_eq!(lengths(&gro), [1, 1]);
+        assert_eq!(gro.run_len(&[]), 0);
+    }
+
     fn assert_unmerged(packets: &[Packet]) {
         let mut pool = Vec::new();
         let mut outputs = Vec::new();
-        for run in batches(packets) {
+        for run in runs(&GroBatch::new(), packets) {
             let bufs = prepare_buffers(&mut pool, run);
             for i in gro_indices(bufs) {
                 outputs.push(bufs[i][VIRTIO_NET_HDR_LEN..].to_vec());

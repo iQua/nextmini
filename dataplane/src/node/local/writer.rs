@@ -76,16 +76,21 @@ impl BatchLocalWriter {
         }
     }
 
-    async fn write(&mut self, packets: &[Packet]) {
-        #[cfg(target_os = "linux")]
-        for batch in super::writer_tso::batches(packets) {
-            if let Err(error) = self.gro.send(&self.device, batch).await {
-                error!(node_id = self.node_id, flow_id = %batch[0].flow_id, packets = batch.len(),
+    #[cfg(target_os = "linux")]
+    async fn write(&mut self, mut packets: &[Packet]) {
+        while !packets.is_empty() {
+            // A refused run changes the length of the next one.
+            let (run, rest) = packets.split_at(self.gro.run_len(packets));
+            if let Err(error) = self.gro.send(&self.device, run).await {
+                error!(node_id = self.node_id, flow_id = %run[0].flow_id, packets = run.len(),
                     %error, "TUN batch write failed. Some packets may have been dropped");
             }
+            packets = rest;
         }
+    }
 
-        #[cfg(not(target_os = "linux"))]
+    #[cfg(not(target_os = "linux"))]
+    async fn write(&mut self, packets: &[Packet]) {
         for packet in packets {
             let bytes = packet.bytes();
             let result = self
