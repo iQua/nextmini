@@ -25,7 +25,7 @@ A run of *n* packets reserves *n* slots in the channel. The first message holds 
 
 With `channel_backpressure` enabled, each packet waits for a place in the processor and scheduler channels. Each remote hop also has a pending queue of `fanout_pending_capacity` packets per transport scope. Other hops can continue while that queue has space. Once it fills, the processor lane waits too. Lossless tree senders observe this delay as their own queue stops draining. With backpressure off, the processor sends directly to the scheduler.
 
-The scheduler separates runs before applying the drop policy and FIFO or weighted round-robin scheduling. A rate-limited writer takes up to 32 packets per turn. An unlimited writer takes up to 256. These packets are in flight after the writer removes them from the queue.
+The scheduler separates runs before applying the drop policy and FIFO or weighted round-robin scheduling. Each link writer takes up to 32 packets per turn. These packets are in flight after the writer removes them from the queue.
 
 ### Local delivery and max mode
 

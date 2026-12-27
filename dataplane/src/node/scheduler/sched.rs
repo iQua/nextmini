@@ -337,10 +337,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_sends_a_burst_of_packets_in_one_turn() {
+    async fn writer_leaves_the_33rd_packet_for_the_next_turn() {
         let processors = ProcessorHandle::new(LocalConfig::default());
         let (interface, _peer) = connected_interface(&processors).await;
-        let queue = Arc::new(FifoQueue::new(256));
+        let queue = Arc::new(FifoQueue::new(33));
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
@@ -348,7 +348,7 @@ mod tests {
             5000,
             b"waiting",
         );
-        for _ in 0..256 {
+        for _ in 0..33 {
             assert!(queue.enqueue(packet.clone()).is_ok());
         }
         let (_sender, receiver) = mpsc::unbounded_channel();
@@ -360,10 +360,10 @@ mod tests {
             receiver,
         );
 
-        // After one poll the writer has either sent the queue or left it to its next turn.
+        // The writer takes one batch before yielding.
         let mut context = Context::from_waker(Waker::noop());
         assert!(pin!(writer.run()).poll(&mut context).is_pending());
-        assert!(queue.is_empty());
+        assert_eq!(queue.queue_len(packet.flow_id), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
