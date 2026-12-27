@@ -43,7 +43,13 @@ struct Trial {
 #[derive(Subcommand)]
 enum Role {
     /// The application's local SOCKS5 listener.
-    Entry { next: SocketAddrV4 },
+    Entry {
+        next: SocketAddrV4,
+        /// Obtain the destination from the Linux testbed's NAT rule.
+        #[cfg_attr(target_os = "linux", arg(long))]
+        #[cfg_attr(not(target_os = "linux"), arg(skip))]
+        redirect: bool,
+    },
     /// Only the last hop dials the server.
     Hop {
         bind: SocketAddrV4,
@@ -69,7 +75,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_ansi(false).init();
     let Trial { target, role } = Trial::parse();
     match role {
-        Role::Entry { next } => {
+        Role::Entry { next, redirect } => {
             let link = connect(next).await?;
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             info!("Listening on {}", listener.local_addr()?);
@@ -81,7 +87,7 @@ async fn main() -> Result<()> {
                     warn!(%peer, %error, "Cannot configure split socket");
                     continue;
                 }
-                spawn(&mut flows, peer, entry(tcp, target, link.clone()));
+                spawn(&mut flows, peer, entry(tcp, target, link.clone(), redirect));
             }
         }
         Role::Hop { bind, peer, next } => {
@@ -228,19 +234,49 @@ fn configure(tcp: &TcpStream) -> io::Result<()> {
     tcp.set_nodelay(true)
 }
 
-async fn entry(mut tcp: TcpStream, target: Ipv4Addr, next: Link) -> io::Result<()> {
-    let handshake = async {
+async fn request(tcp: &mut TcpStream, redirect: bool) -> io::Result<FlowId> {
+    if !redirect {
         if tcp.read_u8().await? != 5 {
             return Err(ErrorKind::InvalidData.into());
         }
-        let id = TcpMaxServer::read_socks5_request(&mut tcp).await?;
+        return TcpMaxServer::read_socks5_request(tcp).await;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use nextmini::node::packet::Packet;
+        let SocketAddr::V4(peer) = tcp.peer_addr()? else {
+            return Err(ErrorKind::Unsupported.into());
+        };
+        let dst = SockRef::from(&*tcp)
+            .original_dst_v4()?
+            .as_socket_ipv4()
+            .ok_or(ErrorKind::InvalidData)?;
+        Ok(Packet::flow_id_from_parts(
+            *peer.ip(),
+            peer.port(),
+            *dst.ip(),
+            dst.port(),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(ErrorKind::Unsupported.into())
+}
+
+async fn entry(mut tcp: TcpStream, target: Ipv4Addr, next: Link, redirect: bool) -> io::Result<()> {
+    let handshake = async {
+        let id = request(&mut tcp, redirect).await?;
         let (pipe, code) = if destination(id, target).is_ok() {
             let (pipe, code) = Pipe::open(&next, id).await?;
             (Some(pipe), code)
         } else {
             (None, 2)
         };
-        TcpMaxServer::reply_socks5(&mut tcp, code).await?;
+        if !redirect {
+            TcpMaxServer::reply_socks5(&mut tcp, code).await?;
+        } else if code != 0 {
+            // The application's connect() has already returned. Only a reset is visible now.
+            return Err(ErrorKind::ConnectionRefused.into());
+        }
         Ok::<_, Error>((id, pipe.filter(|_| code == 0)))
     };
     if let (id, Some(mut pipe)) = timeout(HANDSHAKE, handshake).await?? {
