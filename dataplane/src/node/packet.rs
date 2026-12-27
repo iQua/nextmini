@@ -151,6 +151,25 @@ impl Drop for PacketBuf {
     }
 }
 
+/// What decides the lane, the route and the link of a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketPath {
+    pub flow_id: FlowId,
+    pub lossless: bool,
+    pub tree_id: Option<u16>,
+}
+
+impl PacketPath {
+    fn new(flow_id: FlowId, packet: &[u8]) -> Self {
+        let meta = Packet::lossless_transport_meta(packet);
+        Self {
+            flow_id,
+            lossless: meta.is_some(),
+            tree_id: meta.and_then(|meta| meta.tree_id),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Packet {
     pub flow_id: FlowId,
@@ -277,13 +296,17 @@ impl Packet {
         Ok(self.buffer.into_bytes().slice(start..end))
     }
 
+    pub fn path(&self) -> PacketPath {
+        PacketPath::new(self.flow_id, self.bytes())
+    }
+
     /// Returns the FEC tree id when this packet carries a lossless-session FEC data frame.
     pub fn lossless_fec_tree_id(&self) -> Option<u16> {
-        self.lossless_transport_meta()?.tree_id
+        Self::lossless_transport_meta(self.bytes())?.tree_id
     }
 
     pub fn lossless_session_id(&self) -> Option<u64> {
-        Some(self.lossless_transport_meta()?.session_id)
+        Some(Self::lossless_transport_meta(self.bytes())?.session_id)
     }
 
     #[cfg(feature = "python-extension")]
@@ -474,20 +497,19 @@ impl Packet {
         (src_dst_ip as u128) << 64 | (src_dst_port as u128) << 32
     }
 
-    fn lossless_transport_meta(&self) -> Option<LosslessTransportMeta> {
-        let buf = self.bytes();
-        if self.packet_size < Self::IP_HLEN || (buf[0] >> 4) != 4 || buf[9] != 6 {
+    fn lossless_transport_meta(buf: &[u8]) -> Option<LosslessTransportMeta> {
+        if buf.len() < Self::IP_HLEN || (buf[0] >> 4) != 4 || buf[9] != 6 {
             return None;
         }
 
         let ip_header_len = usize::from(buf[0] & 0x0F) * 4;
-        if self.packet_size < ip_header_len + Self::TCP_BASE_HLEN {
+        if buf.len() < ip_header_len + Self::TCP_BASE_HLEN {
             return None;
         }
 
         let tcp_off = ip_header_len;
         let tcp_header_len = usize::from((buf[tcp_off + 12] >> 4) & 0x0F) * 4;
-        if tcp_header_len < Self::TCP_BASE_HLEN || self.packet_size < tcp_off + tcp_header_len {
+        if tcp_header_len < Self::TCP_BASE_HLEN || buf.len() < tcp_off + tcp_header_len {
             return None;
         }
 

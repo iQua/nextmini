@@ -20,6 +20,8 @@ In concurrent mode, all packets share one bounded `flume` channel and are proces
 
 In both modes, `channel_backpressure` decides behavior when queues are full: blocking send for backpressure, immediate drop when not. In the current multi-tree FEC sender, that queue pressure is observed asynchronously: a tree worker blocks in `process_packet(...).await`, its sender-local tree lane stops draining, and the sender eventually treats that lane as blocked. That is why collaborative multi-tree lossless currently depends on sequential ingress with a tree-visible queueing surface.
 
+In sequential mode without `channel_backpressure`, packets of one flow that arrive together form a run. A run crosses a queue as one message, so its receiver wakes up once. It still takes a place in the queue for each of its packets. If too few places are free, the packets at its end are dropped. With `channel_backpressure`, each packet crosses the queues alone and waits for a place of its own.
+
 The processor actors all subscribe to the same broadcast channel, so controller-sourced updates to routes, group directory, and other runtime state are observed consistently across lanes.
 
 Both processor and connector tasks consume in short batches: they handle one item and then drain as many already-queued packets as possible before returning to the `select` loop. This reduces scheduling overhead and preserves cache locality.

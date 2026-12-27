@@ -22,14 +22,17 @@ impl ScopedNode {
     }
 }
 
+impl From<Option<u16>> for TransportScope {
+    fn from(tree_id: Option<u16>) -> Self {
+        tree_id.map_or(Self::Default, Self::Tree)
+    }
+}
+
 impl TransportScope {
     pub const ENCODED_LEN: usize = std::mem::size_of::<u64>() + 1 + std::mem::size_of::<u16>();
 
     pub fn from_packet(packet: &Packet) -> Self {
-        match packet.lossless_fec_tree_id() {
-            Some(tree_id) => Self::Tree(tree_id),
-            None => Self::Default,
-        }
+        packet.lossless_fec_tree_id().into()
     }
 
     pub fn encode_handshake(self, local_node_id: NodeId) -> [u8; Self::ENCODED_LEN] {

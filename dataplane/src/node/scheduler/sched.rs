@@ -10,6 +10,7 @@ use crate::node::FlowId;
 use crate::node::config::LocalConfig;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::packet::Packet;
+use crate::node::run::Run;
 use crate::node::scheduler::drop::{CapacityUnit, DropStrategy, PacketDrop, Red, TailDrop};
 use crate::node::scheduler::fifo::FifoQueue;
 use crate::node::scheduler::queue::SchedulerQueue;
@@ -18,8 +19,11 @@ use crate::node::scheduler::writer::SchedulerWriter;
 use crate::node::scheduler::wrr::WrrQueue;
 
 /// The types of messages sent to the scheduler.
+#[derive(Debug)]
 pub enum SchedulerReaderMessage {
     InboundPacket(Packet),
+    /// Empty in the places of the further packets of a run.
+    InboundRun(Option<Run>),
 }
 
 /// The rate limit is to be sent by the processor, and in the unit of bytes per second.
@@ -139,6 +143,15 @@ impl SchedulerHandle {
             }
         } else if let Err(e) = self.reader_sender.try_send(msg) {
             error!("SchedulerHandle: Error sending a packet to the scheduler: {e}.");
+        }
+    }
+
+    /// Sends a run without waiting for room.
+    pub fn send_run(&self, run: Run) {
+        let packets = run.count();
+        let dropped = run.try_send(&self.reader_sender, SchedulerReaderMessage::InboundRun);
+        if dropped > 0 {
+            error!(packets, dropped, "The queue of a scheduler is full");
         }
     }
 

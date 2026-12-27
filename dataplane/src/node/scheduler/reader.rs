@@ -7,9 +7,12 @@ use tracing::warn;
 use nextmini_messages::SchedulingDiscipline;
 
 use crate::node::packet::Packet;
+use crate::node::run::Run;
 use crate::node::scheduler::drop::PacketDrop;
 use crate::node::scheduler::queue::SchedulerQueue;
 use crate::node::scheduler::sched::SchedulerReaderMessage;
+
+const MAX_MESSAGES: usize = 128;
 
 /// Producer side of scheduler
 pub struct SchedulerReader {
@@ -53,10 +56,17 @@ impl SchedulerReader {
     }
 
     pub async fn run(&mut self) {
-        while let Some(SchedulerReaderMessage::InboundPacket(packet)) = self.receiver.recv().await {
-            self.enqueue(packet).await;
-            while let Ok(SchedulerReaderMessage::InboundPacket(packet)) = self.receiver.try_recv() {
-                self.enqueue(packet).await;
+        let mut messages = Vec::with_capacity(MAX_MESSAGES);
+        while self.receiver.recv_many(&mut messages, MAX_MESSAGES).await > 0 {
+            for message in messages.drain(..) {
+                match message {
+                    SchedulerReaderMessage::InboundPacket(packet) => self.enqueue(packet).await,
+                    SchedulerReaderMessage::InboundRun(run) => {
+                        for packet in run.into_iter().flat_map(Run::into_packets) {
+                            self.enqueue(packet).await;
+                        }
+                    }
+                }
             }
         }
     }

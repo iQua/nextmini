@@ -31,10 +31,11 @@ use crate::node::flow::{UserSpaceSender, UserSpaceServer};
 use crate::node::local::interface::LocalInterfaceHandle;
 use crate::node::network::scope::{ScopedNode, TransportScope};
 use crate::node::network::tcp_max::TcpMaxClient;
-use crate::node::packet::Packet;
+use crate::node::packet::{Packet, PacketPath};
 #[cfg(feature = "python-extension")]
 use crate::node::python::interface::PythonInterfaceHandle;
 use crate::node::route::RoutingTable;
+use crate::node::run::Run;
 use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::session::api::{InboundFrame as LosslessInboundFrame, LosslessRuntimeHandle};
 use crate::node::{FlowId, FlowIdExt, NodeId};
@@ -75,8 +76,11 @@ impl SyncTracker {
 }
 
 // Message types for the processor actor.
+#[derive(Debug)]
 pub enum ProcessorPacket {
     ProcessPacket(Packet),
+    /// Empty in the places of the further packets of a run.
+    ProcessRun(Option<Run>),
     SendLinkProbePackets {
         node_id: NodeId,
         packets: Vec<Packet>,
@@ -392,6 +396,26 @@ impl ProcessorHandle {
         match self {
             ProcessorHandle::Sequential(handle) => handle.process_packet(packet).await,
             ProcessorHandle::Concurrent(handle) => handle.process_packet(packet).await,
+        }
+    }
+
+    /// Processes packets that arrived together, in their order.
+    pub async fn process_packets(&self, packets: Vec<Packet>) {
+        for run in Run::split(packets) {
+            self.process_run(run).await;
+        }
+    }
+
+    pub async fn process_run(&self, run: Run) {
+        // With backpressure, each packet waits for a place of its own.
+        if let ProcessorHandle::Sequential(handle) = self
+            && handle.config.operating_mode == OperatingMode::Normal
+            && !handle.config.channel_backpressure
+        {
+            return handle.process_run(run);
+        }
+        for packet in run.into_packets() {
+            self.process_packet(packet).await;
         }
     }
 
@@ -715,27 +739,36 @@ impl SequentialProcHandle {
         LosslessIngressContract::SharedQueueNonBlocking
     }
 
-    fn select_processor_ingress_lane(&self, packet: &Packet) -> usize {
+    fn select_processor_ingress_lane(&self, path: PacketPath) -> usize {
         let lane_count = self.packet_senders.len();
         if lane_count <= 1 {
             return 0;
         }
-        match TransportScope::from_packet(packet) {
+        match path.tree_id.into() {
             TransportScope::Default => {
-                self.ordinary_lanes[packet.flow_id.hash(self.ordinary_lanes.len())]
+                self.ordinary_lanes[path.flow_id.hash(self.ordinary_lanes.len())]
             }
             TransportScope::Tree(tree_id) if usize::from(tree_id) + 1 < lane_count => {
                 usize::from(tree_id) + 1
             }
             TransportScope::Tree(tree_id) => {
                 let hasher = JumpHasher::new_with_keys(FLOW_TREE_HASH_KEY_0, FLOW_TREE_HASH_KEY_1);
-                hasher.slot(&(packet.flow_id, tree_id), lane_count as u32) as usize
+                hasher.slot(&(path.flow_id, tree_id), lane_count as u32) as usize
             }
         }
     }
 
+    fn process_run(&self, run: Run) {
+        let lane = self.select_processor_ingress_lane(run.path);
+        let packets = run.count();
+        let dropped = run.try_send(&self.packet_senders[lane], ProcessorPacket::ProcessRun);
+        if dropped > 0 {
+            warn!(lane, packets, dropped, "The queue of a processor is full");
+        }
+    }
+
     async fn send_to_processor(&self, packet: Packet) {
-        let idx = self.select_processor_ingress_lane(&packet);
+        let idx = self.select_processor_ingress_lane(packet.path());
         let sender = &self.packet_senders[idx];
 
         if self.config.channel_backpressure {
@@ -770,7 +803,7 @@ impl SequentialProcHandle {
     }
 
     fn try_send_to_processor(&self, packet: Packet) -> SendOutcome {
-        let idx = self.select_processor_ingress_lane(&packet);
+        let idx = self.select_processor_ingress_lane(packet.path());
         let sender = &self.packet_senders[idx];
         map_tokio_try_send_outcome(sender.try_send(ProcessorPacket::ProcessPacket(packet)))
     }
@@ -801,7 +834,7 @@ impl SequentialProcHandle {
     }
 
     fn send_to_processor_blocking(&self, packet: Packet) {
-        let idx = self.select_processor_ingress_lane(&packet);
+        let idx = self.select_processor_ingress_lane(packet.path());
         let sender = &self.packet_senders[idx];
 
         if self.config.channel_backpressure {
@@ -1345,6 +1378,8 @@ impl Processor {
             ProcessorPacket::ProcessPacket(packet) => {
                 self.process_packet(packet).await;
             }
+            ProcessorPacket::ProcessRun(Some(run)) => self.process_run(run).await,
+            ProcessorPacket::ProcessRun(None) => {}
             ProcessorPacket::SendLinkProbePackets { node_id, packets } => {
                 self.send_link_probe_packets(node_id, packets);
             }
@@ -1437,6 +1472,41 @@ impl Processor {
             ProcessorMessage::Sync(nonce) => {
                 let _ = self.sync_ack_sender.send(nonce);
             }
+        }
+    }
+
+    /// Forwards a run without backpressure. It stays together on its way to one link or to the TUN
+    /// interface.
+    async fn process_run(&mut self, run: Run) {
+        let PacketPath {
+            flow_id,
+            lossless,
+            tree_id,
+        } = run.path;
+        let next_hops = self.routing_table.get_next_hops_by_flow_and_tree(
+            flow_id,
+            tree_id,
+            self.flowstats_reporter.as_ref(),
+        );
+        if let Ok(next_hops) = next_hops
+            && let [next_hop_id] = next_hops[..]
+        {
+            if next_hop_id == self.routing_table.local_id {
+                if !lossless
+                    && flow_id.dst_ip() == self.config.local_address
+                    && let Some(local_interface) = &self.local_interface
+                {
+                    return local_interface.write_run(run);
+                }
+            } else if let Some(scheduler) = self
+                .schedulers
+                .get(&ScopedNode::new(next_hop_id, tree_id.into()))
+            {
+                return scheduler.send_run(run);
+            }
+        }
+        for packet in run.into_packets() {
+            self.process_packet(packet).await;
         }
     }
 
@@ -1661,7 +1731,10 @@ mod tests {
         let SchedulerReaderMessage::InboundPacket(packet) = receiver
             .recv()
             .await
-            .expect("scheduler channel closed before packet arrived");
+            .expect("scheduler channel closed before packet arrived")
+        else {
+            panic!("expected a single packet");
+        };
         packet_sequence(&packet)
     }
 
@@ -1801,7 +1874,10 @@ mod tests {
                 let SchedulerReaderMessage::InboundPacket(packet) = healthy_receiver
                     .recv()
                     .await
-                    .expect("healthy child scheduler channel closed");
+                    .expect("healthy child scheduler channel closed")
+                else {
+                    panic!("expected a single packet");
+                };
                 sequences.push(packet_sequence(&packet));
             }
             sequences
@@ -1936,8 +2012,61 @@ mod tests {
             processor.send_packet(packet, next_hop).await;
             assert_eq!(scheduler_receiver.len(), 1);
         }
-        let SchedulerReaderMessage::InboundPacket(packet) = scheduler_receiver.try_recv().unwrap();
+        let SchedulerReaderMessage::InboundPacket(packet) = scheduler_receiver.try_recv().unwrap()
+        else {
+            panic!("expected a single packet");
+        };
         assert_eq!(packet.flow_id.src_port(), 4000);
+    }
+
+    #[tokio::test]
+    async fn packets_that_arrive_together_reach_their_link_together() {
+        let config = LocalConfig {
+            channel_backpressure: false,
+            channel_capacity: 8,
+            ..base_config(OperatingMode::Normal)
+        };
+        let next_hop = 3;
+        let handle = ProcessorHandle::new(config);
+        let route = RoutingTableEntry {
+            route_id: 1,
+            next_hops: vec![next_hop],
+            src_node_id: 1,
+            dst_node_id: next_hop,
+            forward_mode: nextmini_messages::RouteForwardingMode::Unicast,
+        };
+        handle.update_routing_table(vec![route]).await;
+        let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(8);
+        let scheduler = SchedulerHandle::new_for_test(scheduler_sender, false);
+        handle
+            .add_node(next_hop, TransportScope::Default, scheduler)
+            .unwrap();
+        handle.sync_workers().await;
+
+        let packet = |port, payload: &[u8]| {
+            let (src, dst) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 3));
+            Packet::build_ipv4_tcp_packet(src, port, dst, 5000, payload)
+        };
+        let sent = [(4000, b"a"), (4000, b"b"), (4001, b"c"), (4000, b"d")];
+        handle
+            .process_packets(
+                sent.iter()
+                    .map(|(port, payload)| packet(*port, *payload))
+                    .collect(),
+            )
+            .await;
+
+        let mut runs = Vec::new();
+        for _ in sent {
+            let message = timeout(Duration::from_secs(1), scheduler_receiver.recv()).await;
+            let Ok(Some(SchedulerReaderMessage::InboundRun(run))) = message else {
+                panic!("expected a run");
+            };
+            let Some(run) = run else { continue };
+            let payload = |packet: &Packet| packet.tcp_payload().unwrap()[0] as char;
+            runs.push(run.into_packets().iter().map(payload).collect::<String>());
+        }
+        assert_eq!(runs, ["ab", "c", "d"]);
     }
 
     #[tokio::test]
@@ -2157,7 +2286,7 @@ mod tests {
 
         for tree in 0..3 {
             assert_eq!(
-                handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, tree)),
+                handle.select_processor_ingress_lane(make_fec_packet(remote_ip, tree).path()),
                 usize::from(tree) + 1
             );
         }
@@ -2176,16 +2305,16 @@ mod tests {
             let packet =
                 Packet::build_ipv4_tcp_packet(Ipv4Addr::new(10, 0, 0, 9), port, dst, 5000, b"data");
             assert_eq!(
-                handle.select_processor_ingress_lane(&packet),
+                handle.select_processor_ingress_lane(packet.path()),
                 [0, 2, 4][packet.flow_id.hash(3)]
             );
         }
         assert_eq!(
-            handle.select_processor_ingress_lane(&make_fec_packet(dst, 0)),
+            handle.select_processor_ingress_lane(make_fec_packet(dst, 0).path()),
             1
         );
         assert_eq!(
-            handle.select_processor_ingress_lane(&make_fec_packet(dst, 2)),
+            handle.select_processor_ingress_lane(make_fec_packet(dst, 2).path()),
             3
         );
     }
@@ -2271,9 +2400,9 @@ mod tests {
         let blocked_tree = 0;
         let writable_tree = 1;
         let blocked_lane =
-            handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, blocked_tree));
+            handle.select_processor_ingress_lane(make_fec_packet(remote_ip, blocked_tree).path());
         let writable_lane =
-            handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, writable_tree));
+            handle.select_processor_ingress_lane(make_fec_packet(remote_ip, writable_tree).path());
         assert_ne!(blocked_lane, writable_lane);
         handle.packet_senders[blocked_lane]
             .try_send(ProcessorPacket::ProcessPacket(make_packet(remote_ip)))
@@ -2314,7 +2443,7 @@ mod tests {
         let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
 
         let packet = make_fec_packet(remote_ip, 3);
-        let expected_lane = handle.select_processor_ingress_lane(&packet);
+        let expected_lane = handle.select_processor_ingress_lane(packet.path());
         handle.process_packet_blocking(packet);
 
         for (idx, receiver) in processor_receivers.iter_mut().enumerate() {
