@@ -252,40 +252,31 @@ impl Packet {
         self.tcp_payload_bounds().map(|(start, end)| start..end)
     }
 
+    /// Payload bytes in an IPv4 fragment can look like TCP flags or options.
+    /// Only complete datagrams participate in TCP reordering and flow reporting.
+    fn tcp_offset(buf: &[u8]) -> Option<usize> {
+        if buf.len() < Self::IP_HLEN || buf[0] >> 4 != 4 || buf[9] != 6 || Self::is_fragment(buf) {
+            return None;
+        }
+        let offset = usize::from(buf[0] & 0x0F) * 4;
+        (offset >= Self::IP_HLEN && buf.len() >= offset + Self::TCP_BASE_HLEN).then_some(offset)
+    }
+
     pub fn seq_num(&self) -> u32 {
         let buf = self.bytes();
-        if self.packet_size < 20 || (buf[0] >> 4) != 4 {
-            return 0;
-        }
-        let ihl = (buf[0] & 0x0F) as usize;
-        let ip_header_len = ihl * 4;
-        if self.packet_size < ip_header_len + 8 {
-            return 0;
-        }
-        BigEndian::read_u32(&buf[ip_header_len + 4..ip_header_len + 8])
+        Self::tcp_offset(buf).map_or(0, |offset| {
+            BigEndian::read_u32(&buf[offset + 4..offset + 8])
+        })
     }
 
     pub fn is_tcp_data(&self) -> bool {
-        let buf = self.bytes();
-        if self.packet_size < 20 || (buf[0] >> 4) != 4 {
-            return false;
-        }
-        if buf[9] != 6 {
-            return false;
-        }
-
         self.has_tcp_payload()
     }
 
     /// The TCP flags. A packet of another protocol has none.
     pub fn tcp_flags(&self) -> Option<u8> {
         let buf = self.bytes();
-        if self.packet_size < 20 || buf[9] != 6 {
-            return None;
-        }
-
-        let tcp_offset = usize::from(buf[0] & 0x0F) * 4;
-        buf.get(tcp_offset + 13).copied()
+        Some(buf[Self::tcp_offset(buf)? + 13])
     }
 
     pub fn is_tcp_syn(&self) -> bool {
@@ -355,41 +346,11 @@ impl Packet {
 
     fn tcp_payload_bounds(&self) -> Option<(usize, usize)> {
         let buf = self.bytes();
-        if self.packet_size < 20 || (buf[0] >> 4) != 4 {
-            return None;
-        }
-        if buf[9] != 6 {
-            return None;
-        }
-
-        let ihl = (buf[0] & 0x0F) as usize;
-        let ip_header_len = ihl * 4;
-        if self.packet_size < ip_header_len + 20 {
-            return None;
-        }
-
-        let mut total_length = BigEndian::read_u16(&buf[2..4]) as usize;
-        if total_length > self.packet_size {
-            total_length = self.packet_size;
-        }
-
-        let tcp_offset = ip_header_len;
-        if self.packet_size <= tcp_offset + 12 {
-            return None;
-        }
-        let tcp_data_offset = ((buf[tcp_offset + 12] >> 4) & 0x0F) as usize;
-        let tcp_header_len = tcp_data_offset * 4;
-
-        if tcp_header_len < 20 || ip_header_len + tcp_header_len > total_length {
-            return None;
-        }
-
-        let start = ip_header_len + tcp_header_len;
-        if start > total_length {
-            return None;
-        }
-
-        Some((start, total_length))
+        let offset = Self::tcp_offset(buf)?;
+        let end = usize::from(BigEndian::read_u16(&buf[2..4])).min(buf.len());
+        let header_len = usize::from(buf[offset + 12] >> 4) * 4;
+        let start = offset + header_len;
+        (header_len >= Self::TCP_BASE_HLEN && start <= end).then_some((start, end))
     }
 
     /// Compute the flow identifier directly from the IPv4+TCP tuple.
@@ -534,17 +495,7 @@ impl Packet {
     }
 
     fn lossless_transport_meta(buf: &[u8]) -> Option<LosslessTransportMeta> {
-        if buf.len() < Self::IP_HLEN || (buf[0] >> 4) != 4 || buf[9] != 6 || Self::is_fragment(buf)
-        {
-            return None;
-        }
-
-        let ip_header_len = usize::from(buf[0] & 0x0F) * 4;
-        if ip_header_len < Self::IP_HLEN || buf.len() < ip_header_len + Self::TCP_BASE_HLEN {
-            return None;
-        }
-
-        let tcp_off = ip_header_len;
+        let tcp_off = Self::tcp_offset(buf)?;
         let tcp_header_len = usize::from((buf[tcp_off + 12] >> 4) & 0x0F) * 4;
         if tcp_header_len < Self::TCP_BASE_HLEN || buf.len() < tcp_off + tcp_header_len {
             return None;
@@ -616,6 +567,29 @@ mod tests {
             buf.prepare_uninit(4).copy_from_slice(b"data");
             buf.as_mut_slice()[0] = b'D';
             assert_eq!(buf.as_slice(), b"Data");
+        }
+    }
+
+    #[test]
+    fn fragments_do_not_enter_tcp_reordering_or_signal_a_finished_flow() {
+        let packet = Packet::build_ipv4_tcp_packet(
+            [10, 0, 0, 1].into(),
+            1000,
+            [10, 0, 0, 2].into(),
+            2000,
+            b"data",
+        );
+        let mut bytes = packet.bytes().to_vec();
+        bytes[33] = Packet::TCP_FIN;
+        let whole = Packet::from_vec(bytes.clone());
+        assert!(whole.is_tcp_data());
+        assert!(whole.is_tcp_fin_or_rst());
+        for fragment in [0x2000_u16, 1] {
+            bytes[6..8].copy_from_slice(&fragment.to_be_bytes());
+            let packet = Packet::from_vec(bytes.clone());
+            assert!(!packet.is_tcp_data());
+            assert_eq!(packet.tcp_flags(), None);
+            assert_eq!(packet.tcp_payload(), None);
         }
     }
 
