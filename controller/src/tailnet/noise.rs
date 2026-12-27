@@ -147,7 +147,7 @@ impl State {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use chacha20poly1305::aead::{Aead, Payload};
     use x25519_dalek::StaticSecret;
@@ -190,7 +190,15 @@ mod tests {
     }
 
     fn initiate(version: u16, machine: MachineKey) -> ([u8; 101], State) {
-        let server = key(64).public();
+        initiate_for(version, machine, 0, key(64).public())
+    }
+
+    fn initiate_for(
+        version: u16,
+        machine: MachineKey,
+        n: u8,
+        server: MachineKey,
+    ) -> ([u8; 101], State) {
         let mut s = State::new(
             format!("Tailscale Control Protocol v{version}").as_bytes(),
             server,
@@ -202,7 +210,7 @@ mod tests {
         s.mix_hash(&init[5..37]);
         for (secret, msg, range) in [
             (key(32), machine.0.as_slice(), 37..85),
-            (key(0), &[][..], 85..101),
+            (key(n), &[][..], 85..101),
         ] {
             let cipher = s.dh(&secret, server).unwrap();
             let payload = Payload { msg, aad: &s.hash };
@@ -216,30 +224,43 @@ mod tests {
     #[test]
     fn client_verifies_the_response_and_exchanges_records_both_ways() {
         for version in [148, 152, u16::MAX] {
-            let (init, mut client) = initiate(version, key(0).public());
+            let (init, client) = initiate(version, key(0).public());
             let mut server = handshake(&key(64), &init).unwrap();
             assert_eq!(server.version, version);
             assert_eq!(server.machine, key(0).public());
             assert_eq!(server.response[..3], [2, 0, 48]);
-            let ephemeral = MachineKey(server.response[3..35].try_into().unwrap());
-            client.mix_hash(&ephemeral.0);
-            client.dh(&key(32), ephemeral).unwrap();
-            let cipher = client.dh(&key(0), ephemeral).unwrap();
-            let payload = Payload {
-                msg: &server.response[35..],
-                aad: &client.hash,
-            };
-            assert!(
-                cipher
-                    .decrypt(&Nonce::default(), payload)
-                    .unwrap()
-                    .is_empty()
-            );
-            let [write, read] = &*client.derive(&[]).unwrap();
-            let mut records = Records::new(read, write);
+            let mut records = finish(client, 0, &server.response);
             exchange(&mut records, &mut server.records, b"request");
             exchange(&mut server.records, &mut records, b"response");
         }
+    }
+
+    #[cfg(feature = "postgres-tests")]
+    pub(in crate::tailnet) fn client_handshake(
+        server: MachineKey,
+        n: u8,
+    ) -> ([u8; 101], impl FnOnce(&[u8; 51]) -> Records) {
+        let (init, client) = initiate_for(148, key(n).public(), n, server);
+        (init, move |response| finish(client, n, response))
+    }
+
+    fn finish(mut client: State, n: u8, response: &[u8; 51]) -> Records {
+        let ephemeral = MachineKey(response[3..35].try_into().unwrap());
+        client.mix_hash(&ephemeral.0);
+        client.dh(&key(32), ephemeral).unwrap();
+        let cipher = client.dh(&key(n), ephemeral).unwrap();
+        let payload = Payload {
+            msg: &response[35..],
+            aad: &client.hash,
+        };
+        assert!(
+            cipher
+                .decrypt(&Nonce::default(), payload)
+                .unwrap()
+                .is_empty()
+        );
+        let [write, read] = &*client.derive(&[]).unwrap();
+        Records::new(read, write)
     }
 
     fn exchange(sender: &mut Records, receiver: &mut Records, data: &[u8]) {
