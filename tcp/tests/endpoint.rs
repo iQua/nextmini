@@ -359,3 +359,50 @@ fn retransmits_lost_final_ack_during_time_wait() {
     assert!(b.receive(retry, &replay[0]));
     assert_eq!(b.state(), State::Finished);
 }
+
+#[test]
+fn full_receive_window_reopens_without_losing_queued_data() {
+    let (mut a, mut b) = connected();
+    const MIB: usize = 1 << 20;
+    let bytes = vec![0x5a; 3 * MIB];
+    let mut written = a.write(&bytes);
+    assert_eq!(written, MIB);
+    assert_eq!(a.write(&[0]), 0);
+    let mut now = ZERO;
+    let mut closed_window = false;
+    for _ in 0..5000 {
+        if let Some(packet) = a.take_packet(now).unwrap() {
+            assert!(b.receive(now, &packet));
+        }
+        for ack in packets(&mut b, now) {
+            closed_window |= ack[34..36] == [0, 0];
+            assert!(a.receive(now, &ack));
+        }
+        written += a.write(&bytes[written..]);
+        if closed_window {
+            break;
+        }
+        now += Duration::from_millis(1);
+    }
+    assert!(closed_window);
+    assert_eq!(a.queued(), MIB);
+    let check = |data: &[u8]| assert!(data.iter().all(|&b| b == 0x5a));
+    let read = b.read(now, check);
+    // Scaling the advertised receive window rounds down to units of 64 bytes.
+    assert!((2 * MIB - 63..=2 * MIB).contains(&read), "read {read}");
+    assert_eq!(read + a.queued(), written);
+    for _ in 0..2000 {
+        deliver(&mut b, &mut a, now);
+        written += a.write(&bytes[written..]);
+        if written == bytes.len() {
+            a.close(now);
+        }
+        deliver(&mut a, &mut b, now);
+        if b.state() == State::PeerClosed {
+            break;
+        }
+        now += Duration::from_millis(1);
+    }
+    assert_eq!(b.state(), State::PeerClosed);
+    assert_eq!(read + b.read(now, check), 3 * MIB);
+}

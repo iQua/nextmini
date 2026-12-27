@@ -21,7 +21,7 @@ use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
-use crate::node::{FlowId, FlowIdExt, NodeIdExt};
+use crate::node::{FlowId, FlowIdExt};
 
 pub const INVALID_FLOW_ID: u128 = u128::MAX;
 /// Reserved for link probes from 127.0.0.1 to 127.0.0.2 with ports zero.
@@ -78,14 +78,25 @@ impl UserSpaceFlows {
                 warn!(node_id = cfg.node_id, "No free user-space TCP client ports");
                 break;
             };
-            let ip = |node: usize| {
-                u32::from(node.ip_addr(cfg.user_space_base_addr, cfg.local_netmask)) as u128
+            let base = cfg.user_space_base_addr.to_bits();
+            let dst = u32::try_from(flow.dst_node_id)
+                .ok()
+                .and_then(|n| base.checked_add(n));
+            let Some(dst) = dst.filter(|ip| (ip ^ base) & cfg.local_netmask.to_bits() == 0) else {
+                warn!(
+                    node_id = cfg.node_id,
+                    peer = flow.dst_node_id,
+                    "Invalid TCP destination"
+                );
+                continue;
             };
             // The processor indexes inbound packets. Route and weight apply to outbound data.
-            let id = (ip(flow.dst_node_id) << 96)
-                | (ip(cfg.node_id) << 64)
-                | (u128::from(cfg.user_space_server_port) << 48)
-                | (u128::from(port) << 32);
+            let id = Packet::flow_id_from_parts(
+                dst.into(),
+                cfg.user_space_server_port,
+                cfg.user_space_address,
+                port,
+            );
             let (local, peer) = addresses(id);
             let Some(tcp) = Endpoint::connect(local, peer, cfg.mtu.try_into().unwrap_or_default())
             else {

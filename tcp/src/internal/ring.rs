@@ -17,6 +17,7 @@ pub(super) struct Ring {
     pub len: usize,
     capacity: usize,
     tail: Option<Tail>,
+    outstanding: bool,
 }
 
 impl Drop for Ring {
@@ -84,7 +85,8 @@ impl ReceiveBuffer for Ring {
         n
     }
 
-    fn make_readable(&mut self, n: usize, _: bool) {
+    fn make_readable(&mut self, n: usize, outstanding: bool) {
+        self.outstanding = outstanding;
         self.len += n;
     }
 }
@@ -94,7 +96,12 @@ impl SendBuffer for Ring {
 
     fn mark_read(&mut self, n: usize) {
         self.len -= n;
-        self.head = (self.head + n) % self.capacity;
+        // Reuse the initialized prefix on drain unless later segments still occupy it.
+        self.head = if self.len == 0 && !self.outstanding {
+            0
+        } else {
+            (self.head + n) % self.capacity
+        };
     }
 
     fn peek_with<'a, F, R>(&'a mut self, offset: usize, f: F) -> R

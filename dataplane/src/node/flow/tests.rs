@@ -372,3 +372,13 @@ async fn ten_established_idle_servers() {
     assert!(server.output.is_empty());
     assert_eq!(server.flows.server.senders.lock().unwrap().len(), 10);
 }
+
+#[tokio::test(start_paused = true)]
+async fn invalid_destination_does_not_block_a_valid_flow() {
+    let mut invalid = flow();
+    invalid.dst_node_id = usize::MAX;
+    let mut client = Client::new(config(1), vec![invalid, flow()]);
+    let (id, _) = client.sender().await;
+    assert_eq!(id.src_ip().octets(), [192, 168, 0, 2]);
+    assert!(client.events.is_empty());
+}
