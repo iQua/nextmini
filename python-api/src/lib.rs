@@ -1064,7 +1064,7 @@ impl Dataplane {
 
 #[derive(Default)]
 struct EventStash {
-    pending: Mutex<VecDeque<PythonEvent>>,
+    pending: std::sync::Mutex<VecDeque<PythonEvent>>,
     changed: Notify,
 }
 
@@ -1078,11 +1078,12 @@ impl EventStash {
             // With the GIL released, another waiter may receive our event. Register
             // before looking in the stash to also cover that race during the lookup.
             let changed = self.changed.notified();
-            let mut pending = self.pending.lock().await;
-            if let Some(index) = pending.iter().position(&mut matcher) {
-                return pending.remove(index);
+            {
+                let mut pending = self.pending.lock().expect("event stash poisoned");
+                if let Some(index) = pending.iter().position(&mut matcher) {
+                    return pending.remove(index);
+                }
             }
-            drop(pending);
 
             let event = tokio::select! {
                 _ = changed => continue,
@@ -1091,7 +1092,11 @@ impl EventStash {
             if matcher(&event) {
                 return Some(event);
             }
-            self.pending.lock().await.push_back(event);
+            // An await after dequeue would let cancellation discard another waiter's event.
+            self.pending
+                .lock()
+                .expect("event stash poisoned")
+                .push_back(event);
             self.changed.notify_waiters();
         }
     }
@@ -1166,6 +1171,47 @@ mod file_source_tests {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn timed_out_python_waiters_preserve_every_unmatched_event() {
+        const EVENTS: usize = 2_048;
+        let events = PythonInterfaceHandle::new(1, true);
+        let stash = Arc::new(EventStash::default());
+        for node_id in 0..EVENTS {
+            events
+                .publish_event(PythonEvent::LocalMemberJoined {
+                    group_id: 1,
+                    node_id,
+                })
+                .await;
+        }
+
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let events = events.clone();
+            let stash = stash.clone();
+            waiters.spawn(async move {
+                for _ in 0..32 {
+                    let wait =
+                        stash.next_matching(&events, |e| matches!(e, PythonEvent::TopologyReady));
+                    assert!(tokio::time::timeout(Duration::ZERO, wait).await.is_err());
+                }
+            });
+        }
+        waiters.join_all().await;
+
+        // Drain both the stash and the channel up to a marker sent after cancellation.
+        events.publish_event(PythonEvent::TopologyReady).await;
+        let mut seen = Vec::new();
+        while let Some(PythonEvent::LocalMemberJoined { node_id, .. }) =
+            stash.next_matching(&events, |_| true).await
+        {
+            seen.push(node_id);
+        }
+        assert_eq!(seen.len(), EVENTS, "a cancelled waiter lost an event");
+        seen.sort_unstable();
+        assert!(seen.into_iter().eq(0..EVENTS));
+    }
+
     #[tokio::test]
     async fn concurrent_python_waits_receive_each_others_stashed_events() {
         let events = PythonInterfaceHandle::new(1, true);
@@ -1193,7 +1239,7 @@ mod tests {
             })
         ));
         assert!(matches!(ready, Some(PythonEvent::TopologyReady)));
-        assert!(stash.pending.lock().await.is_empty());
+        assert!(stash.pending.lock().unwrap().is_empty());
     }
 
     #[test]
