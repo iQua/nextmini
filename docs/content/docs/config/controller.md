@@ -14,6 +14,9 @@ Invalid TOML, unknown keys, incorrect types and invalid presets stop startup bef
 | `port` | `u16` | `3000` | Port for the controller WebSocket server. |
 | `max_server_port` | `u16` | `8081` | Port on which nodes accept max-mode connections and SOCKS5 requests. Nodes listen on it only if a node uses max mode or a configured route has ends outside the topology. Routes that are only in the database do not count. The port accepts any client that can reach it. |
 
+The optional [tailnet listener](/docs/config/tailnet) accepts registrations
+from Tailscale clients on a separate port. Leave out `[tailnet]` to keep it off.
+
 ## Network Address Configuration
 
 | Field | Type | Default | Description |
@@ -186,5 +189,8 @@ Restart the nodes after changing the topology or other controller settings. Some
 Stop all nodes before using a new database or `--reset-db`, then start them again. Flow IDs can repeat across experiments. A running node could skip a new flow with an old ID or send queued metrics from the previous experiment. Even within one experiment, a network cut can lose about 30 seconds of metrics. A full node queue can drop additional messages.
 
 To change the initial routes or replay flows, use a new database or run `controller --reset-db` once. This drops and recreates the controller tables and loads the new experiment. Use it only on a disposable database. Do not enable reset in an automatically restarting service. See [environment variables](/docs/config/environment) for the equivalent startup setting.
+
+A reset also deletes all tailnet registrations and join keys, even when the
+tailnet listener is disabled. The server key file stays on disk.
 
 On startup, the controller upgrades existing `INTEGER` columns for `metrics.bytes` and `flows.flow_rate` to `BIGINT`. Allow time and disk space for PostgreSQL to rewrite large tables.

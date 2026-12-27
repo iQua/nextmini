@@ -2,6 +2,7 @@
   "pages": [
     "index",
     "controller",
+    "tailnet",
     "dataplane",
     "lossless",
     "transport",

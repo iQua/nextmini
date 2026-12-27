@@ -55,7 +55,15 @@ cleanup after failure, direct routing and WireGuard.
 
 ## Test a private tailnet
 
-The tailnet tests run stock Tailscale 1.104.7 clients against Headscale 0.29.7.
+The registration tests run stock Tailscale 1.104.7 clients against the
+[Nextmini controller](/docs/config/tailnet). They check the client's messages
+and the rows in a disposable PostgreSQL database. A fresh client registers
+directly but generates a new node key on restart without its first map.
+For the reconnect and logout test, Headscale supplies the first map so the
+client saves its own identity. Nextmini then takes over the same HTTPS
+address with an empty database and issues a single-use key.
+
+The peer tests use Headscale 0.29.7.
 A separate `derper` 1.104.7 process provides the only relay and STUN server.
 Headscale sends clients the SHA-256 hash of the relay's self-signed certificate.
 The relay checks each new connection with Headscale and refuses it if Headscale
@@ -75,8 +83,8 @@ above 65 seconds, so the test sets it to 66 seconds and starts that timer while
 the other cases run. A client restart must preserve its address. A second
 machine cannot join with the same single-use key.
 
-A separate pair keeps pinging while its control server restarts. No packets
-may be lost, and both clients must see a node that joins after the restart.
+A separate pair keeps pinging through a control server restart until both
+clients see a new node join. No packets may be lost.
 The tests use `tailscale debug derp` to try an unregistered identity and check
 the relay log for the admission decision.
 
