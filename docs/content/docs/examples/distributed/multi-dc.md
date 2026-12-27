@@ -47,8 +47,10 @@ On the manager, remove only the stack created for this run.
 docker stack rm nextmini-multi-dc
 ```
 
-On the controller host, from `examples/multi-dc`, stop the Compose project. Its database volume is retained.
+On the controller host, stop the Compose project from `examples/multi-dc`. Its named volume keeps the routes and completed flows.
 
 ```bash
 docker compose -p nextmini-multi-dc -f controller-standalone.yml down
 ```
+
+To change the topology or replay the flow, use a new project name with `-p` in all controller Compose commands for the next run. This gives the controller a fresh database and preserves the old volume.

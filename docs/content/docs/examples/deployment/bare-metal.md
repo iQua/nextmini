@@ -23,7 +23,7 @@ Configure SSH access to your own machines and verify their host keys first. The 
 
 ## Start and verify
 
-The controller script invokes `utils/start-database.sh` and waits for PostgreSQL before launching `target/release/controller`. Check the listener before starting nodes.
+The controller script invokes `utils/start-database.sh` and waits for PostgreSQL before launching `target/release/controller`. The helper can reuse the development database. For a different topology or route set, point `[db]` at a fresh database before starting the controller. Check the listener before starting nodes.
 
 ```bash
 examples/bare-metal/controller/deploy.sh
