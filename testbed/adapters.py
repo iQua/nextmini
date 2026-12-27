@@ -168,10 +168,11 @@ password = ""
             lambda: f"listening on port {self.port}" in self.controller.logs(), "controller"
         )
 
-    def _node(self, i):
+    def _node(self, i, port=None):
         host = self.hosts[i]
         tcp = self.protocol == "tcp"
-        port = host.port(socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM)
+        if port is None:
+            port = host.port(socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM)
         cfg = self.lab.path / f"node{i + 1}.toml"
         cfg.write_text(f"""controller_addr = "ws://192.0.2.254:{self.port}"
 node_id = {i + 1}
@@ -231,6 +232,15 @@ tun_interface_name = "nm0"
     def restart_controller(self):
         self.controller.stop(kill=True)
         self._controller()
+
+    def restart_with_new_node_ports(self):
+        # Pick new ports while the previous listeners still hold the old ones.
+        kind = socket.SOCK_STREAM if self.protocol == "tcp" else socket.SOCK_DGRAM
+        ports = [host.port(kind) for host in self.hosts]
+        for node in self.nodes:
+            node.stop(kill=True)
+        self.restart_controller()
+        self.nodes = [self._node(i, port) for i, port in enumerate(ports)]
 
 
 def adapter(name):

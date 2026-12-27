@@ -83,6 +83,15 @@ def test_killed_node_rejoins(protocol, size):
         transfer(net, Barrier(1))
 
 
+@pytest.mark.parametrize("protocol", ["tcp", "udp", "quic"])
+def test_second_run_with_new_node_ports_on_the_same_database(protocol):
+    with Nextmini(protocol, 2) as net:
+        assert net.hosts[0].ping(net.address(-1))
+        net.restart_with_new_node_ports()
+        net.wait_ready()
+        assert net.hosts[0].ping(net.address(-1))
+
+
 class NoReconnections(AssertionError):
     pass
 

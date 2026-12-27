@@ -394,8 +394,13 @@ async fn handle_connection(
                         // Fetch neighbor nodes only (instead of scanning the whole node table). If the
                         // topology has no edges, skip neighbor wiring but still continue with startup
                         // (routes, multicast snapshots, and NodeConnected event emission).
-                        let neighbor_ids =
+                        let mut neighbor_ids =
                             topology_neighbors.get(node_id).cloned().unwrap_or_default();
+                        {
+                            // Stored addresses can outlive the peer's connection.
+                            let live = node_ws.read().await;
+                            neighbor_ids.retain(|id| live.contains_key(&(*id as usize)));
+                        }
 
                         if !neighbor_ids.is_empty() {
                             let nodes: Vec<Node> = match sqlx::query_as(
