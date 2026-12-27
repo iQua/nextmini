@@ -88,6 +88,11 @@ async fn main() -> AnyResult<()> {
     tracing_subscriber::fmt().init();
     let reset = reset_requested(&args, std::env::var("CONTROLLER_RESET_DB").ok().as_deref())?;
     let config = get_config("config.toml")?;
+    // Check both listeners and the server identity before a requested database reset.
+    let tailnet_server = match &config.tailnet {
+        Some(settings) => Some(tailnet::server::Server::bind(settings).await?),
+        None => None,
+    };
     let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
 
     let listen_backlog = expected_node_count.saturating_mul(2).clamp(1024, 131_072) as u32;
@@ -101,6 +106,9 @@ async fn main() -> AnyResult<()> {
         Err(e) => anyhow::bail!("Failed to bind controller port {}: {e}", config.port),
     };
     let db_pool = Arc::new(init_db(&config, reset).await?);
+    if let Some(server) = tailnet_server {
+        server.start(db_pool.as_ref().clone()).await?;
+    }
     info!(
         "The controller is now listening on port {} (backlog requested: {}).",
         config.port, listen_backlog
