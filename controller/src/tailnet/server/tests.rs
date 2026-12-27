@@ -321,11 +321,21 @@ async fn only_unregistered_connections_count_against_the_address(
     }
     let busy = outer(endpoint.0, GET_KEY).await.to_ascii_lowercase();
     assert!(busy.starts_with("http/1.1 503") && busy.contains("retry-after:"));
+    // Silent clients waiting to be refused must not stall the listener.
+    for _ in 0..100 {
+        open.push(TcpStream::connect(endpoint.0).await?);
+    }
+    let reply = timeout(Duration::from_secs(2), outer(endpoint.0, GET_KEY)).await?;
+    assert!(reply.starts_with("HTTP/1.1 503"));
     let key = store::create_key(&pool, KeyOptions::new("alice"))
         .await?
         .into_string();
     register(&a, request(1, &key), StatusCode::OK).await;
-    assert!(outer(endpoint.0, GET_KEY).await.starts_with("HTTP/1.1 200"));
+    let reply = timeout(Duration::from_secs(2), outer(endpoint.0, GET_KEY)).await?;
+    assert!(reply.starts_with("HTTP/1.1 200"));
+    let logout = json!({"NodeKey":NodeKey([1;32]),"Expiry":"1970-01-01T00:02:03Z"});
+    register(&a, logout, StatusCode::OK).await;
+    assert!(outer(endpoint.0, GET_KEY).await.starts_with("HTTP/1.1 503"));
     assert!(!full(999, 99) && full(1000, 0) && full(0, 100));
     Ok(())
 }

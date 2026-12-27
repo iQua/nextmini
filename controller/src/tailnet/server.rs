@@ -1,6 +1,6 @@
 //! HTTP/1 handles discovery and the upgrade. Only authenticated Noise records carry HTTP/2.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use sqlx::PgPool;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{Id, JoinSet};
+use tokio::task::{Id, JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info};
@@ -70,7 +70,7 @@ impl Server {
 
     async fn run(self, state: Tailnet) {
         let mut connections = JoinSet::new();
-        let mut refusing = JoinSet::new();
+        let mut refusing = VecDeque::<JoinHandle<()>>::new();
         let mut clients = HashMap::<Id, (IpAddr, bool)>::new();
         let (changes, mut updates) = mpsc::channel(1000);
         loop {
@@ -85,9 +85,7 @@ impl Server {
                     let id = match done { Ok((id, ())) => id, Err(e) => e.id() };
                     clients.remove(&id);
                 }
-                Some(_) = refusing.join_next() => {}
-                // TLS refusals also need a timeout and a bound on simultaneous handshakes.
-                accepted = self.listener.accept(), if refusing.len() < 100 => {
+                accepted = self.listener.accept() => {
                     let (socket, peer) = match accepted {
                         Ok(pair) => pair,
                         Err(e) => {
@@ -100,7 +98,14 @@ impl Server {
                     let pending = clients.values().filter(|c| **c == (ip, false)).count();
                     let (key, tls) = (self.key.clone(), self.tls.clone());
                     if full(clients.len(), pending) {
-                        refusing.spawn(async move { let _ = accept(socket, tls, &key, true).await; });
+                        // A 503 still requires TLS and HTTP. Retire the oldest refusal
+                        // instead of stalling the listener on clients that stay silent.
+                        if refusing.len() == 100 && let Some(oldest) = refusing.pop_front() {
+                            oldest.abort();
+                        }
+                        refusing.push_back(tokio::spawn(async move {
+                            let _ = accept(socket, tls, &key, true).await;
+                        }));
                         continue;
                     }
                     let (state, changes) = (state.clone(), changes.clone());
