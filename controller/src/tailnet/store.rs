@@ -380,6 +380,27 @@ pub async fn update_reported(
     }
 }
 
+pub async fn delete_node(
+    db: impl PgExecutor<'_>,
+    machine: MachineKey,
+    key: NodeKey,
+) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(
+        "DELETE FROM tailnet_nodes WHERE machine_key = $1 AND node_key = $2 RETURNING id",
+    )
+    .bind(machine.0)
+    .bind(key.0)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn delete_ephemeral(db: impl PgExecutor<'_>, ids: &[i64]) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar("DELETE FROM tailnet_nodes WHERE ephemeral AND id = ANY($1) RETURNING id")
+        .bind(ids)
+        .fetch_all(db)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,6 +668,37 @@ mod postgres_tests {
             .await?
             .unwrap();
         assert!(empty.reported.endpoints.is_empty());
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn logout_checks_both_keys_and_timeout_removes_only_ephemeral_ids(
+        pool: PgPool,
+    ) -> Result<()> {
+        create_tables(&pool).await?;
+        let mut options = KeyOptions::new("alice");
+        options.ephemeral = true;
+        options.reusable = true;
+        let key = create_key(&pool, options).await?.into_string();
+        let Created(a) = join(&pool, 1, &request(1, &key)).await? else {
+            panic!()
+        };
+        let Created(b) = join(&pool, 2, &request(2, &key)).await? else {
+            panic!()
+        };
+        let key = issue(&pool, "alice").await?;
+        let Created(c) = join(&pool, 3, &request(3, &key)).await? else {
+            panic!()
+        };
+        assert_eq!(delete_node(&pool, b.machine_key, a.node_key).await?, None);
+        assert_eq!(delete_ephemeral(&pool, &[a.id, c.id]).await?, [a.id]);
+        assert_eq!(
+            delete_node(&pool, c.machine_key, c.node_key).await?,
+            Some(c.id)
+        );
+        let remaining = load_nodes(&pool).await?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, b.id);
         Ok(())
     }
 
