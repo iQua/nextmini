@@ -1,7 +1,9 @@
 import hashlib
 import json
 import os
+import re
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from threading import Barrier
@@ -69,12 +71,7 @@ def test_tcp_checksum(network):
 
 
 def test_user_space_tcp(network):
-    def query(sql):
-        return network.control.run(
-            "psql", "-h", "127.0.0.1", "-p", str(network.db_port), "-U", "postgres", "-qAtc", sql
-        )
-
-    flow_id = int(query(
+    flow_id = int(network.query(
         "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes) "
         f"VALUES (1, {network.size}, 'bytes', 5000000) RETURNING id"
     ))
@@ -84,7 +81,7 @@ def test_user_space_tcp(network):
         "user-space delivery",
     )
     network.controller.wait_for(
-        lambda: query(f"SELECT is_finished FROM flows WHERE id = {flow_id}") == "t",
+        lambda: network.query(f"SELECT is_finished FROM flows WHERE id = {flow_id}") == "t",
         "user-space completion",
     )
 
@@ -151,7 +148,7 @@ def check_every_pair(net):
 
 
 def test_nodes_that_start_together_all_reach_each_other():
-    # Neighbours that register together both dial. The delay lets the dials cross.
+    # Delayed links make simultaneous registrations and crossed dials easier to expose.
     with Nextmini("tcp", 10, mesh=True, delay_ms=10) as net:
         check_every_pair(net)
 
@@ -172,10 +169,6 @@ def test_second_run_where_nodes_start_together_on_the_same_database():
         check_every_pair(net)
 
 
-class NoReconnections(AssertionError):
-    pass
-
-
 @pytest.fixture(scope="module", params=CASES, ids=lambda p: f"{p[0]}-{p[1]}")
 def restarted_controller(request):
     with Nextmini(*request.param) as net:
@@ -191,23 +184,97 @@ def test_controller_restart_preserves_node_rows(restarted_controller):
     assert net.registered_ids() == list(range(1, net.size + 1))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=NoReconnections,
-    reason="Ping survives controller restart, but after 15 s no node has reconnected",
-)
+def ready_reports(node):
+    # A ten-node mesh can push the initial report out of the log's 8 KiB tail.
+    return node.log.read_bytes().count(b"Local topology ready on node")
+
+
+def reconnected(net):
+    # Established sockets alone can include a connection still waiting for StartUp.
+    return net.registrations() == net.size and all(ready_reports(node) >= 2 for node in net.nodes)
+
+
 def test_controller_restart_restores_registration(restarted_controller):
     net = restarted_controller
     expected = list(range(1, net.size + 1))
-    try:
-        until(lambda: net.registrations() == net.size, "nodes reconnecting to the new controller")
-    except TimeoutError:
-        assert all(node.running() for node in net.nodes)
-        assert net.hosts[0].ping(net.address(-1))
-        if net.registrations() == 0 and net.registered_ids() == expected:
-            raise NoReconnections(
-                f"{net.protocol}: ping works after 15 s, but 0/{net.size} control sessions"
-            ) from None
-        raise
+    until(lambda: reconnected(net), "nodes reconnecting to the new controller")
+    assert all(node.running() for node in net.nodes)
     assert net.hosts[0].ping(net.address(-1))
     until(lambda: net.registered_ids() == expected, "all nodes registered")
+
+
+def tcp_peers(host):
+    # An unchanged address alone does not prove the same TCP socket survived.
+    rows = host.run("ss", "-4HtnOe", "state", "established")
+    for row in rows.splitlines():
+        _, peer = re.findall(r"(\d+\.\d+\.\d+\.\d+):\d+", row)
+        yield peer, re.search(r"\bino:(\d+)", row)[1]
+
+
+def mesh_sockets(net):
+    sockets = {}
+    for local, host in zip(net.underlay, net.hosts):
+        for peer, inode in tcp_peers(host):
+            if peer in net.underlay:
+                assert (local, peer) not in sockets, f"duplicate link {local} to {peer}"
+                sockets[local, peer] = inode
+    assert len(sockets) == net.size * (net.size - 1)
+    return sockets
+
+
+def test_controller_restart_keeps_mesh_sockets():
+    with Nextmini("tcp", 10, mesh=True, delay_ms=10) as net:
+        check_every_pair(net)
+        before = mesh_sockets(net)
+        net.restart_controller()
+        # Wait until every node has handled its peer list, beyond the TCP handshake.
+        until(
+            lambda: reconnected(net),
+            "all ten nodes applying the new controller's state",
+        )
+        assert net.registrations() == net.size
+        assert net.registered_ids() == list(range(1, net.size + 1))
+        check_every_pair(net)
+        assert mesh_sockets(net) == before
+
+
+def test_node_rejoins_once_and_starts_pending_flow_after_controller_cut():
+    with Nextmini("tcp", 2) as net:
+        def control_peers():
+            return sorted(peer for peer, _ in tcp_peers(net.control) if peer in net.underlay)
+
+        def filter_node(action):
+            for chain, match in (("INPUT", "-s"), ("OUTPUT", "-d")):
+                net.control.run("iptables", action, chain, match, net.underlay[0], "-j", "DROP")
+
+        assert control_peers() == net.underlay
+        filter_node("-A")
+        # The first ping is immediate. The other 40 span the cut, including both timeouts.
+        ping = net.hosts[0].start(
+            "cut-ping", "ping", "-nq", "-c41", "-i1", "-W1", "-w50", net.address(1)
+        )
+        net.controller.wait_for(
+            lambda: "Connection closed for node 1." in net.controller.logs(),
+            "controller releasing the silent node",
+            timeout=35,
+        )
+        flow_id = int(net.query(
+            "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes) "
+            "VALUES (1, 2, 'bytes', 1000000) RETURNING id"
+        ))
+        assert ping.process.wait(timeout=50) == 0, ping.logs()
+        assert "41 packets transmitted, 41 received" in ping.logs()
+        assert control_peers() == net.underlay[1:]
+        assert [peer for peer, _ in tcp_peers(net.hosts[0])] == net.underlay[1:]
+        assert net.query(f"SELECT start_time IS NULL FROM flows WHERE id = {flow_id}") == "t"
+
+        restored_ms = time.time_ns() // 1_000_000
+        filter_node("-D")
+        net.controller.wait_for(
+            lambda: net.query(f"SELECT is_finished FROM flows WHERE id = {flow_id}") == "t",
+            "completion of the flow inserted during the cut",
+        )
+        assert int(net.query(f"SELECT start_time FROM flows WHERE id = {flow_id}")) >= restored_ms
+        assert control_peers() == net.underlay
+        assert net.registered_ids() == [1, 2]
+        assert [ready_reports(node) for node in net.nodes] == [2, 1]

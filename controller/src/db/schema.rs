@@ -227,16 +227,16 @@ RETURNS TRIGGER AS $$
 BEGIN
     PERFORM pg_notify(
         'auto_sync_routes',
-        '{"op":"' || TG_OP || '","route_id":"' || NEW.route_id || '"}'
+        '{"op":"' || TG_OP || '","route_id":"' || COALESCE(NEW.route_id, OLD.route_id) || '"}'
     );
-    RETURN NEW;
+    RETURN COALESCE(NEW, OLD);
 END;
 $$ LANGUAGE plpgsql
 "#,
     "DROP TRIGGER IF EXISTS new_flow_trigger ON routes",
     r#"
 CREATE TRIGGER new_flow_trigger
-AFTER INSERT OR UPDATE ON routes
+AFTER INSERT OR UPDATE OR DELETE ON routes
 FOR EACH ROW
 EXECUTE FUNCTION notify_trigger_function()
 "#,
@@ -287,14 +287,24 @@ mod tests {
         for bytes in [3_000_000_000, 5_000_000_000, i64::MAX as u64] {
             metric.bytes = bytes;
             let decoded = rmp_serde::from_slice(&rmp_serde::to_vec(&metric)?)?;
-            crate::db::insert_metric(&pool, &decoded).await?;
+            assert_eq!(
+                crate::db::reports::insert_metrics(&pool, &[decoded]).await?,
+                1
+            );
         }
         let stored: Vec<i64> = sqlx::query_scalar("SELECT bytes FROM metrics ORDER BY id")
             .fetch_all(&pool)
             .await?;
         assert_eq!(stored, [3_000_000_000, 5_000_000_000, i64::MAX]);
         metric.bytes = u64::MAX;
-        assert!(crate::db::insert_metric(&pool, &metric).await.is_err());
+        assert_eq!(
+            crate::db::reports::insert_metrics(&pool, &[metric]).await?,
+            0
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM metrics")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 3);
         Ok(())
     }
 

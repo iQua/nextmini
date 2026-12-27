@@ -1,20 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 #[cfg(feature = "python-extension")]
 use tokio::sync::watch;
-use tokio::time::{Duration, Instant, interval, timeout};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async, tungstenite::protocol::Message,
-};
+use tokio::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 use nextmini_messages::{
-    ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupRoutingTableEntry,
-    MULTITREE_STRIDE,
+    ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupDirectoryEntry,
+    GroupRoutingTableEntry, MULTITREE_STRIDE, RoutingTableEntry,
 };
 
 use crate::node::config::LocalConfig;
@@ -31,6 +25,9 @@ use crate::node::processor::ProcessorHandle;
 use crate::node::python::interface::{PythonEvent, PythonInterfaceHandle};
 use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::session::api::LosslessRuntimeHandle;
+
+#[path = "connection.rs"]
+mod connection;
 
 const LOSSLESS_GROUP_ROUTE_QUIET_PERIOD: Duration = Duration::from_millis(500);
 
@@ -59,26 +56,15 @@ impl ControllerInterfaceHandle {
         // creates an unbounded channel, the 'northbridge', for sending messages to the controller
         let (northbridge_sender, northbridge_receiver) = mpsc::unbounded_channel();
 
-        // connects to the controller over WebSockets
-        let (config, processors, ws_stream) = ControllerInterfaceHandle::connect(config).await?;
-
-        let (sender_stream, receiver_stream) = ws_stream.split();
-
-        // initializes the controller sender and receiver
-        let mut controller_sender = DataplaneToControllerSender {
-            sender_stream,
-            northbridge_receiver,
-        };
-
-        #[cfg(feature = "python-extension")]
-        let (python_interface, python_receiver) = watch::channel(None);
+        let (config, events) = connection::start(config, northbridge_receiver).await?;
+        let processors = ProcessorHandle::new(config.clone());
 
         let controller_interface = Self {
             config: config.clone(),
             processors: processors.clone(),
             northbridge_sender,
             #[cfg(feature = "python-extension")]
-            python_interface,
+            python_interface: watch::channel(None).0,
         };
 
         let reporter = ControllerReporterHandle::new(
@@ -94,13 +80,6 @@ impl ControllerInterfaceHandle {
             .set_flowstats_reporter(flowstats_reporter.clone())
             .await;
 
-        // adds flowstats reporter to report flow finish
-        let user_space_client = UserSpaceFlows::new(
-            config.clone(),
-            processors.clone(),
-            flowstats_reporter.clone(),
-        );
-
         // creates a TCP max client for the processor to use
         let tcp_max_client =
             TcpMaxClient::new(config.clone(), processors.clone(), reporter.clone());
@@ -111,50 +90,13 @@ impl ControllerInterfaceHandle {
             LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
         processors.connect_lossless_handle(lossless_runtime.clone());
 
-        // creates the lossless unicast flow manager with the correct processors
-        let lossless_unicast = LosslessUnicastFlowManager::new(
-            config.clone(),
-            processors.clone(),
+        let receiver = ControllerToDataplaneReceiver::new(
+            controller_interface.clone(),
+            reporter.clone(),
             flowstats_reporter.clone(),
             lossless_runtime.clone(),
         );
-
-        let (local_event_sender, local_event_receiver) = mpsc::unbounded_channel();
-
-        let mut controller_receiver = ControllerToDataplaneReceiver {
-            controller: controller_interface.clone(),
-            config: config.clone(),
-            receiver_stream,
-            processors: processors.clone(),
-            reporter: reporter.clone(),
-            user_space_client,
-            #[cfg(feature = "python-extension")]
-            python_interface: python_receiver,
-            lossless_runtime: lossless_runtime.clone(),
-            lossless_unicast,
-            topology_ready: false,
-            lossless_topology_ready: false,
-            pending_tcp_flows: Vec::new(),
-            pending_lossless_flows: Vec::new(),
-            expected_neighbor_count: 0,
-            connected_neighbor_count: 0,
-            neighbor_addrs: HashMap::new(),
-            connected_scopes: HashSet::new(),
-            routes_installed: false,
-            group_directory_installed: false,
-            local_topology_ready_sent: false,
-            local_event_sender,
-            local_event_receiver,
-            last_group_route_update_at: None,
-            latest_group_route_nonce: 0,
-        };
-
-        tokio::spawn(async move {
-            controller_sender.run().await;
-        });
-        tokio::spawn(async move {
-            controller_receiver.run().await;
-        });
+        tokio::spawn(receiver.run(events));
 
         Ok((
             controller_interface,
@@ -162,78 +104,6 @@ impl ControllerInterfaceHandle {
             reporter,
             flowstats_reporter,
         ))
-    }
-
-    pub async fn connect(
-        mut config: LocalConfig,
-    ) -> Result<
-        (
-            LocalConfig,
-            ProcessorHandle,
-            WebSocketStream<MaybeTlsStream<TcpStream>>,
-        ),
-        String,
-    > {
-        let url = url::Url::parse(&config.controller_addr).unwrap();
-        let mut ws_stream: WebSocketStream<MaybeTlsStream<TcpStream>>;
-        let connect_timeout = Duration::from_millis(config.controller_connect_timeout_ms.max(1));
-
-        loop {
-            let connect_fut = connect_async(url.as_str());
-
-            match timeout(connect_timeout, connect_fut).await {
-                Ok(Ok((ws, _))) => {
-                    ws_stream = ws;
-                    info!("WebSocket handshake has been successfully completed.");
-                    break;
-                }
-                Ok(Err(e)) => {
-                    // Connection attempt failed quickly (e.g., refused, handshake error)
-                    warn!("Failed to connect to the controller: {}. Retrying...", e);
-                }
-                Err(_) => {
-                    // Timed out
-                    warn!(
-                        "Timed out attempting to connect to the controller after {:?}. Retrying...",
-                        connect_timeout
-                    );
-                }
-            }
-
-            // Linear backoff with small jitter (0 - 500ms)
-            let jitter_ms = rand::random_range(0..500);
-            let backoff = Duration::from_secs(2) + Duration::from_millis(jitter_ms);
-
-            tokio::time::sleep(backoff).await;
-        }
-
-        let startup_msg = DataplaneToController::StartUp {
-            private_network_name: config.private_network_name.clone(),
-            private_network_addr: config.private_network_addr.clone()
-                + ":"
-                + &config.private_network_port.clone(),
-            public_network_addr: config.public_network_addr.clone()
-                + ":"
-                + &config.public_network_port.clone(),
-            node_id: config.node_id.to_string().parse().ok(),
-        };
-
-        ws_stream
-            .send(Message::binary(rmp_serde::to_vec(&startup_msg).unwrap()))
-            .await
-            .expect("Failed to send the startup message to the controller");
-
-        // waits for the controller's response
-        let Some(response) = ws_stream.next().await else {
-            return Err("the controller closed the connection without a reply".into());
-        };
-        // updates the local configuration with settings from the controller
-        config.update(response)?;
-
-        // starts the processor actor
-        let processors = ProcessorHandle::new(config.clone());
-
-        Ok((config, processors, ws_stream))
     }
 
     /// Sends a message to the controller.
@@ -252,49 +122,10 @@ impl ControllerInterfaceHandle {
     }
 }
 
-/// An actor used for sending messages from the dataplane to the controller over WebSockets.
-pub struct DataplaneToControllerSender {
-    northbridge_receiver: mpsc::UnboundedReceiver<DataplaneToController>,
-    sender_stream: SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
-}
-
-impl DataplaneToControllerSender {
-    pub async fn run(&mut self) {
-        let mut ping_interval = interval(Duration::from_secs(30)); // Send ping every 30 seconds
-
-        loop {
-            tokio::select! {
-                Some(msg) = self.northbridge_receiver.recv() => {
-                    if let Err(e) = self.sender_stream
-                        .send(Message::binary(rmp_serde::to_vec(&msg).unwrap()))
-                        .await
-                    {
-                        error!("Failed to send message to controller: {}. Closing sender.", e);
-                        break;
-                    }
-                }
-                _ = ping_interval.tick() => {
-                    if let Err(e) = self
-                        .sender_stream
-                        .send(Message::Ping(Vec::new().into()))
-                        .await
-                    {
-                        warn!("Failed to send ping to controller: {}. Closing sender.", e);
-                        break;
-                    }
-                }
-            }
-        }
-
-        info!("DataplaneToController sender stopped.");
-    }
-}
-
-/// An actor used for receiving messages from the controller and broadcasts them to the processors.
-pub struct ControllerToDataplaneReceiver {
+/// State survives socket replacements, including any pending flows or delayed admission.
+struct ControllerToDataplaneReceiver {
     controller: ControllerInterfaceHandle,
     config: LocalConfig,
-    receiver_stream: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     processors: ProcessorHandle,
 
     // reports metrics to controller
@@ -312,8 +143,11 @@ pub struct ControllerToDataplaneReceiver {
     lossless_topology_ready: bool,
     pending_tcp_flows: Vec<Flow>,
     pending_lossless_flows: Vec<Flow>,
-    expected_neighbor_count: usize,
-    connected_neighbor_count: usize,
+    accepted_flows: HashSet<i32>,
+    routes: Option<Vec<RoutingTableEntry>>,
+    directory: Option<Vec<GroupDirectoryEntry>>,
+    group_routes: HashMap<usize, (usize, Vec<GroupRoutingTableEntry>)>,
+    replayed_groups: HashSet<usize>,
     neighbor_addrs: HashMap<usize, String>,
     connected_scopes: HashSet<(usize, TransportScope)>,
     routes_installed: bool,
@@ -330,57 +164,83 @@ enum ControllerLocalEvent {
 }
 
 impl ControllerToDataplaneReceiver {
-    pub async fn run(&mut self) {
+    fn new(
+        controller: ControllerInterfaceHandle,
+        reporter: ControllerReporterHandle,
+        flowstats: FlowStatsReporterHandle,
+        lossless_runtime: LosslessRuntimeHandle,
+    ) -> Self {
+        let config = controller.config.clone();
+        let processors = controller.processors.clone();
+        let user_space_client =
+            UserSpaceFlows::new(config.clone(), processors.clone(), flowstats.clone());
+        let lossless_unicast = LosslessUnicastFlowManager::new(
+            config.clone(),
+            processors.clone(),
+            flowstats,
+            lossless_runtime.clone(),
+        );
+        let (local_event_sender, local_event_receiver) = mpsc::unbounded_channel();
+        Self {
+            #[cfg(feature = "python-extension")]
+            python_interface: controller.python_interface.subscribe(),
+            controller,
+            config,
+            processors,
+            reporter,
+            user_space_client,
+            lossless_runtime,
+            lossless_unicast,
+            topology_ready: false,
+            lossless_topology_ready: false,
+            pending_tcp_flows: Vec::new(),
+            pending_lossless_flows: Vec::new(),
+            accepted_flows: HashSet::new(),
+            routes: None,
+            directory: None,
+            group_routes: HashMap::new(),
+            replayed_groups: HashSet::new(),
+            neighbor_addrs: HashMap::new(),
+            connected_scopes: HashSet::new(),
+            routes_installed: false,
+            group_directory_installed: false,
+            local_topology_ready_sent: false,
+            local_event_sender,
+            local_event_receiver,
+            last_group_route_update_at: None,
+            latest_group_route_nonce: 0,
+        }
+    }
+
+    async fn run(mut self, mut events: mpsc::UnboundedReceiver<connection::Event>) {
         loop {
             tokio::select! {
-                maybe_msg = self.receiver_stream.next() => {
-                    let msg = match maybe_msg.unwrap() {
-                        Ok(msg) => msg,
-                        Err(e) => {
-                            error!("Disconnected from the controller. Restarting the node...");
-                            error!("{:?}", e);
-                            break;
-                        }
-                    };
-
-                    match msg {
-                        Message::Binary(data) => {
-                            let ctrl_msg: ControllerToDataplane =
-                                rmp_serde::from_slice(&data).expect("Failed to parse control message");
-                            let msg_kind = controller_msg_name(&ctrl_msg);
-                            info!(
-                                node_id = self.config.node_id,
-                                msg_kind,
-                                "Controller receiver handling control message"
-                            );
-                            self.process_control_msg(ctrl_msg).await;
-                            info!(
-                                node_id = self.config.node_id,
-                                msg_kind,
-                                "Controller receiver finished control message"
-                            );
-                        }
-                        Message::Pong(_) => {
-                            continue;
-                        }
-                        _ => {
-                            error!("Received a message that is not a binary or a ping message.");
-                        }
-                    };
-                }
-                Some(event) = self.local_event_receiver.recv() => {
-                    info!(
-                        node_id = self.config.node_id,
-                        "Controller receiver handling deferred local event"
-                    );
-                    self.handle_local_event(event).await;
-                    info!(
-                        node_id = self.config.node_id,
-                        "Controller receiver finished deferred local event"
-                    );
-                }
+                event = events.recv() => match event {
+                    Some(connection::Event::Connected) => self.new_connection(),
+                    Some(connection::Event::Message(msg)) => {
+                        let msg_kind = controller_msg_name(&msg);
+                        info!(node_id = self.config.node_id, msg_kind, "Controller receiver handling control message");
+                        self.process_control_msg(msg).await;
+                    }
+                    None => return,
+                },
+                Some(event) = self.local_event_receiver.recv() => self.handle_local_event(event).await,
             }
         }
+    }
+
+    fn new_connection(&mut self) {
+        self.routes_installed = false;
+        self.group_directory_installed = false;
+        self.local_topology_ready_sent = false;
+        // Once ready, the peer may have dialed us. An address learned *during* this
+        // registration does not prove a link exists, even if it precedes AddNode.
+        if self.topology_ready {
+            let known = self.neighbor_addrs.keys();
+            self.connected_scopes
+                .extend(known.map(|&id| (id, TransportScope::Default)));
+        }
+        self.replayed_groups = self.group_routes.keys().copied().collect();
     }
 
     async fn process_control_msg(&mut self, msg: ControllerToDataplane) {
@@ -389,16 +249,10 @@ impl ControllerToDataplaneReceiver {
                 remote_node_id,
                 remote_addr,
             } => {
-                self.expected_neighbor_count += 1;
                 self.set_node_address(remote_node_id, remote_addr.clone())
                     .await;
-                self.ensure_scope_connection(
-                    remote_node_id,
-                    remote_addr,
-                    TransportScope::Default,
-                    true,
-                )
-                .await;
+                self.ensure_scope_connection(remote_node_id, remote_addr, TransportScope::Default)
+                    .await;
             }
 
             ControllerToDataplane::AddNodeAddress {
@@ -416,14 +270,12 @@ impl ControllerToDataplaneReceiver {
             }
 
             ControllerToDataplane::InstallRoutes { routes } => {
-                info!(
-                    "Installing {} routes on node {}.",
-                    routes.len(),
-                    self.config.node_id
-                );
-
-                self.processors.update_routing_table(routes).await;
-                self.processors.sync_workers().await;
+                // Reinstalling the same table would discard the route pins of running flows.
+                if self.routes.as_ref() != Some(&routes) {
+                    self.processors.update_routing_table(routes.clone()).await;
+                    self.processors.sync_workers().await;
+                    self.routes = Some(routes);
+                }
                 self.routes_installed = true;
                 self.maybe_send_local_topology_ready().await;
             }
@@ -432,22 +284,28 @@ impl ControllerToDataplaneReceiver {
                 let mut tcp_flows = Vec::new();
                 let mut lossless_flows = Vec::new();
 
-                for flow in &flows {
-                    match flow.flow_spec.transport {
-                        FlowTransport::Tcp => {
-                            if flow.src_node_id == self.config.node_id {
-                                // this node is the client for this flow
-                                tcp_flows.push(flow.clone());
-                            }
+                for flow in flows {
+                    let node_id = self.config.node_id;
+                    let target = match flow.flow_spec.transport {
+                        FlowTransport::Tcp if flow.src_node_id == node_id => &mut tcp_flows,
+                        FlowTransport::LosslessUnicast
+                            if flow.src_node_id == node_id || flow.dst_node_id == node_id =>
+                        {
+                            &mut lossless_flows
                         }
-                        FlowTransport::LosslessUnicast => {
-                            if flow.src_node_id == self.config.node_id
-                                || flow.dst_node_id == self.config.node_id
-                            {
-                                lossless_flows.push(flow.clone());
-                            }
-                        }
+                        _ => continue,
+                    };
+                    if let Some(controller_id) = flow.controller_id
+                        && !self.accepted_flows.insert(controller_id)
+                    {
+                        info!(
+                            node_id,
+                            controller_id,
+                            "Skipping a known flow. Restart the nodes after --reset-db or a database change."
+                        );
+                        continue;
                     }
+                    target.push(flow);
                 }
 
                 if !tcp_flows.is_empty() {
@@ -483,6 +341,9 @@ impl ControllerToDataplaneReceiver {
             }
 
             ControllerToDataplane::TopologyReady => {
+                if self.topology_ready {
+                    return;
+                }
                 info!(
                     "Controller signaled that all nodes are connected; topology state is ready on node {}.",
                     self.config.node_id
@@ -528,22 +389,18 @@ impl ControllerToDataplaneReceiver {
             }
 
             ControllerToDataplane::InstallGroupDirectory { groups } => {
-                info!(
-                    "Installing multicast group directory ({} entries) on node {}.",
-                    groups.len(),
-                    self.config.node_id
-                );
-                // The directory is global. Only participants receive a group's route updates,
-                // so admission must wait on actual worker updates, never on directory size.
-                self.processors.update_group_directory(groups.clone()).await;
-
-                #[cfg(feature = "python-extension")]
-                if let Some(py_if) = self.python_handle() {
-                    py_if
-                        .publish_event(PythonEvent::GroupDirectoryUpdated { entries: groups })
-                        .await;
+                if self.directory.as_ref() != Some(&groups) {
+                    self.processors.update_group_directory(groups.clone()).await;
+                    #[cfg(feature = "python-extension")]
+                    if let Some(py_if) = self.python_handle() {
+                        py_if
+                            .publish_event(PythonEvent::GroupDirectoryUpdated {
+                                entries: groups.clone(),
+                            })
+                            .await;
+                    }
+                    self.directory = Some(groups);
                 }
-
                 self.group_directory_installed = true;
                 self.maybe_activate_lossless_topology().await;
                 self.maybe_send_local_topology_ready().await;
@@ -554,6 +411,18 @@ impl ControllerToDataplaneReceiver {
                 src_node_id,
                 routes,
             } => {
+                // Only the first update can be the snapshot. Later updates
+                // complete live Python calls even when their routes are equal.
+                if self.replayed_groups.remove(&group_id)
+                    && self
+                        .group_routes
+                        .get(&group_id)
+                        .is_some_and(|(src, prior)| *src == src_node_id && prior == &routes)
+                {
+                    // The previous installation may have preceded a peer's address.
+                    self.ensure_tree_scope_connections(&routes).await;
+                    return;
+                }
                 self.deactivate_lossless_topology().await;
                 info!(
                     "Installing multicast routes for group {} from src {} on node {} ({} entries).",
@@ -562,9 +431,6 @@ impl ControllerToDataplaneReceiver {
                     self.config.node_id,
                     routes.len()
                 );
-
-                #[cfg(feature = "python-extension")]
-                let cloned_routes = routes.clone();
 
                 info!(
                     node_id = self.config.node_id,
@@ -599,7 +465,7 @@ impl ControllerToDataplaneReceiver {
                     "Broadcasting multicast route update to processor workers"
                 );
                 self.processors
-                    .update_group_routes(group_id, src_node_id, routes)
+                    .update_group_routes(group_id, src_node_id, routes.clone())
                     .await;
                 info!(
                     node_id = self.config.node_id,
@@ -630,12 +496,12 @@ impl ControllerToDataplaneReceiver {
                         .publish_event(PythonEvent::GroupRoutesInstalled {
                             group_id,
                             src_node_id,
-                            routes: cloned_routes.clone(),
+                            routes: routes.clone(),
                         })
                         .await;
 
                     let node_id = self.config.node_id;
-                    for entry in &cloned_routes {
+                    for entry in &routes {
                         if entry.next_hops.contains(&node_id) {
                             py_if
                                 .publish_event(PythonEvent::LocalMemberJoined { group_id, node_id })
@@ -644,6 +510,7 @@ impl ControllerToDataplaneReceiver {
                         }
                     }
                 }
+                self.group_routes.insert(group_id, (src_node_id, routes));
             }
 
             ControllerToDataplane::ProbeLink {
@@ -717,21 +584,17 @@ impl ControllerToDataplaneReceiver {
         });
     }
 
-    async fn record_neighbor_connected(&mut self, remote_node_id: usize) {
-        self.connected_neighbor_count += 1;
-        info!(
-            "Dataplane node {} connected to neighbor {} ({}/{} ready).",
-            self.config.node_id,
-            remote_node_id,
-            self.connected_neighbor_count,
-            self.expected_neighbor_count
-        );
-        self.maybe_send_local_topology_ready().await;
-    }
-
     /// Stores the address for links to a node, and the address of its max port for the connector.
     /// All nodes use the same max port.
     async fn set_node_address(&mut self, remote_node_id: usize, remote_addr: String) {
+        if let Some(previous) = self.neighbor_addrs.get(&remote_node_id) {
+            if previous == &remote_addr {
+                return;
+            }
+            self.connected_scopes
+                .retain(|(peer, _)| *peer != remote_node_id);
+            self.group_routes.clear();
+        }
         if let Some((host, _)) = remote_addr.rsplit_once(':') {
             let max_addr = format!("{host}:{}", self.config.max_server_port);
             self.processors
@@ -746,7 +609,6 @@ impl ControllerToDataplaneReceiver {
         remote_node_id: usize,
         remote_addr: String,
         scope: TransportScope,
-        count_toward_topology: bool,
     ) {
         if !self.connected_scopes.insert((remote_node_id, scope)) {
             return;
@@ -764,10 +626,6 @@ impl ControllerToDataplaneReceiver {
 
         let scheduler = SchedulerHandle::new(self.config.clone(), network_interface);
         let _ = self.processors.add_node(remote_node_id, scope, scheduler);
-
-        if count_toward_topology {
-            self.record_neighbor_connected(remote_node_id).await;
-        }
     }
 
     async fn ensure_tree_scope_connections(&mut self, routes: &[GroupRoutingTableEntry]) {
@@ -796,7 +654,7 @@ impl ControllerToDataplaneReceiver {
         }
 
         for (next_hop_id, remote_addr, scope) in pending {
-            self.ensure_scope_connection(next_hop_id, remote_addr, scope, false)
+            self.ensure_scope_connection(next_hop_id, remote_addr, scope)
                 .await;
         }
     }
@@ -839,10 +697,6 @@ impl ControllerToDataplaneReceiver {
 
     async fn maybe_send_local_topology_ready(&mut self) {
         if self.local_topology_ready_sent {
-            return;
-        }
-
-        if self.connected_neighbor_count < self.expected_neighbor_count {
             return;
         }
 
@@ -1022,16 +876,13 @@ impl ControllerInterfaceHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::future::pending;
     use std::net::Ipv4Addr;
 
     use bytes::Bytes;
-    use futures_util::StreamExt;
     use nextmini_messages::lossless_session::{self, LosslessSessionControl};
     use nextmini_messages::{GroupDirectoryEntry, MULTITREE_STRIDE};
     use tokio::net::TcpListener;
     use tokio::time::{sleep, timeout};
-    use tokio_tungstenite::accept_async;
 
     use super::*;
     use crate::node::network::scope::TransportScope;
@@ -1039,80 +890,323 @@ mod tests {
     use crate::node::scheduler::sched::{SchedulerHandle, SchedulerReaderMessage};
     use crate::node::session::runtime::{SenderRequest, SessionConfig, TransportRoute};
 
-    async fn test_receiver(
+    fn test_receiver(
         config: LocalConfig,
         processors: ProcessorHandle,
         lossless_runtime: LosslessRuntimeHandle,
-    ) -> (ControllerToDataplaneReceiver, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test websocket listener");
-        let addr = listener.local_addr().expect("test listener address");
-        let server_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept test websocket");
-            let _websocket = accept_async(stream)
-                .await
-                .expect("accept websocket upgrade");
-            pending::<()>().await;
-        });
-        let (websocket, _) = connect_async(format!("ws://{addr}"))
-            .await
-            .expect("connect test websocket");
-        let (_, receiver_stream) = websocket.split();
-
-        let (northbridge_sender, _northbridge_receiver) = mpsc::unbounded_channel();
-        #[cfg(feature = "python-extension")]
-        let (python_interface, python_receiver) = watch::channel(None);
+    ) -> ControllerToDataplaneReceiver {
+        processors.connect_lossless_handle(lossless_runtime.clone());
         let controller = ControllerInterfaceHandle {
             config: config.clone(),
-            processors: processors.clone(),
-            northbridge_sender,
+            processors,
+            northbridge_sender: mpsc::unbounded_channel().0,
             #[cfg(feature = "python-extension")]
-            python_interface,
+            python_interface: watch::channel(None).0,
         };
         let reporter = ControllerReporterHandle::new(controller.clone(), 3600);
-        let flowstats = FlowStatsReporterHandle::new(controller.clone(), config.clone());
-        let user_space_client =
-            UserSpaceFlows::new(config.clone(), processors.clone(), flowstats.clone());
-        processors.connect_lossless_handle(lossless_runtime.clone());
-        let lossless_unicast = LosslessUnicastFlowManager::new(
-            config.clone(),
-            processors.clone(),
-            flowstats,
-            lossless_runtime.clone(),
-        );
-        let (local_event_sender, local_event_receiver) = mpsc::unbounded_channel();
+        let flowstats = FlowStatsReporterHandle::new(controller.clone(), config);
+        ControllerToDataplaneReceiver::new(controller, reporter, flowstats, lossless_runtime)
+    }
 
-        (
-            ControllerToDataplaneReceiver {
-                controller,
-                config,
-                receiver_stream,
-                processors,
-                reporter,
-                user_space_client,
-                #[cfg(feature = "python-extension")]
-                python_interface: python_receiver,
-                lossless_runtime,
-                lossless_unicast,
-                topology_ready: false,
-                lossless_topology_ready: false,
-                pending_tcp_flows: Vec::new(),
-                pending_lossless_flows: Vec::new(),
-                expected_neighbor_count: 0,
-                connected_neighbor_count: 0,
-                neighbor_addrs: HashMap::new(),
-                connected_scopes: HashSet::new(),
-                routes_installed: false,
-                group_directory_installed: false,
-                local_topology_ready_sent: false,
-                local_event_sender,
-                local_event_receiver,
-                last_group_route_update_at: None,
-                latest_group_route_nonce: 0,
+    fn state() -> ControllerToDataplaneReceiver {
+        let config = LocalConfig {
+            node_id: 1,
+            num_packet_processors: 1,
+            local_address: Ipv4Addr::new(10, 0, 0, 1),
+            ..Default::default()
+        };
+        let processors = ProcessorHandle::new(config.clone());
+        let runtime =
+            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
+        test_receiver(config, processors, runtime)
+    }
+
+    #[tokio::test]
+    async fn repeated_controller_flows_are_accepted_once_while_waiting_for_readiness() {
+        use nextmini_messages::{FlowLen, FlowSpec};
+        let mut receiver = state();
+        let flow = |id, transport| Flow {
+            controller_id: Some(id),
+            src_node_id: 1,
+            dst_node_id: 2,
+            route_id: None,
+            flow_spec: FlowSpec {
+                flow_len: FlowLen::Bytes(1024),
+                flow_rate: None,
+                flow_weight: None,
+                transport,
             },
-            server_task,
-        )
+        };
+        for _ in 0..2 {
+            receiver
+                .process_control_msg(ControllerToDataplane::AddFlows {
+                    flows: vec![
+                        flow(1, FlowTransport::Tcp),
+                        flow(2, FlowTransport::LosslessUnicast),
+                    ],
+                })
+                .await;
+        }
+        assert_eq!(receiver.pending_tcp_flows.len(), 1);
+        assert_eq!(receiver.pending_lossless_flows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn equal_routes_preserve_a_running_flows_pin() {
+        use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
+        let mut receiver = state();
+        let processors = receiver.processors.clone();
+        let mut hops = Vec::new();
+        let mut routes = Vec::new();
+        for id in [2, 3] {
+            let (tx, rx) = mpsc::channel(4);
+            processors
+                .add_node(
+                    id,
+                    TransportScope::Default,
+                    SchedulerHandle::new_for_test(tx, true),
+                )
+                .unwrap();
+            hops.push(rx);
+            routes.push(RoutingTableEntry {
+                route_id: id,
+                next_hops: vec![id],
+                src_node_id: 1,
+                dst_node_id: 4,
+                forward_mode: RouteForwardingMode::Unicast,
+            });
+        }
+        let packet = Packet::build_ipv4_tcp_packet(
+            receiver.config.local_address,
+            4000,
+            Ipv4Addr::new(10, 0, 0, 4),
+            5000,
+            b"x",
+        );
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallRoutes {
+                routes: routes.clone(),
+            })
+            .await;
+        let [mut left, mut right]: [_; 2] = hops.try_into().unwrap();
+        let forward = || async { processors.process_packet(packet.clone()).await };
+        forward().await;
+        let (pinned, selected) = tokio::select! {
+            Some(_) = left.recv() => (3, &mut right),
+            Some(_) = right.recv() => (2, &mut left),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("no initial route"),
+        };
+        processors.pin_route_for_flow(packet.flow_id, pinned);
+        processors.sync_workers().await;
+        forward().await;
+        timeout(Duration::from_secs(1), selected.recv())
+            .await
+            .expect("flow was not pinned")
+            .unwrap();
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallRoutes { routes })
+            .await;
+        forward().await;
+        timeout(Duration::from_secs(1), selected.recv())
+            .await
+            .expect("equal routes lost the pin")
+            .unwrap();
+    }
+
+    fn group_update(next_hop: usize) -> ControllerToDataplane {
+        ControllerToDataplane::InstallGroupRoutes {
+            group_id: 1,
+            src_node_id: 1,
+            routes: vec![GroupRoutingTableEntry {
+                group_id: 1,
+                route_id: MULTITREE_STRIDE,
+                src_node_id: 1,
+                next_hops: vec![next_hop],
+            }],
+        }
+    }
+
+    #[cfg(feature = "python-extension")]
+    #[tokio::test]
+    async fn equal_live_group_updates_each_notify_python_of_routes_and_membership() {
+        use futures_util::FutureExt;
+
+        let mut receiver = state();
+        let python = PythonInterfaceHandle::new(1, false);
+        receiver
+            .controller
+            .attach_python_interface(python.clone())
+            .await;
+        // Live set_group_routes calls and rapid leave/join can both repeat the same routes.
+        for _ in 0..2 {
+            receiver.process_control_msg(group_update(1)).await;
+            assert!(matches!(
+                python.next_event().now_or_never(),
+                Some(Some(PythonEvent::GroupRoutesInstalled { group_id: 1, .. }))
+            ));
+            assert!(matches!(
+                python.next_event().now_or_never(),
+                Some(Some(PythonEvent::LocalMemberJoined {
+                    group_id: 1,
+                    node_id: 1
+                }))
+            ));
+            assert!(python.next_event().now_or_never().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_equal_live_update_dials_a_tree_when_the_address_arrives_late() {
+        let mut receiver = state();
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        receiver.process_control_msg(group_update(2)).await;
+        receiver
+            .process_control_msg(ControllerToDataplane::AddNodeAddress {
+                remote_node_id: 2,
+                remote_addr: peer.local_addr().unwrap().to_string(),
+            })
+            .await;
+        receiver.process_control_msg(group_update(2)).await;
+        timeout(Duration::from_secs(2), peer.accept())
+            .await
+            .expect("missing tree link")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_changed_peer_address_invalidates_the_remembered_group_routes() {
+        let mut receiver = state();
+        let before = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let after = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = |peer: &TcpListener| ControllerToDataplane::AddNodeAddress {
+            remote_node_id: 2,
+            remote_addr: peer.local_addr().unwrap().to_string(),
+        };
+        receiver.process_control_msg(address(&before)).await;
+        receiver.process_control_msg(group_update(2)).await;
+        let nonce = receiver.latest_group_route_nonce;
+        assert!(receiver.group_routes.contains_key(&1));
+        receiver.new_connection();
+        receiver.process_control_msg(address(&after)).await;
+        assert!(receiver.group_routes.is_empty());
+        receiver.process_control_msg(group_update(2)).await;
+        assert_eq!(receiver.latest_group_route_nonce, nonce + 1);
+    }
+
+    #[tokio::test]
+    async fn replaying_equal_group_routes_leaves_lossless_admission_open() {
+        let mut receiver = state();
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupDirectory { groups: vec![] })
+            .await;
+        receiver
+            .process_control_msg(ControllerToDataplane::TopologyReady)
+            .await;
+        receiver.process_control_msg(group_update(1)).await;
+        let event = timeout(Duration::from_secs(2), receiver.local_event_receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        receiver.handle_local_event(event).await;
+        assert!(receiver.lossless_topology_ready);
+        let nonce = receiver.latest_group_route_nonce;
+        receiver.new_connection();
+        receiver.process_control_msg(group_update(1)).await;
+        assert!(receiver.lossless_topology_ready);
+        assert_eq!(receiver.latest_group_route_nonce, nonce);
+    }
+
+    #[cfg(feature = "python-extension")]
+    #[tokio::test]
+    async fn replaying_state_does_not_publish_more_python_events() {
+        use futures_util::FutureExt;
+
+        let mut receiver = state();
+        let python = PythonInterfaceHandle::new(1, false);
+        receiver
+            .controller
+            .attach_python_interface(python.clone())
+            .await;
+        for _ in 0..2 {
+            receiver.new_connection();
+            for control in [
+                ControllerToDataplane::InstallGroupDirectory { groups: vec![] },
+                ControllerToDataplane::InstallGroupRoutes {
+                    group_id: 1,
+                    src_node_id: 1,
+                    routes: vec![],
+                },
+                ControllerToDataplane::TopologyReady,
+            ] {
+                receiver.process_control_msg(control).await;
+            }
+        }
+        assert!(matches!(
+            python.next_event().await,
+            Some(PythonEvent::GroupDirectoryUpdated { .. })
+        ));
+        assert!(matches!(
+            python.next_event().await,
+            Some(PythonEvent::GroupRoutesInstalled { .. })
+        ));
+        assert!(matches!(
+            python.next_event().await,
+            Some(PythonEvent::TopologyReady)
+        ));
+        assert!(python.next_event().now_or_never().is_none());
+        // Only the first update of this group belongs to the snapshot.
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                group_id: 1,
+                src_node_id: 1,
+                routes: vec![],
+            })
+            .await;
+        assert!(matches!(
+            python.next_event().now_or_never(),
+            Some(Some(PythonEvent::GroupRoutesInstalled { group_id: 1, .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn add_node_dials_an_announced_peer_once_and_redials_a_changed_address() {
+        let mut receiver = state();
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let add = |listener: &TcpListener| ControllerToDataplane::AddNode {
+            remote_node_id: 2,
+            remote_addr: listener.local_addr().unwrap().to_string(),
+        };
+        receiver
+            .process_control_msg(ControllerToDataplane::AddNodeAddress {
+                remote_node_id: 2,
+                remote_addr: first.local_addr().unwrap().to_string(),
+            })
+            .await;
+        receiver.process_control_msg(add(&first)).await;
+        let _initial = timeout(Duration::from_secs(1), first.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        receiver.process_control_msg(add(&first)).await;
+        assert!(
+            timeout(Duration::from_millis(50), first.accept())
+                .await
+                .is_err()
+        );
+        receiver
+            .connected_scopes
+            .insert((2, TransportScope::Tree(1)));
+        receiver.process_control_msg(add(&second)).await;
+        let _replacement = timeout(Duration::from_secs(1), second.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !receiver
+                .connected_scopes
+                .contains(&(2, TransportScope::Tree(1)))
+        );
     }
 
     #[cfg(feature = "python-extension")]
@@ -1124,7 +1218,7 @@ mod tests {
         let processors = ProcessorHandle::new(config.clone());
         let runtime =
             LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        let (mut receiver, server) = test_receiver(config, processors, runtime).await;
+        let mut receiver = test_receiver(config, processors, runtime);
         let controller = receiver.controller.clone();
         let first = PythonInterfaceHandle::new(1, false);
         let second = PythonInterfaceHandle::new(1, false);
@@ -1147,8 +1241,6 @@ mod tests {
             second.next_event().now_or_never(),
             Some(Some(PythonEvent::GroupCreated { group_id: 3, .. }))
         ));
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1174,8 +1266,8 @@ mod tests {
         let processors = ProcessorHandle::new(config.clone());
         let lossless_runtime =
             LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        let (mut receiver, server_task) =
-            test_receiver(config.clone(), processors.clone(), lossless_runtime.clone()).await;
+        let mut receiver =
+            test_receiver(config.clone(), processors.clone(), lossless_runtime.clone());
 
         let (default_scheduler_sender, mut default_scheduler_receiver) = mpsc::channel(8);
         processors
@@ -1239,12 +1331,11 @@ mod tests {
             })
             .await;
 
-        sleep(LOSSLESS_GROUP_ROUTE_QUIET_PERIOD + Duration::from_millis(20)).await;
-        let initial_ready_event = receiver
-            .local_event_receiver
-            .recv()
-            .await
-            .expect("initial route quiet-period event");
+        let initial_ready_event =
+            timeout(Duration::from_secs(2), receiver.local_event_receiver.recv())
+                .await
+                .expect("initial route quiet-period event")
+                .unwrap();
         receiver.handle_local_event(initial_ready_event).await;
         assert!(receiver.lossless_topology_ready);
 
@@ -1377,7 +1468,6 @@ mod tests {
             timeout(Duration::from_secs(1), session.wait()).await,
             Ok(crate::node::session::api::SessionOutcome::Aborted)
         ));
-        server_task.abort();
     }
 
     #[tokio::test]
@@ -1398,8 +1488,7 @@ mod tests {
                 processors.clone(),
                 config.lossless_runtime_config.clone(),
             );
-            let (mut receiver, server) =
-                test_receiver(config.clone(), processors.clone(), runtime).await;
+            let mut receiver = test_receiver(config.clone(), processors.clone(), runtime);
             let client = TcpMaxClient::new(config, processors.clone(), receiver.reporter.clone());
             processors.connect_tcp_max_client(client).await;
             let address = if connects {
@@ -1446,7 +1535,6 @@ mod tests {
                 }
                 () = send => {}
             }
-            server.abort();
         }
     }
 
@@ -1469,7 +1557,7 @@ mod tests {
         let processors = ProcessorHandle::new(config.clone());
         let runtime =
             LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        let (mut receiver, server) = test_receiver(config, processors, runtime).await;
+        let mut receiver = test_receiver(config, processors, runtime);
         let directory = |count: u8| ControllerToDataplane::InstallGroupDirectory {
             groups: (1..=count)
                 .map(|id| GroupDirectoryEntry {
@@ -1487,7 +1575,6 @@ mod tests {
             .await;
         if !participant {
             assert!(receiver.lossless_topology_ready, "not a member of group 1");
-            server.abort();
             return;
         }
         for group_id in [1, 2] {
@@ -1513,6 +1600,9 @@ mod tests {
             receiver.handle_local_event(event).await;
             assert!(receiver.lossless_topology_ready, "group {group_id}");
         }
-        server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "connection_tests.rs"]
+mod connection_tests;
