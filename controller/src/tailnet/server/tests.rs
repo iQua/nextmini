@@ -12,6 +12,10 @@ use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
 async fn listen(pool: &PgPool) -> (SocketAddr, MachineKey) {
+    listen_with_capacity(pool, MAX_CONNECTIONS).await
+}
+
+async fn listen_with_capacity(pool: &PgPool, capacity: usize) -> (SocketAddr, MachineKey) {
     store::create_tables(pool).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -24,7 +28,7 @@ async fn listen(pool: &PgPool) -> (SocketAddr, MachineKey) {
             tls: None,
             key,
         }
-        .run(state),
+        .run(state, capacity),
     );
     (addr, public)
 }
@@ -239,7 +243,7 @@ async fn cut(pool: PgPool, during_commit: bool) -> anyhow::Result<()> {
     let state = actor.clone();
     let connection = tokio::spawn(async move {
         let (io, _) = listener.accept().await.unwrap();
-        let session = accept(io, None, &server, false).await.unwrap().unwrap();
+        let session = accept(io, None, &server).await.unwrap().unwrap();
         serve(session, state, mpsc::channel(1).0).await;
     });
     let (io, records) = upgrade_client(endpoint.0, endpoint.1, 1).await;
@@ -403,32 +407,89 @@ async fn handshake_and_http_limits_leave_the_listener_usable(pool: PgPool) -> an
 }
 
 #[sqlx::test]
-async fn only_unregistered_connections_count_against_the_address(
+async fn newcomers_displace_silent_clients_and_leave_registered_clients_alone(
     pool: PgPool,
 ) -> anyhow::Result<()> {
     let endpoint = listen(&pool).await;
-    let a = client(endpoint, 1).await;
-    let mut open = Vec::new();
-    for _ in 1..100 {
-        open.push(TcpStream::connect(endpoint.0).await?);
-    }
-    let busy = outer(endpoint.0, GET_KEY).await.to_ascii_lowercase();
-    assert!(busy.starts_with("http/1.1 503") && busy.contains("retry-after:"));
-    // Silent clients waiting to be refused must not stall the listener.
-    for _ in 0..100 {
-        open.push(TcpStream::connect(endpoint.0).await?);
-    }
-    let reply = timeout(Duration::from_secs(2), outer(endpoint.0, GET_KEY)).await?;
-    assert!(reply.starts_with("HTTP/1.1 503"));
     let key = store::create_key(&pool, KeyOptions::new("alice"))
         .await?
         .into_string();
-    register(&a, request(1, &key), StatusCode::OK).await;
+    let a = client(endpoint, 1).await;
+    let joined = register(&a, request(1, &key), StatusCode::OK).await;
+    assert_eq!(joined["MachineAuthorized"], true);
+
+    // This connection finishes Noise but leaves a registration body open.
+    let mut partial = client(endpoint, 2).await;
+    let req = Request::post("https://local/machine/register").body(())?;
+    let (response, mut body) = partial.send_request(req, false)?;
+    body.send_data(Bytes::from_static(b"{"), false)?;
+    assert_eq!(
+        post(&partial, "/other", vec![]).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+
+    let mut open = Vec::new();
+    for _ in 1..200 {
+        open.push(TcpStream::connect(endpoint.0).await?);
+    }
     let reply = timeout(Duration::from_secs(2), outer(endpoint.0, GET_KEY)).await?;
     assert!(reply.starts_with("HTTP/1.1 200"));
-    let logout = json!({"NodeKey":NodeKey([1;32]),"Expiry":"1970-01-01T00:02:03Z"});
-    register(&a, logout, StatusCode::OK).await;
-    assert!(outer(endpoint.0, GET_KEY).await.starts_with("HTTP/1.1 503"));
-    assert!(!full(999, 99) && full(1000, 0) && full(0, 100));
+    assert!(timeout(Duration::from_secs(2), response).await?.is_err());
+    assert!(partial.ready().await.is_err());
+    assert_eq!(register(&a, request(1, &key), StatusCode::OK).await, joined);
+
+    // A response from the 200th pending client proves it was accepted before logout.
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    let b = client(endpoint, 3).await;
+    assert_eq!(register(&b, request(3, &key), StatusCode::OK).await, joined);
+    let last = client(endpoint, 4).await;
+    assert_eq!(
+        post(&last, "/other", vec![]).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        open[0].try_read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let logout = json!({"NodeKey":NodeKey([3;32]),"Expiry":"1970-01-01T00:02:03Z"});
+    register(&b, logout, StatusCode::OK).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), open[0].read(&mut [0])).await??,
+        0
+    );
+    assert!(outer(endpoint.0, GET_KEY).await.starts_with("HTTP/1.1 200"));
+    Ok(())
+}
+
+#[sqlx::test]
+async fn only_registered_clients_at_capacity_close_the_newcomer_and_keep_listening(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let endpoint = listen_with_capacity(&pool, 2).await;
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    let a = client(endpoint, 1).await;
+    let joined = register(&a, request(1, &key), StatusCode::OK).await;
+    let b = client(endpoint, 2).await;
+    let second = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    assert_eq!(
+        register(&b, request(2, &second), StatusCode::OK).await,
+        joined
+    );
+    let mut extra = TcpStream::connect(endpoint.0).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), extra.read(&mut [0])).await??,
+        0
+    );
+    assert_eq!(register(&a, request(1, &key), StatusCode::OK).await, joined);
+    let logout = json!({"NodeKey":NodeKey([2;32]),"Expiry":"1970-01-01T00:02:03Z"});
+    register(&b, logout, StatusCode::OK).await;
+    assert!(outer(endpoint.0, GET_KEY).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(register(&a, request(1, &key), StatusCode::OK).await, joined);
     Ok(())
 }

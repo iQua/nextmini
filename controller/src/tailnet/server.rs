@@ -1,8 +1,9 @@
 //! HTTP/1 handles discovery and the upgrade. Only authenticated Noise records carry HTTP/2.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use sqlx::PgPool;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{Id, JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info};
@@ -34,6 +35,8 @@ use super::noise::{Handshake, handshake};
 use super::state::{Answer, Tailnet};
 use super::stream::NoiseStream;
 
+const MAX_CONNECTIONS: usize = 600;
+const MAX_UNREGISTERED: usize = 200;
 const HEADERS: usize = 8 * 1024;
 const BODY: usize = 64 * 1024;
 const PROTOCOL: &str = "tailscale-control-protocol";
@@ -47,8 +50,76 @@ pub struct Server {
     tls: Option<TlsAcceptor>,
 }
 
-fn full(total: usize, unregistered: usize) -> bool {
-    total >= 1000 || unregistered >= 100
+struct Client {
+    network: IpAddr,
+    registered: bool,
+    task: AbortHandle,
+}
+
+struct Clients {
+    open: Vec<Client>,
+    tasks: JoinSet<()>,
+    capacity: usize,
+}
+
+fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 64))),
+        v4 => v4,
+    }
+}
+
+impl Clients {
+    fn new(capacity: usize) -> Self {
+        Self {
+            open: Vec::new(),
+            tasks: JoinSet::new(),
+            capacity,
+        }
+    }
+
+    fn unregistered(&self) -> impl Iterator<Item = (usize, &Client)> {
+        self.open.iter().enumerate().filter(|(_, c)| !c.registered)
+    }
+
+    fn displace(&mut self) -> bool {
+        let mut counts = HashMap::<_, usize>::new();
+        for (_, client) in self.unregistered() {
+            *counts.entry(client.network).or_default() += 1;
+        }
+        // Arrival order makes min_by_key choose the oldest connection on a tie.
+        let Some((i, _)) = self
+            .unregistered()
+            .min_by_key(|(_, c)| Reverse(counts[&c.network]))
+        else {
+            return false;
+        };
+        self.open.remove(i).task.abort();
+        true
+    }
+
+    fn admit(&mut self, ip: IpAddr, connection: impl Future<Output = ()> + Send + 'static) {
+        if (self.open.len() >= self.capacity || self.unregistered().count() >= MAX_UNREGISTERED)
+            && !self.displace()
+        {
+            return;
+        }
+        self.open.push(Client {
+            network: network(ip),
+            registered: false,
+            task: self.tasks.spawn(connection),
+        });
+    }
+
+    fn set_registered(&mut self, id: Id, registered: bool) {
+        if let Some(client) = self.open.iter_mut().find(|c| c.task.id() == id) {
+            client.registered = registered;
+            // Logout can fill the unregistered list without a new accept.
+            if !registered && self.unregistered().count() > MAX_UNREGISTERED {
+                self.displace();
+            }
+        }
+    }
 }
 
 impl Server {
@@ -64,26 +135,20 @@ impl Server {
     pub async fn start(self, pool: PgPool) -> Result<()> {
         let state = Tailnet::start(pool).await?;
         info!(address = %self.listener.local_addr()?, "Listening for Tailscale clients");
-        tokio::spawn(self.run(state));
+        tokio::spawn(self.run(state, MAX_CONNECTIONS));
         Ok(())
     }
 
-    async fn run(self, state: Tailnet) {
-        let mut connections = JoinSet::new();
-        let mut refusing = VecDeque::<JoinHandle<()>>::new();
-        let mut clients = HashMap::<Id, (IpAddr, bool)>::new();
-        let (changes, mut updates) = mpsc::channel(1000);
+    async fn run(self, state: Tailnet, capacity: usize) {
+        let mut clients = Clients::new(capacity);
+        let (changes, mut updates) = mpsc::channel(capacity);
         loop {
             tokio::select! {
                 biased;
-                Some((id, registered)) = updates.recv() => {
-                    if let Some(client) = clients.get_mut(&id) {
-                        client.1 = registered;
-                    }
-                }
-                Some(done) = connections.join_next_with_id() => {
+                Some((id, registered)) = updates.recv() => clients.set_registered(id, registered),
+                Some(done) = clients.tasks.join_next_with_id() => {
                     let id = match done { Ok((id, ())) => id, Err(e) => e.id() };
-                    clients.remove(&id);
+                    clients.open.retain(|c| c.task.id() != id);
                 }
                 accepted = self.listener.accept() => {
                     let (socket, peer) = match accepted {
@@ -94,27 +159,13 @@ impl Server {
                             continue;
                         }
                     };
-                    let ip = peer.ip().to_canonical();
-                    let pending = clients.values().filter(|c| **c == (ip, false)).count();
                     let (key, tls) = (self.key.clone(), self.tls.clone());
-                    if full(clients.len(), pending) {
-                        // A 503 still requires TLS and HTTP. Retire the oldest refusal
-                        // instead of stalling the listener on clients that stay silent.
-                        if refusing.len() == 100 && let Some(oldest) = refusing.pop_front() {
-                            oldest.abort();
-                        }
-                        refusing.push_back(tokio::spawn(async move {
-                            let _ = accept(socket, tls, &key, true).await;
-                        }));
-                        continue;
-                    }
                     let (state, changes) = (state.clone(), changes.clone());
-                    let handle = connections.spawn(async move {
-                        if let Ok(Some(session)) = accept(socket, tls, &key, false).await {
+                    clients.admit(peer.ip(), async move {
+                        if let Ok(Some(session)) = accept(socket, tls, &key).await {
                             serve(session, state, changes).await;
                         }
                     });
-                    clients.insert(handle.id(), (ip, false));
                 }
             }
         }
@@ -125,13 +176,12 @@ async fn accept(
     socket: TcpStream,
     tls: Option<TlsAcceptor>,
     key: &ServerKey,
-    busy: bool,
 ) -> Result<Option<Session>> {
     timeout(Duration::from_secs(10), async {
         socket.set_nodelay(true)?;
         match tls {
-            Some(tls) => upgrade(tls.accept(socket).await?, key, busy).await,
-            None => upgrade(socket, key, busy).await,
+            Some(tls) => upgrade(tls.accept(socket).await?, key).await,
+            None => upgrade(socket, key).await,
         }
     })
     .await?
@@ -140,17 +190,9 @@ async fn accept(
 async fn upgrade(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     key: &ServerKey,
-    busy: bool,
 ) -> Result<Option<Session>> {
     let (tx, mut rx) = mpsc::channel(1);
-    let service = service_fn(|req| {
-        let reply = if busy {
-            unavailable()
-        } else {
-            outer(req, key, &tx)
-        };
-        std::future::ready(Ok::<_, Infallible>(reply))
-    });
+    let service = service_fn(|req| std::future::ready(Ok::<_, Infallible>(outer(req, key, &tx))));
     http1::Builder::new()
         .keep_alive(false)
         .max_header_size(HEADERS)
@@ -411,6 +453,91 @@ mod handshake_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn newcomers_replace_the_oldest_client_of_the_busiest_network() {
+        for (first, second, quiet, newcomer) in [
+            ("192.0.2.1", "192.0.2.1", "192.0.2.2", "192.0.2.3"),
+            ("192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2", "192.0.2.3"),
+            (
+                "2001:db8:1::1",
+                "2001:db8:1::2",
+                "2001:db8:1:1::1",
+                "2001:db8:1:2::1",
+            ),
+        ] {
+            for quiet_count in [0, 75] {
+                let mut clients = Clients::new(MAX_CONNECTIONS);
+                // The quiet network is older than either of the two other addresses.
+                // Count them separately and the wrong client would be displaced.
+                for i in 0..200 {
+                    let ip = if i < quiet_count {
+                        quiet
+                    } else if i % 2 == 0 {
+                        first
+                    } else {
+                        second
+                    };
+                    clients.admit(ip.parse().unwrap(), std::future::pending());
+                }
+                let oldest = clients.open[quiet_count].task.id();
+                clients.admit(newcomer.parse().unwrap(), std::future::pending());
+                assert_eq!(clients.open.len(), 200);
+                assert_eq!(
+                    clients.open.last().unwrap().network,
+                    network(newcomer.parse().unwrap())
+                );
+                let ended = timeout(Duration::from_secs(2), clients.tasks.join_next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err();
+                assert!(ended.is_cancelled());
+                assert_eq!(ended.id(), oldest);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn six_hundred_registered_connections_leave_no_room_for_a_newcomer() {
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let mut clients = Clients::new(MAX_CONNECTIONS);
+        for i in 0..600 {
+            clients.admit(ip, std::future::pending());
+            let id = clients.open[i].task.id();
+            clients.set_registered(id, true);
+        }
+        clients.admit(ip, std::future::pending());
+        assert_eq!(clients.open.len(), 600);
+        assert!(clients.open.iter().all(|c| c.registered));
+    }
+
+    #[tokio::test]
+    async fn displacement_releases_the_unfinished_body_handler() -> Result<()> {
+        let mut clients = Clients::new(1);
+        let (io, server) = tokio::io::duplex(8192);
+        let (tx, mut calls) = mpsc::channel(1);
+        clients.admit("192.0.2.1".parse()?, serve_http2(server, tx));
+        let (mut client, driver) = h2::client::handshake(io).await?;
+        let driver = tokio::spawn(driver);
+        let request = Request::post("https://local/machine/register").body(())?;
+        let (response, mut body) = client.send_request(request, false)?;
+        body.send_data(Bytes::from_static(b"{"), false)?;
+        // A response on another stream confirms the server has processed the first headers.
+        let request = Request::post("https://local/other").body(())?;
+        let (other, _) = client.send_request(request, true)?;
+        assert_eq!(other.await?.status(), StatusCode::NOT_IMPLEMENTED);
+        // One sender belongs to the service, the other to the unfinished request.
+        assert_eq!(calls.sender_strong_count(), 2);
+        clients.admit("192.0.2.2".parse()?, std::future::pending());
+        timeout(Duration::from_secs(2), async {
+            assert!(response.await.is_err());
+            assert!(calls.recv().await.is_none());
+            let _ = driver.await.unwrap();
+        })
+        .await?;
+        Ok(())
+    }
+
     pub(super) fn upgrade_request(init: &[u8]) -> String {
         format!(
             "POST /ts2021 HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: {}\r\n\r\n",
@@ -426,7 +553,7 @@ mod handshake_tests {
             let mut client = TcpStream::connect(listener.local_addr()?).await?;
             let (socket, _) = listener.accept().await?;
             let start = Instant::now();
-            let session = accept(socket, None, &key, false);
+            let session = accept(socket, None, &key);
             tokio::pin!(session);
             assert!(futures_util::poll!(&mut session).is_pending());
             if initiate {
@@ -464,11 +591,7 @@ mod handshake_tests {
         let _silent = TcpStream::connect(listener.local_addr()?).await?;
         let (socket, _) = listener.accept().await?;
         let start = Instant::now();
-        assert!(
-            accept(socket, Some(tls.clone()), &key, false)
-                .await
-                .is_err()
-        );
+        assert!(accept(socket, Some(tls.clone()), &key).await.is_err());
         assert_eq!(start.elapsed(), Duration::from_secs(10));
 
         tokio::time::resume();
@@ -476,7 +599,7 @@ mod handshake_tests {
         let (socket, _) = listener.accept().await?;
         client.write_all(&[22, 3, 1, 0]).await?;
         client.shutdown().await?;
-        let cut = accept(socket, Some(tls), &key, false);
+        let cut = accept(socket, Some(tls), &key);
         assert!(timeout(Duration::from_secs(2), cut).await?.is_err());
         Ok(())
     }
