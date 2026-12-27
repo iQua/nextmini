@@ -1,622 +1,335 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::sync::Arc;
+use std::io;
 
-use tokio::sync::{Mutex, Notify, broadcast, mpsc};
-use tokio::time::{Duration, Instant};
-use tracing::{error, info};
-use tun_rs::{AsyncDevice, GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
+use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+use tun_rs::{AsyncDevice, GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN, VirtioNetHdr};
 
-use crate::node::FlowId;
-use crate::node::config::{Feature, LocalConfig};
-use crate::node::local::interface::{LocalInterfaceMessage, ShutdownMessage};
-use crate::node::packet::Packet;
+use crate::node::packet::{MAX_FRAMED_PACKET_SIZE, Packet};
 
-pub enum LocalWriter {
-    Sequential(SequentialLocalWriter),
-    Concurrent(Box<ConcurrentLocalWriterProducer>),
+// Keep the Linux actor types available at their original module path.
+pub use super::writer::*;
+
+// tun-rs checks capacity against the merged IP length plus twice the offset.
+const BUFFER_CAPACITY: usize = MAX_FRAMED_PACKET_SIZE + 2 * VIRTIO_NET_HDR_LEN;
+
+pub(super) struct GroBatch {
+    table: Box<GROTable>,
+    buffers: Vec<Vec<u8>>,
 }
 
-impl LocalWriter {
-    pub fn new(
-        config: LocalConfig,
-        device: Arc<AsyncDevice>,
-        shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
-        packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
-    ) -> Self {
-        match &config.feature {
-            Feature::Sequential => LocalWriter::Sequential(SequentialLocalWriter::new(
-                device,
-                shutdown_receiver,
-                packet_receiver,
-            )),
-            Feature::Concurrent => {
-                let (enforce, gap_timeout, backlog) = config.reorder_tolerances();
-                LocalWriter::Concurrent(Box::new(ConcurrentLocalWriterProducer::new(
-                    device,
-                    shutdown_receiver,
-                    packet_receiver,
-                    gap_timeout,
-                    backlog,
-                    enforce,
-                )))
-            }
-        }
-    }
-
-    pub async fn run(&mut self) {
-        match self {
-            LocalWriter::Sequential(writer) => writer.run().await,
-            LocalWriter::Concurrent(writer_producer) => writer_producer.run().await,
-        }
-    }
-}
-
-/// Writes a batch of packets to a TUN device.
-struct BatchLocalWriter {
-    device: Arc<AsyncDevice>,
-    gro_table: GROTable,
-    packet_buffers: Vec<Vec<u8>>,
-}
-
-impl BatchLocalWriter {
-    fn new(device: Arc<AsyncDevice>) -> Self {
+impl GroBatch {
+    pub(super) fn new() -> Self {
         Self {
-            device,
-            gro_table: GROTable::default(),
-            packet_buffers: Vec::new(),
+            table: Box::new(GROTable::new()),
+            buffers: Vec::with_capacity(IDEAL_BATCH_SIZE),
         }
     }
 
-    async fn write(&mut self, packets: &mut Vec<Packet>) -> Result<(), std::io::Error> {
-        if packets.is_empty() {
-            return Ok(());
+    pub(super) async fn send(
+        &mut self,
+        device: &AsyncDevice,
+        packets: &[Packet],
+    ) -> io::Result<()> {
+        let buffers = prepare_buffers(&mut self.buffers, packets);
+        let result = device
+            .send_multiple(&mut self.table, buffers, VIRTIO_NET_HDR_LEN)
+            .await;
+        finish_write(packets, buffers, result)
+    }
+}
+
+// GRO can prepend late TCP data or append across an intervening pure ACK.
+// Keep each run in arrival order and leave checksum and flag checks to tun-rs.
+pub(super) fn batches(packets: &[Packet]) -> impl Iterator<Item = &[Packet]> {
+    packets
+        .chunks(IDEAL_BATCH_SIZE)
+        .flat_map(|batch| batch.chunk_by(can_follow))
+}
+
+fn can_follow(a: &Packet, b: &Packet) -> bool {
+    if a.flow_id != b.flow_id {
+        return false;
+    }
+    let payload = a.tcp_payload_len();
+    if payload > 0 {
+        return b.is_tcp_data() && a.seq_num().wrapping_add(payload as u32) == b.seq_num();
+    }
+    udp_data(a) && udp_data(b)
+}
+
+// A datagram skipped by GRO, including an empty datagram, must end the run.
+fn udp_data(packet: &Packet) -> bool {
+    let Ok(ip) = Ipv4Packet::new_checked(packet.bytes()) else {
+        return false;
+    };
+    ip.version() == 4
+        && ip.header_len() == 20
+        && ip.next_header() == IpProtocol::Udp
+        && !ip.more_frags()
+        && ip.frag_offset() == 0
+        && usize::from(ip.total_len()) == packet.packet_size
+        && UdpPacket::new_checked(ip.payload()).is_ok_and(|udp| {
+            !udp.payload().is_empty() && usize::from(udp.len()) == ip.payload().len()
+        })
+}
+
+fn prepare_buffers<'a>(buffers: &'a mut Vec<Vec<u8>>, packets: &[Packet]) -> &'a mut [Vec<u8>] {
+    debug_assert!(packets.len() <= IDEAL_BATCH_SIZE);
+    if buffers.len() < packets.len() {
+        buffers.resize_with(packets.len(), || Vec::with_capacity(BUFFER_CAPACITY));
+    }
+    let active = &mut buffers[..packets.len()];
+    for (buf, packet) in active.iter_mut().zip(packets) {
+        buf.clear();
+        buf.resize(VIRTIO_NET_HDR_LEN, 0);
+        buf.extend_from_slice(packet.bytes());
+    }
+    active
+}
+
+// send_multiple returns bytes, including virtio headers, and cannot identify which
+// writes succeeded on error. Replaying any part of the batch could duplicate data.
+fn finish_write(
+    packets: &[Packet],
+    buffers: &[Vec<u8>],
+    result: io::Result<usize>,
+) -> io::Result<()> {
+    let written = result?;
+    let mut expected: usize = packets
+        .iter()
+        .map(|p| VIRTIO_NET_HDR_LEN + p.packet_size)
+        .sum();
+    for buf in buffers {
+        let hdr = VirtioNetHdr::decode(buf)?;
+        if hdr.gso_size != 0 {
+            // Each additional segment contributed payload but no headers.
+            let headers = VIRTIO_NET_HDR_LEN + usize::from(hdr.hdr_len);
+            let segments = (buf.len() - headers).div_ceil(usize::from(hdr.gso_size));
+            expected -= (segments - 1) * headers;
         }
+    }
+    check_write(written, expected)
+}
 
-        // prepares buffers for TSO
-        self.packet_buffers.clear();
-        self.packet_buffers.reserve(packets.len());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tun_rs::{VIRTIO_NET_HDR_GSO_TCPV4, VirtioNetHdr, checksum, checksum_no_fold, handle_gro};
 
-        // needs memory copying for now
-        for packet in packets.iter() {
-            let mut buf = vec![0; VIRTIO_NET_HDR_LEN + packet.packet_size];
-            buf[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + packet.packet_size]
-                .copy_from_slice(packet.bytes());
+    fn segment(seq: u32, payload: &[u8], port: u16, flags: u8) -> Packet {
+        let packet = Packet::build_ipv4_tcp_packet(
+            [10, 0, 0, 1].into(),
+            port,
+            [10, 0, 0, 2].into(),
+            80,
+            payload,
+        );
+        let mut bytes = packet.bytes().to_vec();
+        bytes[24..28].copy_from_slice(&seq.to_be_bytes());
+        bytes[33] = flags;
+        let ip_sum = !checksum(&bytes[..20], 0);
+        bytes[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+        let pseudo = checksum_no_fold(&bytes[12..20], 6 + (bytes.len() - 20) as u64);
+        let tcp_sum = !checksum(&bytes[20..], pseudo);
+        bytes[36..38].copy_from_slice(&tcp_sum.to_be_bytes());
+        Packet::from_vec(bytes)
+    }
 
-            self.packet_buffers.push(buf);
+    fn gro_indices(buffers: &mut [Vec<u8>]) -> Vec<usize> {
+        let mut indices = Vec::new();
+        handle_gro(
+            buffers,
+            VIRTIO_NET_HDR_LEN,
+            &mut Default::default(),
+            &mut Default::default(),
+            true,
+            &mut indices,
+        )
+        .unwrap();
+        indices
+    }
+
+    #[test]
+    fn merges_consecutive_tcp_segments_in_order() {
+        let packets = [
+            segment(1, b"first", 1234, 0x10),
+            segment(6, b"last", 1234, 0x18),
+        ];
+        let mut pool = Vec::new();
+        let buffers = prepare_buffers(&mut pool, &packets);
+        assert_eq!(gro_indices(buffers), [0]);
+        let hdr = VirtioNetHdr::decode(&buffers[0]).unwrap();
+        assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
+        assert_eq!(hdr.gso_size, 5);
+        assert_eq!(&buffers[0][VIRTIO_NET_HDR_LEN + 40..], b"firstlast");
+    }
+
+    #[test]
+    fn does_not_prepend_or_merge_across_a_control_packet_or_a_gap() {
+        for packets in [
+            vec![
+                segment(6, b"later", 1234, 0x10),
+                segment(1, b"first", 1234, 0x10),
+            ],
+            vec![
+                segment(1, b"first", 1234, 0x10),
+                segment(6, b"", 1234, 0x10),
+                segment(6, b"later", 1234, 0x10),
+            ],
+            vec![
+                segment(1, b"first", 1234, 0x10),
+                segment(11, b"third", 1234, 0x10),
+                segment(6, b"later", 1234, 0x10),
+            ],
+        ] {
+            assert_unmerged(&packets);
         }
+    }
 
-        match self
-            .device
-            .send_multiple(
-                &mut self.gro_table,
-                &mut self.packet_buffers,
-                VIRTIO_NET_HDR_LEN,
-            )
-            .await
-        {
-            Ok(_) => {
-                packets.clear();
-                Ok(())
+    #[test]
+    fn keeps_empty_udp_datagrams_between_nonempty_ones() {
+        fn datagram(payload: &[u8]) -> Packet {
+            let mut bytes = vec![0; 28];
+            bytes.extend_from_slice(payload);
+            let len = bytes.len() as u16;
+            bytes[0] = 0x45;
+            bytes[2..4].copy_from_slice(&len.to_be_bytes());
+            bytes[8] = 64;
+            bytes[9] = 17;
+            bytes[12..20].copy_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+            bytes[20..24].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+            bytes[24..26].copy_from_slice(&(len - 20).to_be_bytes());
+            let ip_sum = !checksum(&bytes[..20], 0);
+            bytes[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+            let pseudo = checksum_no_fold(&bytes[12..20], 17 + u64::from(len - 20));
+            let udp_sum = !checksum(&bytes[20..], pseudo);
+            bytes[26..28].copy_from_slice(&udp_sum.to_be_bytes());
+            Packet::from_vec(bytes)
+        }
+        let mut pool = Vec::new();
+        let pair = [datagram(b"first"), datagram(b"last")];
+        let mut outputs = 0;
+        for run in batches(&pair) {
+            let bufs = prepare_buffers(&mut pool, run);
+            let indices = gro_indices(bufs);
+            outputs += indices.len();
+            let written = indices.iter().map(|&i| bufs[i].len()).sum();
+            finish_write(run, bufs, Ok(written)).unwrap();
+        }
+        assert_eq!(outputs, 1);
+        let packets = [datagram(b"first"), datagram(b""), datagram(b"last")];
+        assert_unmerged(&packets);
+    }
+
+    fn assert_unmerged(packets: &[Packet]) {
+        let mut pool = Vec::new();
+        let mut outputs = Vec::new();
+        for run in batches(packets) {
+            let bufs = prepare_buffers(&mut pool, run);
+            for i in gro_indices(bufs) {
+                outputs.push(bufs[i][VIRTIO_NET_HDR_LEN..].to_vec());
             }
-            Err(e) => {
-                // if batch sending fails, falls back to sending packets individually
-                for packet in packets.drain(..) {
-                    let buf = packet.bytes();
-                    let _ = self.device.send(buf).await;
-                }
-
-                Err(e)
-            }
         }
-    }
-}
-
-/// Writes packets to a TUN device.
-pub struct SequentialLocalWriter {
-    device: Arc<AsyncDevice>, // each device is shared by both LocalReader and LocalWriter actors
-    shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
-    packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
-}
-
-impl SequentialLocalWriter {
-    fn new(
-        device: Arc<AsyncDevice>,
-        shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
-        packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
-    ) -> Self {
-        Self {
-            device,
-            shutdown_receiver,
-            packet_receiver,
-        }
+        assert_eq!(
+            outputs,
+            packets.iter().map(Packet::bytes).collect::<Vec<_>>()
+        );
     }
 
-    pub async fn run(&mut self) {
-        let mut pending_packets: Vec<Packet> = Vec::new();
-        let batch_timeout = Duration::from_millis(1);
-        let mut batch_writer = BatchLocalWriter::new(self.device.clone());
-
-        loop {
-            tokio::select! {
-                msg = self.shutdown_receiver.recv() => {
-                    if let Ok(ShutdownMessage::Shutdown) = msg {
-                        if !pending_packets.is_empty() {
-                            let _ = batch_writer.write(&mut pending_packets).await;
-                        }
-
-                        info!("LocalWriter received shutdown signal, stopping...");
-                        break;
-                    }
-                }
-                // receives packets from the mpsc channel
-                msg = self.packet_receiver.recv() => {
-                    if let Some(LocalInterfaceMessage::WritePacket(packet)) = msg {
-                        pending_packets.push(packet);
-
-                        while let Ok(message) = self.packet_receiver.try_recv() {
-                            match message {
-                                LocalInterfaceMessage::WritePacket(p) => {
-                                    pending_packets.push(p);
-                                }
-                            }
-                        }
-
-                        // sends packets
-                        let _ = batch_writer.write(&mut pending_packets).await;
-                        pending_packets.clear();
-                    }
-                }
-                // sends to the TUN device anyway every once in a while (1 millisecond)
-                _ = tokio::time::sleep(batch_timeout), if !pending_packets.is_empty() => {
-                    let _ = batch_writer.write(&mut pending_packets).await;
-                    pending_packets.clear();
-                }
-            }
-        }
-    }
-}
-
-struct SequencedPacket {
-    seq: u32,
-    packet: Packet,
-}
-
-impl SequencedPacket {
-    fn seq_less(a: u32, b: u32) -> bool {
-        let diff = a.wrapping_sub(b) as i32;
-        diff < 0
-    }
-}
-
-impl PartialEq for SequencedPacket {
-    fn eq(&self, other: &Self) -> bool {
-        self.seq == other.seq
-    }
-}
-
-impl Eq for SequencedPacket {}
-
-impl PartialOrd for SequencedPacket {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SequencedPacket {
-    fn cmp(&self, other: &Self) -> Ordering {
-        if self.seq == other.seq {
-            Ordering::Equal
-        } else if Self::seq_less(self.seq, other.seq) {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        }
-    }
-}
-
-pub struct ConcurrentLocalWriterProducer {
-    shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
-    packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
-    device: Arc<AsyncDevice>,
-    queue_map: Arc<Mutex<HashMap<FlowId, BinaryHeap<SequencedPacket>>>>,
-    active_flows: Arc<Mutex<HashSet<FlowId>>>,
-    queue_not_empty: Arc<Notify>,
-    expected_seq_map: Arc<Mutex<HashMap<FlowId, u32>>>,
-    gap_deadlines: Arc<Mutex<HashMap<FlowId, Instant>>>,
-    enforce_order: bool,
-}
-
-impl ConcurrentLocalWriterProducer {
-    pub fn new(
-        device: Arc<AsyncDevice>,
-        shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
-        packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
-        gap_timeout: Option<Duration>,
-        backlog_tolerance: usize,
-        enforce_order: bool,
-    ) -> Self {
-        let queue_map = Arc::new(Mutex::new(HashMap::new()));
-        let active_flows = Arc::new(Mutex::new(HashSet::new()));
-        let queue_not_empty = Arc::new(Notify::new());
-        let expected_seq_map = Arc::new(Mutex::new(HashMap::new()));
-        let gap_deadlines = Arc::new(Mutex::new(HashMap::new()));
-
-        if enforce_order {
-            let consumer = ConcurrentLocalWriterConsumer {
-                shutdown_receiver: shutdown_receiver.resubscribe(),
-                queue_map: queue_map.clone(),
-                active_flows: active_flows.clone(),
-                device: device.clone(),
-                queue_not_empty: queue_not_empty.clone(),
-                expected_seq_map: expected_seq_map.clone(),
-                gap_deadlines: gap_deadlines.clone(),
-                gap_timeout,
-                backlog_tolerance,
-                enforce_order,
-            };
-
-            tokio::spawn(async move {
-                let mut consumer = consumer;
-                consumer.run().await;
-            });
-        }
-
-        Self {
-            shutdown_receiver,
-            packet_receiver,
-            device,
-            queue_map,
-            active_flows,
-            queue_not_empty,
-            expected_seq_map,
-            gap_deadlines,
-            enforce_order,
-        }
-    }
-
-    pub async fn run(&mut self) {
-        let mut batch_writer = BatchLocalWriter::new(self.device.clone());
-
-        loop {
-            tokio::select! {
-                msg = self.packet_receiver.recv() => {
-                    if let Some(LocalInterfaceMessage::WritePacket(packet)) = msg {
-                        let flow_id = packet.flow_id;
-
-                        if !packet.is_tcp_data() {
-                            if self.enforce_order {
-                                // seeds on SYN; keep expectation monotonic on FIN/RST
-                                if packet.is_tcp_syn() {
-                                    let start = packet.seq_num().wrapping_add(1);
-                                    let mut exp = self.expected_seq_map.lock().await;
-                                    exp.insert(flow_id, start);
-
-                                    let mut active = self.active_flows.lock().await;
-                                    active.insert(flow_id);
-
-                                    let mut deadlines = self.gap_deadlines.lock().await;
-                                    deadlines.remove(&flow_id);
-                                } else if packet.is_tcp_fin_or_rst() {
-                                    // do not remove expectation; FIN may arrive out of order
-                                    let fin_next = packet.seq_num().wrapping_add(1);
-                                    let mut exp = self.expected_seq_map.lock().await;
-
-                                    exp.entry(flow_id).and_modify(|e| {
-                                        // keeps it monotonic in TCP sequence space
-                                        if SequencedPacket::seq_less(*e, fin_next) {
-                                            *e = fin_next;
-                                        }
-                                    }).or_insert(fin_next);
-
-                                    let mut deadlines = self.gap_deadlines.lock().await;
-                                    deadlines.remove(&flow_id);
-                                }
-                            }
-
-                            // forwards control packets immediately to the TUN interface
-                            let mut single = vec![packet];
-                            if let Err(e) = batch_writer.write(&mut single).await {
-                                error!("Failed to send packet to TUN device: {:?}", e);
-                            }
-
-                            continue;
-                        }
-
-                        // sends inbound packets immediately if we are not enforcing TCP order
-                        if !self.enforce_order {
-                            let mut single = vec![packet];
-                            if let Err(e) = batch_writer.write(&mut single).await {
-                                error!("Failed to write packet to the TUN device: {}. Dropped.", e);
-                            }
-
-                            continue;
-                        }
-
-                        let sequenced_packet = SequencedPacket { seq: packet.seq_num(), packet };
-                        {
-                            let mut q = self.queue_map.lock().await;
-                            let heap = q.entry(flow_id).or_insert_with(BinaryHeap::new);
-                            heap.push(sequenced_packet);
-                        }
-
-                        {
-                            let mut active = self.active_flows.lock().await;
-                            active.insert(flow_id);
-                        }
-
-                        self.queue_not_empty.notify_one();
-                    }
-                }
-                msg = self.shutdown_receiver.recv() => {
-                    if let Ok(ShutdownMessage::Shutdown) = msg {
-                        info!("ConcurrentLocalWriter producer received shutdown signal, stopping...");
-                        break;
-                    }
-                }
+    #[test]
+    fn does_not_merge_acks_other_flows_gaps_fin_or_rst() {
+        for second in [
+            segment(6, b"", 1234, 0x10),
+            segment(6, b"last", 5678, 0x10),
+            segment(7, b"last", 1234, 0x10),
+            segment(6, b"last", 1234, 0x11),
+            segment(6, b"last", 1234, 0x14),
+        ] {
+            let mut pool = Vec::new();
+            let packets = [segment(1, b"first", 1234, 0x10), second];
+            let buffers = prepare_buffers(&mut pool, &packets);
+            assert_eq!(gro_indices(buffers), [0, 1]);
+            for (buffer, packet) in buffers.iter().zip(packets) {
+                assert_eq!(&buffer[..VIRTIO_NET_HDR_LEN], &[0; VIRTIO_NET_HDR_LEN]);
+                assert_eq!(&buffer[VIRTIO_NET_HDR_LEN..], packet.bytes());
             }
         }
     }
-}
 
-struct ConcurrentLocalWriterConsumer {
-    shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
-    queue_map: Arc<Mutex<HashMap<FlowId, BinaryHeap<SequencedPacket>>>>,
-    active_flows: Arc<Mutex<HashSet<FlowId>>>,
-    device: Arc<AsyncDevice>,
-    queue_not_empty: Arc<Notify>,
-    expected_seq_map: Arc<Mutex<HashMap<FlowId, u32>>>,
-    gap_deadlines: Arc<Mutex<HashMap<FlowId, Instant>>>,
-    gap_timeout: Option<Duration>,
-    backlog_tolerance: usize,
-    enforce_order: bool,
-}
+    #[test]
+    fn fills_a_maximum_ipv4_packet_then_starts_a_new_frame() {
+        let mut packets: Vec<_> = (0..10)
+            .map(|i| segment(1 + i * 6360, &[1; 6360], 1234, 0x10))
+            .collect();
+        packets.push(segment(63601, &[2; 1895], 1234, 0x10));
+        packets.push(segment(65496, b"x", 1234, 0x10));
+        let mut pool = Vec::new();
+        let buffers = prepare_buffers(&mut pool, &packets);
+        assert_eq!(gro_indices(buffers), [0, 11]);
+        assert_eq!(buffers[0].len(), VIRTIO_NET_HDR_LEN + u16::MAX as usize);
+        assert_eq!(&buffers[11][VIRTIO_NET_HDR_LEN..], packets[11].bytes());
+    }
 
-impl ConcurrentLocalWriterConsumer {
-    async fn run(&mut self) {
-        if !self.enforce_order {
-            return;
+    #[test]
+    fn refuses_a_merge_one_byte_below_the_capacity_threshold() {
+        let packets = [
+            segment(1, b"first", 1234, 0x10),
+            segment(6, b"last", 1234, 0x10),
+        ];
+        let required = 2 * VIRTIO_NET_HDR_LEN + 40 + 9;
+        for (capacity, expected) in [(required - 1, vec![0, 1]), (required, vec![0])] {
+            let mut pool = vec![Vec::with_capacity(capacity), Vec::with_capacity(capacity)];
+            let buffers = prepare_buffers(&mut pool, &packets);
+            assert_eq!(gro_indices(buffers), expected);
         }
+    }
 
-        let mut pending_packets: Vec<Packet> = Vec::new();
-        let batch_timeout = Duration::from_millis(1);
-        let mut batch_writer = BatchLocalWriter::new(self.device.clone());
+    #[test]
+    fn reuses_only_active_buffers_and_clears_old_virtio_headers() {
+        let mut pool = Vec::new();
+        let pair = [
+            segment(1, b"first", 1234, 0x10),
+            segment(6, b"last", 1234, 0x10),
+        ];
+        let buffers = prepare_buffers(&mut pool, &pair);
+        let ptr = buffers[0].as_ptr();
+        gro_indices(buffers);
+        let ack = segment(10, b"", 1234, 0x10);
+        let buffers = prepare_buffers(&mut pool, std::slice::from_ref(&ack));
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].as_ptr(), ptr);
+        assert_eq!(&buffers[0][..VIRTIO_NET_HDR_LEN], &[0; VIRTIO_NET_HDR_LEN]);
+        assert_eq!(&buffers[0][VIRTIO_NET_HDR_LEN..], ack.bytes());
+    }
 
-        loop {
-            tokio::select! {
-                msg = self.shutdown_receiver.recv() => {
-                    if let Ok(ShutdownMessage::Shutdown) = msg {
-                        info!("ConcurrentLocalWriter consumer received shutdown signal, stopping...");
-                        if !pending_packets.is_empty() {
-                            let _ = batch_writer.write(&mut pending_packets).await;
-                        }
-                        break;
-                    }
-                }
-                _ = self.queue_not_empty.notified() => {
-                    loop {
-                        // snapshots active flows
-                        let flow_ids: Vec<FlowId> = {
-                            let active = self.active_flows.lock().await;
-                            active.iter().copied().collect()
-                        };
-                        if flow_ids.is_empty() {
-                            break;
-                        }
+    #[test]
+    fn counts_only_surviving_headers_when_checking_a_merged_write() {
+        let packets = [
+            segment(1, b"first", 1234, 0x10),
+            segment(6, b"last", 1234, 0x18),
+            segment(10, b"", 1234, 0x10),
+        ];
+        let mut pool = Vec::new();
+        let buffers = prepare_buffers(&mut pool, &packets);
+        let indices = gro_indices(buffers);
+        assert_eq!(indices, [0, 2]);
+        let written = buffers[0].len() + buffers[2].len();
+        finish_write(&packets, buffers, Ok(written)).unwrap();
+        let err = finish_write(&packets, buffers, Ok(written - 1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    }
 
-                        let mut progressed_any = false;
-
-                        for flow_id in flow_ids {
-                            'per_flow: loop {
-                                let top_seq_opt = {
-                                    let q = self.queue_map.lock().await;
-                                    q.get(&flow_id).and_then(|h| h.peek().map(|sp| sp.seq))
-                                };
-
-                                let top_seq = match top_seq_opt {
-                                    Some(s) => s,
-                                    None => {
-                                        let mut active = self.active_flows.lock().await;
-                                        active.remove(&flow_id);
-                                        {
-                                            let mut deadlines = self.gap_deadlines.lock().await;
-                                            deadlines.remove(&flow_id);
-                                        }
-                                        break 'per_flow;
-                                    }
-                                };
-
-                                let expected = {
-                                    let mut exp = self.expected_seq_map.lock().await;
-                                    match exp.get(&flow_id).copied() {
-                                        Some(e) => e,
-                                        None => { exp.insert(flow_id, top_seq); top_seq }
-                                    }
-                                };
-
-                                let maybe_stale = {
-                                    let mut q = self.queue_map.lock().await;
-                                    if let Some(h) = q.get_mut(&flow_id) {
-                                        if let Some(peek) = h.peek() {
-                                            if SequencedPacket::seq_less(peek.seq, expected) {
-                                                h.pop()
-                                            } else { None }
-                                        } else { None }
-                                    } else { None }
-                                };
-
-                                if let Some(stale) = maybe_stale {
-                                    pending_packets.push(stale.packet);
-                                    progressed_any = true;
-
-                                    if pending_packets.len() >= IDEAL_BATCH_SIZE {
-                                        let _ = batch_writer.write(&mut pending_packets).await;
-                                        pending_packets.clear();
-                                    }
-
-                                    continue 'per_flow;
-                                }
-
-                                if self.enforce_order && self.backlog_tolerance > 0 && top_seq != expected {
-                                    let backlog_len = {
-                                        let q = self.queue_map.lock().await;
-                                        q.get(&flow_id).map(|h| h.len()).unwrap_or(0)
-                                    };
-                                    if backlog_len >= self.backlog_tolerance {
-                                        {
-                                            let mut deadlines = self.gap_deadlines.lock().await;
-                                            deadlines.remove(&flow_id);
-                                        }
-                                        {
-                                            let mut exp = self.expected_seq_map.lock().await;
-                                            let entry = exp.entry(flow_id).or_insert(top_seq);
-                                            if SequencedPacket::seq_less(*entry, top_seq) || *entry == top_seq {
-                                                *entry = top_seq;
-                                            }
-                                        }
-
-                                        progressed_any = true;
-                                    }
-                                }
-
-                                if top_seq == expected {
-                                    let maybe_sp = {
-                                        let mut q = self.queue_map.lock().await;
-                                        if let Some(h) = q.get_mut(&flow_id) {
-                                            h.pop()
-                                        } else { None }
-                                    };
-
-                                    if let Some(sp) = maybe_sp {
-                                        let packet = sp.packet;
-
-                                        let exp_now = {
-                                            let exp = self.expected_seq_map.lock().await;
-                                            *exp.get(&flow_id).unwrap_or(&expected)
-                                        };
-
-                                        let payload = packet.tcp_payload_len() as u32;
-                                        let fin_inc = if packet.is_tcp_fin_or_rst() { 1 } else { 0 };
-                                        let next_expected = exp_now.wrapping_add(payload + fin_inc);
-
-                                        {
-                                            let mut exp = self.expected_seq_map.lock().await;
-                                            let e = exp.entry(flow_id).or_insert(next_expected);
-                                            if SequencedPacket::seq_less(*e, next_expected) {
-                                                *e = next_expected;
-                                            }
-                                        }
-
-                                        pending_packets.push(packet);
-                                        {
-                                            let mut deadlines = self.gap_deadlines.lock().await;
-                                            deadlines.remove(&flow_id);
-                                        }
-                                        progressed_any = true;
-
-                                        if pending_packets.len() >= IDEAL_BATCH_SIZE {
-                                            let _ = batch_writer.write(&mut pending_packets).await;
-                                            pending_packets.clear();
-                                        }
-
-                                        let is_empty = {
-                                            let q = self.queue_map.lock().await;
-                                            match q.get(&flow_id) {
-                                                Some(h) => h.is_empty(),
-                                                None => true,
-                                            }
-                                        };
-
-                                        if is_empty {
-                                            let mut active = self.active_flows.lock().await;
-                                            active.remove(&flow_id);
-                                            {
-                                                let mut deadlines = self.gap_deadlines.lock().await;
-                                                deadlines.remove(&flow_id);
-                                            }
-                                        }
-
-                                        continue 'per_flow;
-                                    } else {
-                                        break 'per_flow;
-                                    }
-                                }
-
-                                if self.enforce_order && SequencedPacket::seq_less(top_seq, expected) {
-                                    let mut q = self.queue_map.lock().await;
-                                    if let Some(h) = q.get_mut(&flow_id) {
-                                        h.pop();
-                                    }
-                                    progressed_any = true;
-                                    continue 'per_flow;
-                                }
-
-                                let now = Instant::now();
-                                let mut arm_timer = false;
-                                let mut advance_expected = false;
-
-                                {
-                                    let mut deadlines = self.gap_deadlines.lock().await;
-                                    match deadlines.get(&flow_id).copied() {
-                                        Some(deadline) => {
-                                            if now >= deadline {
-                                                deadlines.remove(&flow_id);
-                                                advance_expected = true;
-                                            }
-                                        }
-                                        None => {
-                                            if let Some(timeout) = self.gap_timeout {
-                                                deadlines.insert(flow_id, now + timeout);
-                                            }
-                                            arm_timer = true;
-                                        }
-                                    }
-                                }
-
-                                if arm_timer
-                                    && let Some(timeout) = self.gap_timeout {
-                                        let notify = self.queue_not_empty.clone();
-                                        tokio::spawn(async move {
-                                            tokio::time::sleep(timeout).await;
-                                            notify.notify_one();
-                                        });
-                                    }
-
-                                if advance_expected {
-                                    {
-                                        let mut exp = self.expected_seq_map.lock().await;
-                                        let entry = exp.entry(flow_id).or_insert(top_seq);
-                                        if SequencedPacket::seq_less(*entry, top_seq) || *entry == top_seq {
-                                            *entry = top_seq;
-                                        }
-                                    }
-
-                                    progressed_any = true;
-                                    continue 'per_flow;
-                                }
-
-                                break 'per_flow;
-                            }
-                        }
-
-                        if !progressed_any {
-                            // no in-order progress possible right now
-                            break;
-                        }
-                    }
-
-                    // flushes any accumulated packets
-                    if !pending_packets.is_empty() {
-                        let _ = batch_writer.write(&mut pending_packets).await;
-                        pending_packets.clear();
-                    }
-                }
-                // periodic flush
-                _ = tokio::time::sleep(batch_timeout), if !pending_packets.is_empty() => {
-                    let _ = batch_writer.write(&mut pending_packets).await;
-                    pending_packets.clear();
-                }
-            }
-        }
+    #[test]
+    fn reports_failed_or_short_writes_without_a_retry() {
+        let packets = [
+            segment(1, b"first", 1234, 0x10),
+            segment(6, b"", 1234, 0x10),
+        ];
+        let mut pool = Vec::new();
+        let buffers = prepare_buffers(&mut pool, &packets);
+        let short = finish_write(&packets, buffers, Ok(buffers[0].len())).unwrap_err();
+        assert_eq!(short.kind(), io::ErrorKind::WriteZero);
+        let failed =
+            finish_write(&packets, buffers, Err(io::ErrorKind::BrokenPipe.into())).unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::BrokenPipe);
     }
 }
