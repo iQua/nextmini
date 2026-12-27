@@ -12,7 +12,7 @@ pub use events::DbEvent;
 pub use groups::{
     add_group_member, create_group, load_group_directory, load_group_members, remove_group_member,
 };
-pub use init::init_db;
+pub use init::{connect_options, init_db};
 pub use notifications::{
     setup_flow_notification, setup_group_notification, setup_probe_notification,
     setup_route_notification,

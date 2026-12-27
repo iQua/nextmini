@@ -8,20 +8,22 @@ use crate::utils::merge_all_routes;
 
 use super::schema::{apply_schema, reset_db};
 
-pub async fn init_db(config: &Config, reset: bool) -> Result<PgPool> {
+pub fn connect_options(config: &Config) -> PgConnectOptions {
     let db = &config.db;
-    let options = PgConnectOptions::new()
+    PgConnectOptions::new()
         .host(&db.host)
         .port(db.port)
         .database(&db.database)
         .username(&db.user)
-        .password(&db.password);
+        .password(&db.password)
+}
 
+pub async fn init_db(config: &Config, reset: bool) -> Result<PgPool> {
     info!("Connecting to PostgreSQL.");
     let pool = PgPoolOptions::new()
         .max_connections(100)
         .min_connections(50)
-        .connect_with(options)
+        .connect_with(connect_options(config))
         .await
         .context("Failed to connect to PostgreSQL")?;
 
@@ -35,6 +37,9 @@ async fn initialize(pool: &PgPool, config: &Config, reset: bool) -> Result<()> {
         reset_db(&mut tx).await?;
     }
     apply_schema(&mut tx).await?;
+    if config.tailnet.is_some() {
+        controller::tailnet::store::create_tables(&mut *tx).await?;
+    }
 
     // Identical flow specifications and multiple paths for one pair are intentional.
     // Seed the experiment as a unit so a restart preserves IDs, edits and finished flows.
@@ -104,6 +109,45 @@ async fn seed_custom_flows(conn: &mut PgConnection, config: &Config) -> Result<(
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests {
     use super::*;
+
+    #[sqlx::test]
+    async fn tailnet_tables_are_optional_persistent_and_reset_together(pool: PgPool) -> Result<()> {
+        use controller::tailnet::keys::{MachineKey, NodeKey};
+        use controller::tailnet::store::{self, KeyOptions, Registration};
+
+        let mut config = Config::default();
+        initialize(&pool, &config, false).await?;
+        let absent: bool = sqlx::query_scalar(
+            "SELECT to_regclass('tailnet_nodes') IS NULL AND to_regclass('tailnet_auth_keys') IS NULL",
+        ).fetch_one(&pool).await?;
+        assert!(absent);
+        config.tailnet = Some(toml::from_str(
+            r#"
+            listen = "127.0.0.1:0"
+            server_url = "http://localhost"
+            key_file = "tailnet.key"
+        "#,
+        )?);
+        initialize(&pool, &config, false).await?;
+        let key = store::create_key(&pool, KeyOptions::new("alice")).await?;
+        let req = serde_json::from_value(serde_json::json!({
+            "NodeKey": NodeKey([1;32]), "Auth": {"AuthKey":key.into_string()}
+        }))?;
+        assert!(matches!(
+            store::register(&pool, MachineKey([1; 32]), 148, &req).await?,
+            Registration::Created(..)
+        ));
+        let counts = || {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT (SELECT count(*) FROM tailnet_nodes), (SELECT count(*) FROM tailnet_auth_keys)",
+            )
+        };
+        initialize(&pool, &config, false).await?;
+        assert_eq!(counts().fetch_one(&pool).await?, (1, 1));
+        initialize(&pool, &config, true).await?;
+        assert_eq!(counts().fetch_one(&pool).await?, (0, 0));
+        Ok(())
+    }
 
     #[sqlx::test]
     async fn warns_once_when_a_kept_experiment_skips_configured_seeds(

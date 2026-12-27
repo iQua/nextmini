@@ -6,6 +6,7 @@ mod models;
 mod nodes;
 mod route_ser;
 mod routing;
+mod tailnet_key;
 mod topology;
 mod utils;
 
@@ -72,17 +73,20 @@ fn reset_requested(args: &[std::ffi::OsString], env: Option<&str>) -> AnyResult<
     match args {
         [] => Ok(matches!(env, Some("1" | "true" | "yes"))),
         [flag] if flag == "--reset-db" => Ok(true),
-        _ => anyhow::bail!("Usage: controller [--reset-db]"),
+        _ => anyhow::bail!(
+            "Usage: controller [--reset-db] | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h]"
+        ),
     }
 }
 
 #[tokio::main]
 async fn main() -> AnyResult<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "tailnet-key") {
+        return tailnet_key::issue(&args).await;
+    }
     tracing_subscriber::fmt().init();
-    let reset = reset_requested(
-        &std::env::args_os().skip(1).collect::<Vec<_>>(),
-        std::env::var("CONTROLLER_RESET_DB").ok().as_deref(),
-    )?;
+    let reset = reset_requested(&args, std::env::var("CONTROLLER_RESET_DB").ok().as_deref())?;
     let config = get_config("config.toml")?;
     let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
 

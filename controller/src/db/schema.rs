@@ -15,6 +15,7 @@ pub(super) async fn reset_db(conn: &mut PgConnection) -> AnyResult<()> {
     warn!("Resetting controller database - dropping tables and reapplying schema...");
 
     // Drop controller-owned tables so schema bootstrap can be reapplied.
+    controller::tailnet::store::drop_tables(&mut *conn).await?;
     for (table, sql) in [
         (
             "probe_requests",
