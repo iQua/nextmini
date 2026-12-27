@@ -18,5 +18,6 @@ pub mod noise;
 pub mod record;
 mod settings;
 pub mod store;
+mod stream;
 
 pub use settings::TailnetConfig;

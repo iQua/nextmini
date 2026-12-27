@@ -3,6 +3,7 @@ use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce};
 const HEADER: usize = 3;
 const TAG: usize = 16;
 const MAX_BODY: usize = 4096 - HEADER;
+pub(super) const MAX_PLAIN: usize = MAX_BODY - TAG;
 const RECORD: u8 = 4;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -41,7 +42,7 @@ impl Records {
     /// The wire limit includes both the header and the authentication tag.
     pub fn encode(&mut self, mut plain: &[u8], wire: &mut Vec<u8>) -> Result<(), RecordError> {
         loop {
-            let (chunk, rest) = plain.split_at(plain.len().min(MAX_BODY - TAG));
+            let (chunk, rest) = plain.split_at(plain.len().min(MAX_PLAIN));
             let nonce = next_nonce(&mut self.write_counter)?;
             let len = chunk.len() + TAG;
             wire.reserve(HEADER + len);
