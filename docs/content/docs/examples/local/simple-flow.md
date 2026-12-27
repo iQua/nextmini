@@ -22,7 +22,7 @@ docker compose ps
 Check that the controller has registered all four dataplane nodes:
 
 ```bash
-docker exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_connected FROM nodes;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_connected FROM nodes;"
 ```
 
 The expected count is `4`.
@@ -30,8 +30,8 @@ The expected count is `4`.
 You can also verify dataplane addressing from the default `10.0.0.0/16` assignment:
 
 ```bash
-docker exec node1 ip addr show | rg "10\\.0\\.0\\.1"
-docker exec node2 ip addr show | rg "10\\.0\\.0\\.2"
+docker compose exec node1 ip addr show | rg "10\\.0\\.0\\.1"
+docker compose exec node2 ip addr show | rg "10\\.0\\.0\\.2"
 ```
 
 Stop the example when finished:

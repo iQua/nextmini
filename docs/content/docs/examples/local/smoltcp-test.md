@@ -17,7 +17,7 @@ Check that all services are healthy and all dataplane nodes are registered:
 
 ```bash
 docker compose ps
-docker exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_connected FROM nodes;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_connected FROM nodes;"
 ```
 
 The expected node count is `3`.
@@ -31,7 +31,7 @@ rg -n "scheduler_type|flow_weight|rate =|bucket_size" controller-config.toml
 You can also confirm basic reachability between the two flow endpoints:
 
 ```bash
-docker exec node1 ping -c 3 10.0.0.2
+docker compose exec node1 ping -c 3 10.0.0.2
 ```
 
 Stop the containers when done:

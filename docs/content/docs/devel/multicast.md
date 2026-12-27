@@ -95,7 +95,7 @@ After the initial successful run, simulate one member leaving and rerun:
 
 ```bash
 docker compose exec postgres psql -U pgusr -d nextmini -c "select * from groups;"
-docker compose exec postgres psql -U pgusr -d nextmini -c "select * from group_members order by group_id, member_node_id;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "select * from group_members order by group_id, node_id;"
 ```
 
 These queries confirm membership changes were persisted.

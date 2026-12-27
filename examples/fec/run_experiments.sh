@@ -6,7 +6,6 @@ INVENTORY="$ROOT/inventory.example.toml"
 GROUP_TIMEOUT=120
 RECEIVE_TIMEOUT_MS=300000
 CONTROLLER_PORT=3000
-CONTROLLER_NETWORK="fec-control"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -56,20 +55,25 @@ wait_remote_file() {
   done
 }
 cleanup_case() {
-  local purge="$1" suffix=""
+  local purge="$1" suffix="" cleanup
   [[ "$purge" == "true" ]] && suffix="; rm -rf ~/$REMOTE_RUN_DIR"
-  remote_cmd "$CONTROLLER_USER" "$CONTROLLER_HOST" "$CONTROLLER_KEY" "$CONTROLLER_SSH_PORT" "docker rm -f fec-ctrl-$RUN_ID fec-pg-$RUN_ID >/dev/null 2>&1 || true$suffix" || true
+  # A pre-existing container may have prevented docker run from succeeding.
+  # Remove only IDs carrying this launch's label, never the conflicting name.
+  cleanup="for id in \$(docker ps -aq --filter label=$RUN_LABEL); do docker rm -fv \"\$id\"; done"
   for node_id in $ACTIVE_NODE_IDS; do
-    remote_node "$node_id" "docker rm -f fec-node-$node_id-$RUN_ID >/dev/null 2>&1 || true$suffix" || true
+    remote_node "$node_id" "$cleanup$suffix" || true
   done
+  cleanup+="; for id in \$(docker network ls -q --filter label=$RUN_LABEL); do docker network rm \"\$id\"; done"
+  remote_cmd "$CONTROLLER_USER" "$CONTROLLER_HOST" "$CONTROLLER_KEY" "$CONTROLLER_SSH_PORT" "$cleanup$suffix" || true
 }
 
 start_controller() {
   local script
   read -r -d '' script <<EOF || true
+set -e
 mkdir -p ~/$REMOTE_RUN_DIR
-docker network inspect $CONTROLLER_NETWORK >/dev/null 2>&1 || docker network create $CONTROLLER_NETWORK >/dev/null
-docker run -d --name fec-pg-$RUN_ID --network $CONTROLLER_NETWORK --network-alias postgres \
+network=\$(docker network create --label $RUN_LABEL nextmini-fec-$RUN_ID)
+docker run -d --label $RUN_LABEL --name fec-pg-$RUN_ID --network \$network --network-alias postgres \
   -e POSTGRES_USER=pgusr \
   -e POSTGRES_PASSWORD=pgpwrd \
   -e POSTGRES_DB=nextmini \
@@ -79,7 +83,7 @@ for _ in \$(seq 1 60); do
   sleep 1
 done
 docker image inspect $CONTROLLER_IMAGE >/dev/null 2>&1 || docker pull $CONTROLLER_IMAGE >/dev/null
-docker run -d --name fec-ctrl-$RUN_ID --network $CONTROLLER_NETWORK \
+docker run -d --label $RUN_LABEL --name fec-ctrl-$RUN_ID --network \$network \
   -p $CONTROLLER_PORT:3000 \
   -e RUST_LOG=info \
   -v \$HOME/$REMOTE_RUN_DIR/controller-config.toml:/var/nextmini/config.toml:ro \
@@ -101,9 +105,10 @@ start_node() {
     extra="--role source --controller-config /run/controller-config.toml --receiver-ids ${RECEIVER_IDS// /,} --tensor-path /run/payload.bin"
   fi
   read -r -d '' script <<EOF || true
+set -e
 mkdir -p ~/$REMOTE_RUN_DIR/artifacts
 docker image inspect $NODE_IMAGE >/dev/null 2>&1 || docker pull $NODE_IMAGE >/dev/null
-docker run -d --name fec-node-$node_id-$RUN_ID \
+docker run -d --label $RUN_LABEL --name fec-node-$node_id-$RUN_ID \
   --network host \
   --cap-add NET_ADMIN \
   --device /dev/net/tun \
@@ -136,7 +141,7 @@ run_case() {
   local metadata_path="$RUN_DIR/tensor-metadata.json"
   local node_id role verify_failed=0 source_hash receiver_path receiver_hash
 
-  cleanup_case false
+  trap 'cleanup_case false' EXIT
   printf '{"path":"/run/payload.bin","bytes":%s}\n' "$PAYLOAD_SIZE_BYTES" >"$metadata_path"
   remote_cmd "$CONTROLLER_USER" "$CONTROLLER_HOST" "$CONTROLLER_KEY" "$CONTROLLER_SSH_PORT" "mkdir -p ~/$REMOTE_RUN_DIR"
   copy_to "$CONTROLLER_USER" "$CONTROLLER_HOST" "$CONTROLLER_KEY" "$CONTROLLER_SSH_PORT" "$CONTROLLER_CONFIG_PATH" "~/$REMOTE_RUN_DIR/controller-config.toml"
@@ -179,6 +184,7 @@ run_case() {
     fi
   done
   cleanup_case true
+  trap - EXIT
   (( verify_failed == 0 )) || return 1
   printf '%s -> %s\n' "$CASE_NAME" "$RUN_DIR"
 }
@@ -187,5 +193,7 @@ while IFS= read -r case_name; do
   [[ -n "$case_name" ]] || continue
   plan_output="$(python3 "$ROOT/plan_case.py" --inventory "$INVENTORY" --case "$case_name")"
   eval "$plan_output"
+  [[ "$RUN_ID" =~ ^[a-zA-Z0-9_.-]+$ ]] || { echo "Invalid case name" >&2; exit 1; }
+  RUN_LABEL="org.nextmini.fec=$RUN_ID"
   run_case
 done < <(python3 "$ROOT/plan_case.py" --inventory "$INVENTORY" --list-cases)

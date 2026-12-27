@@ -4,9 +4,6 @@
     "simple-swarm",
     "multi-nodes",
     "multi-dc",
-    "swarm-curl",
-    "sba-swarm",
-    "pytorch",
-    "ring_allreduce-sba"
+    "pytorch"
   ]
 }

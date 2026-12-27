@@ -35,7 +35,7 @@ cargo deny --locked check advisories licenses sources
 
 The default suite runs without PostgreSQL. CI runs it on macOS and includes the database tests on Ubuntu. The workflow also runs weekly to check for new advisories.
 
-CI builds `controller/Dockerfile` and `dataplane/Dockerfile` with Docker Buildx from the repository root. It loads each image on the runner without publishing it. The dataplane must print its help text. The controller has no help flag, so CI starts it with disposable PostgreSQL and waits up to 30 seconds for its listener.
+CI builds `controller/Dockerfile` and `dataplane/Dockerfile` with Docker Buildx from the repository root. It loads each image on the runner without publishing it. CI also runs the [README quick start](/docs/examples/local/simple), including pings over the three-node network. The dataplane must print its help text. The controller has no help flag, so CI starts it with disposable PostgreSQL and waits up to 30 seconds for its listener.
 
 ### Include PostgreSQL tests
 
@@ -44,21 +44,21 @@ The controller's `postgres-tests` feature enables tests for metric timestamps an
 For a local Docker run, bind PostgreSQL to an ephemeral loopback port.
 
 ```bash
-docker run --rm -d --name nextmini-dev-db -p 127.0.0.1::5432 \
-  -e POSTGRES_HOST_AUTH_METHOD=trust -e TZ=UTC postgres:17
-docker exec nextmini-dev-db pg_isready -h 127.0.0.1 -U postgres
+db=$(docker run --rm -d -p 127.0.0.1::5432 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust -e TZ=UTC postgres:17)
+docker exec "$db" pg_isready -h 127.0.0.1 -U postgres
 ```
 
 Once `pg_isready` reports that PostgreSQL accepts connections, run the suite and stop the container.
 
 ```bash
-port=$(docker port nextmini-dev-db 5432/tcp | cut -d: -f2)
+port=$(docker port "$db" 5432/tcp | cut -d: -f2)
 DATABASE_URL="postgres://postgres@127.0.0.1:$port/postgres" \
   cargo nextest run --locked --workspace --features controller/postgres-tests
-docker stop nextmini-dev-db
+docker stop "$db"
 ```
 
-For an existing development database, set `DATABASE_URL` in your shell before running the same test command. The repository's development helper, `./utils/start-database.sh`, reads `.env` and may update its password.
+For an existing development database, set `DATABASE_URL` in your shell before running the same test command. The repository's development helper, `./utils/start-database.sh`, reads `.env`, binds to loopback and waits for PostgreSQL to accept TCP connections. It refuses to start an existing container unless the helper created it and its port binding matches.
 
 ### Check Linux code from macOS
 
@@ -73,6 +73,15 @@ utils/linux-dev.sh nextest run --locked --workspace
 ```
 
 The script forwards `DATABASE_URL` when set. For the database above, use `host.docker.internal` in place of `127.0.0.1` before stopping the database container.
+
+### Check namespace shutdown on Linux
+
+In a disposable privileged Linux container with Python 3.13 or later, iproute2 and iptables, build the binary and run the lifecycle tests. Each case unshares its network before creating links. These tests require no controller or database.
+
+```bash
+cargo build --locked -p nextmini
+NEXTMINI_BIN="${CARGO_TARGET_DIR:-target}/debug/nextmini" python3 utils/test-namespace.py
+```
 
 ## Build and test the Python wheel
 
@@ -92,7 +101,7 @@ The smoke test imports `nextmini_py`, writes and freezes a packet, and checks th
 Prepare a [controller configuration](/docs/config/controller) named `config.toml`. The controller reads `[db]` from this file and resets its tables by default. Point it at a disposable database. Set `CONTROLLER_RESET_DB=false` to keep existing tables.
 
 ```bash
-RUST_LOG=info cargo run --locked -p controller
+cargo run --locked -p controller
 ```
 
 In a separate terminal, use a [dataplane configuration](/docs/config/dataplane) with the controller address and network interfaces for your environment. Run TUN and namespace workloads inside a privileged Linux container.

@@ -8,7 +8,7 @@ WORKDIR /app
 RUN apk add --no-cache musl-dev
 
 # Copy only ring-emu source
-COPY ring-emu/Cargo.toml ring-emu/Cargo.lock ./
+COPY ring-emu/Cargo.toml ./
 COPY ring-emu/src ./src
 
 # Build ringallreduce binary
@@ -26,7 +26,7 @@ COPY --from=builder /app/target/release/ringallreduce /usr/local/bin/ringallredu
 
 # Pre-create directory and copy ring.txt (pre-configured for N nodes)
 RUN mkdir -p /tmp/ring-baseline
-COPY ring-emu/ring.txt /tmp/ring-baseline/ring.txt
+COPY ring-emu/ring-baseline.txt /tmp/ring-baseline/ring.txt
 
 # Keep container running, SSH will trigger ringallreduce directly
 CMD ["sleep", "infinity"]

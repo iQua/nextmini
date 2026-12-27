@@ -24,6 +24,8 @@ const HANDSHAKE_MAGIC: u8 = 0xAA;
 const HANDSHAKE_LEN: usize = 1 + TransportScope::ENCODED_LEN;
 const SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_UDP_WORKERS: usize = 2;
+// Several datagrams share one allocation.
+const RECEIVE_CHUNK_SIZE: usize = 4 * RECEIVE_BUF_SIZE;
 
 #[derive(Clone, Debug)]
 struct PeerState {
@@ -77,16 +79,9 @@ impl UdpServer {
             let reporter = self.reporter.clone();
 
             tokio::spawn(async move {
-                let mut recv_buf = BytesMut::with_capacity(RECEIVE_BUF_SIZE);
+                let mut recv_buf = BytesMut::new();
                 loop {
-                    if recv_buf.capacity() < RECEIVE_BUF_SIZE {
-                        recv_buf.reserve(RECEIVE_BUF_SIZE - recv_buf.capacity());
-                    }
-                    unsafe {
-                        recv_buf.set_len(RECEIVE_BUF_SIZE);
-                    }
-
-                    let (len, remote_addr) = match socket.recv_from(&mut recv_buf[..]).await {
+                    let (datagram, remote_addr) = match receive(&socket, &mut recv_buf).await {
                         Ok(res) => res,
                         Err(e) => {
                             warn!("UDP server recv_from failed: {e}");
@@ -94,15 +89,12 @@ impl UdpServer {
                         }
                     };
 
+                    let len = datagram.len();
                     if len == 0 {
                         continue;
                     }
 
-                    unsafe {
-                        recv_buf.set_len(len);
-                    }
-
-                    let frame = PacketBuf::from_bytes_mut(recv_buf.split_to(len));
+                    let frame = PacketBuf::from_bytes_mut(datagram);
                     let payload = frame.as_slice();
                     let is_handshake = payload[0] == HANDSHAKE_MAGIC && len == HANDSHAKE_LEN;
 
@@ -239,31 +231,19 @@ impl UdpClient {
         let socket_for_recv = socket.clone();
 
         let receive_task = tokio::spawn(async move {
-            let mut recv_buf = BytesMut::with_capacity(RECEIVE_BUF_SIZE);
+            let mut recv_buf = BytesMut::new();
             loop {
-                if recv_buf.capacity() < RECEIVE_BUF_SIZE {
-                    recv_buf.reserve(RECEIVE_BUF_SIZE - recv_buf.capacity());
-                }
-                unsafe {
-                    recv_buf.set_len(RECEIVE_BUF_SIZE);
-                }
-
-                match socket_for_recv.recv(&mut recv_buf[..]).await {
-                    Ok(len) => {
-                        if len == 0 {
+                match receive(&socket_for_recv, &mut recv_buf).await {
+                    Ok((datagram, _)) => {
+                        if datagram.is_empty() {
                             continue;
                         }
 
-                        unsafe {
-                            recv_buf.set_len(len);
-                        }
-
-                        if len == HANDSHAKE_LEN && recv_buf[0] == HANDSHAKE_MAGIC {
-                            recv_buf.truncate(0);
+                        if datagram.len() == HANDSHAKE_LEN && datagram[0] == HANDSHAKE_MAGIC {
                             continue;
                         }
 
-                        let packet_buf = PacketBuf::from_bytes_mut(recv_buf.split_to(len));
+                        let packet_buf = PacketBuf::from_bytes_mut(datagram);
                         if packet_sender.send(packet_buf).await.is_err() {
                             break;
                         }
@@ -373,6 +353,18 @@ impl UdpWriter {
     }
 }
 
+/// Receives one datagram into spare capacity that always fits the largest packet.
+async fn receive(
+    socket: &UdpSocket,
+    buf: &mut BytesMut,
+) -> std::io::Result<(BytesMut, SocketAddr)> {
+    if buf.capacity() < RECEIVE_BUF_SIZE {
+        buf.reserve(RECEIVE_CHUNK_SIZE);
+    }
+    let (_, remote_addr) = socket.recv_buf_from(buf).await?;
+    Ok((buf.split(), remote_addr))
+}
+
 fn configure_socket_buffers(socket: &UdpSocket) {
     let sock_ref = SockRef::from(socket);
 
@@ -402,7 +394,42 @@ fn determine_worker_count(num_packet_processors: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
     use super::*;
+
+    const WAIT: Duration = Duration::from_secs(5);
+    // Small datagrams use up part of the buffer before each large one arrives.
+    const SIZES: [usize; 6] = [1400, 1400, 1400, 8960, 60, 9000];
+
+    fn payload(round: usize, size: usize) -> Vec<u8> {
+        (0..size).map(|i| (i + round) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn client_receives_large_datagrams_after_small_ones() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpClient {
+            config: LocalConfig::default(),
+        };
+        let addr = peer.local_addr().unwrap().to_string();
+        let mut stream = client.connect(3, &addr, TransportScope::Tree(1)).await;
+        let mut handshake = [0; 64];
+        let (_, client_addr) = timeout(WAIT, peer.recv_from(&mut handshake))
+            .await
+            .unwrap()
+            .unwrap();
+
+        for (round, size) in SIZES.repeat(8).into_iter().enumerate() {
+            let sent = payload(round, size);
+            peer.send_to(&sent, client_addr).await.unwrap();
+            let received = timeout(WAIT, stream.receiver.recv()).await.unwrap();
+            let received = received.expect("the receive task stopped");
+            assert!(received.as_slice() == sent, "datagram {round} was damaged");
+        }
+    }
 
     #[tokio::test]
     async fn dropping_an_idle_udp_client_stream_releases_its_socket() {

@@ -5,6 +5,8 @@ description: "Run Nextmini across separate VMs with per-role Docker Compose file
 
 This example runs Nextmini across three VMs without Docker Swarm, using the assets in `examples/public-network/`.
 
+The three-host deployment has not been run here. Use dedicated Linux test VMs and restrict the controller and dataplane listeners to your lab. Only the controller VM publishes PostgreSQL, on loopback. The example addresses in `192.0.2.0/24` are placeholders.
+
 ## VM Role Split
 
 | VM role | Runs | Files on that VM |
@@ -19,77 +21,48 @@ This example runs Nextmini across three VMs without Docker Swarm, using the asse
 
 If you switch nodes to Docker bridge networking, containers only see Docker-internal interfaces/IPs and cross-VM wiring will fail.
 
-## Controller Address Wiring
+## Set the addresses
 
-Each node compose file starts the dataplane with:
+On each dataplane VM, set `public_network_addr` and `public_network_interface` in that node's TOML file to the reachable IPv4 address and local interface. Check the interface names with `ip -4 addr`. Both node services require `CONTROLLER_IP` in the shell. Replace `192.0.2.1` below with your controller's address.
 
-```bash
-/var/nextmini/nextmini ws://<controller_public_ip>:3000
-```
+## Start the controller
 
-Set this to the actual controller VM public IP before starting dataplane nodes.
-
-## Startup Order (Reproducible)
-
-### 1) Controller VM
+From the repository root on the controller VM, run the following commands.
 
 ```bash
-cd ~/nextmini/examples/public-network
+cd examples/public-network
 docker compose -f controller-docker-compose.yml up -d --build
-docker compose -f controller-docker-compose.yml ps
+docker compose -f controller-docker-compose.yml logs --tail 100 controller
 ```
 
-### 2) Node 1 VM
+Wait for the controller to listen on TCP port `3000`.
+
+## Start the nodes
+
+From the repository root on node 1, run the following commands. On the second VM use `node2-docker-compose.yml` and the service name `node2`.
 
 ```bash
-cd ~/nextmini/examples/public-network
-export CONTROLLER_IP=<controller_public_ip>
-sed -i "s#ws://[^:]*:3000#ws://${CONTROLLER_IP}:3000#g" node1-docker-compose.yml
-grep -n "ws://" node1-docker-compose.yml
+cd examples/public-network
+export CONTROLLER_IP=192.0.2.1
 docker compose -f node1-docker-compose.yml up -d --build
-docker compose -f node1-docker-compose.yml ps
+docker compose -f node1-docker-compose.yml logs --tail 100 node1
 ```
 
-### 3) Node 2 VM
+Check that both nodes registered with the controller. From node 1, test the overlay.
 
 ```bash
-cd ~/nextmini/examples/public-network
-export CONTROLLER_IP=<controller_public_ip>
-sed -i "s#ws://[^:]*:3000#ws://${CONTROLLER_IP}:3000#g" node2-docker-compose.yml
-grep -n "ws://" node2-docker-compose.yml
-docker compose -f node2-docker-compose.yml up -d --build
-docker compose -f node2-docker-compose.yml ps
+docker compose -f node1-docker-compose.yml exec node1 ping -I utun -c 3 10.0.0.2
 ```
 
-### 4) Quick health checks (any VM)
+## Stop the deployment
+
+In the same shells, run only the command for that VM. Stop the two nodes before the controller.
 
 ```bash
-docker logs --tail 100 controller
-docker logs --tail 100 node1
-docker logs --tail 100 node2
+# Node 1
+docker compose -f node1-docker-compose.yml down
+# Node 2
+docker compose -f node2-docker-compose.yml down
+# Controller
+docker compose -f controller-docker-compose.yml down
 ```
-
-## Cleanup (Reverse Order)
-
-### Node 1 VM
-
-```bash
-cd ~/nextmini/examples/public-network
-docker compose -f node1-docker-compose.yml down --remove-orphans
-```
-
-### Node 2 VM
-
-```bash
-cd ~/nextmini/examples/public-network
-docker compose -f node2-docker-compose.yml down --remove-orphans
-```
-
-### Controller VM
-
-```bash
-cd ~/nextmini/examples/public-network
-docker compose -f controller-docker-compose.yml down --remove-orphans
-```
-
-For a full reset of Postgres state on the controller VM, add `-v` to the final `down` command.
