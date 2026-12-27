@@ -44,6 +44,8 @@ impl LocalWriter {
                 backlog,
             )))
         } else {
+            #[cfg(test)]
+            let writer = tests::Sink::Tun(writer);
             Self::Sequential(SequentialLocalWriter {
                 writer,
                 shutdown_receiver,
@@ -133,7 +135,10 @@ fn next_batch(ready: &mut impl Iterator<Item = Packet>, batch: &mut Vec<Packet>)
 }
 
 pub struct SequentialLocalWriter {
+    #[cfg(not(test))]
     writer: BatchLocalWriter,
+    #[cfg(test)]
+    writer: tests::Sink,
     shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
     packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
 }
@@ -568,9 +573,25 @@ impl ConcurrentLocalWriterConsumer {
 mod tests {
     use super::*;
 
+    pub(super) enum Sink {
+        Tun(BatchLocalWriter),
+        Recorded(Vec<Vec<u8>>),
+    }
+
+    impl Sink {
+        pub(super) async fn write(&mut self, batch: &[Packet]) {
+            match self {
+                Self::Tun(writer) => writer.write(batch).await,
+                Self::Recorded(batches) => {
+                    batches.push(batch.iter().map(|p| p.bytes()[0]).collect())
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn bounds_ready_drain_and_keeps_fifo_order_when_a_run_spans_batches() {
-        let (tx, mut rx) = mpsc::channel(BATCH_SIZE * 2);
+        let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
         let packet = |id: usize| Packet::from_vec(vec![id as u8]);
         for id in 0..BATCH_SIZE - 1 {
             tx.try_send(LocalInterfaceMessage::WritePacket(packet(id)))
@@ -591,20 +612,21 @@ mod tests {
             .unwrap();
         drop(tx);
 
-        let mut received = Vec::new();
-        let mut messages = Vec::new();
-        let mut batch = Vec::new();
-        while rx.recv_many(&mut messages, BATCH_SIZE).await > 0 {
-            let mut ready = messages.drain(..).flat_map(packets);
-            while next_batch(&mut ready, &mut batch) {
-                if received.is_empty() {
-                    assert_eq!(batch.len(), BATCH_SIZE);
-                }
-                assert!(batch.len() <= BATCH_SIZE);
-                received.extend(batch.iter().map(|p| p.bytes()[0]));
-            }
-        }
-        assert!(received.into_iter().eq(0..BATCH_SIZE as u8 + 4));
+        let (_shutdown, shutdown_receiver) = broadcast::channel(1);
+        let mut writer = SequentialLocalWriter {
+            writer: Sink::Recorded(Vec::new()),
+            shutdown_receiver,
+            packet_receiver: rx,
+        };
+        writer.run().await;
+        let Sink::Recorded(batches) = writer.writer else {
+            unreachable!()
+        };
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [BATCH_SIZE, 3, 1]
+        );
+        assert!(batches.into_iter().flatten().eq(0..BATCH_SIZE as u8 + 4));
     }
 
     #[test]

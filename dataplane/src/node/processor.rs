@@ -1782,25 +1782,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn child_scoped_fanout_isolates_blocked_first_child_and_preserves_fifo() {
-        const GROUP_ID: GroupId = 7;
-        const TREE_ID: u16 = 3;
-        const BLOCKED_CHILD: NodeId = 3;
-        const HEALTHY_CHILD: NodeId = 4;
-        const PACKET_COUNT: usize = 2;
-        const FANOUT_PENDING_CAPACITY: usize = 1;
-        const COMPLETION_BOUND: Duration = Duration::from_secs(1);
+    async fn runs_and_single_packets_of_one_flow_share_a_lane_in_order() {
+        use ProcessorPacket::{ProcessPacket, ProcessRun};
 
-        let group_ip = Ipv4Addr::new(10, 0, 0, 200);
         let mut config = base_config(OperatingMode::Normal);
+        config.channel_backpressure = false;
+        let (tx_a, a) = mpsc::channel(4);
+        let (tx_b, b) = mpsc::channel(4);
+        let handle = ProcessorHandle::Sequential(make_sequential_handle_with_lanes(
+            config,
+            vec![tx_a, tx_b],
+            mpsc::channel(1).0,
+        ));
+        let (src, dst) = ([10, 0, 0, 1].into(), [10, 0, 0, 3].into());
+        let packet = |id| Packet::build_ipv4_tcp_packet(src, 4000, dst, 5000, &[id]);
+        handle.process_packet(packet(0)).await;
+        handle.process_packets(vec![packet(1), packet(2)]).await;
+        handle.process_packet(packet(3)).await;
+
+        let (mut lane, other) = if a.is_empty() { (b, a) } else { (a, b) };
+        assert!(other.is_empty());
+        let [
+            ProcessPacket(first),
+            ProcessRun(Some(run)),
+            ProcessRun(None),
+            ProcessPacket(last),
+        ] = std::array::from_fn(|_| lane.try_recv().unwrap())
+        else {
+            panic!("expected a run between two single packets");
+        };
+        let packets = std::iter::once(first)
+            .chain(run.into_packets())
+            .chain([last]);
+        assert!(packets.map(|p| packet_sequence(&p)).eq(0..4));
+    }
+
+    async fn multicast_processor(
+        mut config: LocalConfig,
+        group_ip: Ipv4Addr,
+        tree_id: u16,
+        next_hops: Vec<NodeId>,
+    ) -> Processor {
+        const GROUP_ID: GroupId = 7;
         config.node_id = 2;
         config.local_address = Ipv4Addr::new(10, 0, 0, 2);
         config.virtual_base_addr = Ipv4Addr::new(10, 0, 0, 0);
         config.local_netmask = Ipv4Addr::new(255, 255, 255, 0);
-        // Capacity one makes the single packet visible in the blocked scheduler deterministic:
-        // its second packet waits in the dispatcher drain until the first packet is consumed.
-        config.fanout_pending_capacity = Some(FANOUT_PENDING_CAPACITY);
-
         let (_packet_sender, packet_receiver) = mpsc::channel(1);
         let (_broadcast_sender, broadcast_receiver) = broadcast::channel(8);
         let (sync_ack_sender, _sync_ack_receiver) = mpsc::unbounded_channel();
@@ -1824,13 +1851,84 @@ mod tests {
                 group_id: GROUP_ID,
                 src_node_id: 1,
                 routes: vec![GroupRoutingTableEntry {
-                    route_id: GROUP_ID * MULTITREE_STRIDE + usize::from(TREE_ID),
-                    next_hops: vec![BLOCKED_CHILD, HEALTHY_CHILD],
+                    route_id: GROUP_ID * MULTITREE_STRIDE + usize::from(tree_id),
+                    next_hops,
                     src_node_id: 1,
                     group_id: GROUP_ID,
                 }],
             })
             .await;
+        processor
+    }
+
+    #[tokio::test]
+    async fn runs_use_their_tree_on_every_next_hop() {
+        use SchedulerReaderMessage::{InboundPacket, InboundRun};
+        use TransportScope::{Default, Tree};
+
+        let group_ip = [10, 0, 0, 200].into();
+        for hops in [vec![3], vec![3, 4]] {
+            let mut config = base_config(OperatingMode::Normal);
+            config.channel_backpressure = false;
+            let mut processor = multicast_processor(config, group_ip, 3, hops.clone()).await;
+            let mut links = Vec::new();
+            for (node, scope) in [(3, Default), (3, Tree(3)), (4, Tree(3))] {
+                let (tx, rx) = mpsc::channel(4);
+                let key = ScopedNode::new(node, scope);
+                processor
+                    .schedulers
+                    .insert(key, SchedulerHandle::new_for_test(tx, false));
+                links.push((node, scope, rx));
+            }
+
+            let packets = (0..2)
+                .map(|n| make_multicast_fec_packet(group_ip, 3, n))
+                .collect();
+            let run = Run::split(packets).next().unwrap();
+            processor.process_run(run).await;
+            for (node, scope, mut rx) in links {
+                let mut ids = Vec::new();
+                while let Ok(message) = rx.try_recv() {
+                    match message {
+                        InboundPacket(p) => ids.push(packet_sequence(&p)),
+                        InboundRun(Some(run)) => {
+                            ids.extend(run.into_packets().map(|p| packet_sequence(&p)))
+                        }
+                        InboundRun(None) => {}
+                    }
+                }
+                let expected: &[u8] = if scope == Tree(3) && hops.contains(&node) {
+                    &[0, 1]
+                } else {
+                    &[]
+                };
+                assert_eq!(ids, expected, "hops {hops:?}, node {node}, scope {scope:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn child_scoped_fanout_isolates_blocked_first_child_and_preserves_fifo() {
+        const TREE_ID: u16 = 3;
+        const BLOCKED_CHILD: NodeId = 3;
+        const HEALTHY_CHILD: NodeId = 4;
+        const PACKET_COUNT: usize = 2;
+        const FANOUT_PENDING_CAPACITY: usize = 1;
+        const COMPLETION_BOUND: Duration = Duration::from_secs(1);
+
+        let group_ip = Ipv4Addr::new(10, 0, 0, 200);
+        let mut config = base_config(OperatingMode::Normal);
+        // Capacity one makes the single packet visible in the blocked scheduler deterministic:
+        // its second packet waits in the dispatcher drain until the first packet is consumed.
+        config.fanout_pending_capacity = Some(FANOUT_PENDING_CAPACITY);
+
+        let mut processor = multicast_processor(
+            config,
+            group_ip,
+            TREE_ID,
+            vec![BLOCKED_CHILD, HEALTHY_CHILD],
+        )
+        .await;
 
         let (blocked_sender, mut blocked_receiver) = mpsc::channel(1);
         processor
