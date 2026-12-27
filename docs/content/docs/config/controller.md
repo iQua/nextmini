@@ -20,7 +20,7 @@ This file defines network topology, routing, flows, and database settings.
 |-------|------|---------|-------------|
 | `base_addr` | `Ipv4Addr` | `10.0.0.0` | Base IPv4 address for the TUN network. |
 | `net_mask` | `Ipv4Addr` | `255.255.0.0` | Network mask (accommodates up to 65,535 nodes). |
-| `user_space_base_addr` | `Ipv4Addr` | `192.168.0.0` | Base address for user-space smoltcp network. |
+| `user_space_base_addr` | `Ipv4Addr` | `192.168.0.0` | Base IPv4 address for user-space TCP flows. |
 | `external_base_addr` | `Ipv4Addr` | `172.16.8.3` | Base address for external network traffic. |
 
 ## Multicast Configuration

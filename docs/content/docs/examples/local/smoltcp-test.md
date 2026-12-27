@@ -1,9 +1,9 @@
 ---
-title: "Smoltcp Test Example"
+title: "User-space TCP scheduling"
 description: "Exercise weighted flows and link-rate limits in a three-node local Docker topology."
 ---
 
-This scenario runs three dataplane nodes and uses controller-defined flows to test scheduling behavior. `examples/smoltcp-test/controller-config.toml` sets `scheduler_type = "wrr"`, applies a link rate from node 1 to node 2, and defines two long flows from node 1 to node 2 with weights `1` and `2`.
+This scenario runs three dataplane nodes and uses controller-defined TCP flows to test scheduling behavior. The example keeps its original directory name. `examples/smoltcp-test/controller-config.toml` sets `scheduler_type = "wrr"`, applies a link rate from node 1 to node 2, and defines two long flows from node 1 to node 2 with weights `1` and `2`.
 
 From the repository root:
 

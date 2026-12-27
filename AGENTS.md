@@ -2,8 +2,8 @@
 
 ## Project Structure & Module Organization
 
-- The workspace includes `messages/`, `dataplane/`, `controller/`, `cert-gen/`, and `python-api/`. Run commands from the root. Declare shared dependencies in the root `Cargo.toml` and commit updates to the root `Cargo.lock`.
-- Control-plane logic and database integration live under `controller/src`, while dataplane actors, flow handling, and smoltcp code live in `dataplane/src`.
+- The workspace includes `messages/`, `dataplane/`, `controller/`, `cert-gen/`, `python-api/`, and `tcp/`. Run commands from the root. Declare shared dependencies in the root `Cargo.toml` and commit updates to the root `Cargo.lock`.
+- Control-plane logic and database integration live under `controller/src`, while dataplane actors and flow handling live in `dataplane/src`. The user-space TCP endpoint and the imported Netstack3 core live in `tcp/`. See `tcp/README.md` before updating upstream files.
 - Shared message formats sit in `messages/src`, and TLS helper tooling is in `cert-gen/`.
 - The `python-api/` crate builds the `nextmini_py` PyO3 extension that embeds the dataplane; Python drivers in `examples/**` and `tools/**` assume the bindings are installed before they run.
 - Operational helpers (Terraform plans, routing calculators, monitoring UIs) live under `tools/`; most are Python-based wrappers over the bindings above.
@@ -12,7 +12,7 @@
 ## Build, Test, and Development Commands
 
 - Use Rust 1.100 or newer and CPython 3.13. See `docs/content/docs/devel/index.md` for setup.
-- Use `cargo check --locked -p nextmini` while iterating and `cargo build --locked --workspace` for all five crates.
+- Use `cargo check --locked -p nextmini` while iterating and `cargo build --locked --workspace` for all six crates.
 - Before pushing, run `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --locked --workspace` and `cargo deny --locked check advisories licenses sources`.
 - On macOS, use `utils/linux-dev.sh` in place of `cargo` to check Linux code in a privileged Docker container. For example, run `utils/linux-dev.sh nextest run --locked -p nextmini`.
 - The development database helper is `./utils/start-database.sh`. The controller reads `[db]` from `config.toml` and resets its tables by default. Use a disposable database.
