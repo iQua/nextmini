@@ -28,8 +28,9 @@ directory writable only by the controller account.
 
 The first start creates `key_file`, which holds the controller's Noise
 identity. Back it up separately from PostgreSQL. Keep the same file across
-restarts. If startup reports a damaged file, restore it from a trusted
-backup. If it reports unsafe permissions, restrict access to the owner.
+restarts. If the file is empty, restore it from backup or delete it if no
+client has joined yet. Restore any other damaged file from a trusted backup.
+If startup reports unsafe permissions, restrict access to the owner.
 
 For an isolated, trusted network, you can omit both TLS settings and use
 an HTTP URL with a private IP address, a loopback address or `localhost`.
@@ -37,6 +38,12 @@ A DNS name that resolves to a private address does not qualify. After an
 outage, the client can switch to HTTPS on port 443 for other hosts. On
 plain HTTP, anyone who can alter the initial key lookup can impersonate
 the server and read join keys.
+
+The listener limits HTTP/2 bodies to 64 KiB, pings idle clients every 30
+seconds and allows 600 connections, at most 200 unregistered. At either
+limit it displaces the oldest unregistered connection from the IPv4 address
+or IPv6 /64 with the most unregistered connections (the displaced client
+simply reconnects), or closes the newcomer if all 600 are registered.
 
 ## Issue a key and join
 
