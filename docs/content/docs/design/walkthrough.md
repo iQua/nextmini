@@ -24,19 +24,20 @@ Linear walkthrough plan:
 sed -n '1,80p' Cargo.toml
 ```
 
-```rust
+```toml
 [workspace]
-members = ["messages", "controller", "dataplane", "cert-gen", "python-api", "raptorq"]
+members = ["messages", "controller", "dataplane", "cert-gen", "python-api", "tcp"]
 resolver = "3"
 ```
 
-### Step 1: the workspace root declares the Rust crates that make up the runtime:
+### Step 1. Workspace crates
 
-- `messages`: shared control/data message schema.
-- `controller`: control plane, DB, topology, route/group orchestration.
-- `dataplane`: node runtime, packet processing, networking/scheduling.
-- `python-api`: PyO3 bindings embedding dataplane behavior in Python.
-- `cert-gen` and `raptorq`: support tools/components.
+- `messages` defines the control and data messages.
+- `controller` manages the database, topology, routes and groups.
+- `dataplane` runs nodes, processes packets and schedules traffic.
+- `python-api` embeds the dataplane in Python through PyO3.
+- `cert-gen` generates TLS certificates.
+- `tcp` adapts the Netstack3 state machine for user-space flows.
 
 ```bash
 sed -n '64,170p' messages/src/lib.rs
@@ -2277,8 +2278,7 @@ use nextmini_messages::{
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::flow::client::UserSpaceClientHandle;
-use crate::node::flow::server::UserSpaceServerHandle;
+use crate::node::flow::UserSpaceFlows;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::processor::ProcessorHandle;
@@ -2346,15 +2346,11 @@ impl ControllerInterfaceHandle {
             .await;
 
         // adds flowstats reporter to report flow finish
-        let user_space_client = UserSpaceClientHandle::new(
+        let user_space_client = UserSpaceFlows::new(
             config.clone(),
             processors.clone(),
             flowstats_reporter.clone(),
         );
-
-        // creates the server handle for the processor to use
-        let user_space_server = UserSpaceServerHandle::new(config.clone(), processors.clone());
-        processors.connect_server(user_space_server.clone());
 
         // creates a TCP max client for the processor to use
         let tcp_max_client =
@@ -2381,7 +2377,6 @@ impl ControllerInterfaceHandle {
             processors: processors.clone(),
             reporter: reporter.clone(),
             user_space_client,
-            user_space_server,
             #[cfg(feature = "python-extension")]
             python_interface,
             lossless_runtime: lossless_runtime.clone(),
@@ -2578,10 +2573,6 @@ sed -n '330,520p' dataplane/src/node/controller/interface.rs
                 for flow in &flows {
                     match flow.flow_spec.transport {
                         FlowTransport::Tcp => {
-                            if flow.dst_node_id == self.config.node_id {
-                                // this node is the server for this flow
-                                self.user_space_server.store_flow_spec(flow.clone());
-                            }
                             if flow.src_node_id == self.config.node_id {
                                 // this node is the client for this flow
                                 tcp_flows.push(flow.clone());
@@ -2959,7 +2950,7 @@ sed -n '900,1160p' dataplane/src/node/processor.rs
                 }
             }
             ProcessorMessage::ConnectServerHandle(user_space_server) => {
-                self.server = Some(*user_space_server);
+                self.server = Some(user_space_server);
             }
             ProcessorMessage::SetFlowWeight(flow_id, weight) => {
                 // updates the flow weight for all schedulers
@@ -3041,24 +3032,19 @@ sed -n '900,1160p' dataplane/src/node/processor.rs
     }
 
     /// Locates a channel sender for delivering packets in user-space flows, based on the flow ID.
-    fn user_space_sender(&mut self, flow_id: FlowId) -> Option<UserSpaceSender> {
-        if let Some(sender) = self.user_space_senders.get(&flow_id) {
-            Some(sender.clone())
-        } else {
-            if flow_id.dst_port() != self.config.user_space_server_port {
-                return None;
-            }
-
-            let server_handle = self
-                .server
-                .clone()
-                .expect("The user-space server has not yet been connected.");
-
-            let sender = server_handle.add_server(flow_id);
-            self.user_space_senders.insert(flow_id, sender.clone());
-
-            Some(sender)
+    fn user_space_sender(&mut self, packet: &Packet) -> Option<UserSpaceSender> {
+        let id = packet.flow_id;
+        if let Some(sender) = self.user_space_senders.get(&id)
+            && !sender.is_closed()
+        {
+            return Some(sender.clone());
         }
+        if id.dst_port() != self.config.user_space_server_port {
+            return None;
+        }
+        let sender = self.server.as_ref()?.add_server(packet)?;
+        self.user_space_senders.insert(id, sender.clone());
+        Some(sender)
     }
 
     /// Sends a packet to its destined next hop, including local delivery to the TUN interface,
@@ -3093,9 +3079,7 @@ sed -n '900,1160p' dataplane/src/node/processor.rs
                     }
                 }
 
-                let flow_id = packet.flow_id;
-
-                let dest = self.user_space_sender(flow_id);
+                let dest = self.user_space_sender(&packet);
                 if let Some(sender) = dest
                     && sender.try_send(packet).is_err()
                 {
@@ -3602,19 +3586,25 @@ impl Connector {
 #### User-space TCP
 
 The controller's `tcp` flow transport uses Fuchsia's Netstack3 TCP state machine.
-An experiment can carry the resulting IPv4 packets over TCP, UDP or QUIC links.
+The controller sets `flow_transport` for the experiment and `protocol` for
+the links between nodes. The links can carry the resulting IPv4 packets over
+TCP, UDP or QUIC. Both keys belong in the controller configuration.
+
 Nextmini keeps the TCP core in `tcp/` so it can use Netstack3's loss recovery
 without bringing Fuchsia's socket services into the dataplane. The wrapper
 supplies a monotonic clock, packet parsing and buffers. The send and receive
 buffers grow as needed up to 1 MiB and 2 MiB respectively.
 
-The flow tasks in `dataplane/src/node/flow/` wait for packets, queue space,
-cancellation or a TCP or pacing deadline. The sender closes its write side
-after queuing the requested bytes or reaching the duration limit. TCP can
-still retransmit missing segments. The client reports success only after the
-peer acknowledges the data and completes the close handshake. The receiver
-logs the number of bytes it read. A reset or a timeout ends the flow with an
-error.
+A node accepts up to 256 simultaneous server flows. It allocates a slot only
+for a valid SYN. The tasks in `dataplane/src/node/flow/` wait for packets,
+queue space, cancellation or the next TCP or pacing deadline. A connection
+with no handshake, data or acknowledgement progress expires after 30 seconds.
+
+The sender closes its write side after queuing the requested bytes or
+reaching the duration limit. TCP can still retransmit missing segments.
+The client reports success only after the peer acknowledges the data and
+completes the close handshake. The receiver logs the number of bytes it read.
+A reset or timeout during transfer ends the flow with an error.
 
 To update the core, review the upstream changes and the two line selections
 in `tcp/update.py`. Pass the full Fuchsia commit hash to the script, inspect

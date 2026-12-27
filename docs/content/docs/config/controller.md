@@ -127,7 +127,7 @@ bucket_size = 312_000_000  # token bucket size in bytes
 
 ## Flow Configuration
 
-Set `flow_transport` at the top of the file for all configured flows. The controller assigns IDs and routes. It rejects `controller_id`, `route_id` and `flow_spec.transport` in `[[flows]]`. Run separate experiments to compare `tcp` and `lossless_unicast`.
+Set `flow_transport` at the top of the controller file for all configured flows. The default `tcp` uses Netstack3. The separate `protocol` setting selects the link transport between nodes. The controller assigns IDs and routes. It rejects `controller_id`, `route_id` and `flow_spec.transport` in `[[flows]]`. Run separate experiments to compare `tcp` and `lossless_unicast`.
 
 ```toml
 [[flows]]
