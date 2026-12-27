@@ -3,6 +3,7 @@
 //! This module only handles bytes. The caller owns HTTP, request size limits,
 //! authorization, storage and streaming. Browser login and MagicDNS are omitted.
 
+pub mod address;
 pub mod frame;
 pub mod keys;
 pub mod messages;
