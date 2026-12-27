@@ -393,8 +393,8 @@ impl ControllerToDataplaneReceiver {
                 remote_addr,
             } => {
                 self.expected_neighbor_count += 1;
-                self.neighbor_addrs
-                    .insert(remote_node_id, remote_addr.clone());
+                self.set_node_address(remote_node_id, remote_addr.clone())
+                    .await;
                 self.ensure_scope_connection(
                     remote_node_id,
                     remote_addr,
@@ -406,14 +406,8 @@ impl ControllerToDataplaneReceiver {
 
             ControllerToDataplane::AddNodeAddress {
                 remote_node_id,
-                remote_max_server_addr,
-            } => {
-                self.neighbor_addrs
-                    .insert(remote_node_id, remote_max_server_addr.clone());
-                self.processors
-                    .add_node_address(remote_node_id, remote_max_server_addr)
-                    .await;
-            }
+                remote_addr,
+            } => self.set_node_address(remote_node_id, remote_addr).await,
 
             ControllerToDataplane::SetLinkRate { node_id, spec } => {
                 info!(
@@ -736,6 +730,18 @@ impl ControllerToDataplaneReceiver {
             self.expected_neighbor_count
         );
         self.maybe_send_local_topology_ready().await;
+    }
+
+    /// Stores the address for links to a node, and the address of its max port for the connector.
+    /// All nodes use the same max port.
+    async fn set_node_address(&mut self, remote_node_id: usize, remote_addr: String) {
+        if let Some((host, _)) = remote_addr.rsplit_once(':') {
+            let max_addr = format!("{host}:{}", self.config.max_server_port);
+            self.processors
+                .add_node_address(remote_node_id, max_addr)
+                .await;
+        }
+        self.neighbor_addrs.insert(remote_node_id, remote_addr);
     }
 
     async fn ensure_scope_connection(
@@ -1337,6 +1343,76 @@ mod tests {
             Ok(crate::node::session::api::SessionOutcome::Aborted)
         ));
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn links_and_max_mode_each_use_their_own_port_of_a_node() {
+        let links = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let max = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let link_addr = links.local_addr().unwrap().to_string();
+        for connects in [true, false] {
+            let config = LocalConfig {
+                node_id: 1,
+                num_packet_processors: 1,
+                operating_mode: nextmini_messages::OperatingMode::Max,
+                max_server_port: max.local_addr().unwrap().port(),
+                ..Default::default()
+            };
+            let processors = ProcessorHandle::new(config.clone());
+            let runtime = LosslessRuntimeHandle::new(
+                processors.clone(),
+                config.lossless_runtime_config.clone(),
+            );
+            let (mut receiver, server) =
+                test_receiver(config.clone(), processors.clone(), runtime).await;
+            let client = TcpMaxClient::new(config, processors.clone(), receiver.reporter.clone());
+            processors.connect_tcp_max_client(client).await;
+            let address = if connects {
+                ControllerToDataplane::AddNode {
+                    remote_node_id: 2,
+                    remote_addr: link_addr.clone(),
+                }
+            } else {
+                ControllerToDataplane::AddNodeAddress {
+                    remote_node_id: 2,
+                    remote_addr: link_addr.clone(),
+                }
+            };
+            let route = nextmini_messages::RoutingTableEntry {
+                route_id: 1,
+                next_hops: vec![2],
+                src_node_id: 1,
+                dst_node_id: 2,
+                forward_mode: nextmini_messages::RouteForwardingMode::Unicast,
+            };
+            for message in [
+                address,
+                ControllerToDataplane::InstallRoutes {
+                    routes: vec![route],
+                },
+            ] {
+                receiver.process_control_msg(message).await;
+            }
+            // Links for multicast trees open later, at this address.
+            assert_eq!(receiver.neighbor_addrs[&2], link_addr);
+
+            let (src, dst) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+            let packet = Packet::build_ipv4_tcp_packet(src, 1, dst, 2, b"");
+            // The connector may take the first packets before its address and route.
+            let send = async {
+                loop {
+                    processors.process_packet(packet.clone()).await;
+                    sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                accepted = timeout(Duration::from_secs(2), max.accept()) => {
+                    accepted.expect("max mode did not use the max port").unwrap();
+                }
+                () = send => {}
+            }
+            server.abort();
+        }
     }
 
     #[tokio::test]

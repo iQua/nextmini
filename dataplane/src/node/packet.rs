@@ -170,6 +170,10 @@ impl Packet {
     const LOSSLESS_META_OPTION_KIND: u8 = 30;
     const LOSSLESS_META_OPTION_LEN: usize = 16;
 
+    pub const TCP_FIN: u8 = 0x01;
+    pub const TCP_SYN: u8 = 0x02;
+    pub const TCP_RST: u8 = 0x04;
+
     pub fn new(packet_size: usize, mut buffer: PacketBuf) -> Self {
         if buffer.len() > packet_size {
             buffer.truncate(packet_size);
@@ -228,36 +232,25 @@ impl Packet {
         self.has_tcp_payload()
     }
 
-    pub fn is_tcp_syn(&self) -> bool {
+    /// The TCP flags. A packet of another protocol has none.
+    pub fn tcp_flags(&self) -> Option<u8> {
         let buf = self.bytes();
         if self.packet_size < 20 || buf[9] != 6 {
-            return false;
+            return None;
         }
 
-        let ihl = (buf[0] & 0x0F) as usize;
-        let tcp_offset = ihl * 4;
-        if self.packet_size <= tcp_offset + 13 {
-            return false;
-        }
+        let tcp_offset = usize::from(buf[0] & 0x0F) * 4;
+        buf.get(tcp_offset + 13).copied()
+    }
 
-        let tcp_flags = buf[tcp_offset + 13];
-        (tcp_flags & 0x02) != 0
+    pub fn is_tcp_syn(&self) -> bool {
+        self.tcp_flags()
+            .is_some_and(|flags| flags & Self::TCP_SYN != 0)
     }
 
     pub fn is_tcp_fin_or_rst(&self) -> bool {
-        let buf = self.bytes();
-        if self.packet_size < 20 || buf[9] != 6 {
-            return false;
-        }
-
-        let ihl = (buf[0] & 0x0F) as usize;
-        let tcp_offset = ihl * 4;
-        if self.packet_size <= tcp_offset + 13 {
-            return false;
-        }
-        let tcp_flags = buf[tcp_offset + 13];
-
-        (tcp_flags & 0x01) != 0 || (tcp_flags & 0x04) != 0
+        self.tcp_flags()
+            .is_some_and(|flags| flags & (Self::TCP_FIN | Self::TCP_RST) != 0)
     }
 
     pub fn tcp_payload_len(&self) -> usize {
@@ -464,13 +457,19 @@ impl Packet {
 
         let src_dst_ip = BigEndian::read_u64(&buf[12..20]);
 
-        let ihl = (buf[0] & 0x0F) as usize;
-        let ip_header_len = ihl * 4;
-        if ip_header_len < 20 || buf.len() < ip_header_len + 4 {
-            return flow::INVALID_FLOW_ID;
-        }
-
-        let src_dst_port = BigEndian::read_u32(&buf[ip_header_len..ip_header_len + 4]);
+        // Only a whole TCP or UDP packet has ports. The same bytes of a ping or of a later
+        // fragment differ from packet to packet, and each would look like a flow of its own.
+        let is_fragment = BigEndian::read_u16(&buf[6..8]) & 0x3FFF != 0;
+        let src_dst_port = if matches!(buf[9], 6 | 17) && !is_fragment {
+            let ihl = (buf[0] & 0x0F) as usize;
+            let ip_header_len = ihl * 4;
+            if ip_header_len < 20 || buf.len() < ip_header_len + 4 {
+                return flow::INVALID_FLOW_ID;
+            }
+            BigEndian::read_u32(&buf[ip_header_len..ip_header_len + 4])
+        } else {
+            0
+        };
 
         (src_dst_ip as u128) << 64 | (src_dst_port as u128) << 32
     }
@@ -695,6 +694,32 @@ mod tests {
         let flow_from_parts = Packet::flow_id_from_parts(src_ip, src_port, dst_ip, dst_port);
 
         assert_eq!(flow_from_parts, packet.flow_id);
+    }
+
+    #[test]
+    fn pings_and_fragments_between_two_addresses_share_one_flow() {
+        let packet = |protocol, fragment: u16, start: [u8; 4]| {
+            let mut buf = vec![0u8; 28];
+            buf[0] = 0x45;
+            BigEndian::write_u16(&mut buf[6..8], fragment);
+            buf[9] = protocol;
+            buf[12..16].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 1).octets());
+            buf[16..20].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 2).octets());
+            buf[20..24].copy_from_slice(&start);
+            Packet::from_vec(buf).flow_id
+        };
+        let (src, dst) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let host_pair = Packet::flow_id_from_parts(src, 0, dst, 0);
+        // The checksum of an echo request changes with its sequence number.
+        assert_eq!(packet(1, 0, [8, 0, 0x12, 0x34]), host_pair);
+        assert_eq!(packet(1, 0, [8, 0, 0x56, 0x78]), host_pair);
+        // More fragments, the last fragment, and a whole datagram that must not be fragmented.
+        assert_eq!(packet(17, 0x2000, [0, 1, 0, 2]), host_pair);
+        assert_eq!(packet(17, 0x00b9, [9, 9, 9, 9]), host_pair);
+        assert_eq!(
+            packet(17, 0x4000, [0, 1, 0, 2]),
+            Packet::flow_id_from_parts(src, 1, dst, 2)
+        );
     }
 
     #[test]

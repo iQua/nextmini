@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 use tracing::{error, info, warn};
 
 use super::interface::{NetworkInterfaceHandle, NetworkStream};
@@ -18,6 +18,8 @@ use crate::node::scheduler::sched::SchedulerHandle;
 
 pub(super) const MAX_PENDING_HANDSHAKES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// `accept` fails at once while the process has no free file descriptor.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 pub(super) fn startup_failed(protocol: &str, addr: &str, error: impl std::fmt::Display) {
     error!("Failed to start {protocol} listener on {addr}: {error}");
@@ -73,6 +75,7 @@ where
             Ok(connection) => connection,
             Err(error) => {
                 error!(%error, "Failed to accept TCP connection");
+                sleep(ACCEPT_ERROR_PAUSE).await;
                 continue;
             }
         };

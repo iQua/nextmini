@@ -155,7 +155,8 @@ pub struct LocalConfig {
     #[arg(long)]
     pub public_network_port: String,
 
-    /// The port for the connection-on-demand TCP server operating in both normal and max mode to listen on
+    /// The port on which every node accepts max-mode connections and SOCKS5 requests, or 0 if the
+    /// experiment uses neither.
     #[default(8081)]
     #[arg(skip)]
     #[serde(skip)]
@@ -672,6 +673,13 @@ impl LocalConfig {
                         scheduler_type,
                         node_spec,
                     } => {
+                        if node_spec.operating_mode == OperatingMode::Max
+                            && protocol != Protocol::Tcp
+                        {
+                            return Err(format!(
+                                "the controller asks for max mode with {protocol:?} links. Max mode needs protocol = \"tcp\"."
+                            ));
+                        }
                         self.node_id = node_id;
                         self.protocol = protocol;
                         self.local_netmask = net_mask;
@@ -953,6 +961,36 @@ mod tests {
     use serde::Deserialize;
     use std::net::Ipv4Addr;
     use std::time::Duration;
+
+    #[test]
+    fn refuses_max_mode_with_links_other_than_tcp() {
+        use super::*;
+
+        let start = |protocol, operating_mode| {
+            let reply = ControllerToDataplane::StartUp {
+                node_id: 1,
+                net_mask: Ipv4Addr::new(255, 255, 0, 0),
+                virtual_base_addr: Ipv4Addr::new(10, 0, 0, 0),
+                user_space_base_addr: Ipv4Addr::new(192, 168, 0, 0),
+                external_base_addr: Ipv4Addr::new(172, 16, 8, 3),
+                max_server_port: 8081,
+                protocol,
+                scheduler_type: SchedulingDiscipline::Fifo,
+                node_spec: nextmini_messages::NodeSpec {
+                    node_id: 1,
+                    operating_mode,
+                },
+            };
+            let reply = Message::binary(rmp_serde::to_vec(&reply).unwrap());
+            LocalConfig::default().update(Ok(reply))
+        };
+        for protocol in [Protocol::Udp, Protocol::Quic] {
+            assert_eq!(start(protocol.clone(), OperatingMode::Normal), Ok(()));
+            let error = start(protocol, OperatingMode::Max).unwrap_err();
+            assert!(error.contains("protocol = \"tcp\""), "{error}");
+        }
+        assert_eq!(start(Protocol::Tcp, OperatingMode::Max), Ok(()));
+    }
 
     #[test]
     fn rejects_unknown_dataplane_settings_at_every_level() {

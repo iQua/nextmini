@@ -12,7 +12,7 @@ Invalid TOML, unknown keys, incorrect types and invalid presets stop startup bef
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `port` | `u16` | `3000` | Port for the controller WebSocket server. |
-| `max_server_port` | `u16` | `8081` | Port for connection-on-demand TCP server. |
+| `max_server_port` | `u16` | `8081` | Port on which nodes accept max-mode connections and SOCKS5 requests. Nodes listen on it only if a node uses max mode or a configured route has ends outside the topology. Routes that are only in the database do not count. The port accepts any client that can reach it. |
 
 ## Network Address Configuration
 
@@ -155,6 +155,8 @@ Per-node configuration overrides:
 node_id = 1
 operating_mode = "max"  # normal (default) | max
 ```
+
+[Max mode](/docs/design/dataplane#max-mode) gives each flow its own TCP connections and needs `protocol = "tcp"`. The controller refuses to start if a node uses max mode with another protocol.
 
 ## Database Configuration
 

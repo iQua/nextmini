@@ -31,11 +31,12 @@ can cause Cargo to reuse stale binaries.
 TESTBED_NAME=nextmini-testbed-second ./testbed/run e2e
 ```
 
-The Nextmini tests run TCP, UDP and QUIC between two nodes and across a
-three-node chain. Firewall rules prevent the chain endpoints from bypassing
+The Nextmini tests run TCP, UDP and QUIC links and max mode between two nodes
+and across a three-node chain. Firewall rules prevent the chain endpoints from bypassing
 the middle node. The tests use real TUN interfaces, a private Postgres cluster
 and a controller. They check ping, UDP, single and parallel TCP checksums,
-node replacement and controller replacement. After the controller restarts,
+node replacement and controller replacement. For max mode they also open many
+short connections, count the open files afterwards and cut off a node. After the controller restarts,
 traffic can still flow while the nodes have no control sessions. That precise
 failure is a strict pytest `xfail`. An unexpected pass calls for checking
 registration and removing the marker.

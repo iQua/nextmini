@@ -10,7 +10,7 @@ import pytest
 from testbed.adapters import Nextmini
 from testbed.lab import until
 
-CASES = [(protocol, size) for protocol in ("tcp", "udp", "quic") for size in (2, 3)]
+CASES = [(protocol, size) for protocol in ("tcp", "max", "udp", "quic") for size in (2, 3)]
 
 
 @pytest.fixture(scope="module", params=CASES, ids=lambda p: f"{p[0]}-{p[1]}")
@@ -122,7 +122,7 @@ def test_nodes_that_start_together_all_reach_each_other():
         check_every_pair(net)
 
 
-@pytest.mark.parametrize("protocol", ["tcp", "udp", "quic"])
+@pytest.mark.parametrize("protocol", ["tcp", "max", "udp", "quic"])
 def test_second_run_with_new_node_ports_on_the_same_database(protocol):
     with Nextmini(protocol, 2) as net:
         assert net.hosts[0].ping(net.address(-1))

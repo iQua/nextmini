@@ -457,6 +457,7 @@ pub enum ControllerToDataplane {
         user_space_base_addr: Ipv4Addr,
         #[serde(with = "ip_ser")]
         external_base_addr: Ipv4Addr,
+        /// The port for max mode and the SOCKS5 proxy. With 0, nodes do not listen for them.
         max_server_port: u16,
         protocol: Protocol,
         scheduler_type: SchedulingDiscipline,
@@ -466,9 +467,10 @@ pub enum ControllerToDataplane {
         remote_node_id: usize,
         remote_addr: String,
     },
+    /// The address that `AddNode` would carry, for a node that this one need not connect to now.
     AddNodeAddress {
         remote_node_id: usize,
-        remote_max_server_addr: String,
+        remote_addr: String,
     },
     InstallRoutes {
         routes: Vec<RoutingTableEntry>,

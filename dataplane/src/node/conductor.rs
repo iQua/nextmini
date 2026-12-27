@@ -110,7 +110,8 @@ impl Conductor {
 
         match self.config.protocol {
             Protocol::Tcp => {
-                // uses TcpMaxServer to handle the connections for max operating mode
+                // uses TcpMaxServer to handle the connections for max operating mode and the SOCKS5
+                // proxy. Port 0 says that no node needs it.
                 let mut tcp_max_server = TcpMaxServer::new(self.processors.clone());
 
                 // uses TcpServer to handle the connections for normal operating mode
@@ -125,7 +126,7 @@ impl Conductor {
                     let tcp_server_addr = format!("{}:{}", "0.0.0.0", public_port);
 
                     tokio::select! {
-                        _ = tcp_max_server.start_listening(&tcp_max_server_addr) => {},
+                        _ = tcp_max_server.start_listening(&tcp_max_server_addr), if max_server_port != 0 => {},
                         _ = tcp_server.start_listening(&tcp_server_addr) => {},
                     }
                 } else {
@@ -147,7 +148,7 @@ impl Conductor {
                     tokio::select! {
                                     _ = tcp_server_public.start_listening(&tcp_server_public_addr) => {},
                                     _ = tcp_server_private.start_listening(&tcp_server_private_addr) => {},
-                                    _ = tcp_max_server.start_listening(&tcp_max_server_addr) => {},
+                                    _ = tcp_max_server.start_listening(&tcp_max_server_addr), if max_server_port != 0 => {},
                     }
                 }
             }

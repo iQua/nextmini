@@ -2,7 +2,7 @@ use anyhow::Result as AnyResult;
 use sqlx::PgConnection;
 use tracing::{info, warn};
 
-pub(super) async fn apply_schema(conn: &mut PgConnection) -> AnyResult<()> {
+pub(crate) async fn apply_schema(conn: &mut PgConnection) -> AnyResult<()> {
     for &statement in SCHEMA_BOOTSTRAP {
         sqlx::query(statement).execute(&mut *conn).await?;
     }

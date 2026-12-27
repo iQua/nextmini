@@ -12,7 +12,7 @@ protocol = "quic"
 scheduler_type = "fifo"
 ```
 
-The link protocol defaults to `tcp`. Use `udp` for datagrams or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
+The link protocol defaults to `tcp`. Use `udp` for datagrams or `quic` for QUIC streams. [Max mode](/docs/design/dataplane#max-mode) and the SOCKS5 proxy work only with `tcp`. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
 
 ## Dataplane settings
 
