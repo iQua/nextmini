@@ -445,11 +445,14 @@ fn build_neighbor_index(edges: &[(u32, u32)]) -> Vec<Vec<i32>> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> AnyResult<()> {
     tracing_subscriber::fmt().init();
-    let config = get_config("config.toml");
-    let expected_node_count = config.topology.compute_node_count().unwrap_or(1024);
-    let db_pool = Arc::new(init_db(&config).await);
+    let reset = reset_requested(
+        &std::env::args_os().skip(1).collect::<Vec<_>>(),
+        std::env::var("CONTROLLER_RESET_DB").ok().as_deref(),
+    )?;
+    let mut config = get_config("config.toml")?;
+    let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
 
     let listen_backlog = expected_node_count.saturating_mul(2).clamp(1024, 131_072) as u32;
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.port));
@@ -459,14 +462,9 @@ async fn main() {
         socket.listen(listen_backlog)
     }) {
         Ok(listener) => listener,
-        Err(e) => {
-            error!(
-                "Failed to bind controller port {}: {}. Exiting.",
-                config.port, e
-            );
-            return;
-        }
+        Err(e) => anyhow::bail!("Failed to bind controller port {}: {e}", config.port),
     };
+    let db_pool = Arc::new(init_db(&config, reset).await?);
     info!(
         "The controller is now listening on port {} (backlog requested: {}).",
         config.port, listen_backlog
@@ -474,8 +472,10 @@ async fn main() {
 
     let node_ws: NodeWriterMap = Arc::new(RwLock::new(HashMap::new()));
 
-    let topology_edges = topology::topo::build_topology(&config).unwrap_or_default();
-    let topology_neighbors = Arc::new(build_neighbor_index(&topology_edges));
+    // Connections share the index and no longer need a copy of the full edge list.
+    let topology_neighbors = Arc::new(build_neighbor_index(&std::mem::take(
+        &mut config.topology.edges,
+    )));
     let multicast_snapshot_needed = match sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM groups) OR EXISTS (SELECT 1 FROM group_routes)",
     )
@@ -517,6 +517,7 @@ async fn main() {
     setup_route_notification(db_pool.clone(), db_event_sender.clone()).await;
     setup_flow_notification(db_pool.clone(), db_event_sender.clone()).await;
     setup_group_notification(db_pool.clone(), db_event_sender.clone()).await;
+    setup_probe_notification(db_pool.clone(), db_event_sender.clone()).await;
 
     loop {
         let (stream, _) = match listener.accept().await {

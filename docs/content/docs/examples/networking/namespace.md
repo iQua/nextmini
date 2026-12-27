@@ -9,6 +9,8 @@ Use a dedicated Linux test machine with Rust, Docker Compose, `sudo`, `tmux`, `n
 
 ## Start a run
 
+Before changing the node count, save your results and [clean up the previous run](#address-assignment-and-cleanup). Removing the Compose containers gives the new ring a fresh database. Restarting only the controller retains stored routes and node registrations.
+
 From the repository root, try eight nodes first.
 
 ```bash

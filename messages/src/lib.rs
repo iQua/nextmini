@@ -10,6 +10,55 @@ use serde::{Deserialize, Serialize};
 mod ip_ser;
 pub mod lossless_session;
 
+/// Report a TOML error without printing a source line, which can contain credentials.
+pub fn config_diagnostic(
+    source: &str,
+    span: Option<std::ops::Range<usize>>,
+    message: &str,
+) -> String {
+    let offset = span.map_or(0, |span| span.start.min(source.len()));
+    let line = 1 + source.as_bytes()[..offset]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count();
+    // A bad array element may be several lines below its assignment.
+    let key = source
+        .lines()
+        .take(line)
+        .filter_map(|row| {
+            let row = row.trim();
+            let name = match row.split_once('=') {
+                Some((key, _)) => key.trim(),
+                None => row.strip_prefix('[')?.strip_suffix(']')?,
+            };
+            let name = name.trim_matches(['[', ']', '"', '\'']);
+            (!name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "._-".contains(c)))
+            .then_some(name)
+        })
+        .last()
+        .unwrap_or("configuration");
+    // Serde can quote a rejected value (including an entire URL) in the reason too.
+    let has_url = message.split_whitespace().any(|word| {
+        word.split_once("://")
+            .is_some_and(|(_, rest)| !rest.is_empty())
+    });
+    let reason = if has_url {
+        "invalid value".to_owned()
+    } else if message.starts_with("unknown field") {
+        message.split(',').next().unwrap_or(message).to_owned()
+    } else if let Some((_, expected)) = message.rsplit_once(", expected ") {
+        format!("expected {expected}")
+    } else if message.starts_with("invalid type") {
+        "invalid value".to_owned()
+    } else {
+        message.to_owned()
+    };
+    format!("line {line}, {key}: {reason}")
+}
+
 /// Used to indicate that an integer value is invalid.
 pub const INVALID: usize = usize::MAX;
 
@@ -155,7 +204,7 @@ pub struct Metric {
     pub flow_id: [u8; 16],
     pub local_node_id: usize,
     pub remote_node_id: usize,
-    pub bytes: usize,
+    pub bytes: u64,
     #[serde(with = "time::serde::rfc3339")]
     pub time_read: time::OffsetDateTime,
 }
@@ -257,7 +306,7 @@ where
 
 /// The node specification for a dataplane node.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub struct NodeSpec {
     pub node_id: usize,
     #[serde(default)]
@@ -388,6 +437,7 @@ impl Hash for FlowLen {
 
 /// The specification of a token bucket traffic shaper.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenBucketSpec {
     pub rate: usize,
     pub bucket_size: usize,

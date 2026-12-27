@@ -7,18 +7,24 @@ The dataplane configuration file (typically `config.toml` or `node.toml`) define
 
 ## Startup CLI Inputs
 
+The node reads `./config.toml` if present. Without that file, supply the controller address on the command line. A file named with `-c` or `--config-path` must exist and be readable. Invalid TOML, unknown keys and incorrect types, including in nested tables, stop startup with a diagnostic.
+
 Boolean options require a value. The CLI column shows an example for each one. Use `true` to enable an option or `false` to disable it.
 
 | Input | Default | Description |
 |-------|---------|-------------|
 | `CONTROLLER_ADDR` (positional) | unset | Optional positional override for `controller_addr`. When provided, it takes precedence over values from the config file and CLI flags. |
-| `--config-path` | `config.toml` | Path to the dataplane config file loaded at startup (`config_path`). |
+| `-c`, `--config-path` | `config.toml` | Select a file on the command line. The file itself cannot set `config_path`. |
 
 ## Controller Connection
 
+Supply a host, a `host:port` pair or a `ws://` URL. The node prefixes bare addresses with `ws://`. Use a trusted network. The controller does not support TLS, so a `wss://` address stops startup.
+
+There is no automatic reconnect. Remove `restart_on_disconnect` and the `--restart-on-disconnect` flag from older configurations.
+
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
-| `controller_addr` | `String` | `""` | `--controller-addr` | WebSocket address of the controller (for example, `ws://192.168.1.1:3000`). A plain `host:port` value is normalized to `ws://host:port`. |
+| `controller_addr` | `String` | unset | `--controller-addr` | Required here or on the command line, for example `ws://192.168.1.1:3000`. |
 | `controller_connect_timeout_ms` | `u64` | `5000` | (not exposed) | Timeout in milliseconds for the initial WebSocket connection to the controller. Config-file only. |
 
 ## Node Identity
@@ -43,6 +49,8 @@ Boolean options require a value. The CLI column shows an example for each one. U
 | `tun_interface_name` | `String` | `"utun"` | `--tun-interface-name` | Name of the TUN interface. |
 | `mtu` | `i32` | `1400` | `--mtu` | TUN MTU in bytes. Use a positive value supported by the interface. The dataplane casts it to `u16` without a range check. |
 | `enable_local_interface` | `bool` | `true` | `--enable-local-interface false` | Enable the kernel TUN interface. Disable it when using the Python API. |
+
+For node ID inference before the controller handshake, the file also accepts `external_base_addr` (default `172.16.8.3`) and `local_netmask` (default `255.255.255.0`). The controller supplies both values at startup. The spelling `external_base_address` is invalid.
 
 ## Processing Configuration
 
@@ -69,21 +77,18 @@ The [controller](/docs/config/controller) selects the link protocol and scheduli
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
 | `feature` | `Feature` | `sequential` | `--feature` | Processing mode: `sequential` (in-order) or `concurrent` (parallel, may reorder). |
-| `operating_mode` | `OperatingMode` | `normal` | (from controller) | Operating mode: `normal` or `max`. |
 
 ## Runtime-populated Dataplane State
 
-These fields are maintained at runtime and should not be treated as user tuning knobs.
+The node rejects the following fields in its configuration file. It also rejects `flow`. Configure flows on the [controller](/docs/config/controller#flow-configuration).
 
 | Field | Runtime source |
 |-------|----------------|
 | `local_address` | Computed from node identity and controller-provided base network settings. |
 | `virtual_base_addr` | Received from controller startup configuration (`base_addr`). |
+| `user_space_base_addr` | Received from controller startup configuration. |
 | `user_space_address` | Computed from node identity and user-space base network. |
-| `external_base_addr` | Received from controller startup configuration (`external_base_addr`). |
-| `local_netmask` | Received from controller startup configuration (`net_mask`). |
 | `operating_mode` | Updated from controller node specifications. |
-| `flow` | Updated from controller flow messages (`AddFlows`). |
 | `max_server_port` | Received from controller startup configuration. |
 
 ## TCP Reordering Configuration
@@ -134,7 +139,7 @@ With `n_nodes` greater than 1 on Linux, the manager places each node in a networ
 
 ## Lossless Session Configuration
 
-See [Lossless Session Configuration](/docs/config/lossless) for the `[lossless_runtime_config]` fields and an example.
+A partial `[lossless_runtime_config]` table inherits defaults for omitted fields, including `default_block_size = 8500`. See [Lossless Session Configuration](/docs/config/lossless) for the full list and an example.
 
 ## Namespace Integration Tests
 

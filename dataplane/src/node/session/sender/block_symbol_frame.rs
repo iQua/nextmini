@@ -43,8 +43,7 @@ pub(super) fn patch_tree_id(buf: &mut [u8], tree_id: u16) -> Option<()> {
     if hdr.kind != LosslessSessionKind::BlockSymbol || hdr.ctrl_kind != 0 {
         return None;
     }
-    if hdr.body_len < BLOCK_SYMBOL_FIXED_BODY_LEN as u32 || buf.len() < off + hdr.body_len as usize
-    {
+    if hdr.body_len < BLOCK_SYMBOL_FIXED_BODY_LEN as u32 {
         return None;
     }
 

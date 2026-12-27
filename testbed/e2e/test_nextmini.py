@@ -98,32 +98,51 @@ def test_nodes_that_start_together_all_reach_each_other():
         assert not dead, f"{len(dead)} of {len(pairs)} node pairs lost their link: {dead}"
 
 
+@pytest.mark.parametrize("protocol", ["tcp", "udp", "quic"])
+def test_second_run_with_new_node_ports_on_the_same_database(protocol):
+    with Nextmini(protocol, 2) as net:
+        assert net.hosts[0].ping(net.address(-1))
+        net.restart_with_new_node_ports()
+        net.wait_ready()
+        assert net.hosts[0].ping(net.address(-1))
+
+
 class NoReconnections(AssertionError):
     pass
+
+
+@pytest.fixture(scope="module", params=CASES, ids=lambda p: f"{p[0]}-{p[1]}")
+def restarted_controller(request):
+    with Nextmini(*request.param) as net:
+        assert net.hosts[0].ping(net.address(-1))
+        assert net.registrations() == net.size
+        assert net.registered_ids() == list(range(1, net.size + 1))
+        net.restart_controller()
+        yield net
+
+
+def test_controller_restart_preserves_node_rows(restarted_controller):
+    net = restarted_controller
+    assert net.registered_ids() == list(range(1, net.size + 1))
 
 
 @pytest.mark.xfail(
     strict=True,
     raises=NoReconnections,
-    reason="Ping survives controller restart, but after 15 s no node has reconnected or registered",
+    reason="Ping survives controller restart, but after 15 s no node has reconnected",
 )
-@pytest.mark.parametrize(("protocol", "size"), CASES)
-def test_controller_restart_restores_data_and_registration(protocol, size):
-    with Nextmini(protocol, size) as net:
-        expected = list(range(1, size + 1))
+def test_controller_restart_restores_registration(restarted_controller):
+    net = restarted_controller
+    expected = list(range(1, net.size + 1))
+    try:
+        until(lambda: net.registrations() == net.size, "nodes reconnecting to the new controller")
+    except TimeoutError:
+        assert all(node.running() for node in net.nodes)
         assert net.hosts[0].ping(net.address(-1))
-        assert net.registrations() == size
-        assert net.registered_ids() == expected
-        net.restart_controller()
-        try:
-            until(lambda: net.registrations() == size, "nodes reconnecting to the new controller")
-        except TimeoutError:
-            assert all(node.running() for node in net.nodes)
-            assert net.hosts[0].ping(net.address(-1))
-            if net.registrations() == 0 and net.registered_ids() == []:
-                raise NoReconnections(
-                    f"{protocol}: ping works after 15 s, but 0/{size} control sessions and no rows in nodes"
-                ) from None
-            raise
-        assert net.hosts[0].ping(net.address(-1))
-        until(lambda: net.registered_ids() == expected, "all nodes registered")
+        if net.registrations() == 0 and net.registered_ids() == expected:
+            raise NoReconnections(
+                f"{net.protocol}: ping works after 15 s, but 0/{net.size} control sessions"
+            ) from None
+        raise
+    assert net.hosts[0].ping(net.address(-1))
+    until(lambda: net.registered_ids() == expected, "all nodes registered")

@@ -21,6 +21,8 @@ Namespace-specific behavior from this example:
 
 ## 1. Generate config files
 
+For a repeat run, save your results and run `./examples/ns-flow/cleanup.sh` from the repository root first. This removes the previous Compose containers so the next run gets a fresh database. Regenerating the files alone leaves the earlier routes, flow counts and completion state in place.
+
 From the repository root, generate the default 136-node / 180-flow configuration:
 
 ```bash

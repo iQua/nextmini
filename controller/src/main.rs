@@ -86,12 +86,23 @@ fn build_neighbor_index(edges: &[(u32, u32)]) -> Vec<Vec<i32>> {
     neighbors
 }
 
+fn reset_requested(args: &[std::ffi::OsString], env: Option<&str>) -> AnyResult<bool> {
+    match args {
+        [] => Ok(matches!(env, Some("1" | "true" | "yes"))),
+        [flag] if flag == "--reset-db" => Ok(true),
+        _ => anyhow::bail!("Usage: controller [--reset-db]"),
+    }
+}
+
 #[tokio::main]
-async fn main() {
+async fn main() -> AnyResult<()> {
     tracing_subscriber::fmt().init();
-    let config = get_config("config.toml");
-    let expected_node_count = config.topology.compute_node_count().unwrap_or(1024);
-    let db_pool = Arc::new(init_db(&config).await);
+    let reset = reset_requested(
+        &std::env::args_os().skip(1).collect::<Vec<_>>(),
+        std::env::var("CONTROLLER_RESET_DB").ok().as_deref(),
+    )?;
+    let mut config = get_config("config.toml")?;
+    let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
 
     let listen_backlog = expected_node_count.saturating_mul(2).clamp(1024, 131_072) as u32;
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.port));
@@ -101,14 +112,9 @@ async fn main() {
         socket.listen(listen_backlog)
     }) {
         Ok(listener) => listener,
-        Err(e) => {
-            error!(
-                "Failed to bind controller port {}: {}. Exiting.",
-                config.port, e
-            );
-            return;
-        }
+        Err(e) => anyhow::bail!("Failed to bind controller port {}: {e}", config.port),
     };
+    let db_pool = Arc::new(init_db(&config, reset).await?);
     info!(
         "The controller is now listening on port {} (backlog requested: {}).",
         config.port, listen_backlog
@@ -116,8 +122,10 @@ async fn main() {
 
     let node_ws: NodeWriterMap = Arc::new(RwLock::new(HashMap::new()));
 
-    let topology_edges = topology::topo::build_topology(&config).unwrap_or_default();
-    let topology_neighbors = Arc::new(build_neighbor_index(&topology_edges));
+    // Connections share the index and no longer need a copy of the full edge list.
+    let topology_neighbors = Arc::new(build_neighbor_index(&std::mem::take(
+        &mut config.topology.edges,
+    )));
     let multicast_snapshot_needed = match sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM groups) OR EXISTS (SELECT 1 FROM group_routes)",
     )
@@ -387,8 +395,13 @@ async fn handle_connection(
                         // Fetch neighbor nodes only (instead of scanning the whole node table). If the
                         // topology has no edges, skip neighbor wiring but still continue with startup
                         // (routes, multicast snapshots, and NodeConnected event emission).
-                        let neighbor_ids =
+                        let mut neighbor_ids =
                             topology_neighbors.get(node_id).cloned().unwrap_or_default();
+                        {
+                            // Stored addresses can outlive the peer's connection.
+                            let live = node_ws.read().await;
+                            neighbor_ids.retain(|id| live.contains_key(&(*id as usize)));
+                        }
 
                         if !neighbor_ids.is_empty() {
                             let nodes: Vec<Node> = match sqlx::query_as(
@@ -627,22 +640,12 @@ async fn handle_connection(
                                     continue;
                                 }
 
-                                // Direct mapping to database schema that matches Metric struct
-                                match sqlx::query(
-                                    r#"
-                                    INSERT INTO metrics (flow_id, local_node_id, remote_node_id, bytes, time_read)
-                                    VALUES ($1, $2, $3, $4, $5)
-                                    "#
-                                )
-                                .bind(metric.flow_id.as_ref())
-                                .bind(metric.local_node_id as i32)
-                                .bind(metric.remote_node_id as i32)
-                                .bind(metric.bytes as i32)
-                                .bind(metric.time_read)
-                                .execute(&*db_pool)
-                                .await {
-                                    Ok(_) => {},
-                                    Err(e) => error!("Failed to insert metric: {}", e)
+                                if let Err(e) = db::insert_metric(&db_pool, &metric).await {
+                                    error!(
+                                        node_id = metric.local_node_id,
+                                        flow_id = ?metric.flow_id,
+                                        "Failed to insert metric: {e}"
+                                    );
                                 }
                             }
                         } else {
@@ -1648,6 +1651,18 @@ mod tests {
             matches!(first, ControllerToDataplane::StartUp { node_id: 1, .. }),
             "the node received {first:?} first"
         );
+    }
+
+    #[test]
+    fn resets_database_only_on_explicit_request() {
+        for env in [None, Some("0"), Some("no"), Some("false"), Some("typo")] {
+            assert!(!reset_requested(&[], env).unwrap());
+            assert!(reset_requested(&["--reset-db".into()], env).unwrap());
+        }
+        for value in ["1", "true", "yes"] {
+            assert!(reset_requested(&[], Some(value)).unwrap());
+        }
+        assert!(reset_requested(&["--reset".into()], None).is_err());
     }
 
     #[test]

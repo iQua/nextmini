@@ -16,7 +16,6 @@ use crate::config;
 use crate::models::{DbFlow, DbFlowRoute, Route};
 use crate::routing;
 use crate::routing::RoutingProtocol;
-use crate::topology::topo;
 
 /// Describes a directed path between two nodes as a list of edges.
 pub type RoutePath = Vec<(u32, u32)>;
@@ -91,7 +90,13 @@ pub fn build_flows_for_node(
         debug!("Building an AddFlow message for flow id {}", flow.id);
 
         let flow_len = match flow.flow_len_type.as_str() {
-            "bytes" => FlowLen::Bytes(flow.flow_len_bytes.unwrap_or(0) as usize),
+            "bytes" => {
+                let Ok(bytes) = usize::try_from(flow.flow_len_bytes.unwrap_or(0)) else {
+                    warn!(flow_id = flow.id, "Skipping flow with invalid byte length.");
+                    continue;
+                };
+                FlowLen::Bytes(bytes)
+            }
             "duration" => FlowLen::Duration(flow.flow_len_duration.unwrap_or(0.0)),
             other => {
                 warn!(
@@ -102,9 +107,13 @@ pub fn build_flows_for_node(
             }
         };
 
+        let Ok(flow_rate) = flow.flow_rate.map(usize::try_from).transpose() else {
+            warn!(flow_id = flow.id, "Skipping flow with invalid byte rate.");
+            continue;
+        };
         let flow_spec = FlowSpec {
             flow_len,
-            flow_rate: flow.flow_rate.map(|r| r as usize),
+            flow_rate,
             flow_weight: flow.flow_weight.map(|w| w as usize),
             transport,
         };
@@ -228,7 +237,7 @@ pub fn build_routes_from_topology(
 
             let (node_ids, _node_map, graph) = create_graph_with_mapping(&bidirectional_edges);
 
-            let mut shortest_path = routing::ShortestPath::new(graph.clone());
+            let shortest_path = routing::ShortestPath::new(graph.clone());
             let mut routes: RouteCollection = Vec::new();
 
             // generates shortest path for every node pair
@@ -238,8 +247,7 @@ pub fn build_routes_from_topology(
                         continue;
                     }
 
-                    let path = shortest_path.compute_route(src_idx, dst_idx);
-                    if path.len() >= 2 {
+                    if let Some(path) = shortest_path.compute_route(src_idx, dst_idx) {
                         // uses node_idx.index() directly as array index
                         let path_edges = path
                             .windows(2)
@@ -448,18 +456,10 @@ pub fn merge_all_routes(config: &config::Config) -> RouteCollection {
         }
     }
 
-    // adds topology routes after implementing (shortest path) routing protocol
-    // obtains all the edges from preset topology and custom edges
-    if let Some(edges) = topo::build_topology(config) {
-        // builds routes from all topology edges using the specified routing protocol
-        let topology_routes = build_routes_from_topology(&edges, &config.routing.protocol);
-
-        for (src_node_id, dst_node_id, route_edges) in topology_routes {
-            if !route_edges.is_empty() {
-                routes.push((src_node_id, dst_node_id, route_edges));
-            }
-        }
-    }
+    routes.extend(build_routes_from_topology(
+        &config.topology.edges,
+        &config.routing.protocol,
+    ));
 
     routes
 }
@@ -840,6 +840,21 @@ mod tests {
     }
 
     #[test]
+    fn shortest_path_skips_unreachable_pairs() {
+        let protocol = Some(config::RoutingProtocol::ShortestPath);
+        let routes = build_routes_from_topology(&[(1, 2), (3, 4)], &protocol);
+        assert_eq!(
+            routes,
+            vec![
+                (1, 2, vec![(1, 2)]),
+                (2, 1, vec![(2, 1)]),
+                (3, 4, vec![(3, 4)]),
+                (4, 3, vec![(4, 3)]),
+            ]
+        );
+    }
+
+    #[test]
     fn test_build_routes_from_topology_none() {
         let routes = build_routes_from_topology(&[(1, 2)], &None);
         assert!(routes.is_empty());
@@ -922,7 +937,7 @@ mod tests {
     fn test_merge_all_routes_includes_topology_routes() {
         let mut config = config::Config::default();
         config.routing.protocol = Some(config::RoutingProtocol::ShortestPath);
-        config.topology.edges = Some(vec![(1, 2)]);
+        config.topology.edges = vec![(1, 2)];
 
         let routes = merge_all_routes(&config);
         assert_eq!(routes.len(), 2);

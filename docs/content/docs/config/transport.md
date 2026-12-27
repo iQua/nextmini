@@ -5,7 +5,7 @@ description: "Select the link protocol on the controller and tune QUIC congestio
 
 ## Controller settings
 
-The [controller](/docs/config/controller) sends the link protocol and scheduling discipline to each node at startup. Put these fields at the top of the controller's `config.toml`, before any TOML table.
+The [controller](/docs/config/controller) sends the link protocol and scheduling discipline to each node at startup. Put these fields at the top of the controller's `config.toml`, before any TOML table. Nodes reject `protocol` and `scheduler_type` in their files and have no `--protocol` or `--scheduler-type` flags.
 
 ```toml
 protocol = "quic"

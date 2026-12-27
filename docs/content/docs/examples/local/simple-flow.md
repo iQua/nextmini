@@ -5,6 +5,8 @@ description: "Run controller-defined flows across four local dataplane container
 
 This example runs a local Docker topology with four Nextmini dataplane nodes (`node1` to `node4`), one controller, and Postgres. The behavior is defined in `examples/simple-flow/controller-config.toml`: TCP transport, FIFO scheduler, `flow_transport = "lossless_unicast"`, and three controller-driven flows from node 1 to node 2.
 
+To repeat the experiment, save any results and run `docker compose down` from the example directory first. The next launch gets a fresh database. A controller restart keeps registered nodes and completed flows.
+
 From the repository root:
 
 ```bash
@@ -22,7 +24,7 @@ docker compose ps
 Check that the controller has registered all four dataplane nodes:
 
 ```bash
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_connected FROM nodes;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
 ```
 
 The expected count is `4`.

@@ -44,7 +44,7 @@ pub async fn new_node_connected(
     let mut config_dispatched = false;
     let mut topology_ready_sent = false;
     let mut start_time = None;
-    let expected_node_count = config.topology.compute_node_count();
+    let expected_node_count = config.topology.n_nodes;
     let needs_node_addresses = config
         .nodes
         .iter()

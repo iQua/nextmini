@@ -17,12 +17,12 @@ use tokio::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use nextmini_messages::lossless_session::{
-    self, LosslessSessionControl, LosslessSessionManifest, LosslessSessionMode, NeedReport,
+    LosslessSessionControl, LosslessSessionManifest, LosslessSessionMode, NeedReport,
 };
 
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::token_bucket::TokenBucket;
-use crate::node::session::api::{InboundFrame, SessionOutcome};
+use crate::node::session::api::{InboundFrame, SessionOutcome, ValidatedFrame};
 use crate::node::session::control;
 use crate::node::session::plan::{BlockPlan, BlockSpan, SymbolGeometry};
 use crate::node::session::runtime::{SenderConfig, SessionConfig, TransportRoute};
@@ -95,6 +95,7 @@ pub(super) struct SenderShared {
     pub(super) ready_grace: Duration,
     pub(super) topology_ready: Option<watch::Receiver<bool>>,
     pub(super) pacer: Option<TokenBucket>,
+    invalid_frames: u64,
 }
 
 /// Concrete sender mode selected from the manifest.
@@ -172,7 +173,7 @@ impl BlockSource {
     }
 }
 
-fn synthetic_payload_byte(offset: u64) -> u8 {
+pub(super) fn synthetic_payload_byte(offset: u64) -> u8 {
     (offset as u8).wrapping_mul(31).wrapping_add(7)
 }
 
@@ -190,8 +191,9 @@ impl SessionSender {
     /// Build sender state from the validated runtime configuration.
     fn new(cfg: SenderConfig, processors: ProcessorHandle) -> Result<Self, &'static str> {
         let manifest = cfg.manifest;
-        let block_size =
-            usize::try_from(manifest.block_size).map_err(|_| "invalid block size in manifest")?;
+        let block_size = manifest.block_size as usize;
+        super::fec_policy::validate_block_size(block_size, &manifest.mode)
+            .map_err(|_| "invalid block size or symbol count in manifest")?;
         let plan = BlockPlan::new(manifest.total_bytes, block_size)
             .map_err(|_| "invalid block plan for sender")?;
         let pacer = cfg.pacing.map(TokenBucket::new);
@@ -229,6 +231,7 @@ impl SessionSender {
                 ready_grace,
                 topology_ready: cfg.topology_ready,
                 pacer,
+                invalid_frames: 0,
             },
             mode,
         })
@@ -263,6 +266,7 @@ impl SessionSender {
         info!(
             session_id = self.shared.session.session_id,
             complete = outcome == SessionOutcome::Completed,
+            invalid_frames = self.shared.invalid_frames,
             "Lossless sender finished"
         );
         outcome
@@ -459,7 +463,8 @@ impl SenderShared {
 
     /// Apply one inbound control frame to the sender state machine.
     fn handle_control<M: ModeHooks>(&mut self, frame: InboundFrame, mode: &mut M) {
-        let Some((_, control)) = lossless_session::decode_control(&frame.bytes) else {
+        let Some(ValidatedFrame::Control(control)) = frame.validate(Some(&self.manifest)) else {
+            self.invalid_frames = self.invalid_frames.saturating_add(1);
             return;
         };
 
@@ -502,22 +507,6 @@ impl SenderShared {
                     warn!(
                         session_id = self.session.session_id,
                         peer_id, "Lossless sender ignored Need from non-quorum peer"
-                    );
-                    return;
-                }
-                if let Err(err) = self
-                    .manifest
-                    .validate_control(&LosslessSessionControl::Need {
-                        round_id,
-                        report: report.clone(),
-                    })
-                {
-                    warn!(
-                        session_id = self.session.session_id,
-                        ?err,
-                        peer_id,
-                        round_id,
-                        "Lossless sender dropped invalid Need for the current manifest"
                     );
                     return;
                 }
@@ -596,6 +585,7 @@ mod tests {
     use tokio::time::Duration;
 
     use crate::node::config::LocalConfig;
+    use nextmini_messages::lossless_session;
 
     #[test]
     #[ignore = "T1 red test scaffold; enable when round state machine lands"]
@@ -706,6 +696,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sender_counts_bad_need_indices_and_counts_before_updating_the_round() {
+        let mut shared = test_sender_shared();
+        shared.active_quorum.record_ready(22);
+        shared.freeze_active_quorum();
+        let mut mode = RecordingMode::default();
+        let need = |end_block_id| {
+            lossless_session::encode_control(
+                7,
+                &LosslessSessionControl::Need {
+                    round_id: 0,
+                    report: NeedReport::Plain {
+                        ranges: vec![lossless_session::MissingBlockRange {
+                            start_block_id: 0,
+                            end_block_id,
+                        }],
+                    },
+                },
+            )
+        };
+        let mut bad_count = need(1);
+        let offset = lossless_session::LosslessSessionHeader::LEN + 5;
+        bad_count[offset..offset + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        for bytes in [need(2), need(u64::MAX), bad_count, need(1)] {
+            shared.handle_control(
+                InboundFrame {
+                    bytes: bytes.into(),
+                    peer_id: Some(22),
+                },
+                &mut mode,
+            );
+        }
+        assert_eq!(shared.invalid_frames, 3);
+        assert_eq!(mode.needs.len(), 1);
+        assert!(
+            matches!(&mode.needs[0], (22, 0, NeedReport::Plain { ranges }) if ranges[0].end_block_id == 1)
+        );
+    }
+
+    #[tokio::test]
     async fn non_quorum_need_is_ignored_after_freeze() {
         let mut shared = test_sender_shared();
         shared.handle_control(
@@ -790,17 +819,20 @@ mod tests {
         assert_eq!(outcome, QuorumWaitOutcome::TimedOut);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ready_grace_completion_only_waits_for_active_quorum() {
-        let processors = ProcessorHandle::new(LocalConfig {
-            node_id: 0,
-            n_nodes: 1,
-            num_packet_processors: 1,
-            channel_capacity: 8,
-            user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-            local_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            ..Default::default()
-        });
+        use crate::node::processor::ProcessorPacket;
+
+        let (processors, mut packets) =
+            ProcessorHandle::new_sequential_stub_for_test(LocalConfig {
+                node_id: 0,
+                n_nodes: 1,
+                num_packet_processors: 1,
+                channel_capacity: 8,
+                user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
+                local_netmask: Ipv4Addr::new(255, 255, 255, 0),
+                ..Default::default()
+            });
         let cfg = SenderConfig {
             session: SessionConfig {
                 session_id: 9,
@@ -831,7 +863,29 @@ mod tests {
             QuorumLiveness::new(Duration::from_millis(50), Duration::from_millis(20));
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-        let sender_task = tokio::spawn(async move { sender.run(&mut ctrl_rx).await });
+        let sender_task = tokio::spawn(async move {
+            let outcome = sender.run(&mut ctrl_rx).await;
+            assert_eq!(sender.shared.active_quorum.active_members(), &[22].into());
+            outcome
+        });
+        let mut next_control = async || {
+            let ProcessorPacket::ProcessPacket(packet) =
+                tokio::time::timeout(Duration::from_secs(1), packets.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected a session packet");
+            };
+            lossless_session::decode_control(packet.tcp_payload().unwrap())
+                .unwrap()
+                .1
+        };
+
+        assert!(matches!(
+            next_control().await,
+            LosslessSessionControl::Manifest { .. }
+        ));
 
         ctrl_tx
             .send(InboundFrame {
@@ -840,7 +894,15 @@ mod tests {
             })
             .await
             .expect("ready control should enqueue");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Need is only valid once the sender has emitted SourceDone for this round.
+        assert_eq!(
+            next_control().await,
+            LosslessSessionControl::SourceDone { round_id: 0 }
+        );
+        assert!(
+            !sender_task.is_finished(),
+            "the ready peer still owes feedback"
+        );
         ctrl_tx
             .send(InboundFrame {
                 bytes: lossless_session::encode_control(
@@ -977,6 +1039,7 @@ mod tests {
             ready_grace: Duration::from_millis(1),
             topology_ready: None,
             pacer: None,
+            invalid_frames: 0,
         }
     }
 

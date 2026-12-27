@@ -5,7 +5,13 @@ use std::fmt::{Display, Formatter};
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use nextmini_messages::lossless_session::NeedReport;
+use nextmini_messages::lossless_session::{
+    self, LosslessSessionBlockSymbol, LosslessSessionControl, LosslessSessionManifest,
+    LosslessSessionMode, NeedReport,
+};
+
+use crate::node::packet::{LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE};
+use crate::node::session::fec_policy;
 
 use crate::node::session::runtime::{
     PreflightError, ReceiverRequest, SenderRequest, TransportRoute,
@@ -25,6 +31,55 @@ pub struct InboundFrame {
     pub peer_id: Option<usize>,
 }
 
+/// Payloads borrow the original frame. Handlers only see indices and sizes that
+/// are valid for the installed manifest and the transport envelope.
+pub(super) enum ValidatedFrame<'a> {
+    Control(LosslessSessionControl),
+    Data(u64, &'a [u8]),
+    Symbol(LosslessSessionBlockSymbol, &'a [u8]),
+}
+
+impl InboundFrame {
+    pub(super) fn validate(
+        &self,
+        manifest: Option<&LosslessSessionManifest>,
+    ) -> Option<ValidatedFrame<'_>> {
+        if self.bytes.len() > MAX_FRAMED_PACKET_SIZE - LOSSLESS_TRANSPORT_OVERHEAD {
+            return None;
+        }
+        if let Some((_, control)) = lossless_session::decode_control(&self.bytes) {
+            match &control {
+                LosslessSessionControl::Manifest { manifest } => {
+                    fec_policy::validate_block_size(manifest.block_size as usize, &manifest.mode)
+                        .ok()?;
+                    if manifest.total_bytes > isize::MAX as u64 {
+                        return None;
+                    }
+                }
+                LosslessSessionControl::Need { report, .. } => {
+                    manifest?.validate_need_report(report).ok()?;
+                }
+                _ => {}
+            }
+            return Some(ValidatedFrame::Control(control));
+        }
+        let manifest = manifest?;
+        match &manifest.mode {
+            LosslessSessionMode::Plain => {
+                let (_, data, payload) = lossless_session::decode_block_data(&self.bytes)?;
+                manifest.validate_block_data(&data, payload.len()).ok()?;
+                Some(ValidatedFrame::Data(data.block_id, payload))
+            }
+            LosslessSessionMode::Fec(fec) => {
+                let (_, symbol, payload) = lossless_session::decode_block_symbol(&self.bytes)?;
+                manifest.validate_block_symbol(&symbol).ok()?;
+                let size = manifest.block_size.div_ceil(fec.symbols_per_block) as usize;
+                (payload.len() == size).then_some(ValidatedFrame::Symbol(symbol, payload))
+            }
+        }
+    }
+}
+
 /// Final outcome reported by a completed lossless session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionOutcome {
@@ -35,7 +90,7 @@ pub enum SessionOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SessionState {
     Running,
-    Finished(SessionOutcome),
+    Finished(Result<SessionOutcome, String>),
 }
 
 /// abort() needs LosslessSessionHandle to talk back to the runtime.
@@ -92,6 +147,11 @@ impl LosslessSessionHandle {
     }
 
     pub async fn wait(&mut self) -> SessionOutcome {
+        self.wait_result().await.unwrap_or(SessionOutcome::Aborted)
+    }
+
+    /// Preserve the local cause of a failed transfer for callers that can surface it.
+    pub async fn wait_result(&mut self) -> Result<SessionOutcome, String> {
         loop {
             match &*self.state_receiver.borrow() {
                 SessionState::Running => {}
@@ -99,7 +159,7 @@ impl LosslessSessionHandle {
             }
 
             if self.state_receiver.changed().await.is_err() {
-                return SessionOutcome::Aborted;
+                return Ok(SessionOutcome::Aborted);
             }
         }
     }
@@ -186,7 +246,7 @@ pub(super) enum LosslessRuntimeMessage {
     /// Report one child session exit back into the runtime actor.
     SessionExited {
         session_id: SessionId,
-        outcome: SessionOutcome,
+        outcome: Result<SessionOutcome, String>,
     },
     /// Update the sender-side topology-ready gate shared by new sessions.
     SetTopologyReady { ready: bool },

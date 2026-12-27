@@ -1,43 +1,47 @@
 // Initiates and builds the network topology.
 use petgraph::graph::{NodeIndex, UnGraph};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tracing::info;
 
 use crate::topology::topo::Result;
 use crate::topology::topo::{TopologyBuilder, TopologyError};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TorusConfig {
-    pub dim: usize,
-    pub n: usize,
+    #[serde(deserialize_with = "deserialize_dimension")]
+    pub dim: u32,
+    pub n: u32,
+}
+
+fn deserialize_dimension<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    let dim = u32::deserialize(deserializer)?;
+    if !(1..=3).contains(&dim) {
+        return Err(serde::de::Error::custom(
+            TopologyError::UnsupportedDimension(dim),
+        ));
+    }
+    Ok(dim)
 }
 
 impl TorusConfig {
-    fn validate_params(dimension: u32, nodes_per_dim: u32) -> Result<()> {
-        if !(1..=3).contains(&dimension) {
-            return Err(TopologyError::UnsupportedDimension(dimension));
-        }
-
+    fn build_edges(dimension: u32, nodes_per_dim: u32) -> Result<Vec<(u32, u32)>> {
         if nodes_per_dim == 0 {
             return Err(TopologyError::InvalidConfig(
-                "nodes_per_dim must be positive".into(),
+                "torus n must be positive".into(),
             ));
         }
+        let total_nodes = nodes_per_dim
+            .checked_pow(dimension)
+            .ok_or_else(|| TopologyError::NumericOverflow("torus n^dim is too large".into()))?;
+        info!("Building {dimension}D Torus topology with {total_nodes} nodes.");
 
-        Ok(())
-    }
-
-    fn calculate_total_nodes(dimension: u32, nodes_per_dim: u32) -> Result<usize> {
-        usize::try_from(nodes_per_dim.pow(dimension))
-            .map_err(|_| TopologyError::NumericOverflow("Total node count overflow".into()))
-    }
-
-    fn build_edges(dimension: u32, nodes_per_dim: u32) -> Result<Vec<(u32, u32)>> {
         // Create empty undirected graph
         let mut graph = UnGraph::<(), ()>::default();
 
         // Add all nodes first
-        let total_nodes = nodes_per_dim.pow(dimension);
         for _ in 0..total_nodes {
             graph.add_node(());
         }
@@ -124,19 +128,6 @@ impl TorusConfig {
 
 impl TopologyBuilder for TorusConfig {
     fn build(&self) -> Result<Vec<(u32, u32)>> {
-        let dimension = self.dim as u32;
-        let nodes_per_dim = self.n as u32;
-
-        Self::validate_params(dimension, nodes_per_dim)?;
-
-        let total_nodes = Self::calculate_total_nodes(dimension, nodes_per_dim)?;
-        info!(
-            "Building {}D Torus topology with {} nodes.",
-            dimension, total_nodes
-        );
-
-        let edges = Self::build_edges(dimension, nodes_per_dim)?;
-
-        Ok(edges)
+        Self::build_edges(self.dim, self.n)
     }
 }

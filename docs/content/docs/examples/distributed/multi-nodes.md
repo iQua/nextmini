@@ -24,7 +24,9 @@ cd /path/to/nextmini/examples/multi-nodes
 rg '^NUM_NODES' generate_compose.py
 ```
 
-If needed, edit `NUM_NODES` in `generate_compose.py`, then regenerate `docker-compose.yml`:
+Before changing the node count, save any results and run `docker compose down --volumes` with the old Compose file. This removes the old services and disposable database so the controller can generate new routes.
+
+Set `NUM_NODES` in `generate_compose.py` and `full_mesh_config.n_nodes` in `controller-config.toml` to the same value. Regenerate `docker-compose.yml`.
 
 ```bash
 python generate_compose.py

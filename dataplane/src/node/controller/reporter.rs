@@ -79,7 +79,7 @@ impl ControllerReporterHandle {
 pub struct ControllerReporter {
     controller: ControllerInterfaceHandle,
     receiver: UnboundedReceiver<FlowMetricMessage>,
-    flow_metrics: AHashMap<FlowId, FlowMetric>,
+    flow_metrics: AHashMap<(FlowId, NodeId, NodeId), u64>,
     interval_secs: u64,
 }
 
@@ -115,15 +115,8 @@ impl ControllerReporter {
                             }).await;
                         }
                         FlowMetricMessage::FlowMetric(metric) => {
-                            let flow_metric = self.flow_metrics.entry(metric.flow_id).or_insert(
-                                FlowMetric {
-                                    flow_id: metric.flow_id,
-                                    local_node_id: metric.local_node_id,
-                                    remote_node_id: metric.remote_node_id,
-                                    bytes: 0,
-                                },
-                            );
-                            flow_metric.bytes += metric.bytes;
+                            let link = (metric.flow_id, metric.local_node_id, metric.remote_node_id);
+                            *self.flow_metrics.entry(link).or_default() += metric.bytes as u64;
                         }
                     }
                 }
@@ -131,30 +124,55 @@ impl ControllerReporter {
                 _ = metrics_tick.tick() => {
                     if !self.flow_metrics.is_empty() {
                         let now = OffsetDateTime::now_utc();
-                        let mut metrics_array = Vec::new();
-
-                        for flow_metric in self.flow_metrics.values() {
-                            metrics_array.push(Metric {
-                                flow_id: flow_metric.flow_id.to_be_bytes(),
-                                bytes: flow_metric.bytes,
-                                local_node_id: flow_metric.local_node_id,
-                                remote_node_id: flow_metric.remote_node_id,
+                        let metrics = self.flow_metrics
+                            .drain()
+                            .map(|((flow_id, local_node_id, remote_node_id), bytes)| Metric {
+                                flow_id: flow_id.to_be_bytes(),
+                                bytes,
+                                local_node_id,
+                                remote_node_id,
                                 time_read: now,
-                            });
-                        }
-
-                        if !metrics_array.is_empty() {
-                            let msg = DataplaneToController::Metrics {
-                                metrics: metrics_array,
-                            };
-
-                            self.controller.send(msg).await;
-                        }
-
-                        self.flow_metrics.clear();
+                            })
+                            .collect();
+                        self.controller.send(DataplaneToController::Metrics { metrics }).await;
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_large_byte_totals_separately_for_each_next_hop() {
+        let (controller, mut reports) = ControllerInterfaceHandle::test_handle();
+        let reporter = ControllerReporterHandle::new(controller, 5);
+        let sample = |remote_node_id, bytes| FlowMetric {
+            flow_id: 1,
+            local_node_id: 2,
+            remote_node_id,
+            bytes,
+        };
+
+        // Drain the initial interval tick before sending a complete reporting window.
+        reporter.send(vec![sample(3, 1)]);
+        reports.recv().await.unwrap();
+        reporter.send(vec![
+            sample(3, 2_000_000_000),
+            sample(4, 42),
+            sample(3, 3_000_000_000),
+        ]);
+        let DataplaneToController::Metrics { metrics } = reports.recv().await.unwrap() else {
+            panic!("expected metrics");
+        };
+        let mut totals: Vec<_> = metrics
+            .iter()
+            .map(|metric| (metric.remote_node_id, metric.bytes))
+            .collect();
+        totals.sort_unstable();
+        assert_eq!(totals, [(3, 5_000_000_000), (4, 42)]);
     }
 }
