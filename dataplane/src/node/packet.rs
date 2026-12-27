@@ -29,7 +29,7 @@ impl PacketBuf {
     }
 
     /// Prepares a writable slice of the requested size for the next read.
-    pub fn prepare_uninit(&mut self, len: usize) -> &mut [u8] {
+    pub fn prepare_for_read(&mut self, len: usize) -> &mut [u8] {
         self.0.resize(len, 0);
         &mut self.0
     }
@@ -64,13 +64,6 @@ impl Deref for PacketBuf {
 
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-#[cfg(feature = "python-extension")]
-impl AsRef<[u8]> for PacketBuf {
-    fn as_ref(&self) -> &[u8] {
-        self.deref()
     }
 }
 
@@ -504,7 +497,7 @@ mod tests {
             PacketBuf::from_vec(vec![1, 2]),
             PacketBuf::from_bytes_mut(BytesMut::from(&[3, 4][..])),
         ] {
-            buf.prepare_uninit(4).copy_from_slice(b"data");
+            buf.prepare_for_read(4).copy_from_slice(b"data");
             buf.as_mut_slice()[0] = b'D';
             assert_eq!(buf.as_slice(), b"Data");
         }
@@ -618,7 +611,7 @@ mod tests {
             b"receive payload",
         );
         let mut buf = PacketBuf::new();
-        buf.prepare_uninit(wire.packet_size)
+        buf.prepare_for_read(wire.packet_size)
             .copy_from_slice(wire.bytes());
         let payload = Packet::new(wire.packet_size, buf)
             .into_tcp_payload_bytes()
@@ -627,7 +620,7 @@ mod tests {
         for _ in 0..4 {
             let mut churn = PacketBuf::new();
             churn
-                .prepare_uninit(crate::node::RECEIVE_BUF_SIZE)
+                .prepare_for_read(crate::node::RECEIVE_BUF_SIZE)
                 .fill(0xFF);
         }
         assert_eq!(&payload[..], b"receive payload");

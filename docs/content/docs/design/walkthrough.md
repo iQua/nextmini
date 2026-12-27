@@ -2240,16 +2240,14 @@ sed -n '1,240p' dataplane/src/node/controller/interface.rs
 ```rust
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-#[cfg(feature = "python-extension")]
-use std::sync::Arc;
 
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use rand::Rng;
 use tokio::net::TcpStream;
-#[cfg(feature = "python-extension")]
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
+#[cfg(feature = "python-extension")]
+use tokio::sync::watch;
 use tokio::time::{Duration, interval, timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async, tungstenite::protocol::Message,
@@ -2279,7 +2277,7 @@ pub struct ControllerInterfaceHandle {
     pub processors: ProcessorHandle,
     northbridge_sender: mpsc::UnboundedSender<DataplaneToController>,
     #[cfg(feature = "python-extension")]
-    python_interface: Arc<Mutex<Option<PythonInterfaceHandle>>>,
+    python_interface: watch::Sender<Option<PythonInterfaceHandle>>,
 }
 
 /// The handle for the controller interface, which allows sending messages to the controller.
@@ -2307,14 +2305,14 @@ impl ControllerInterfaceHandle {
         };
 
         #[cfg(feature = "python-extension")]
-        let python_interface = Arc::new(Mutex::new(None));
+        let (python_interface, python_receiver) = watch::channel(None);
 
         let controller_interface = Self {
             config: config.clone(),
             processors: processors.clone(),
             northbridge_sender,
             #[cfg(feature = "python-extension")]
-            python_interface: python_interface.clone(),
+            python_interface,
         };
 
         let reporter = ControllerReporterHandle::new(
@@ -2363,7 +2361,7 @@ impl ControllerInterfaceHandle {
             reporter: reporter.clone(),
             user_space_client,
             #[cfg(feature = "python-extension")]
-            python_interface,
+            python_interface: python_receiver,
             lossless_runtime: lossless_runtime.clone(),
             group_ip_by_id: HashMap::new(),
             lossless_unicast,

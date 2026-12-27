@@ -23,7 +23,7 @@ const BATCH_SIZE: usize = 128;
 
 pub enum LocalWriter {
     Sequential(SequentialLocalWriter),
-    Concurrent(Box<ConcurrentLocalWriterProducer>),
+    Concurrent(Box<ConcurrentLocalWriter>),
 }
 
 impl LocalWriter {
@@ -38,7 +38,7 @@ impl LocalWriter {
         #[cfg(test)]
         let writer = tests::Sink::Tun(writer);
         if config.feature == Feature::Concurrent && enforce {
-            Self::Concurrent(Box::new(ConcurrentLocalWriterProducer {
+            Self::Concurrent(Box::new(ConcurrentLocalWriter {
                 writer,
                 shutdown_receiver,
                 packet_receiver,
@@ -57,7 +57,7 @@ impl LocalWriter {
     pub async fn run(&mut self) {
         match self {
             LocalWriter::Sequential(writer) => writer.run().await,
-            LocalWriter::Concurrent(writer_producer) => writer_producer.run().await,
+            LocalWriter::Concurrent(writer) => writer.run().await,
         }
     }
 }
@@ -267,7 +267,7 @@ async fn next_gap(gaps: &BTreeSet<(Instant, FlowId)>) {
     tokio::time::sleep_until(deadline).await;
 }
 
-pub struct ConcurrentLocalWriterProducer {
+pub struct ConcurrentLocalWriter {
     #[cfg(not(test))]
     writer: BatchLocalWriter,
     #[cfg(test)]
@@ -278,7 +278,7 @@ pub struct ConcurrentLocalWriterProducer {
     backlog_tolerance: usize,
 }
 
-impl ConcurrentLocalWriterProducer {
+impl ConcurrentLocalWriter {
     pub async fn run(&mut self) {
         let mut flows = HashMap::<FlowId, ReorderQueue>::new();
         let mut gaps = BTreeSet::<(Instant, FlowId)>::new();
@@ -427,7 +427,7 @@ mod tests {
             let (input, packet_receiver) = mpsc::channel(BATCH_SIZE * 3);
             let (shutdown, shutdown_receiver) = broadcast::channel(1);
             let (tx, output) = mpsc::unbounded_channel();
-            let mut writer = ConcurrentLocalWriterProducer {
+            let mut writer = ConcurrentLocalWriter {
                 writer: Sink::Sequences(tx, pause),
                 shutdown_receiver,
                 packet_receiver,

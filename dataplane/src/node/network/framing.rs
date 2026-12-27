@@ -92,7 +92,7 @@ where
     let msg_len = frame_len(len_buf)?;
 
     let mut buf = PacketBuf::new();
-    buf.prepare_uninit(msg_len);
+    buf.prepare_for_read(msg_len);
     reader.read_exact(buf.as_mut_slice()).await?;
 
     Ok(Packet::new(msg_len, buf))

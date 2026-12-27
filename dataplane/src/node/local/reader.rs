@@ -37,7 +37,7 @@ impl LocalReader {
     pub async fn run(&mut self) {
         loop {
             let mut packet_buf = PacketBuf::new();
-            let recv_slice = packet_buf.prepare_uninit(RECEIVE_BUF_SIZE);
+            let recv_slice = packet_buf.prepare_for_read(RECEIVE_BUF_SIZE);
 
             tokio::select! {
                 // also stops when the handle is gone
