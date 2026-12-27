@@ -133,10 +133,10 @@ mod tests {
         let req = serde_json::from_value(serde_json::json!({
             "NodeKey": NodeKey([1;32]), "Auth": {"AuthKey":key.into_string()}
         }))?;
-        assert!(matches!(
-            store::register(&pool, MachineKey([1; 32]), 148, &req).await?,
-            Registration::Created(..)
-        ));
+        let (result, tx) =
+            store::prepare_registration(&pool, MachineKey([1; 32]), 148, &req).await?;
+        assert!(matches!(result, Registration::Created(..)));
+        tx.commit().await?;
         let counts = || {
             sqlx::query_as::<_, (i64, i64)>(
                 "SELECT (SELECT count(*) FROM tailnet_nodes), (SELECT count(*) FROM tailnet_auth_keys)",

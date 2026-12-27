@@ -279,21 +279,8 @@ pub enum Registration {
     WrongMachine,
 }
 
-/// Pass the authenticated handshake capability. Handle logout separately.
-/// A reconnect may still carry a spent key.
-pub async fn register(
-    pool: &PgPool,
-    machine: MachineKey,
-    cap: u16,
-    req: &RegisterRequest,
-) -> Result<Registration, StoreError> {
-    let (result, tx) = prepare_registration(pool, machine, cap, req).await?;
-    tx.commit().await?;
-    Ok(result)
-}
-
-// The tailnet task can abandon a disconnected request until it starts COMMIT.
-pub(super) async fn prepare_registration(
+/// Leave COMMIT to the tailnet task so it can abandon a disconnected request.
+pub async fn prepare_registration(
     pool: &PgPool,
     machine: MachineKey,
     cap: u16,
@@ -551,7 +538,9 @@ mod postgres_tests {
     }
 
     async fn join(pool: &PgPool, n: u8, req: &RegisterRequest) -> Result<Registration, StoreError> {
-        register(pool, MachineKey([n; 32]), 148, req).await
+        let (result, tx) = prepare_registration(pool, MachineKey([n; 32]), 148, req).await?;
+        tx.commit().await?;
+        Ok(result)
     }
 
     #[sqlx::test]
@@ -768,15 +757,14 @@ mod postgres_tests {
         let mut req = request(1, &issue(&pool, "alice").await?);
         join(&pool, 1, &req).await?;
         req.hostinfo.as_mut().unwrap().os = "x".repeat(65);
-        let machine = MachineKey([1; 32]);
         assert!(matches!(
-            register(&pool, machine, 148, &req).await,
+            join(&pool, 1, &req).await,
             Err(StoreError::InvalidHost)
         ));
         drop_tables(&pool).await?;
         req.hostinfo = None;
         assert!(matches!(
-            register(&pool, machine, 148, &req).await,
+            join(&pool, 1, &req).await,
             Err(StoreError::Database(_))
         ));
         Ok(())
