@@ -131,6 +131,8 @@ traffic generators, kernel workers, software interrupts and any unrelated VM
 activity. WireGuard runs in the kernel. Adding process rows alone misses much of
 its CPU cost. The process rows help locate where user and system CPU time went.
 Idle latency has no bulk transfer to normalize against, so its CPU cost is blank.
+The relay now has its own `derper` row, so add it to `headscale` when comparing
+process costs with earlier runs that used Headscale's built-in relay.
 
 Long-running processes use Linux clock ticks over the traffic window. Short-lived
 tools use process accounting through exit. RSS is read from `/proc` one second

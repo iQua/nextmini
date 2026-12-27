@@ -14,8 +14,7 @@ class Headscale:
     def __init__(self, lab, lan):
         self.host = lab.host("control")
         self.host.connect(lan, f"{self.ip}/24")
-        with self.host.bind() as listener:
-            self.port = listener.getsockname()[1]
+        self.port = self.host.port()
         # A failed dial by name can trigger Tailscale's public bootstrap DNS.
         self.url = f"https://{self.ip}:{self.port}"
         self.admission_url = f"{self.url}/verify"

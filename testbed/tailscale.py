@@ -27,9 +27,8 @@ class Relay:
         host = lab.host("relay")
         host.connect(lan, f"{self.ip}/24")
         local_dns(host)
-        with host.bind() as listener, host.bind(kind=socket.SOCK_DGRAM) as stun:
-            self.port = listener.getsockname()[1]
-            self.stun = stun.getsockname()[1]
+        self.port = host.port()
+        self.stun = host.port(socket.SOCK_DGRAM)
         self.daemon = host.start(
             "derper", "derper",
             "-a", f"{self.ip}:{self.port}",
@@ -161,7 +160,7 @@ class Client:
 
     def wait_direct(self, other, underlay):
         self.daemon.wait_for(lambda: self.peer(other), f"peer {other.name}")
-        self.cli("ping", "--until-direct", "--timeout=1s", "-c", "6", other.ip)
+        self.cli("ping", "--until-direct", "--timeout=1s", "-c", "12", other.ip)
         # A discovery pong can precede the first usable encrypted IP path.
         self.daemon.wait_for(
             lambda: self.host.ping(other.ip) and self.direct(other, underlay),
@@ -170,7 +169,7 @@ class Client:
 
     def wait_relay(self, other):
         self.daemon.wait_for(lambda: self.host.ping(other.ip), "kernel ICMP over DERP")
-        result = self.cli("ping", "--until-direct=false", "--timeout=1s", "-c", "1", other.ip)
+        result = self.cli("ping", "--until-direct=false", "--timeout=5s", "-c", "1", other.ip)
         assert "via DERP(lab)" in result, result
 
 
