@@ -3589,6 +3589,10 @@ The controller sets `flow_transport` for the experiment and `protocol` for
 the links between nodes. The links can carry the resulting IPv4 packets over
 TCP, UDP or QUIC. Both keys belong in the controller configuration.
 
+Each TCP link reader uses a 32 KiB buffer for the length prefixes and
+packet bodies. It forwards each complete packet immediately, even if
+only part of the next packet has arrived. The same reader handles TUN traffic.
+
 Nextmini keeps the TCP core in `tcp/` so it can use Netstack3's loss recovery
 without bringing Fuchsia's socket services into the dataplane. The wrapper
 supplies a monotonic clock, packet parsing and buffers. The send and receive

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use ahash::AHashMap;
 use tokio::io::AsyncWriteExt;
 use tokio::io::Result;
-use tokio::io::{ReadHalf, WriteHalf};
+use tokio::io::{BufReader, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
@@ -113,7 +113,7 @@ impl TcpClient {
 }
 
 pub struct TcpReader {
-    stream: ReadHalf<TcpStream>,
+    stream: BufReader<ReadHalf<TcpStream>>,
     processors: ProcessorHandle,
     local_node_id: usize,
     reporter: Option<ControllerReporterHandle>,
@@ -141,7 +141,7 @@ impl TcpReader {
         reporter: Option<ControllerReporterHandle>,
     ) -> Self {
         Self {
-            stream,
+            stream: BufReader::with_capacity(32 * 1024, stream),
             processors,
             local_node_id,
             reporter,
@@ -151,6 +151,11 @@ impl TcpReader {
 
     pub async fn run(mut self) {
         loop {
+            // A buffered frame can skip both socket reads. Keep charging the
+            // cooperative budget for the length and body so the processor can run.
+            for _ in 0..2 {
+                tokio::task::consume_budget().await;
+            }
             match framing::read_packet(&mut self.stream).await {
                 Ok(packet) => {
                     if packet.flow_id == PROBE_FLOW_ID {
@@ -262,6 +267,53 @@ mod tests {
         timeout(Duration::from_secs(1), reader.run())
             .await
             .expect("reader loop should stop after framing error");
+    }
+
+    #[tokio::test]
+    async fn delivers_each_complete_frame_without_waiting_for_more_data() {
+        use crate::node::processor::ProcessorPacket;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (reader, _writer) = tokio::io::split(server);
+        let (processors, mut output) =
+            ProcessorHandle::new_sequential_stub_for_test(Default::default());
+        let task = tokio::spawn(TcpReader::new(reader, processors, 1, None).run());
+
+        let packet = |data: &[u8]| {
+            Packet::build_ipv4_tcp_packet(
+                [10, 0, 0, 1].into(),
+                4000,
+                [10, 0, 0, 2].into(),
+                5000,
+                data,
+            )
+        };
+        let mut frames = Vec::new();
+        framing::write_packets(&mut frames, &[packet(b"first"), packet(b"second")])
+            .await
+            .unwrap();
+        // Hold back the last byte until the first packet arrives. Keep the socket open for both.
+        let (partial, last) = frames.split_at(frames.len() - 1);
+        for (chunk, expected) in [(partial, b"first".as_slice()), (last, b"second".as_slice())] {
+            client.write_all(chunk).await.unwrap();
+            let Some(ProcessorPacket::ProcessPacket(packet)) =
+                timeout(Duration::from_secs(1), output.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("missing packet")
+            };
+            assert_eq!(packet.tcp_payload(), Some(expected));
+        }
+        client.shutdown().await.unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
