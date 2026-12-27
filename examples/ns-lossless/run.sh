@@ -490,7 +490,7 @@ start_controller() {
   echo "Starting controller for case $(basename "$case_dir")."
   (
     cd "${case_dir}/controller-run"
-    RUST_LOG="${RUST_LOG:-info}" exec "$controller_bin"
+    RUST_LOG="${RUST_LOG:-info}" exec "$controller_bin" --reset-db
   ) >"${case_dir}/controller.log" 2>&1 &
   current_controller_pid=$!
   echo "$current_controller_pid" >"${case_dir}/controller.pid"

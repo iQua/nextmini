@@ -98,11 +98,13 @@ The smoke test imports `nextmini_py`, writes and freezes a packet, and checks th
 
 ## Run the controller and dataplane
 
-Prepare a [controller configuration](/docs/config/controller) named `config.toml`. The controller reads `[db]` from this file and resets its tables by default. Point it at a disposable database. Set `CONTROLLER_RESET_DB=false` to keep existing tables.
+Prepare a [controller configuration](/docs/config/controller) named `config.toml` in the working directory. Point `[db]` at a disposable PostgreSQL database. The development Compose files in `controller` and `dataplane/dev_env` publish PostgreSQL on IPv4 loopback (`127.0.0.1`). The controller keeps the experiment across restarts.
 
 ```bash
 cargo run --locked -p controller
 ```
+
+To apply a different set of routes or flows, use a new database or stop the controller and run `cargo run --locked -p controller -- --reset-db` once. This drops and recreates the controller tables and erases the previous results.
 
 In a separate terminal, use a [dataplane configuration](/docs/config/dataplane) with the controller address and network interfaces for your environment. Run TUN and namespace workloads inside a privileged Linux container.
 

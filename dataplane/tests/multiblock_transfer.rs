@@ -241,7 +241,8 @@ async fn plain_receiver_writes_and_reports_complete_after_source_done() {
     timeout(Duration::from_secs(2), receiver_task)
         .await
         .expect("receiver task should stop")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 
     assert_eq!(&*sink.lock().await, b"abcdefghijklmnopqrstuvwx");
 }
@@ -447,7 +448,8 @@ async fn fec_receiver_decodes_and_reports_complete_after_source_done() {
     timeout(Duration::from_secs(2), receiver_task)
         .await
         .expect("receiver task should stop")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 
     assert_eq!(&sink.lock().await[..18], &b"abcdefghijklmnopqr"[..]);
 }

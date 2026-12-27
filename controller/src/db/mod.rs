@@ -18,3 +18,21 @@ pub use notifications::{
 };
 
 pub(crate) use group_routes::{RecomputedGroupRoutes, recompute_group_routes};
+
+pub(crate) async fn insert_metric(
+    pool: &sqlx::PgPool,
+    metric: &nextmini_messages::Metric,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO metrics (flow_id, local_node_id, remote_node_id, bytes, time_read)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(metric.flow_id.as_ref())
+    .bind(i32::try_from(metric.local_node_id)?)
+    .bind(i32::try_from(metric.remote_node_id)?)
+    .bind(i64::try_from(metric.bytes)?)
+    .bind(metric.time_read)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-use nextmini_messages::lossless_session::block_symbol_packet_len;
+use nextmini_messages::lossless_session::{MAX_RAPTORQ_SOURCE_SYMBOLS, block_symbol_packet_len};
 
 use crate::node::packet::{LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE};
 
@@ -21,7 +21,10 @@ impl Display for PlanError {
         match self {
             Self::BlockSizeZero => write!(f, "block_size must be >= 1"),
             Self::SymbolsPerBlockZero => write!(f, "symbols_per_block must be >= 1"),
-            Self::SymbolsPerBlockTooLarge => write!(f, "symbols_per_block does not fit usize"),
+            Self::SymbolsPerBlockTooLarge => write!(
+                f,
+                "symbols_per_block exceeds the RaptorQ limit of {MAX_RAPTORQ_SOURCE_SYMBOLS}"
+            ),
             Self::SymbolSizeTooLarge => write!(f, "symbol payload does not fit a framed packet"),
         }
     }
@@ -156,8 +159,10 @@ impl SymbolGeometry {
             return Err(PlanError::SymbolsPerBlockZero);
         }
 
-        let source_symbols =
-            usize::try_from(symbols_per_block).map_err(|_| PlanError::SymbolsPerBlockTooLarge)?;
+        if symbols_per_block > MAX_RAPTORQ_SOURCE_SYMBOLS {
+            return Err(PlanError::SymbolsPerBlockTooLarge);
+        }
+        let source_symbols = symbols_per_block as usize;
         let symbol_size = block_size.div_ceil(source_symbols);
         if block_symbol_packet_len(symbol_size, LOSSLESS_TRANSPORT_OVERHEAD)
             .is_none_or(|packet_len| packet_len > MAX_FRAMED_PACKET_SIZE)
@@ -250,12 +255,16 @@ mod tests {
     }
 
     #[test]
-    fn symbol_geometry_accepts_large_32_bit_k() {
-        let block_size = 1_073_741_824usize;
-        let symbols = SymbolGeometry::new(block_size, 131_072).expect("large K geometry");
-
-        assert_eq!(symbols.source_symbols(), 131_072);
-        assert_eq!(symbols.symbol_size(), 8192);
+    fn symbol_geometry_enforces_raptorq_source_block_limit() {
+        let symbols = SymbolGeometry::new(56_403 * 8, 56_403).expect("maximum RaptorQ K");
+        assert_eq!(symbols.source_symbols(), 56_403);
+        assert_eq!(symbols.symbol_size(), 8);
+        for k in [56_404, 131_072, u32::MAX] {
+            assert_eq!(
+                SymbolGeometry::new(1_073_741_824, k),
+                Err(PlanError::SymbolsPerBlockTooLarge)
+            );
+        }
     }
 
     #[test]

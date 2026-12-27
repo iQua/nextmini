@@ -97,8 +97,7 @@ route = {reverse}
 
     flow_line = (
         f'flow_spec = {{ flow_len = {{ Bytes = {args.flow_bytes} }}, '
-        f"flow_rate = {args.flow_rate}, flow_weight = {args.flow_weight}, "
-        f'transport = "lossless_unicast" }}'
+        f"flow_rate = {args.flow_rate}, flow_weight = {args.flow_weight} }}"
     )
 
     flows = []

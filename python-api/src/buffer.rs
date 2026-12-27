@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_int;
 
 use bytes::{Bytes, BytesMut};
 use pyo3::exceptions::PyValueError;
@@ -100,7 +100,7 @@ impl PacketView {
     }
 
     unsafe fn __getbuffer__(
-        slf: PyRefMut<'_, Self>,
+        slf: PyRef<'_, Self>,
         view: *mut pyo3::ffi::Py_buffer,
         flags: c_int,
     ) -> PyResult<()> {
@@ -110,41 +110,23 @@ impl PacketView {
             ));
         }
 
-        if (flags & pyo3::ffi::PyBUF_WRITABLE) == pyo3::ffi::PyBUF_WRITABLE {
-            return Err(pyo3::exceptions::PyBufferError::new_err(
-                "PacketView is read-only",
-            ));
+        // SAFETY: CPython provides the output view. FillInfo retains the exporter until
+        // PyBuffer_Release, keeping its immutable Bytes allocation alive for the entire view.
+        let status = unsafe {
+            pyo3::ffi::PyBuffer_FillInfo(
+                view,
+                slf.as_ptr(),
+                slf.inner.as_ptr().cast_mut().cast(),
+                slf.inner.len() as isize,
+                1,
+                flags,
+            )
+        };
+        if status != 0 {
+            return Err(PyErr::fetch(slf.py()));
         }
-
-        let bytes = &slf.inner;
-
-        // Format string for unsigned char buffer protocol
-        static FORMAT: &[u8] = b"B\0";
-
-        unsafe {
-            (*view).buf = bytes.as_ptr() as *mut c_void;
-            (*view).len = bytes.len() as isize;
-            (*view).readonly = 1;
-            (*view).itemsize = 1;
-            // Format string: "B" = unsigned char (required for proper buffer protocol support)
-            (*view).format = FORMAT.as_ptr() as *mut c_char;
-            (*view).ndim = 1;
-            // For 1D contiguous arrays, shape and strides can be NULL (means C-contiguous)
-            // Previously these pointed to stack memory which would be invalid after return
-            (*view).shape = std::ptr::null_mut();
-            (*view).strides = std::ptr::null_mut();
-            (*view).suboffsets = std::ptr::null_mut();
-            (*view).internal = std::ptr::null_mut();
-
-            let obj_ptr = slf.into_ptr();
-            pyo3::ffi::Py_INCREF(obj_ptr);
-            (*view).obj = obj_ptr;
-        }
-
         Ok(())
     }
-
-    unsafe fn __releasebuffer__(&self, _view: *mut pyo3::ffi::Py_buffer) {}
 }
 
 impl PacketView {

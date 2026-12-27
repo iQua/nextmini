@@ -25,10 +25,11 @@ docker compose logs -f external_server
 
 Successful startup is indicated by lines such as `SOCKS5 tunnel established successfully` in `external_client` logs and `Throughput:` in `external_server` logs.
 
-If you want a different number of dataplane nodes, regenerate before rebuilding:
+To change the path length, save any results first. Remove the old project and its disposable database before regenerating the Compose file. Otherwise the controller keeps the old route.
 
 ```bash
 cd examples/splice-test
+docker compose down --volumes
 python nodes.py -n 5
 rg "^route = " controller-config.toml
 rg "target_ip" src/client.rs

@@ -1,13 +1,21 @@
 // Initiates and builds the FatTree network topology.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tracing::info;
 
 use crate::topology::topo::Result;
 use crate::topology::topo::{TopologyBuilder, TopologyError};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FatTreeConfig {
-    pub k: usize,
+    #[serde(deserialize_with = "deserialize_k")]
+    pub k: u32,
+}
+
+fn deserialize_k<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<u32, D::Error> {
+    let k = u32::deserialize(deserializer)?;
+    FatTreeConfig::validate_params(k).map_err(serde::de::Error::custom)?;
+    Ok(k)
 }
 
 impl FatTreeConfig {
@@ -20,20 +28,11 @@ impl FatTreeConfig {
             return Err(TopologyError::InvalidConfig("k must be positive".into()));
         }
 
+        // Both layers together have k³/2 links, indexed using u32.
+        k.checked_mul(k)
+            .and_then(|square| (square / 2).checked_mul(k))
+            .ok_or_else(|| TopologyError::NumericOverflow("fat tree k is too large".into()))?;
         Ok(())
-    }
-
-    fn calculate_params(k: u32) -> Result<(u32, u32, u32)> {
-        let num_layer_switches = k.pow(2) / 2;
-        let layer_switches_per_pod = k / 2;
-        let num_core_switches = k.pow(2) / 4;
-        let core_switches_per_agg = num_core_switches / layer_switches_per_pod;
-
-        Ok((
-            num_layer_switches,
-            layer_switches_per_pod,
-            core_switches_per_agg,
-        ))
     }
 
     fn build_edges(
@@ -96,21 +95,10 @@ impl FatTreeConfig {
 
 impl TopologyBuilder for FatTreeConfig {
     fn build(&self) -> Result<Vec<(u32, u32)>> {
-        let k = u32::try_from(self.k)
-            .map_err(|_| TopologyError::NumericOverflow("FatTree k parameter overflow".into()))?;
-
+        let k = self.k;
         Self::validate_params(k)?;
         info!("Building a FatTree topology with k = {}.", k);
 
-        let (num_layer_switches, layer_switches_per_pod, core_switches_per_agg) =
-            Self::calculate_params(k)?;
-
-        let edges = Self::build_edges(
-            num_layer_switches,
-            layer_switches_per_pod,
-            core_switches_per_agg,
-        );
-
-        Ok(edges)
+        Ok(Self::build_edges(k * k / 2, k / 2, k / 2))
     }
 }

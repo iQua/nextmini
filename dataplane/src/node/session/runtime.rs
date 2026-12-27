@@ -113,6 +113,10 @@ pub struct ReceiverRequest {
 pub struct ReceiverProgress {
     first_payload_unit_at: OnceLock<Instant>,
     object_complete_at: OnceLock<Instant>,
+    #[cfg(feature = "python-extension")]
+    object_ready: tokio::sync::Notify,
+    #[cfg(feature = "python-extension")]
+    pub(super) expected_synthetic_bytes: Option<u64>,
 }
 
 impl ReceiverProgress {
@@ -129,6 +133,23 @@ impl ReceiverProgress {
     /// Record when the receiver first reached local object completion.
     pub fn mark_object_complete(&self) {
         let _ = self.object_complete_at.set(Instant::now());
+        #[cfg(feature = "python-extension")]
+        self.object_ready.notify_one();
+    }
+
+    #[cfg(feature = "python-extension")]
+    pub(crate) fn for_synthetic_payload(size: u64) -> Self {
+        Self {
+            expected_synthetic_bytes: Some(size),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(feature = "python-extension")]
+    pub(crate) async fn wait_for_object(&self) {
+        if self.object_complete_at().is_none() {
+            self.object_ready.notified().await;
+        }
     }
 
     /// Return the timestamp of local object completion, if any.
@@ -364,16 +385,14 @@ impl LosslessRuntime {
             return;
         }
 
-        let control_kind = lossless_session::decode_control(&frame.bytes)
-            .map(|(_, control)| control_kind_name(&control));
-
         match self.deliver_live_receiver(session, frame).await {
             LiveDeliveryOutcome::Delivered => {}
             LiveDeliveryOutcome::Closed(frame) => {
                 if self.replay_completed_receiver(session, &frame).await {
                     return;
                 }
-                if let Some(control_kind) = control_kind {
+                if let Some((_, control)) = lossless_session::decode_control(&frame.bytes) {
+                    let control_kind = control_kind_name(&control);
                     warn!(
                         session_id = session,
                         peer_id = frame.peer_id,
@@ -391,7 +410,8 @@ impl LosslessRuntime {
                     return;
                 }
 
-                if let Some(control_kind) = control_kind {
+                if let Some((_, control)) = lossless_session::decode_control(&frame.bytes) {
+                    let control_kind = control_kind_name(&control);
                     warn!(
                         session_id = session,
                         peer_id = frame.peer_id,
@@ -412,13 +432,13 @@ impl LosslessRuntime {
             entry.abort_handle.abort();
             let _ = entry
                 .state_sender
-                .send(SessionState::Finished(SessionOutcome::Aborted));
+                .send(SessionState::Finished(Ok(SessionOutcome::Aborted)));
         }
         self.completed_receivers.remove(&session_id);
     }
 
-    fn finish_session(&mut self, session_id: SessionId, outcome: SessionOutcome) {
-        let keep_completed_replay = outcome == SessionOutcome::Completed;
+    fn finish_session(&mut self, session_id: SessionId, outcome: Result<SessionOutcome, String>) {
+        let keep_completed_replay = matches!(outcome, Ok(SessionOutcome::Completed));
         if let Some(entry) = self.sessions.remove(&session_id) {
             let _ = entry.state_sender.send(SessionState::Finished(outcome));
         }
@@ -447,7 +467,7 @@ impl LosslessRuntime {
         } else {
             fec_policy::derive_sender_policy(&self.config)?
         };
-        let block_size = fec_policy::validate_block_size(session.block_size)?;
+        let block_size = fec_policy::validate_block_size(session.block_size, &policy.mode)?;
         let plan = BlockPlan::new(req.total_bytes, session.block_size).map_err(|_| {
             PreflightError::InvalidBlockSize {
                 value: session.block_size,
@@ -490,8 +510,8 @@ impl LosslessRuntime {
         );
         tokio::spawn(async move {
             let outcome = match task.await {
-                Ok(outcome) => outcome,
-                Err(_) => SessionOutcome::Aborted,
+                Ok(outcome) => Ok(outcome),
+                Err(_) => Ok(SessionOutcome::Aborted),
             };
             let _ = message_sender
                 .send(LosslessRuntimeMessage::SessionExited {
@@ -563,8 +583,12 @@ impl LosslessRuntime {
         );
         tokio::spawn(async move {
             let outcome = match task.await {
-                Ok(()) => SessionOutcome::Completed,
-                Err(_) => SessionOutcome::Aborted,
+                Ok(Ok(())) => Ok(SessionOutcome::Completed),
+                Ok(Err(cause)) => {
+                    warn!(session_id = sid, local_node_id, %cause, "Lossless receiver failed");
+                    Err(format!("receiver session {sid}: {cause}"))
+                }
+                Err(_) => Ok(SessionOutcome::Aborted),
             };
             let _ = message_sender
                 .send(LosslessRuntimeMessage::SessionExited {
@@ -689,7 +713,9 @@ impl LosslessRuntime {
             return LiveDeliveryOutcome::Missing(frame);
         };
 
-        let inbox = if lossless_session::decode_control(&frame.bytes).is_some() {
+        let inbox = if lossless_session::peek_header(&frame.bytes).is_some_and(|header| {
+            header.kind == lossless_session::LosslessSessionKind::Control as u8
+        }) {
             entry.control_inbox.clone()
         } else if let Some(data_inbox) = &entry.data_inbox {
             data_inbox.clone()

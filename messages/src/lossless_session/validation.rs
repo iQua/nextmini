@@ -1,7 +1,8 @@
 use super::{
     LosslessSessionBlockData, LosslessSessionBlockSymbol, LosslessSessionControl,
     LosslessSessionManifest, LosslessSessionMode, LosslessSessionValidationError,
-    MAX_MANIFEST_TREE_IDS, MAX_NEED_BLOCKS, MAX_NEED_RANGES, NeedReport,
+    MAX_MANIFEST_TREE_IDS, MAX_NEED_BLOCKS, MAX_NEED_RANGES, MAX_RAPTORQ_SOURCE_SYMBOLS,
+    MAX_RAPTORQ_SYMBOL_ID, NeedReport,
 };
 
 impl NeedReport {
@@ -120,6 +121,11 @@ impl LosslessSessionManifest {
             if fec.symbols_per_block == 0 {
                 return Err(LosslessSessionValidationError::ZeroSymbolsPerBlock);
             }
+            if fec.symbols_per_block > MAX_RAPTORQ_SOURCE_SYMBOLS {
+                return Err(LosslessSessionValidationError::TooManySourceSymbols {
+                    count: fec.symbols_per_block,
+                });
+            }
             if fec.tree_ids.is_empty() {
                 return Err(LosslessSessionValidationError::FecTreeIdsEmpty);
             }
@@ -196,6 +202,11 @@ impl LosslessSessionManifest {
             return Err(LosslessSessionValidationError::BlockSymbolRequiresFecMode);
         };
         self.validate_block_id(symbol.block_id)?;
+        if symbol.symbol_id > MAX_RAPTORQ_SYMBOL_ID {
+            return Err(LosslessSessionValidationError::SymbolIdOutOfRange {
+                symbol_id: symbol.symbol_id,
+            });
+        }
         if !fec.tree_ids.contains(&symbol.tree_id) {
             return Err(
                 LosslessSessionValidationError::BlockSymbolTreeIdNotAdvertised {
@@ -217,19 +228,13 @@ impl LosslessSessionManifest {
                 if self.mode.is_fec() && !ranges.is_empty() {
                     return Err(LosslessSessionValidationError::NeedRequiresPlainMode);
                 }
-                NeedReport::Plain {
-                    ranges: ranges.clone(),
-                }
-                .validate_against_total_blocks(self.total_blocks)
+                report.validate_against_total_blocks(self.total_blocks)
             }
             NeedReport::Fec { blocks } => {
                 if !self.mode.is_fec() && !blocks.is_empty() {
                     return Err(LosslessSessionValidationError::NeedRequiresFecMode);
                 }
-                NeedReport::Fec {
-                    blocks: blocks.clone(),
-                }
-                .validate_against_total_blocks(self.total_blocks)
+                report.validate_against_total_blocks(self.total_blocks)
             }
         }
     }
@@ -338,6 +343,21 @@ mod tests {
             unknown.validate(),
             Err(LosslessSessionValidationError::UnknownFecScheme { scheme: 99 })
         );
+    }
+
+    #[test]
+    fn symbol_validation_enforces_the_24_bit_encoding_symbol_id() {
+        let manifest = fec_manifest();
+        let mut symbol = LosslessSessionBlockSymbol {
+            block_id: 0,
+            symbol_id: (1 << 24) - 1,
+            tree_id: 1,
+        };
+        assert!(manifest.validate_block_symbol(&symbol).is_ok());
+        for invalid in [1 << 24, u32::MAX] {
+            symbol.symbol_id = invalid;
+            assert!(manifest.validate_block_symbol(&symbol).is_err());
+        }
     }
 
     #[test]

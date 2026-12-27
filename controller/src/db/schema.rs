@@ -1,19 +1,17 @@
 use anyhow::Result as AnyResult;
-use sqlx::{Pool, Postgres};
+use sqlx::PgConnection;
 use tracing::{info, warn};
 
-pub(super) async fn apply_schema(pool: &Pool<Postgres>) -> AnyResult<()> {
+pub(super) async fn apply_schema(conn: &mut PgConnection) -> AnyResult<()> {
     for &statement in SCHEMA_BOOTSTRAP {
-        sqlx::query(statement).execute(pool).await?;
+        sqlx::query(statement).execute(&mut *conn).await?;
     }
 
     Ok(())
 }
 
-/// Drops all controller-owned tables and reapplies schema bootstrap.
-///
-/// Intended for dev/test via `CONTROLLER_RESET_DB`.
-pub(super) async fn reset_db(pool: &Pool<Postgres>) -> AnyResult<()> {
+/// Called only on an explicit reset, within the startup transaction.
+pub(super) async fn reset_db(conn: &mut PgConnection) -> AnyResult<()> {
     warn!("Resetting controller database - dropping tables and reapplying schema...");
 
     // Drop controller-owned tables so schema bootstrap can be reapplied.
@@ -39,11 +37,10 @@ pub(super) async fn reset_db(pool: &Pool<Postgres>) -> AnyResult<()> {
         ("routes", "DROP TABLE IF EXISTS routes CASCADE"),
         ("nodes", "DROP TABLE IF EXISTS nodes CASCADE"),
     ] {
-        sqlx::query(sql).execute(pool).await?;
+        sqlx::query(sql).execute(&mut *conn).await?;
         info!("Dropped table {}.", table);
     }
 
-    apply_schema(pool).await?;
     Ok(())
 }
 
@@ -64,7 +61,7 @@ CREATE TABLE IF NOT EXISTS flows (
     flow_len_type TEXT NOT NULL CHECK (flow_len_type IN ('bytes', 'duration')),
     flow_len_bytes BIGINT,
     flow_len_duration DOUBLE PRECISION,
-    flow_rate INTEGER,
+    flow_rate BIGINT,
     flow_weight INTEGER,
     start_time BIGINT,
     finish_time BIGINT,
@@ -96,9 +93,23 @@ CREATE TABLE IF NOT EXISTS metrics (
     flow_id BYTEA NOT NULL,
     local_node_id INTEGER NOT NULL,
     remote_node_id INTEGER NOT NULL,
-    bytes INTEGER NOT NULL,
+    bytes BIGINT NOT NULL,
     time_read TIMESTAMP WITH TIME ZONE NOT NULL
 )
+"#,
+    // CREATE TABLE IF NOT EXISTS does not change the types of existing columns.
+    r#"
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'metrics'::regclass
+               AND attname = 'bytes' AND atttypid = 'integer'::regtype) THEN
+        ALTER TABLE metrics ALTER COLUMN bytes TYPE BIGINT;
+    END IF;
+    IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'flows'::regclass
+               AND attname = 'flow_rate' AND atttypid = 'integer'::regtype) THEN
+        ALTER TABLE flows ALTER COLUMN flow_rate TYPE BIGINT;
+    END IF;
+END $$
 "#,
     r#"
 CREATE TABLE IF NOT EXISTS app_flows (
@@ -252,10 +263,76 @@ EXECUTE FUNCTION notify_flow_trigger_function()
 
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests {
-    use super::apply_schema;
     use crate::db::{add_group_member, create_group, load_group_members, remove_group_member};
     use sqlx::PgPool;
     use sqlx::types::time::OffsetDateTime;
+
+    async fn apply_schema(pool: &PgPool) -> anyhow::Result<()> {
+        let mut conn = pool.acquire().await?;
+        super::apply_schema(&mut conn).await
+    }
+
+    #[sqlx::test]
+    async fn metric_bytes_survive_the_wire_and_insert_without_wrapping(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        apply_schema(&pool).await?;
+        let mut metric = nextmini_messages::Metric {
+            flow_id: [1; 16],
+            local_node_id: 1,
+            remote_node_id: 2,
+            bytes: 3_000_000_000,
+            time_read: OffsetDateTime::now_utc(),
+        };
+        for bytes in [3_000_000_000, 5_000_000_000, i64::MAX as u64] {
+            metric.bytes = bytes;
+            let decoded = rmp_serde::from_slice(&rmp_serde::to_vec(&metric)?)?;
+            crate::db::insert_metric(&pool, &decoded).await?;
+        }
+        let stored: Vec<i64> = sqlx::query_scalar("SELECT bytes FROM metrics ORDER BY id")
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(stored, [3_000_000_000, 5_000_000_000, i64::MAX]);
+        metric.bytes = u64::MAX;
+        assert!(crate::db::insert_metric(&pool, &metric).await.is_err());
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn upgrades_existing_byte_columns_without_losing_samples(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        apply_schema(&pool).await?;
+        sqlx::query("ALTER TABLE metrics ALTER COLUMN bytes TYPE INTEGER")
+            .execute(&pool)
+            .await?;
+        sqlx::query("ALTER TABLE flows ALTER COLUMN flow_rate TYPE INTEGER")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO metrics (flow_id, local_node_id, remote_node_id, bytes, time_read)
+                     VALUES ('sample', 1, 2, 2147483647, now())",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_rate)
+                     VALUES (1, 2, 'bytes', 12345)",
+        )
+        .execute(&pool)
+        .await?;
+        apply_schema(&pool).await?;
+        apply_schema(&pool).await?;
+        let bytes: i64 = sqlx::query_scalar("SELECT bytes FROM metrics")
+            .fetch_one(&pool)
+            .await?;
+        let rate: i64 = sqlx::query_scalar("SELECT flow_rate FROM flows")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(bytes, 2_147_483_647);
+        assert_eq!(rate, 12_345);
+        Ok(())
+    }
 
     // SQLx creates a separate database per test using DATABASE_URL.
     #[sqlx::test]

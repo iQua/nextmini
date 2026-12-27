@@ -33,7 +33,7 @@ pub struct DbFlow {
     pub flow_len_type: String,
     pub flow_len_bytes: Option<i64>,
     pub flow_len_duration: Option<f64>,
-    pub flow_rate: Option<i32>,
+    pub flow_rate: Option<i64>,
     pub flow_weight: Option<i32>,
 }
 
