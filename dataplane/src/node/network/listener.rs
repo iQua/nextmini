@@ -28,25 +28,28 @@ pub(super) fn startup_failed(protocol: &str, addr: &str, error: impl std::fmt::D
     }
 }
 
-/// Each listening socket has its own budget. Reject excess peers immediately
-/// so a full set of silent connections cannot block the accept loop.
+/// Each listening socket has its own budget. Further peers wait for a free slot,
+/// because they do not dial again. The deadline frees the slots of silent peers.
 #[derive(Default)]
 pub(super) struct Handshakes(JoinSet<()>);
 
 impl Handshakes {
-    pub(super) fn spawn(
+    pub(super) async fn spawn(
         &mut self,
         peer: SocketAddr,
         handshake: impl Future<Output = io::Result<()>> + Send + 'static,
     ) {
-        while let Some(result) = self.0.try_join_next() {
-            if let Err(error) = result {
-                error!(%error, "Handshake task failed");
+        loop {
+            let finished = if self.0.len() < MAX_PENDING_HANDSHAKES {
+                self.0.try_join_next()
+            } else {
+                self.0.join_next().await
+            };
+            match finished {
+                Some(Ok(())) => {}
+                Some(Err(error)) => error!(%error, "Handshake task failed"),
+                None => break,
             }
-        }
-        if self.0.len() >= MAX_PENDING_HANDSHAKES {
-            warn!(%peer, "Too many pending handshakes, closing connection");
-            return;
         }
 
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
@@ -76,7 +79,7 @@ where
         if let Err(error) = stream.set_nodelay(true) {
             warn!(%peer, %error, "Failed to set TCP_NODELAY on accepted stream");
         }
-        pending.spawn(peer, handshake(stream));
+        pending.spawn(peer, handshake(stream)).await;
     }
 }
 

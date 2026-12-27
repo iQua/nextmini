@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use tokio::sync::broadcast;
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::listener::MAX_PENDING_HANDSHAKES;
 use super::quic::QuicServer;
 use super::scope::TransportScope;
 use super::tcp::TcpServer;
@@ -41,12 +43,19 @@ async fn listen_tcp() -> (
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (rx, server) = serve_tcp(listener);
+    (addr, rx, server)
+}
+
+fn serve_tcp(
+    listener: TcpListener,
+) -> (broadcast::Receiver<ProcessorMessage>, AbortOnDropHandle<()>) {
     let config = LocalConfig::default();
     let processors = ProcessorHandle::new(config.clone());
     let rx = processors.broadcast_sender().subscribe();
     let server = TcpServer::new(config, processors, reporter());
     let task = tokio::spawn(async move { server.serve(listener).await });
-    (addr, rx, AbortOnDropHandle::new(task))
+    (rx, AbortOnDropHandle::new(task))
 }
 
 #[tokio::test]
@@ -77,16 +86,18 @@ async fn tcp_accepts_a_valid_peer_past_silent_and_invalid_handshakes() {
 async fn tcp_bounds_pending_handshakes_and_releases_slots_after_the_deadline() {
     let (addr, mut rx, _server) = listen_tcp().await;
     let mut pending = Vec::new();
-    for _ in 0..super::listener::MAX_PENDING_HANDSHAKES {
+    for _ in 0..MAX_PENDING_HANDSHAKES {
         pending.push(TcpStream::connect(addr).await.unwrap());
     }
-    let mut extra = TcpStream::connect(addr).await.unwrap();
-    assert_eq!(
-        timeout(WAIT, extra.read(&mut [0]))
+    let mut peer = TcpStream::connect(addr).await.unwrap();
+    peer.write_all(&TransportScope::Tree(1).encode_handshake(3))
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), rx.recv())
             .await
-            .expect("excess connection was not closed")
-            .unwrap(),
-        0
+            .is_err(),
+        "a handshake started without a free slot"
     );
 
     tokio::time::pause();
@@ -99,11 +110,35 @@ async fn tcp_bounds_pending_handshakes_and_releases_slots_after_the_deadline() {
     })
     .await
     .expect("silent connections outlived the handshake deadline");
-    let mut peer = TcpStream::connect(addr).await.unwrap();
-    peer.write_all(&TransportScope::Tree(1).encode_handshake(3))
-        .await
-        .unwrap();
     expect_join(&mut rx).await;
+}
+
+#[tokio::test]
+async fn tcp_admits_every_valid_peer_of_a_burst_above_the_handshake_limit() {
+    // Every handshake has arrived before the only worker accepts the first peer.
+    let peers = MAX_PENDING_HANDSHAKES + 36;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut streams = Vec::new();
+    for id in 1..=peers {
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        peer.write_all(&TransportScope::Default.encode_handshake(id))
+            .await
+            .unwrap();
+        streams.push(peer);
+    }
+
+    let (mut rx, _server) = serve_tcp(listener);
+    let mut joined = HashSet::new();
+    while joined.len() < peers {
+        match timeout(WAIT, rx.recv()).await {
+            Ok(Ok(ProcessorMessage::AddNode { scoped_node, .. })) => {
+                joined.insert(scoped_node.remote_node_id);
+            }
+            _ => panic!("only {} of {peers} valid peers joined", joined.len()),
+        }
+    }
 }
 
 #[tokio::test]

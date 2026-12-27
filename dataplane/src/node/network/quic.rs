@@ -65,7 +65,7 @@ impl QuicServer {
                 continue;
             };
             let links = self.0.clone();
-            pending.spawn(peer, async move {
+            let handshake = async move {
                 let _ = connection.keep_alive(true);
                 let stream = connection
                     .accept_bidirectional_stream()
@@ -75,7 +75,8 @@ impl QuicServer {
                         std::io::Error::other("connection closed before first stream")
                     })?;
                 links.handshake(stream, NetworkStream::Quic).await
-            });
+            };
+            pending.spawn(peer, handshake).await;
         }
     }
 }
