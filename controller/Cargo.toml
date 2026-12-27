@@ -18,7 +18,7 @@ nextmini-messages.workspace = true
 petgraph = "0.8.3"
 rmp-serde.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = [
     "runtime-tokio", "tls-rustls", "postgres", "derive", "json", "time",

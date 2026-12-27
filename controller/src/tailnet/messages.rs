@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, fmt, net::SocketAddr, ops::Not};
 
 use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 use super::keys::{DiscoKey, MachineKey, NodeKey};
 
@@ -100,12 +101,6 @@ pub(super) const MAX_ENDPOINTS: usize = 64;
 
 // Clients retry rejected snapshots unchanged. Keep usable addresses in preference order.
 fn endpoints<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Entry {
-        Address(SocketAddr),
-        Invalid(IgnoredAny),
-    }
     struct Endpoints;
     impl<'de> Visitor<'de> for Endpoints {
         type Value = Vec<SocketAddr>;
@@ -121,11 +116,12 @@ fn endpoints<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Erro
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut addresses = Vec::new();
             while addresses.len() < MAX_ENDPOINTS {
-                let Some(entry) = seq.next_element()? else {
+                // Skip non-strings without recursively materializing arbitrary JSON.
+                let Some(entry) = seq.next_element::<Box<RawValue>>()? else {
                     return Ok(addresses);
                 };
                 // A zone index only has meaning on the reporting machine.
-                if let Entry::Address(addr) = entry
+                if let Ok(addr) = serde_json::from_str(entry.get())
                     && !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0)
                 {
                     addresses.push(addr);
@@ -395,6 +391,21 @@ mod tests {
             let ports: Vec<_> = req.endpoints.iter().map(SocketAddr::port).collect();
             assert_eq!(ports, (1..=64).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn skips_nested_non_address_entries_without_building_them() {
+        let invalid = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+        let json = format!(
+            r#"{{"NodeKey":"{}","Endpoints":[{},"192.0.2.1:1"]}}"#,
+            NodeKey([1; 32]),
+            invalid
+        );
+        let req = from_str::<MapRequest>(&json).unwrap();
+        assert_eq!(
+            req.endpoints,
+            ["192.0.2.1:1".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]
