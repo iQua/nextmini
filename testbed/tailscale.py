@@ -1,177 +1,207 @@
-"""Local Headscale, including its own HTTPS DERP and STUN server."""
+"""Stock Tailscale clients with one private relay and no Internet access."""
 
+import hashlib
 import json
 import shutil
 import socket
+import ssl
 from pathlib import Path
 
 from .adapters import Direct
-from .lab import run
+from .headscale import Headscale
+
+
+def local_dns(host):
+    # ip netns exec bind-mounts these files only for processes in this host.
+    etc = Path("/etc/netns") / host.ns
+    etc.mkdir(parents=True)
+    host.lab.callback(shutil.rmtree, etc)
+    (etc / "hosts").write_text("127.0.0.1 localhost\n")
+    (etc / "resolv.conf").write_text("nameserver 127.0.0.1\n")
+
+
+class Relay:
+    ip = "192.0.2.253"
+
+    def __init__(self, lab, lan, control):
+        host = lab.host("relay")
+        host.connect(lan, f"{self.ip}/24")
+        local_dns(host)
+        with host.bind() as listener, host.bind(kind=socket.SOCK_DGRAM) as stun:
+            self.port = listener.getsockname()[1]
+            self.stun = stun.getsockname()[1]
+        self.daemon = host.start(
+            "derper", "derper",
+            "-a", f"{self.ip}:{self.port}",
+            "-http-port", "-1",
+            "-stun-port", str(self.stun),
+            "-hostname", self.ip,
+            "-certmode", "manual",
+            "-certdir", lab.path,
+            "-c", lab.path / "derper.json",
+            "-verify-client-url", control.admission_url,
+            "-verify-client-url-fail-open=false",
+            SSL_CERT_FILE=str(control.cert),
+        )
+        # In manual mode with an IP hostname, derper makes its own certificate.
+        self.daemon.wait_for(
+            lambda: host.run("ss", "-Hlnt", "sport", "=", f":{self.port}"), "DERP listener"
+        )
+        pem = (lab.path / f"{self.ip}.crt").read_text()
+        self.cert_name = "sha256-raw:" + hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
+
+class Tailnet:
+    def __init__(self, lab, lan):
+        self.lab = lab
+        self.lan = lan
+        self.control = Headscale(lab, lan)
+        self.relay = Relay(lab, lan, self.control)
+        self.control.start(self.relay)
+        self.user = self.control.create_user("testbed")
+
+    def client(self, host, name, *, key=None, locked=True):
+        return Client(self, host, name, key or self.control.join_key(self.user), locked)
+
+
+class Client:
+    def __init__(self, net, host, name, key, locked):
+        self.net = net
+        self.host = host
+        self.name = name
+        self.key = key
+        local_dns(host)
+        self.state = net.lab.path / name
+        self.state.mkdir(mode=0o700)
+        self.sock = self.state / "tailscaled.sock"
+        self.config = self.state / "config.json"
+        self.config.write_text(
+            json.dumps(
+                {
+                    "Version": "alpha0",
+                    "ServerURL": net.control.url,
+                    "AuthKey": f"file:{key}",
+                    "Hostname": name,
+                    "Locked": locked,
+                    "acceptDNS": False,
+                    "AutoUpdate": {"Check": False, "Apply": False},
+                }
+            )
+        )
+        self.net.lab.callback(self.check_dns)
+        self.start()
+
+    def start(self):
+        self.sock.unlink(missing_ok=True)
+        self.daemon = self.host.start(
+            f"tailscaled{self.name.removeprefix('node')}",
+            "tailscaled",
+            f"--statedir={self.state}",
+            f"--socket={self.sock}",
+            f"--config={self.config}",
+            "--port=0",
+            "--no-logs-no-support",
+            SSL_CERT_FILE=str(self.net.control.cert),
+            TS_NO_LOGS_NO_SUPPORT="1",
+            TS_PANIC_IF_HIT_MAIN_CONTROL="1",
+            TS_DISABLE_PORTMAPPER="1",
+            # The default HTTP-first dial triggers public bootstrap DNS on refusal.
+            TS_FORCE_NOISE_443="1",
+        )
+
+    def restart(self):
+        self.daemon.stop()
+        self.check_dns()
+        self.start()
+        self.wait_ready()
+
+    def cli(self, *args):
+        return self.host.run("tailscale", f"--socket={self.sock}", *args)
+
+    def status(self):
+        return json.loads(self.cli("status", "--json"))
+
+    def check_dns(self):
+        if "trying bootstrapDNS" in self.daemon.log.read_text():
+            raise RuntimeError(f"{self.name} attempted public bootstrap DNS")
+
+    def wait_ready(self):
+        def online():
+            if self.sock.is_socket():
+                status = self.status()
+                if status["BackendState"] == "Running":
+                    return next(ip for ip in status["TailscaleIPs"] if ":" not in ip)
+
+        self.ip = self.daemon.wait_for(online, "logged in")
+        regions = json.loads(self.cli("debug", "derp-map"))["Regions"]
+        if set(regions) != {"999"}:
+            raise RuntimeError("Unexpected DERP regions")
+        (node,) = regions["999"]["Nodes"]
+        relay = self.net.relay
+        if (
+            node["HostName"] != relay.ip
+            or node["IPv4"] != relay.ip
+            or node["CertName"] != relay.cert_name
+            or node["DERPPort"] != relay.port
+            or node["STUNPort"] != relay.stun
+        ):
+            raise RuntimeError("Unexpected DERP node")
+
+    def peer(self, other):
+        status = self.status()
+        if status["BackendState"] != "Running":
+            raise RuntimeError(f"{self.name} is not running")
+        for peer in (status.get("Peer") or {}).values():
+            if other.ip in peer["TailscaleIPs"]:
+                return peer
+
+    def direct(self, other, underlay):
+        peer = self.peer(other)
+        return peer and peer.get("CurAddr", "").startswith(underlay + ":")
+
+    def wait_direct(self, other, underlay):
+        self.daemon.wait_for(lambda: self.peer(other), f"peer {other.name}")
+        self.cli("ping", "--until-direct", "--timeout=1s", "-c", "6", other.ip)
+        # A discovery pong can precede the first usable encrypted IP path.
+        self.daemon.wait_for(
+            lambda: self.host.ping(other.ip) and self.direct(other, underlay),
+            f"kernel ICMP over tailscale0 via {underlay}",
+        )
+
+    def wait_relay(self, other):
+        self.daemon.wait_for(lambda: self.host.ping(other.ip), "kernel ICMP over DERP")
+        result = self.cli("ping", "--until-direct=false", "--timeout=1s", "-c", "1", other.ip)
+        assert "via DERP(lab)" in result, result
+
+
+def block_udp(host, peer):
+    # Leave STUN and control access up.
+    host.run("iptables", "-I", "OUTPUT", "-p", "udp", "-d", peer, "-j", "DROP")
 
 
 class Tailscale(Direct):
     def start(self):
         super().start()
-        path = self.lab.path
-        control = self.lab.host("control")
-        control.connect(self.lan, "192.0.2.254/24")
-        port = control.port()
-        url = f"https://control.test:{port}"
-        run(
-            "openssl",
-            "req",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-x509",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=control.test",
-            "-addext",
-            "subjectAltName=DNS:control.test",
-            "-keyout",
-            "tls.key",
-            "-out",
-            "tls.crt",
-            cwd=path,
-        )
-        config = path / "headscale.yaml"
-        config.write_text(f"""server_url: {url}
-listen_addr: 192.0.2.254:{port}
-metrics_listen_addr: 127.0.0.1:0
-grpc_listen_addr: 127.0.0.1:0
-unix_socket: {path}/headscale.sock
-tls_cert_path: {path}/tls.crt
-tls_key_path: {path}/tls.key
-noise:
-  private_key_path: {path}/noise.key
-database:
-  type: sqlite
-  sqlite:
-    path: {path}/headscale.db
-prefixes:
-  v4: 100.64.0.0/10
-  v6: fd7a:115c:a1e0::/48
-dns:
-  magic_dns: false
-  override_local_dns: false
-disable_check_updates: true
-auto_update:
-  enabled: false
-logtail:
-  enabled: false
-derp:
-  urls: []
-  paths: []
-  auto_update_enabled: false
-  server:
-    enabled: true
-    region_id: 999
-    region_code: lab
-    region_name: Testbed
-    verify_clients: true
-    automatically_add_embedded_derp_region: true
-    ipv4: 192.0.2.254
-    stun_listen_addr: 192.0.2.254:{control.port(socket.SOCK_DGRAM)}
-    private_key_path: {path}/derp.key
-""")
-        hs = ("headscale", "-c", config)
-        server = control.start("headscale", *hs, "serve")
-        server.wait_for(lambda: (path / "headscale.sock").is_socket(), "Headscale socket")
-        user = json.loads(control.run(*hs, "users", "create", "testbed", "-o", "json"))
-        self.sockets = []
-        self.nodes = []
-        for i, host in enumerate(self.hosts):
-            # ip netns exec bind-mounts these files only for processes in this host.
-            etc = Path("/etc/netns") / host.ns
-            etc.mkdir(parents=True)
-            self.lab.callback(shutil.rmtree, etc)
-            (etc / "hosts").write_text("127.0.0.1 localhost\n192.0.2.254 control.test\n")
-            (etc / "resolv.conf").write_text("nameserver 127.0.0.1\n")
-            state = path / f"ts{i}"
-            state.mkdir(mode=0o700)
-            auth = control.run(
-                *hs, "preauthkeys", "create", "--user", str(user["id"]), "-o", "json"
-            )
-            (state / "auth").write_text(json.loads(auth)["key"])
-            (state / "config.json").write_text(
-                json.dumps(
-                    {
-                        "Version": "alpha0",
-                        "ServerURL": url,
-                        "AuthKey": f"file:{state}/auth",
-                        "Hostname": f"node{i + 1}",
-                        "acceptDNS": False,
-                        "AutoUpdate": {"Check": False, "Apply": False},
-                    }
-                )
-            )
-            sock = state / "tailscaled.sock"
-            self.sockets.append(sock)
-            self.nodes.append(
-                host.start(
-                    f"tailscaled{i + 1}",
-                    "tailscaled",
-                    f"--statedir={state}",
-                    f"--socket={sock}",
-                    f"--config={state}/config.json",
-                    "--port=0",
-                    "--no-logs-no-support",
-                    SSL_CERT_FILE=str(path / "tls.crt"),
-                    TS_NO_LOGS_NO_SUPPORT="1",
-                    TS_PANIC_IF_HIT_MAIN_CONTROL="1",
-                    TS_DISABLE_PORTMAPPER="1",
-                    # The default HTTP-first dial triggers public bootstrap DNS on refusal.
-                    TS_FORCE_NOISE_443="1",
-                )
-            )
-
-    def cli(self, i, *args):
-        return self.hosts[i].run("tailscale", f"--socket={self.sockets[i]}", *args)
-
-    def _online(self, i):
-        if self.sockets[i].is_socket():
-            status = json.loads(self.cli(i, "status", "--json"))
-            if status["BackendState"] == "Running" and status.get("Peer"):
-                return next(ip for ip in status["TailscaleIPs"] if ":" not in ip)
+        self.net = Tailnet(self.lab, self.lan)
+        self.clients = [self.net.client(host, f"node{i + 1}") for i, host in enumerate(self.hosts)]
 
     def wait_ready(self):
-        self.ips = []
-        for i, node in enumerate(self.nodes):
-            self.ips.append(node.wait_for(lambda i=i: self._online(i), "logged in with a peer"))
-            regions = json.loads(self.cli(i, "debug", "derp-map"))["Regions"]
-            if set(regions) != {"999"} or regions["999"]["Nodes"][0]["HostName"] != "control.test":
-                raise RuntimeError("Unexpected DERP map")
-        self.cli(0, "ping", "--until-direct", "--timeout=1s", "-c", "6", self.address(1))
-        # A discovery pong can precede the first usable encrypted IP path.
-        for i, node in enumerate(self.nodes):
-            node.wait_for(
-                lambda i=i: self.hosts[i].ping(self.address(1 - i)), "kernel ICMP over tailscale0"
-            )
+        for client in self.clients:
+            client.wait_ready()
+        for i, client in enumerate(self.clients):
+            client.wait_direct(self.clients[1 - i], self.underlay[1 - i])
         self.check_direct()
 
     def check_direct(self):
-        for i, node in enumerate(self.nodes):
-            status = json.loads(self.cli(i, "status", "--json"))
-            (peer,) = status["Peer"].values()
-            if not peer.get("CurAddr", "").startswith(self.underlay[1 - i] + ":"):
+        for i, client in enumerate(self.clients):
+            if not client.direct(self.clients[1 - i], self.underlay[1 - i]):
                 raise RuntimeError("No direct Tailscale path")
-            if "trying bootstrapDNS" in node.log.read_text():
-                raise RuntimeError("tailscaled attempted public bootstrap DNS")
+            client.check_dns()
 
     def address(self, i):
-        return self.ips[i]
+        return self.clients[i].ip
 
     def check_derp(self):
-        # Block only the peer path. STUN and control access stay up.
         for i, host in enumerate(self.hosts):
-            host.run(
-                "iptables", "-I", "OUTPUT", "-p", "udp", "-d", self.underlay[1 - i], "-j", "DROP"
-            )
-        result = self.cli(
-            0, "ping", "--until-direct=false", "--timeout=1s", "-c", "12", self.ips[1]
-        )
-        assert "via DERP(lab)" in result, result
+            block_udp(host, self.underlay[1 - i])
+        self.clients[0].wait_relay(self.clients[1])
