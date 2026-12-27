@@ -3595,6 +3595,10 @@ without bringing Fuchsia's socket services into the dataplane. The wrapper
 supplies a monotonic clock, packet parsing and buffers. The send and receive
 buffers grow as needed up to 1 MiB and 2 MiB respectively.
 
+The only remaining use of smoltcp is in
+`dataplane/src/node/local/writer_tso.rs`, where the Linux local interface
+uses it to read IPv4 and UDP packet headers.
+
 A node accepts up to 256 simultaneous server flows. It allocates a slot only
 for a valid SYN. The tasks in `dataplane/src/node/flow/` wait for packets,
 queue space, cancellation or the next TCP or pacing deadline. A connection
