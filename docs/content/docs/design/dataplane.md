@@ -26,7 +26,7 @@ Both processor and connector tasks consume in short batches: they handle one ite
 
 The connector is a separate actor with its own queue and its own `RoutingTable`. In max mode, once routing chooses connector egress, it hands the packet to the task that owns the TCP connection of the flow, or starts one. See [Max mode](#max-mode). A route miss in the connector is still treated as a hard miss: the packet is dropped, and the dataplane logs the reason rather than inventing a fallback.
 
-Local packet delivery follows a short chain: route resolution produces next hops, the processor clones packets for local multicast fan-out, then each copy is sent. If the next hop is local, the flow may continue through lossless delivery, local interface write for `local_address`, or user-space TCP send. If the next hop is remote, that hop’s scheduler is invoked.
+Local packet delivery follows a short chain: route resolution produces next hops, the processor clones packets for local multicast fan-out, then each copy is sent. If the next hop is local, the flow may continue through lossless delivery, local interface write for `local_address`, or user-space TCP send. If the next hop is remote, the packet goes to that hop’s scheduler. With `channel_backpressure`, it first waits in a queue for that hop alone, so a full scheduler does not hold up packets for other hops. `fanout_pending_capacity` sets the length of that queue.
 
 ## Processor Route Resolution
 

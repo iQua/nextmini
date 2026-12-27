@@ -121,7 +121,8 @@ pub enum ProcessorMessage {
     AddNode {
         scoped_node: ScopedNode,
         scheduler: SchedulerHandle,
-        dispatcher: FanoutDispatcher,
+        /// Present only with backpressure. Otherwise nothing waits for a full scheduler.
+        dispatcher: Option<FanoutDispatcher>,
     },
     ConnectLocalInterface(LocalInterfaceHandle),
     ConnectServerHandle(Arc<UserSpaceServer>),
@@ -202,13 +203,13 @@ impl ProcessorHandle {
             ProcessorHandle::Sequential(handle) => &handle.config,
             ProcessorHandle::Concurrent(handle) => &handle.config,
         };
-        let capacity = config.effective_fanout_pending_capacity();
-        let dispatcher = FanoutDispatcher::new(
-            scoped_node,
-            scheduler.clone(),
-            capacity,
-            config.channel_backpressure,
-        );
+        let dispatcher = config.channel_backpressure.then(|| {
+            FanoutDispatcher::new(
+                scoped_node,
+                scheduler.clone(),
+                config.effective_fanout_pending_capacity(),
+            )
+        });
         let _ = self.broadcast_sender().send(ProcessorMessage::AddNode {
             scoped_node,
             scheduler,
@@ -1133,7 +1134,6 @@ impl PacketReceiver {
 #[derive(Clone, Debug)]
 pub struct FanoutDispatcher {
     sender: mpsc::Sender<Packet>,
-    backpressure: bool,
     stats: Arc<FanoutDispatcherStats>,
     abort_handle: tokio::task::AbortHandle,
 }
@@ -1196,12 +1196,7 @@ impl FanoutDispatcherStats {
 }
 
 impl FanoutDispatcher {
-    fn new(
-        scoped_node: ScopedNode,
-        scheduler: SchedulerHandle,
-        capacity: usize,
-        backpressure: bool,
-    ) -> Self {
+    fn new(scoped_node: ScopedNode, scheduler: SchedulerHandle, capacity: usize) -> Self {
         let (sender, mut receiver) = mpsc::channel(capacity);
         let stats = Arc::new(FanoutDispatcherStats::new(scoped_node));
         let drain_task = tokio::spawn(async move {
@@ -1215,7 +1210,6 @@ impl FanoutDispatcher {
 
         Self {
             sender,
-            backpressure,
             stats,
             abort_handle,
         }
@@ -1226,31 +1220,25 @@ impl FanoutDispatcher {
     }
 
     async fn send(&self, packet: Packet) {
-        if self.backpressure {
-            match self.sender.try_send(packet) {
-                Ok(()) => {
-                    self.record_pending();
-                }
-                Err(mpsc::error::TrySendError::Full(packet)) => {
-                    self.stats.record_stall_entry();
-                    let blocked_at = Instant::now();
-                    let result = self.sender.send(packet).await;
-                    self.stats.record_blocked(blocked_at.elapsed());
-                    match result {
-                        Ok(()) => self.record_pending(),
-                        Err(e) => {
-                            error!("FanoutDispatcher: channel closed; dropping packet: {e}");
-                        }
+        match self.sender.try_send(packet) {
+            Ok(()) => {
+                self.record_pending();
+            }
+            Err(mpsc::error::TrySendError::Full(packet)) => {
+                self.stats.record_stall_entry();
+                let blocked_at = Instant::now();
+                let result = self.sender.send(packet).await;
+                self.stats.record_blocked(blocked_at.elapsed());
+                match result {
+                    Ok(()) => self.record_pending(),
+                    Err(e) => {
+                        error!("FanoutDispatcher: channel closed; dropping packet: {e}");
                     }
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    error!("FanoutDispatcher: channel closed; dropping packet");
-                }
             }
-        } else if let Err(e) = self.sender.try_send(packet) {
-            error!("FanoutDispatcher: channel full or closed; dropping packet: {e}");
-        } else {
-            self.record_pending();
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                error!("FanoutDispatcher: channel closed; dropping packet");
+            }
         }
     }
 
@@ -1393,7 +1381,9 @@ impl Processor {
                 scheduler,
                 dispatcher,
             } => {
-                if let Some(replaced) = self.fanout_dispatchers.insert(scoped_node, dispatcher) {
+                if let Some(dispatcher) = dispatcher
+                    && let Some(replaced) = self.fanout_dispatchers.insert(scoped_node, dispatcher)
+                {
                     // Reconnects re-register the scoped node. Abort the old drain task so packets
                     // queued for the dead scheduler are discarded instead of leaking into the new
                     // connection, matching pre-dispatcher replacement semantics.
@@ -1565,13 +1555,15 @@ impl Processor {
         } else {
             let scope = TransportScope::from_packet(&packet);
             let key = ScopedNode::new(next_hop_id, scope);
-            if let Some(dispatcher) = self.fanout_dispatchers.get(&key).cloned() {
+            if let Some(dispatcher) = self.fanout_dispatchers.get(&key) {
                 dispatcher.send(packet).await;
+            } else if let Some(scheduler) = self.schedulers.get(&key) {
+                scheduler.send(packet).await;
             } else {
                 error!(
                     next_hop_id,
                     ?scope,
-                    "No fan-out dispatcher available for scoped remote transport"
+                    "No scheduler available for scoped remote transport"
                 );
             }
         }
@@ -1768,12 +1760,11 @@ mod tests {
                 let scheduler = SchedulerHandle::new_for_test(blocked_sender, true);
                 ProcessorMessage::AddNode {
                     scoped_node,
-                    dispatcher: FanoutDispatcher::new(
+                    dispatcher: Some(FanoutDispatcher::new(
                         scoped_node,
                         scheduler.clone(),
                         FANOUT_PENDING_CAPACITY,
-                        true,
-                    ),
+                    )),
                     scheduler,
                 }
             })
@@ -1786,12 +1777,11 @@ mod tests {
                 let scheduler = SchedulerHandle::new_for_test(healthy_sender, true);
                 ProcessorMessage::AddNode {
                     scoped_node,
-                    dispatcher: FanoutDispatcher::new(
+                    dispatcher: Some(FanoutDispatcher::new(
                         scoped_node,
                         scheduler.clone(),
                         FANOUT_PENDING_CAPACITY,
-                        true,
-                    ),
+                    )),
                     scheduler,
                 }
             })
@@ -1857,7 +1847,7 @@ mod tests {
             ))
             .expect("failed to prefill scheduler channel");
         let scheduler = SchedulerHandle::new_for_test(scheduler_sender, true);
-        let dispatcher = FanoutDispatcher::new(scoped_node, scheduler, 1, true);
+        let dispatcher = FanoutDispatcher::new(scoped_node, scheduler, 1);
 
         dispatcher
             .send(make_multicast_fec_packet(dst_ip, TREE_ID, 0))
@@ -1905,47 +1895,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fanout_without_backpressure_drops_when_pending_capacity_is_full() {
-        const SENTINEL: u8 = u8::MAX;
-        const TREE_ID: u16 = 7;
-
-        let dst_ip = Ipv4Addr::new(10, 0, 0, 3);
-        let scoped_node = ScopedNode::new(3, TransportScope::Tree(TREE_ID));
+    async fn packets_reach_the_scheduler_directly_without_backpressure() {
+        let mut config = base_config(OperatingMode::Normal);
+        config.channel_backpressure = false;
+        let next_hop = 3;
+        let (_packet_sender, packet_receiver) = mpsc::channel(1);
+        let (broadcast_sender, broadcast_receiver) = broadcast::channel(8);
+        let (sync_ack_sender, _sync_ack_receiver) = mpsc::unbounded_channel();
+        let mut processor = Processor::new(
+            PacketReceiver::Sequential(packet_receiver),
+            broadcast_receiver,
+            sync_ack_sender,
+            config.clone(),
+        );
+        let (processor_sender, _processor_receiver) = mpsc::channel(1);
+        let (connector_sender, _connector_receiver) = mpsc::channel(1);
+        let mut handle = make_sequential_handle(config, processor_sender, connector_sender);
+        let mut messages = broadcast_sender.subscribe();
+        handle.broadcast_sender = broadcast_sender;
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(1);
-        scheduler_sender
-            .try_send(SchedulerReaderMessage::InboundPacket(
-                make_multicast_fec_packet(dst_ip, TREE_ID, SENTINEL),
-            ))
-            .expect("failed to prefill scheduler channel");
-        // Keep the scheduler lossless here so the observed drop is specifically the
-        // dispatcher's legacy non-backpressured full-channel behavior.
-        let scheduler = SchedulerHandle::new_for_test(scheduler_sender, true);
-        let dispatcher = FanoutDispatcher::new(scoped_node, scheduler, 1, false);
+        ProcessorHandle::Sequential(handle)
+            .add_node(
+                next_hop,
+                TransportScope::Default,
+                SchedulerHandle::new_for_test(scheduler_sender, false),
+            )
+            .unwrap();
+        processor.handle_message(messages.try_recv().unwrap()).await;
 
-        dispatcher
-            .send(make_multicast_fec_packet(dst_ip, TREE_ID, 0))
-            .await;
-        wait_for_dispatcher_capacity(&dispatcher, 1).await;
-        dispatcher
-            .send(make_multicast_fec_packet(dst_ip, TREE_ID, 1))
-            .await;
-        dispatcher
-            .send(make_multicast_fec_packet(dst_ip, TREE_ID, 2))
-            .await;
-
-        assert_eq!(
-            recv_scheduler_sequence(&mut scheduler_receiver).await,
-            SENTINEL
-        );
-        assert_eq!(recv_scheduler_sequence(&mut scheduler_receiver).await, 0);
-        assert_eq!(recv_scheduler_sequence(&mut scheduler_receiver).await, 1);
-        assert!(
-            timeout(Duration::from_millis(50), scheduler_receiver.recv())
-                .await
-                .is_err(),
-            "non-backpressured dispatcher should drop the packet that exceeds capacity"
-        );
-        assert_eq!(dispatcher.stats.admitted_packets.load(Ordering::Relaxed), 2);
+        // No other task gets a turn here, so the scheduler must have the first packet at once.
+        // It has room for one packet, and the second one is dropped.
+        for port in [4000, 4001] {
+            let packet = Packet::build_ipv4_tcp_packet(
+                Ipv4Addr::new(10, 0, 0, 1),
+                port,
+                Ipv4Addr::new(10, 0, 0, 3),
+                5000,
+                b"x",
+            );
+            processor.send_packet(packet, next_hop).await;
+            assert_eq!(scheduler_receiver.len(), 1);
+        }
+        let SchedulerReaderMessage::InboundPacket(packet) = scheduler_receiver.try_recv().unwrap();
+        assert_eq!(packet.flow_id.src_port(), 4000);
     }
 
     #[tokio::test]
@@ -1972,7 +1964,6 @@ mod tests {
             scoped_node,
             scheduler,
             config.effective_fanout_pending_capacity(),
-            true,
         );
 
         dispatcher
@@ -2021,7 +2012,7 @@ mod tests {
 
         let (old_scheduler_sender, _old_scheduler_receiver) = mpsc::channel(1);
         let old_scheduler = SchedulerHandle::new_for_test(old_scheduler_sender, true);
-        let old_dispatcher = FanoutDispatcher::new(scoped_node, old_scheduler.clone(), 1, true);
+        let old_dispatcher = FanoutDispatcher::new(scoped_node, old_scheduler.clone(), 1);
         let shared_dispatcher = old_dispatcher.clone();
         assert!(
             old_dispatcher
@@ -2034,7 +2025,7 @@ mod tests {
             .handle_message(ProcessorMessage::AddNode {
                 scoped_node,
                 scheduler: old_scheduler,
-                dispatcher: shared_dispatcher,
+                dispatcher: Some(shared_dispatcher),
             })
             .await;
 
@@ -2043,7 +2034,7 @@ mod tests {
         processor
             .handle_message(ProcessorMessage::AddNode {
                 scoped_node,
-                dispatcher: FanoutDispatcher::new(scoped_node, new_scheduler.clone(), 1, true),
+                dispatcher: Some(FanoutDispatcher::new(scoped_node, new_scheduler.clone(), 1)),
                 scheduler: new_scheduler,
             })
             .await;
