@@ -2,7 +2,7 @@
 //! The Noise server accepts capability 148 and up. Peer maps, browser login
 //! and MagicDNS are not served yet.
 //!
-//! Limit request bodies to 1 MiB before parsing. The store limits host names to
+//! Limit HTTP/2 request bodies to 64 KiB. The store limits host names to
 //! 255 bytes and rejects NUL in host and user names. Streaming map requests
 //! never update stored data. Logout expiry is unchecked text in the client's
 //! time zone, so parse it with its offset before deciding whether to log out.

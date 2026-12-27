@@ -301,15 +301,19 @@ async fn disconnect_during_commit_preserves_the_node_and_spends_the_grant(
 }
 
 #[sqlx::test]
-async fn discovery_rejects_oversized_http1_bodies(pool: PgPool) {
-    let (addr, _) = listen(&pool).await;
-    let request = "GET /key HTTP/1.1\r\nHost: local\r\nContent-Length: 1048577\r\n\r\n";
-    assert!(outer(addr, request).await.starts_with("HTTP/1.1 413"));
-    let chunked = format!(
-        "GET /key HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n100001\r\n{}\r\n0\r\n\r\n",
-        "a".repeat(1024 * 1024 + 1)
-    );
-    assert!(outer(addr, &chunked).await.starts_with("HTTP/1.1 413"));
+async fn discovery_and_upgrade_refuse_http1_bodies_without_reading_them(pool: PgPool) {
+    let (addr, server) = listen(&pool).await;
+    let (init, _) = client_handshake(server, 1);
+    for request in [GET_KEY.to_owned(), upgrade_request(&init)] {
+        for header in ["Content-Length: 1", "Transfer-Encoding: chunked"] {
+            // Do not send the body. The headers alone must produce a refusal.
+            let request = request.replace("\r\n\r\n", &format!("\r\n{header}\r\n\r\n"));
+            let reply = timeout(Duration::from_secs(2), outer(addr, &request))
+                .await
+                .unwrap();
+            assert!(reply.starts_with("HTTP/1.1 413"));
+        }
+    }
 }
 
 #[sqlx::test]
@@ -341,11 +345,11 @@ async fn handshake_and_http_limits_leave_the_listener_usable(pool: PgPool) -> an
     );
     let path = "/machine/register";
     assert_eq!(
-        post(&a, path, vec![0; 1024 * 1024 + 1]).await.0,
+        post(&a, path, vec![0; 64 * 1024 + 1]).await.0,
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(
-        post(&a, path, vec![0; 1024 * 1024]).await.0,
+        post(&a, path, vec![0; 64 * 1024]).await.0,
         StatusCode::BAD_REQUEST
     );
     let mut invalid = request(1, "invalid");

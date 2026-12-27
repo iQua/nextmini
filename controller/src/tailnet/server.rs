@@ -16,7 +16,7 @@ use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use sqlx::PgPool;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -35,7 +35,7 @@ use super::state::{Answer, Tailnet};
 use super::stream::NoiseStream;
 
 const HEADERS: usize = 8 * 1024;
-const BODY: usize = 1024 * 1024;
+const BODY: usize = 64 * 1024;
 const PROTOCOL: &str = "tailscale-control-protocol";
 type Reply = Response<Full<Bytes>>;
 type Call = (RegisterRequest, oneshot::Sender<Reply>);
@@ -143,15 +143,13 @@ async fn upgrade(
     busy: bool,
 ) -> Result<Option<Session>> {
     let (tx, mut rx) = mpsc::channel(1);
-    let tx = &tx;
-    let service = service_fn(|mut req: Request<Incoming>| async move {
-        Ok::<_, Infallible>(if busy {
+    let service = service_fn(|req| {
+        let reply = if busy {
             unavailable()
-        } else if let Err(code) = read_body(req.body_mut()).await {
-            response(code, "")
         } else {
-            outer(req, key, tx)
-        })
+            outer(req, key, &tx)
+        };
+        std::future::ready(Ok::<_, Infallible>(reply))
     });
     http1::Builder::new()
         .keep_alive(false)
@@ -176,6 +174,9 @@ fn outer(
     key: &ServerKey,
     tx: &mpsc::Sender<(OnUpgrade, Handshake)>,
 ) -> Reply {
+    if !req.body().is_end_stream() {
+        return response(StatusCode::PAYLOAD_TOO_LARGE, "");
+    }
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/key") => {
             return json(&KeyResponse {
@@ -217,15 +218,6 @@ fn outer(
 
 async fn serve((stream, machine, cap): Session, state: Tailnet, changes: mpsc::Sender<(Id, bool)>) {
     let (tx, mut calls) = mpsc::channel::<Call>(1);
-    let service = service_fn(move |req| {
-        let tx = tx.clone();
-        async move { Ok::<_, Infallible>(inner(req, tx).await) }
-    });
-    let http = http2::Builder::new(TokioExecutor::new())
-        .max_header_list_size(HEADERS as u32)
-        .max_concurrent_streams(16)
-        .serve_connection(TokioIo::new(stream), service);
-
     // Keep driving HTTP/2 while serializing registration attempts on this connection.
     let registrations = async {
         while let Some((req, mut reply)) = calls.recv().await {
@@ -233,18 +225,28 @@ async fn serve((stream, machine, cap): Session, state: Tailnet, changes: mpsc::S
                 _ = reply.closed() => continue,
                 answer = state.register(machine, cap, req) => answer,
             };
-            match answer {
-                Answer::Registered(_) | Answer::LoggedOut => {
-                    let registered = matches!(answer, Answer::Registered(_));
-                    let _ = changes.send((tokio::task::id(), registered)).await;
-                }
-                Answer::Refused => sleep(Duration::from_secs(1)).await,
-                _ => {}
+            if matches!(answer, Answer::Registered(_) | Answer::LoggedOut) {
+                let registered = matches!(answer, Answer::Registered(_));
+                let _ = changes.send((tokio::task::id(), registered)).await;
             }
-            let _ = reply.send(registration(answer));
+            let _ = reply.send(registration(answer).await);
         }
     };
-    tokio::select! { _ = http => {}, _ = registrations => {} }
+    tokio::select! { _ = serve_http2(stream, tx) => {}, _ = registrations => {} }
+}
+
+async fn serve_http2(stream: impl AsyncRead + AsyncWrite + Unpin, tx: mpsc::Sender<Call>) {
+    let service = service_fn(move |req| {
+        let tx = tx.clone();
+        async move { Ok::<_, Infallible>(inner(req, tx).await) }
+    });
+    let _ = http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Duration::from_secs(30))
+        .max_header_list_size(HEADERS as u32)
+        .max_concurrent_streams(16)
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
 }
 
 // Keep one bounded buffer even when a peer sends many very small frames.
@@ -290,7 +292,13 @@ async fn inner(req: Request<Incoming>, tx: mpsc::Sender<Call>) -> Reply {
     rx.await.unwrap_or_else(|_| unavailable())
 }
 
-fn registration(answer: Answer) -> Reply {
+async fn registration(answer: Answer) -> Reply {
+    if matches!(
+        answer,
+        Answer::Refused | Answer::MissingKey | Answer::NotFound
+    ) {
+        sleep(Duration::from_secs(1)).await;
+    }
     match answer {
         Answer::Registered(name) => {
             let id = user_id(&name);
@@ -353,6 +361,55 @@ mod handshake_tests {
     use crate::tailnet::noise::tests::client_handshake;
     use tokio::io::AsyncReadExt;
     use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_keys_and_wrong_machines_wait_like_refused_keys() {
+        let mut delays = Vec::new();
+        for (answer, status) in [
+            (Answer::MissingKey, StatusCode::OK),
+            (Answer::NotFound, StatusCode::NOT_FOUND),
+            (Answer::Refused, StatusCode::OK),
+        ] {
+            let start = Instant::now();
+            let reply = registration(answer).await;
+            assert_eq!(reply.status(), status);
+            delays.push(start.elapsed());
+        }
+        assert_eq!(delays, [Duration::from_secs(1); 3]);
+        let start = Instant::now();
+        let busy = registration(Answer::Busy).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[RETRY_AFTER], "1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_http2_connections_must_answer_a_ping_after_thirty_seconds() -> Result<()> {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (tx, _calls) = mpsc::channel(1);
+        let task = tokio::spawn(serve_http2(server, tx));
+        // Send the client preface and empty SETTINGS. Leave the ping unanswered.
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await?;
+        let start = Instant::now();
+        timeout(Duration::from_secs(31), async {
+            loop {
+                let mut header = [0; 9];
+                client.read_exact(&mut header).await?;
+                let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                if header[3] == 6 {
+                    assert_eq!((length, header[4]), (8, 0));
+                    return Ok::<_, std::io::Error>(());
+                }
+                client.read_exact(&mut vec![0; length as usize]).await?;
+            }
+        })
+        .await??;
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        timeout(Duration::from_secs(21), task).await??;
+        Ok(())
+    }
 
     pub(super) fn upgrade_request(init: &[u8]) -> String {
         format!(
