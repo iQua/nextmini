@@ -121,9 +121,12 @@ async fn sender_preflight_rejects_unframeable_blocks_in_each_mode() {
             if size == max_block {
                 assert_eq!(result, Ok(123), "{mode:?} should fit");
             } else {
+                let Err(StartError::Preflight(error)) = result else {
+                    panic!("{mode:?} block size {size} should fail preflight: {result:?}");
+                };
                 assert!(
-                    matches!(result, Err(StartError::Preflight(_))),
-                    "{mode:?} block size {size} was accepted: {result:?}"
+                    error.to_string().contains(&format!("{max_block} bytes")),
+                    "{mode:?} error omitted the block size limit: {error}"
                 );
             }
         }

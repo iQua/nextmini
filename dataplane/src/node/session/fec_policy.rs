@@ -4,7 +4,7 @@ use std::fmt::{Display, Formatter};
 
 use nextmini_messages::lossless_session::{
     LosslessSessionFecMode, LosslessSessionMode, MAX_MANIFEST_TREE_IDS, MAX_RAPTORQ_SOURCE_SYMBOLS,
-    block_data_frame_len,
+    block_data_frame_len, block_symbol_packet_len,
 };
 
 use crate::node::config::LosslessConfig;
@@ -15,7 +15,7 @@ use crate::node::session::plan::{PlanError, SymbolGeometry};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightError {
     InvalidBlockSize { value: usize },
-    BlockSizeTooLarge { value: usize },
+    BlockSizeTooLarge { value: usize, max: usize },
     ZeroSymbolsPerBlock,
     TooManySymbolsPerBlock { value: u32 },
     MissingTreeIds,
@@ -38,13 +38,16 @@ pub(super) fn validate_block_size(
         return Err(PreflightError::InvalidBlockSize { value: block_size });
     }
 
-    let too_large = PreflightError::BlockSizeTooLarge { value: block_size };
+    let too_large = |max| PreflightError::BlockSizeTooLarge {
+        value: block_size,
+        max,
+    };
     match mode {
         LosslessSessionMode::Plain => {
-            if block_size
-                > MAX_FRAMED_PACKET_SIZE - LOSSLESS_TRANSPORT_OVERHEAD - block_data_frame_len(0)
-            {
-                return Err(too_large);
+            let max =
+                MAX_FRAMED_PACKET_SIZE - LOSSLESS_TRANSPORT_OVERHEAD - block_data_frame_len(0);
+            if block_size > max {
+                return Err(too_large(max));
             }
         }
         LosslessSessionMode::Fec(fec) => {
@@ -54,12 +57,21 @@ pub(super) fn validate_block_size(
                     PlanError::SymbolsPerBlockTooLarge => PreflightError::TooManySymbolsPerBlock {
                         value: fec.symbols_per_block,
                     },
-                    _ => too_large.clone(),
+                    PlanError::SymbolSizeTooLarge => {
+                        let overhead = block_symbol_packet_len(0, LOSSLESS_TRANSPORT_OVERHEAD)
+                            .expect("fixed symbol headers fit in usize");
+                        too_large(
+                            (MAX_FRAMED_PACKET_SIZE - overhead) * fec.symbols_per_block as usize,
+                        )
+                    }
+                    PlanError::BlockSizeZero => {
+                        PreflightError::InvalidBlockSize { value: block_size }
+                    }
                 },
             )?;
         }
     }
-    u32::try_from(block_size).map_err(|_| too_large)
+    u32::try_from(block_size).map_err(|_| too_large(u32::MAX as usize))
 }
 
 /// Derive the sender's transfer mode from the local runtime configuration.
@@ -119,10 +131,10 @@ impl Display for PreflightError {
             Self::InvalidBlockSize { value } => {
                 write!(f, "block_size must be >= 1 (got {value})")
             }
-            Self::BlockSizeTooLarge { value } => {
+            Self::BlockSizeTooLarge { value, max } => {
                 write!(
                     f,
-                    "block_size {value} exceeds the framed packet limit for this transfer mode"
+                    "block_size {value} exceeds the limit of {max} bytes for this transfer mode"
                 )
             }
             Self::TooManySymbolsPerBlock { value } => {
