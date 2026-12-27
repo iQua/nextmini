@@ -6,7 +6,7 @@ use hyper::Uri;
 use serde::{Deserialize, Serialize};
 use tokio_rustls::TlsAcceptor;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TailnetConfig {
     pub listen: SocketAddr,
@@ -16,14 +16,24 @@ pub struct TailnetConfig {
     pub tls_key: Option<PathBuf>,
 }
 
+impl std::fmt::Debug for TailnetConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TailnetConfig")
+            .field("listen", &self.listen)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TailnetConfig {
     pub(super) fn tls(&self) -> Result<Option<TlsAcceptor>> {
         let invalid = "Set tailnet.server_url to an http:// or https:// origin";
         let url: Uri = self.server_url.parse().context(invalid)?;
-        let host = url.host().context(invalid)?;
+        ensure!(!self.server_url.contains(['@', '#']), invalid);
+        let authority = url.authority().context(invalid)?;
+        let host = authority.host();
         ensure!(
             !host.is_empty()
-                && !self.server_url.contains(['@', '#'])
+                && (authority.as_str() == host || authority.port_u16().is_some())
                 && url.path() == "/"
                 && url.query().is_none(),
             invalid
@@ -100,6 +110,9 @@ mod tests {
             "http://[2001:db8::1]",
             "http://localhost.example",
             "http://localhost@control.test",
+            "http://localhost:invalid",
+            "http://127.0.0.1:65536",
+            "http://[::1]:",
             "http://127.0.0.1/path",
             "tcp://localhost",
             "control.test",
@@ -107,6 +120,13 @@ mod tests {
             let error = settings(url).tls().err().unwrap();
             assert!(error.to_string().contains("server_url"), "{url}");
         }
+    }
+
+    #[test]
+    fn invalid_urls_cannot_leak_credentials_in_diagnostics() {
+        let config = settings("http://alice:example-password@localhost");
+        assert!(!format!("{config:?}").contains("example-password"));
+        assert!(!format!("{:?}", config.tls().err().unwrap()).contains("example-password"));
     }
 
     #[test]

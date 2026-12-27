@@ -23,7 +23,7 @@ pub(crate) fn open_private(path: &Path) -> Result<File> {
 
 pub fn acceptor(cert: &Path, key: &Path) -> Result<tokio_rustls::TlsAcceptor> {
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-    use tokio_rustls::rustls::{ServerConfig, crypto::ring, server::NoServerSessionStorage};
+    use tokio_rustls::rustls::{ServerConfig, crypto::aws_lc_rs, server::NoServerSessionStorage};
 
     let chain = CertificateDer::pem_file_iter(cert)
         .with_context(|| format!("Cannot open TLS certificate {}", cert.display()))?
@@ -31,7 +31,7 @@ pub fn acceptor(cert: &Path, key: &Path) -> Result<tokio_rustls::TlsAcceptor> {
         .context("Provide a PEM certificate chain in tls_cert")?;
     let key = PrivateKeyDer::from_pem_reader(open_private(key)?)
         .map_err(|_| anyhow::anyhow!("Provide a PEM private key in tls_key"))?;
-    let mut config = ServerConfig::builder_with_provider(ring::default_provider().into())
+    let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(chain, key)
