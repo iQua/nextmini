@@ -100,11 +100,18 @@ Endpoint = {self.underlay[peer]}:{port}
         return ["10.0.0.1", "10.0.0.2"][i]
 
 
+MAX_PORT = 8081
+
+
 class Nextmini(Direct):
-    """A chain of nodes that start in order, or a full mesh of nodes that start together."""
+    """A chain of nodes that start in order, or a full mesh of nodes that start together.
+
+    The protocol "max" stands for TCP with every node in max mode.
+    """
 
     def __init__(self, protocol, size=2, *, mesh=False, delay_ms=0):
-        self.protocol = protocol
+        self.max_mode = protocol == "max"
+        self.protocol = "tcp" if self.max_mode else protocol
         self.size = size
         self.mesh = mesh
         self.delay_ms = delay_ms
@@ -124,8 +131,11 @@ class Nextmini(Direct):
         self.port = self.control.port()
         ids = range(1, self.size + 1)
         edges = [list(edge) for edge in (combinations(ids, 2) if self.mesh else zip(ids, ids[1:]))]
+        modes = "".join(
+            f'[[nodes]]\nnode_id = {i}\noperating_mode = "max"\n' for i in ids if self.max_mode
+        )
         (self.lab.path / "config.toml").write_text(f"""port = {self.port}
-max_server_port = 0
+max_server_port = {MAX_PORT}
 protocol = "{self.protocol}"
 [topology]
 n_nodes = {self.size}
@@ -138,7 +148,7 @@ port = "{self.db_port}"
 database = "postgres"
 user = "postgres"
 password = ""
-""")
+{modes}""")
         if self.protocol == "quic":
             run("cert-gen", cwd=self.lab.path)
         self._controller()
