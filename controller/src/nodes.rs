@@ -8,6 +8,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use nextmini_messages::{ControllerToDataplane, TokenBucketSpec};
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
@@ -123,6 +124,8 @@ struct Registry {
     neighbors: HashSet<(usize, usize)>,
     all_peers: bool,
     expected: Option<usize>,
+    first_registration: Option<Instant>,
+    registration_logged: bool,
     rates: Vec<LinkRate>,
     topology_ready: bool,
 }
@@ -140,6 +143,8 @@ impl Registry {
             neighbors,
             all_peers: config.max_server_port != 0,
             expected: config.topology.n_nodes,
+            first_registration: None,
+            registration_logged: false,
             rates: config.link_rates.clone(),
             topology_ready: false,
         }
@@ -254,6 +259,19 @@ impl Registry {
             connected = self.active.len(),
             "Registered node"
         );
+        if !self.registration_logged
+            && let Some(expected) = self.expected
+        {
+            let first = self.first_registration.get_or_insert_with(Instant::now);
+            if self.active.len() == expected {
+                // examples/namespace/monitor-memory.sh waits for this line and parses the seconds.
+                info!(
+                    "All dataplane nodes have connected. It takes {:.2} seconds since the first node arrived.",
+                    first.elapsed().as_secs_f64()
+                );
+                self.registration_logged = true;
+            }
+        }
         Ok(Session {
             key,
             queue,
@@ -314,7 +332,11 @@ impl Registry {
         }
         if initial {
             self.topology_ready = true;
-            info!("All expected nodes reported ready, sending TopologyReady");
+            // examples/routes/run.sh waits for this line before starting traffic.
+            info!(
+                "Broadcasting topology-ready signal to {} dataplane nodes.",
+                self.active.len()
+            );
             self.broadcast(encode(&ControllerToDataplane::TopologyReady)?);
         }
         Ok(())
@@ -355,6 +377,45 @@ mod tests {
             private_network_addr: format!("192.0.2.{id}:1"),
             public_network_addr: format!("192.0.2.{id}:2"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_nodes_log_registration_and_readiness_once_even_across_rejoins() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let mut config = Config::default();
+        config.topology.n_nodes = Some(2);
+        let mut registry = Registry::new(&config);
+        let first = registry.register(node(1)).unwrap();
+        tokio::time::advance(std::time::Duration::from_millis(1250)).await;
+        let second = registry.register(node(2)).unwrap();
+        registry.ready(&first.key).unwrap();
+        // A replacement between registration and readiness must not restart the timer.
+        registry.leave(&second.key);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        let second = registry.register(node(2)).unwrap();
+        registry.ready(&second.key).unwrap();
+        assert!(registry.topology_ready);
+        registry.leave(&first.key);
+        let first = registry.register(node(1)).unwrap();
+        registry.ready(&first.key).unwrap();
+        drop(guard);
+
+        let log = std::io::read_to_string(reader).unwrap();
+        let connected = "All dataplane nodes have connected.";
+        let ready = "Broadcasting topology-ready signal to 2 dataplane nodes.";
+        assert_eq!(log.matches(connected).count(), 1, "{log}");
+        assert!(
+            log.contains("It takes 1.25 seconds since the first node arrived."),
+            "{log}"
+        );
+        assert_eq!(log.matches(ready).count(), 1, "{log}");
+        assert!(log.find(connected) < log.find(ready));
     }
 
     #[tokio::test]
