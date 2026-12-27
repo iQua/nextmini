@@ -16,7 +16,6 @@ pub struct KeyResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RegisterRequest {
-    pub version: u16,
     pub node_key: NodeKey,
     #[serde(default)]
     pub old_node_key: NodeKey,
@@ -83,9 +82,6 @@ pub struct Login {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MapRequest {
-    pub version: u16,
-    #[serde(default)]
-    pub compress: String,
     #[serde(default)]
     pub keep_alive: bool,
     pub node_key: NodeKey,
@@ -211,8 +207,7 @@ pub struct Node {
     pub endpoints: Vec<SocketAddr>,
     #[serde(rename = "HomeDERP", skip_serializing_if = "no_relay")]
     pub home_derp: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hostinfo: Option<Hostinfo>,
+    pub hostinfo: Hostinfo,
     #[serde(skip_serializing_if = "zero_time")]
     pub created: String,
     pub cap: u16,
@@ -337,7 +332,6 @@ mod tests {
     #[test]
     fn reads_registration_and_distinguishes_zero_expiry_from_logout() {
         let req: RegisterRequest = from_str(REGISTER).unwrap();
-        assert_eq!(req.version, 148);
         assert_eq!(req.node_key, NodeKey([0x11; 32]));
         assert_eq!(req.old_node_key, NodeKey::default());
         assert_eq!(req.auth.unwrap().auth_key, "fixture");
@@ -350,6 +344,16 @@ mod tests {
         let req: RegisterRequest = from_str(&logout).unwrap();
         assert!(req.auth.is_none());
         assert_eq!(req.expiry.as_deref(), Some("1970-01-01T00:02:03Z"));
+        let local = logout.replace("1970-01-01T00:02:03Z", "1969-12-31T19:02:03-05:00");
+        let req: RegisterRequest = from_str(&local).unwrap();
+        assert_eq!(req.expiry.as_deref(), Some("1969-12-31T19:02:03-05:00"));
+    }
+
+    #[test]
+    fn requests_do_not_need_a_second_version_or_compression_choice() {
+        let json = format!(r#"{{"NodeKey":"{}"}}"#, NodeKey([1; 32]));
+        assert!(from_str::<RegisterRequest>(&json).is_ok());
+        assert!(from_str::<MapRequest>(&json).is_ok());
     }
 
     #[test]
@@ -362,8 +366,6 @@ mod tests {
     #[test]
     fn reads_streaming_and_short_map_requests() {
         let req: MapRequest = from_str(MAP).unwrap();
-        assert_eq!(req.version, 148);
-        assert_eq!(req.compress, "zstd");
         assert!(req.keep_alive && req.stream && !req.omit_peers);
         assert_eq!(req.node_key, NodeKey([0x11; 32]));
         assert_eq!(req.disco_key, DiscoKey([0x33; 32]));
@@ -484,7 +486,7 @@ mod tests {
         r#"{"ID":1,"StableID":"n1","Name":"alpha.example.","User":9,"#,
         r#""Key":"nodekey:1111111111111111111111111111111111111111111111111111111111111111","#,
         r#""Machine":"mkey:2222222222222222222222222222222222222222222222222222222222222222","#,
-        r#""Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"],"Created":"2026-12-27T00:00:00Z","#,
+        r#""Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"],"Hostinfo":{},"Created":"2026-12-27T00:00:00Z","#,
         r#""Cap":148,"MachineAuthorized":true}"#
     );
 
@@ -555,10 +557,10 @@ mod tests {
             addresses: vec!["100.64.0.2/32".into()],
             endpoints: vec!["192.0.2.1:41641".parse().unwrap()],
             home_derp: 7,
-            hostinfo: Some(Hostinfo {
+            hostinfo: Hostinfo {
                 hostname: "beta".into(),
                 ..Default::default()
-            }),
+            },
             online: Some(false),
             ..node()
         }

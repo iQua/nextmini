@@ -239,10 +239,12 @@ pub enum Registration {
     WrongMachine,
 }
 
-/// Handle logout separately. A reconnect may still carry a spent key.
+/// Pass the authenticated handshake capability. Handle logout separately.
+/// A reconnect may still carry a spent key.
 pub async fn register(
     pool: &PgPool,
     machine: MachineKey,
+    cap: u16,
     req: &RegisterRequest,
 ) -> Result<Registration> {
     use Registration::*;
@@ -295,7 +297,7 @@ pub async fn register(
             return Ok(Refused);
         };
         let mut reported = Reported {
-            cap: req.version,
+            cap,
             ..Reported::default()
         };
         if let Some(host) = &req.hostinfo {
@@ -328,6 +330,7 @@ pub async fn register(
 pub async fn update_reported(
     pool: &PgPool,
     machine: MachineKey,
+    cap: u16,
     req: &MapRequest,
 ) -> Result<Option<Device>> {
     loop {
@@ -342,7 +345,7 @@ pub async fn update_reported(
             return Ok(Some(node));
         }
         let report = &mut node.reported;
-        report.cap = req.version;
+        report.cap = cap;
         if let Some(host) = &req.hostinfo {
             check_host(host)?;
             if host.hostname != report.hostinfo.hostname {
@@ -449,7 +452,6 @@ mod postgres_tests {
 
     fn request(n: u8, key: &str) -> RegisterRequest {
         RegisterRequest {
-            version: 148,
             node_key: NodeKey([n; 32]),
             old_node_key: NodeKey::default(),
             auth: Some(RegisterAuth {
@@ -465,7 +467,7 @@ mod postgres_tests {
     }
 
     async fn join(pool: &PgPool, n: u8, req: &RegisterRequest) -> Result<Registration> {
-        register(pool, MachineKey([n; 32]), req).await
+        register(pool, MachineKey([n; 32]), 148, req).await
     }
 
     #[sqlx::test]
@@ -611,17 +613,17 @@ mod postgres_tests {
             panic!()
         };
         let mut map: MapRequest = serde_json::from_value(serde_json::json!({
-            "Version": 149, "NodeKey": req.node_key, "DiscoKey": DiscoKey([7;32]),
+            "Version": 1, "NodeKey": req.node_key, "DiscoKey": DiscoKey([7;32]),
             "Endpoints": ["192.0.2.1:41641", "[2001:db8::1]:41641"],
             "Hostinfo": {"Hostname":"Rex", "OS":"O'S", "IPNVersion":"1.104.7", "NetInfo":{"PreferredDERP": 999}}
         }))?;
         assert!(
-            update_reported(&pool, second.machine_key, &map)
+            update_reported(&pool, second.machine_key, 149, &map)
                 .await?
                 .is_none()
         );
         map.hostinfo.as_mut().unwrap().hostname = "New.Name".into();
-        let updated = update_reported(&pool, first.machine_key, &map)
+        let updated = update_reported(&pool, first.machine_key, 149, &map)
             .await?
             .unwrap();
         assert_eq!(updated.name, "new-name");
@@ -637,7 +639,7 @@ mod postgres_tests {
         assert_eq!(saved.reported.hostinfo.os, "O'S");
         assert_eq!(saved.reported.hostinfo.ipn_version, "1.104.7");
         map.node_key = second.node_key;
-        let other = update_reported(&pool, second.machine_key, &map)
+        let other = update_reported(&pool, second.machine_key, 149, &map)
             .await?
             .unwrap();
         assert_eq!(other.name, "new-name-1");
@@ -645,7 +647,7 @@ mod postgres_tests {
         map.disco_key = DiscoKey([8; 32]);
         map.hostinfo.as_mut().unwrap().hostname = "stale".into();
         map.endpoints.clear();
-        let stream = update_reported(&pool, second.machine_key, &map)
+        let stream = update_reported(&pool, second.machine_key, 149, &map)
             .await?
             .unwrap();
         assert_eq!(stream.name, "new-name-1");
@@ -669,15 +671,15 @@ mod postgres_tests {
             "DiscoKey":DiscoKey([7;32]), "Hostinfo":{"NetInfo":{"PreferredDERP":999}}
         }))?;
         report.endpoints = vec!["192.0.2.1:41641".parse()?; 65];
-        update_reported(&pool, node.machine_key, &report).await?;
+        update_reported(&pool, node.machine_key, 148, &report).await?;
         assert_eq!(load_nodes(&pool).await?[0].reported.endpoints.len(), 64);
         report.endpoints.truncate(1);
-        update_reported(&pool, node.machine_key, &report).await?;
+        update_reported(&pool, node.machine_key, 148, &report).await?;
         assert_eq!(load_nodes(&pool).await?[0].reported.endpoints.len(), 1);
         let empty = serde_json::from_value(serde_json::json!({
             "Version":148, "NodeKey":req.node_key, "OmitPeers":true
         }))?;
-        update_reported(&pool, node.machine_key, &empty).await?;
+        update_reported(&pool, node.machine_key, 148, &empty).await?;
         let nodes = load_nodes(&pool).await?;
         assert!(nodes[0].reported.endpoints.is_empty());
         assert_eq!(nodes[0].reported.disco_key, Some(report.disco_key));
