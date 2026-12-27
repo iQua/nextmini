@@ -17,6 +17,7 @@ pub mod messages;
 pub mod noise;
 pub mod record;
 mod settings;
+mod state;
 pub mod store;
 mod stream;
 

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
 use sqlx::types::{Json, time::OffsetDateTime};
-use sqlx::{PgConnection, PgExecutor, PgPool, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
 
 use super::address::addresses;
 use super::keys::{DiscoKey, MachineKey, NodeKey};
@@ -267,10 +267,14 @@ async fn save_report(db: &mut PgConnection, node: &Device) -> sqlx::Result<bool>
     Ok(!raced(&updated) && updated?.rows_affected() == 1)
 }
 
+#[derive(Eq, Hash, PartialEq)]
+pub struct ReusableKey([u8; 32]);
+
 pub enum Registration {
     Known(Device),
     Renewed(Device),
-    Created(Device),
+    Created(Device, Option<ReusableKey>),
+    LoggedOut(i64),
     Refused,
     WrongMachine,
 }
@@ -283,18 +287,35 @@ pub async fn register(
     cap: u16,
     req: &RegisterRequest,
 ) -> Result<Registration, StoreError> {
+    let (result, tx) = prepare_registration(pool, machine, cap, req).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+// The tailnet task can abandon a disconnected request until it starts COMMIT.
+pub(super) async fn prepare_registration(
+    pool: &PgPool,
+    machine: MachineKey,
+    cap: u16,
+    req: &RegisterRequest,
+) -> Result<(Registration, Transaction<'static, Postgres>), StoreError> {
     use Registration::*;
     if let Some(host) = &req.hostinfo {
         check_host(host)?;
     }
-    if req.node_key == NodeKey::default() {
-        return Ok(Refused);
-    }
+    let hash = req
+        .auth
+        .as_ref()
+        .filter(|auth| auth.auth_key.len() == KEY_PREFIX.len() + 64)
+        .map(|auth| <[u8; 32]>::from(Sha256::digest(&auth.auth_key)));
     loop {
         let mut tx = pool.begin().await?;
+        if req.node_key == NodeKey::default() {
+            return Ok((Refused, tx));
+        }
         if let Some(mut node) = find(&mut tx, req.node_key).await? {
             if node.machine_key != machine {
-                return Ok(WrongMachine);
+                return Ok((WrongMachine, tx));
             }
             if let Some(host) = &req.hostinfo
                 && host.hostname != node.reported.hostinfo.hostname
@@ -304,9 +325,9 @@ pub async fn register(
                 if !save_report(&mut tx, &node).await? {
                     continue;
                 }
-                tx.commit().await?;
             }
-            return Ok(Known(node));
+            warn_if_user_changed(&mut tx, &node, hash).await?;
+            return Ok((Known(node), tx));
         }
         if req.old_node_key != NodeKey::default() {
             let renewal = sqlx::query(
@@ -323,26 +344,23 @@ pub async fn register(
             }
             if let Some(row) = renewal? {
                 let node = device(row)?;
-                tx.commit().await?;
-                return Ok(Renewed(node));
+                warn_if_user_changed(&mut tx, &node, hash).await?;
+                return Ok((Renewed(node), tx));
             }
         }
-        let Some(auth) = &req.auth else {
-            return Ok(Refused);
+        let Some(hash) = hash else {
+            return Ok((Refused, tx));
         };
-        if auth.auth_key.len() != KEY_PREFIX.len() + 64 {
-            return Ok(Refused);
-        }
-        let grant: Option<(String, bool)> = sqlx::query_as(
+        let grant: Option<(String, bool, bool)> = sqlx::query_as(
             "UPDATE tailnet_auth_keys SET used_at = now()
              WHERE hash = $1 AND (reusable OR used_at IS NULL) AND expires_at > now()
-             RETURNING user_name, ephemeral",
+             RETURNING user_name, ephemeral, reusable",
         )
-        .bind(Sha256::digest(&auth.auth_key).as_slice())
+        .bind(hash)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((user, ephemeral)) = grant else {
-            return Ok(Refused);
+        let Some((user, ephemeral, reusable)) = grant else {
+            return Ok((Refused, tx));
         };
         let mut reported = Reported {
             cap,
@@ -368,9 +386,29 @@ pub async fn register(
             continue;
         }
         let node = device(row?)?;
-        tx.commit().await?;
-        return Ok(Created(node));
+        return Ok((Created(node, reusable.then_some(ReusableKey(hash))), tx));
     }
+}
+
+// A presented key can explain an operator mistake, but never changes a known owner.
+async fn warn_if_user_changed(
+    db: &mut PgConnection,
+    node: &Device,
+    hash: Option<[u8; 32]>,
+) -> sqlx::Result<()> {
+    if let Some(hash) = hash
+        && let Some(user) = sqlx::query_scalar::<_, String>(
+            "SELECT user_name FROM tailnet_auth_keys WHERE hash = $1 AND user_name <> $2",
+        )
+        .bind(hash)
+        .bind(&node.user_name)
+        .fetch_optional(db)
+        .await?
+    {
+        tracing::warn!(node_id = node.id, owner = ?node.user_name, requested_user = ?user,
+            "Keeping the existing tailnet owner. Log out before switching users");
+    }
+    Ok(())
 }
 
 /// Only short reports replace the endpoint snapshot. Go omits an empty list.
@@ -538,7 +576,7 @@ mod postgres_tests {
             let mut wins = 0;
             for result in [x, y] {
                 match result {
-                    Created(node) => {
+                    Created(node, _) => {
                         wins += 1;
                         assert!(node.ephemeral && node.user_name == "alice");
                     }
@@ -560,7 +598,7 @@ mod postgres_tests {
         create_tables(&pool).await?;
         let a = request(1, &issue(&pool, "a").await?);
         let b = request(2, &issue(&pool, "b").await?);
-        let (Created(first), Created(second)) =
+        let (Created(first, _), Created(second, _)) =
             tokio::try_join!(join(&pool, 1, &a), join(&pool, 2, &b))?
         else {
             panic!()
@@ -577,7 +615,7 @@ mod postgres_tests {
         create_tables(&pool).await?;
         let key = issue(&pool, "alice").await?;
         let mut req = request(1, &key);
-        let Created(original) = join(&pool, 1, &req).await? else {
+        let Created(original, _) = join(&pool, 1, &req).await? else {
             panic!()
         };
         create_tables(&pool).await?;
@@ -621,14 +659,14 @@ mod postgres_tests {
         sqlx::query("ALTER SEQUENCE tailnet_nodes_id_seq RESTART WITH 1")
             .execute(&pool)
             .await?;
-        assert!(matches!(join(&pool, 1, &req).await?, Created(_)));
+        assert!(matches!(join(&pool, 1, &req).await?, Created(_, _)));
         // A broken sequence is a database error, not a name collision.
         sqlx::query("ALTER SEQUENCE tailnet_nodes_id_seq RESTART WITH 1")
             .execute(&pool)
             .await?;
         let next = request(2, &issue(&pool, "alice").await?);
         assert!(join(&pool, 2, &next).await.is_err());
-        assert!(matches!(join(&pool, 2, &next).await?, Created(_)));
+        assert!(matches!(join(&pool, 2, &next).await?, Created(_, _)));
         Ok(())
     }
 
@@ -642,7 +680,10 @@ mod postgres_tests {
             join(&pool, 1, &request(1, "invalid")).await?,
             Refused
         ));
-        assert!(matches!(join(&pool, 1, &request(1, &a)).await?, Created(_)));
+        assert!(matches!(
+            join(&pool, 1, &request(1, &a)).await?,
+            Created(_, _)
+        ));
         let mut reconnect = request(1, &b);
         reconnect.hostinfo.as_mut().unwrap().hostname = "Changed Name".into();
         let Known(owner) = join(&pool, 1, &reconnect).await? else {
@@ -654,7 +695,10 @@ mod postgres_tests {
             join(&pool, 2, &request(1, &b)).await?,
             WrongMachine
         ));
-        assert!(matches!(join(&pool, 2, &request(2, &b)).await?, Created(_)));
+        assert!(matches!(
+            join(&pool, 2, &request(2, &b)).await?,
+            Created(_, _)
+        ));
         Ok(())
     }
 
@@ -665,10 +709,10 @@ mod postgres_tests {
         options.reusable = true;
         let key = create_key(&pool, options).await?.into_string();
         let req = request(1, &key);
-        let Created(first) = join(&pool, 1, &req).await? else {
+        let Created(first, _) = join(&pool, 1, &req).await? else {
             panic!()
         };
-        let Created(second) = join(&pool, 2, &request(2, &key)).await? else {
+        let Created(second, _) = join(&pool, 2, &request(2, &key)).await? else {
             panic!()
         };
         let mut map: MapRequest = serde_json::from_value(serde_json::json!({
@@ -744,7 +788,7 @@ mod postgres_tests {
     ) -> Result<()> {
         create_tables(&pool).await?;
         let req = request(1, &issue(&pool, "alice").await?);
-        let Created(node) = join(&pool, 1, &req).await? else {
+        let Created(node, _) = join(&pool, 1, &req).await? else {
             panic!()
         };
         for (host, relay) in [
@@ -808,7 +852,7 @@ mod postgres_tests {
     async fn a_short_report_with_no_endpoints_clears_the_last_address(pool: PgPool) -> Result<()> {
         create_tables(&pool).await?;
         let req = request(1, &issue(&pool, "alice").await?);
-        let Created(node) = join(&pool, 1, &req).await? else {
+        let Created(node, _) = join(&pool, 1, &req).await? else {
             panic!()
         };
         let mut report: MapRequest = serde_json::from_value(serde_json::json!({
@@ -841,14 +885,14 @@ mod postgres_tests {
         options.ephemeral = true;
         options.reusable = true;
         let key = create_key(&pool, options).await?.into_string();
-        let Created(a) = join(&pool, 1, &request(1, &key)).await? else {
+        let Created(a, _) = join(&pool, 1, &request(1, &key)).await? else {
             panic!()
         };
-        let Created(b) = join(&pool, 2, &request(2, &key)).await? else {
+        let Created(b, _) = join(&pool, 2, &request(2, &key)).await? else {
             panic!()
         };
         let key = issue(&pool, "alice").await?;
-        let Created(c) = join(&pool, 3, &request(3, &key)).await? else {
+        let Created(c, _) = join(&pool, 3, &request(3, &key)).await? else {
             panic!()
         };
         assert_eq!(delete_node(&pool, b.machine_key, a.node_key).await?, None);
