@@ -28,7 +28,7 @@ struct ReceiverHarness {
     _processors: ProcessorHandle,
     tx: mpsc::Sender<InboundFrame>,
     packet_rx: mpsc::Receiver<Packet>,
-    receiver_task: tokio::task::JoinHandle<()>,
+    receiver_task: tokio::task::JoinHandle<Result<(), String>>,
     sink: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -182,7 +182,8 @@ async fn receiver_reports_complete_after_source_done_and_writes_sink() {
     timeout(Duration::from_secs(2), harness.receiver_task)
         .await
         .expect("receiver task should stop after block completion")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 
     let sink = harness.sink.lock().await.clone();
     assert_eq!(sink[..payload.len()], payload);
@@ -259,7 +260,8 @@ async fn receiver_replies_complete_on_later_source_done_after_local_completion()
     timeout(Duration::from_secs(2), harness.receiver_task)
         .await
         .expect("receiver task should stop after input closes")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -310,7 +312,8 @@ async fn receiver_reports_missing_blocks_after_source_done_for_incomplete_block(
     timeout(Duration::from_secs(2), harness.receiver_task)
         .await
         .expect("receiver task should drain once input closes")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -363,5 +366,6 @@ async fn receiver_replays_same_missing_status_on_repeated_source_done() {
     timeout(Duration::from_secs(2), harness.receiver_task)
         .await
         .expect("receiver task should drain once input closes")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 }

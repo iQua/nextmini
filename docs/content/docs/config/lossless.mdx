@@ -3,23 +3,32 @@ title: "Lossless Session Configuration"
 description: "Configure block transfers, forward error correction and Cloudcast striping."
 ---
 
-Set these options in the dataplane's `[lossless_runtime_config]` table. If you omit the table, the runtime uses its defaults. If you include it, supply `default_block_size` even when changing only one other option.
+Set these options in the dataplane's `[lossless_runtime_config]` table. Omit the table to use all the defaults below. Dataplanes that accept partial tables also use these defaults for omitted fields, including `default_block_size`.
 
 ## Fields
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `default_block_size` | `8500` | Transfer block size in bytes. Required when the table is present. |
+| `default_block_size` | `8500` | Block size in bytes for controller-managed transfers. |
 | `session_mode` | `"plain"` | Cloudcast (`"cloudcast"`) stripes plain blocks across trees. With `"plain"` or `"fec"`, the `fec_enabled` flag selects the wire mode. |
 | `data_bucket` | Omitted | Optional pacing table with `rate` in bytes per second and `bucket_size` in bytes. |
 | `ready_grace_ms` | `1500` | Maximum wait for configured receivers to send `Ready` before the sender fixes the participant list. |
 | `peer_report_timeout_ms` | `15000` | Time in milliseconds before the sender aborts a round with missing receiver reports. |
 | `fec_enabled` | `false` | Enable RaptorQ forward error correction (FEC) on senders and receivers. A receiver with this disabled rejects FEC manifests. |
-| `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block. Must be positive. |
+| `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block, from 1 to 56,403. |
 | `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs in ascending order. |
 | `fec_default_tree_weights` | `[]` | Relative weights for Cloudcast, in tree ID order. The runtime uses equal weights if the number of weights differs from the number of trees. |
 | `cloudcast_stripes` | `0` | Number of stripes for the weighted tree assignment. Zero uses the number of trees. |
 | `cloudcast_stripe_tree_ids` | `[]` | Explicit tree ID for each stripe. The runtime keeps IDs in `fec_default_tree_ids` and uses the weighted assignment if none remain. |
+
+## Block size limits
+
+The sender checks the configured block size at session start, even if the entire object is smaller than one block. A block must contain at least one byte. If the size is too large, the error gives the maximum for the selected mode.
+
+- Plain and Cloudcast send one block per packet. The limit is 65,451 bytes per block.
+- FEC sends one symbol per packet. Each symbol can carry up to 65,443 bytes, so the maximum block size is 65,443 times `fec_default_symbols_per_block`. With two source symbols, the limit is 130,886 bytes.
+
+These limits come from the packet headers and length field. The dataplane does not reduce the block size to fit the TUN MTU. The link transport can impose a lower limit.
 
 ## Example
 
@@ -27,7 +36,7 @@ To use FEC on a single tree, enable it on the sender and receivers. This example
 
 ```toml
 [lossless_runtime_config]
-default_block_size = 8500
+default_block_size = 8500 # Explicit for compatibility with parsers that require this field.
 session_mode = "fec"
 fec_enabled = true
 fec_default_symbols_per_block = 32
@@ -47,7 +56,9 @@ Version 8 uses four control messages, defined in `messages/src/lossless_session/
 1. The sender advertises a `Manifest` with the block size, total bytes, block count and wire mode. Each receiver that accepts it replies with `Ready`.
 2. The sender begins once all configured receivers are ready or the grace period expires. Only receivers that replied in time participate in feedback for the session.
 3. The sender transmits `BlockData` in plain and Cloudcast sessions, or `BlockSymbol` in FEC sessions. It marks the end of the round with `SourceDone` and a round ID.
-4. Each participating receiver replies with `Need` for that round. It reports completion, missing block ranges for plain data, or the number of additional symbols needed per FEC block.
+4. Each participating receiver replies with `Need` for that round. It reports completion, missing block ranges for plain data, or the number of additional symbols needed per FEC block. A plain receiver reports up to 255 missing ranges per round and checks for remaining gaps in the next round.
 5. Plain and FEC senders run repair rounds until receivers report completion. A missing report can trigger another `SourceDone` before the timeout.
 
 Cloudcast sends each block once. Its receivers report only completion. Missing blocks can cause a timeout.
+
+The receiver discards frames with invalid lengths, block indices outside the object or RaptorQ symbol IDs outside the 24-bit range. It counts a block as received only after writing it to every configured destination. A buffer allocation or file write failure ends the local receive session with an error.

@@ -101,8 +101,7 @@ fn set_block_symbol_tree_id(buf: &mut [u8], tree_id: u16) -> Option<()> {
     if hdr.kind != LosslessSessionKind::BlockSymbol || hdr.ctrl_kind != 0 {
         return None;
     }
-    if hdr.body_len < BLOCK_SYMBOL_FIXED_BODY_LEN as u32 || buf.len() < off + hdr.body_len as usize
-    {
+    if hdr.body_len < BLOCK_SYMBOL_FIXED_BODY_LEN as u32 {
         return None;
     }
 
@@ -122,18 +121,10 @@ pub fn decode_block_data(
     if hdr.body_len < 8 {
         return None;
     }
-    let payload_end = off + hdr.body_len as usize;
-    if buf.len() != payload_end {
-        return None;
-    }
     let mut pos = off;
     let block_id = u64::from_be_bytes(buf[pos..pos + 8].try_into().ok()?);
     pos += 8;
-    Some((
-        hdr,
-        LosslessSessionBlockData { block_id },
-        &buf[pos..payload_end],
-    ))
+    Some((hdr, LosslessSessionBlockData { block_id }, &buf[pos..]))
 }
 
 /// Try to decode a `BlockSymbol` frame; returns (header, block metadata, payload slice).
@@ -145,10 +136,6 @@ pub fn decode_block_symbol(
         return None;
     }
     if hdr.body_len < BLOCK_SYMBOL_FIXED_BODY_LEN as u32 {
-        return None;
-    }
-    let payload_end = off + hdr.body_len as usize;
-    if buf.len() != payload_end {
         return None;
     }
 
@@ -168,7 +155,7 @@ pub fn decode_block_symbol(
             symbol_id,
             tree_id,
         },
-        &buf[pos..payload_end],
+        &buf[pos..],
     ))
 }
 

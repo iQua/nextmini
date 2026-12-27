@@ -215,10 +215,7 @@ pub fn decode_control(buf: &[u8]) -> Option<(LosslessSessionHeader, LosslessSess
     if hdr.kind != LosslessSessionKind::Control {
         return None;
     }
-    if buf.len() < off + hdr.body_len as usize {
-        return None;
-    }
-    let body = &buf[off..off + hdr.body_len as usize];
+    let body = &buf[off..];
     let ctrl = match hdr.ctrl_kind {
         x if x == LosslessSessionCtrlKind::Manifest as u8 => {
             if body.len() < MANIFEST_FIXED_BODY_LEN {
@@ -262,7 +259,6 @@ pub fn decode_control(buf: &[u8]) -> Option<(LosslessSessionHeader, LosslessSess
                 total_blocks,
                 mode,
             };
-            manifest.validate().ok()?;
             LosslessSessionControl::Manifest { manifest }
         }
         x if x == LosslessSessionCtrlKind::Ready as u8 => {
@@ -339,7 +335,6 @@ pub fn decode_control(buf: &[u8]) -> Option<(LosslessSessionHeader, LosslessSess
                 }
                 _ => return None,
             };
-            report.validate().ok()?;
             LosslessSessionControl::Need { round_id, report }
         }
         _ => return None,
@@ -443,8 +438,8 @@ mod tests {
     }
 
     #[test]
-    fn fec_manifest_roundtrips_large_symbols_per_block() {
-        let symbols_per_block = 131_072u32;
+    fn fec_manifest_checks_the_raptorq_limit_in_the_full_wire_field() {
+        let symbols_per_block = 56_403u32;
         let ctrl = LosslessSessionControl::Manifest {
             manifest: LosslessSessionManifest {
                 block_size: 1_073_741_824,
@@ -457,7 +452,7 @@ mod tests {
             },
         };
 
-        let encoded = encode_control(89, &ctrl);
+        let mut encoded = encode_control(89, &ctrl);
         let body_start = LosslessSessionHeader::LEN;
         assert_eq!(
             &encoded[body_start + 24..body_start + 28],
@@ -465,6 +460,19 @@ mod tests {
         );
         let (_, decoded) = decode_control(&encoded).expect("decode large-K FEC manifest");
         assert_eq!(decoded, ctrl);
+        for invalid in [56_404u32, 131_072, u32::MAX] {
+            encoded[body_start + 24..body_start + 28].copy_from_slice(&invalid.to_be_bytes());
+            assert!(decode_control(&encoded).is_none(), "accepted K = {invalid}");
+        }
+    }
+
+    #[test]
+    fn control_rejects_trailing_bytes_and_inconsistent_lengths() {
+        let mut frame = encode_control(89, &LosslessSessionControl::Ready);
+        frame.push(0);
+        assert!(decode_control(&frame).is_none());
+        frame[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_control(&frame).is_none());
     }
 
     #[test]

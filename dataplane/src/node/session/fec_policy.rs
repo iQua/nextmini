@@ -3,17 +3,21 @@
 use std::fmt::{Display, Formatter};
 
 use nextmini_messages::lossless_session::{
-    LosslessSessionFecMode, LosslessSessionMode, MAX_MANIFEST_TREE_IDS,
+    LosslessSessionFecMode, LosslessSessionMode, MAX_MANIFEST_TREE_IDS, MAX_RAPTORQ_SOURCE_SYMBOLS,
+    block_data_frame_len, block_symbol_packet_len,
 };
 
 use crate::node::config::LosslessConfig;
+use crate::node::packet::{LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE};
+use crate::node::session::plan::{PlanError, SymbolGeometry};
 
 /// Errors reported before a sender session is started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightError {
     InvalidBlockSize { value: usize },
-    BlockSizeTooLarge { value: usize },
+    BlockSizeTooLarge { value: usize, max: usize },
     ZeroSymbolsPerBlock,
+    TooManySymbolsPerBlock { value: u32 },
     MissingTreeIds,
     TreeIdsMustBeSortedUnique { tree_ids: Vec<u16> },
     TooManyTreeIds { configured: usize, max: usize },
@@ -25,13 +29,49 @@ pub(super) struct SenderPolicy {
     pub mode: LosslessSessionMode,
 }
 
-/// Validate that a configured block size fits in the wire manifest.
-pub(super) fn validate_block_size(block_size: usize) -> Result<u32, PreflightError> {
+/// Plain and Cloudcast send a whole block per packet. Only a symbol must fit for FEC.
+pub(super) fn validate_block_size(
+    block_size: usize,
+    mode: &LosslessSessionMode,
+) -> Result<u32, PreflightError> {
     if block_size == 0 {
         return Err(PreflightError::InvalidBlockSize { value: block_size });
     }
 
-    u32::try_from(block_size).map_err(|_| PreflightError::BlockSizeTooLarge { value: block_size })
+    let too_large = |max| PreflightError::BlockSizeTooLarge {
+        value: block_size,
+        max,
+    };
+    match mode {
+        LosslessSessionMode::Plain => {
+            let max =
+                MAX_FRAMED_PACKET_SIZE - LOSSLESS_TRANSPORT_OVERHEAD - block_data_frame_len(0);
+            if block_size > max {
+                return Err(too_large(max));
+            }
+        }
+        LosslessSessionMode::Fec(fec) => {
+            SymbolGeometry::new(block_size, fec.symbols_per_block).map_err(
+                |error| match error {
+                    PlanError::SymbolsPerBlockZero => PreflightError::ZeroSymbolsPerBlock,
+                    PlanError::SymbolsPerBlockTooLarge => PreflightError::TooManySymbolsPerBlock {
+                        value: fec.symbols_per_block,
+                    },
+                    PlanError::SymbolSizeTooLarge => {
+                        let overhead = block_symbol_packet_len(0, LOSSLESS_TRANSPORT_OVERHEAD)
+                            .expect("fixed symbol headers fit in usize");
+                        too_large(
+                            (MAX_FRAMED_PACKET_SIZE - overhead) * fec.symbols_per_block as usize,
+                        )
+                    }
+                    PlanError::BlockSizeZero => {
+                        PreflightError::InvalidBlockSize { value: block_size }
+                    }
+                },
+            )?;
+        }
+    }
+    u32::try_from(block_size).map_err(|_| too_large(u32::MAX as usize))
 }
 
 /// Derive the sender's transfer mode from the local runtime configuration.
@@ -91,8 +131,17 @@ impl Display for PreflightError {
             Self::InvalidBlockSize { value } => {
                 write!(f, "block_size must be >= 1 (got {value})")
             }
-            Self::BlockSizeTooLarge { value } => {
-                write!(f, "block_size {value} exceeds u32 wire capacity")
+            Self::BlockSizeTooLarge { value, max } => {
+                write!(
+                    f,
+                    "block_size {value} exceeds the limit of {max} bytes for this transfer mode"
+                )
+            }
+            Self::TooManySymbolsPerBlock { value } => {
+                write!(
+                    f,
+                    "symbols_per_block {value} exceeds the RaptorQ limit of {MAX_RAPTORQ_SOURCE_SYMBOLS}"
+                )
             }
             Self::ZeroSymbolsPerBlock => {
                 write!(f, "symbols_per_block must be >= 1 for fec mode")

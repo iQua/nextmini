@@ -1,6 +1,6 @@
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::time::timeout;
@@ -108,7 +108,7 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn sender_opens_data_gate_after_ready_grace_without_ready() {
     let mut capture = common::packet_capture(
         SOURCE_NODE_ID,
@@ -150,50 +150,25 @@ async fn sender_opens_data_gate_after_ready_grace_without_ready() {
         Some((_, LosslessSessionControl::Manifest { .. }))
     ));
 
-    let quiet_deadline = Instant::now() + Duration::from_millis(60);
-    while Instant::now() < quiet_deadline {
-        if let Ok(Some(packet)) = timeout(Duration::from_millis(20), capture.packet_rx.recv()).await
-        {
-            let payload = packet
-                .tcp_payload()
-                .expect("captured packet should include payload");
-            assert!(
-                lossless_session::decode_block_data(payload).is_none(),
-                "sender must not open the data gate before ready_grace expires"
-            );
-        }
-    }
+    let first_manifest = tokio::time::Instant::now();
+    let packet = common::recv_packet(&mut capture.packet_rx).await;
+    assert_eq!(first_manifest.elapsed(), Duration::from_millis(120));
+    let (_, block, bytes) =
+        lossless_session::decode_block_data(packet.tcp_payload().unwrap()).unwrap();
+    assert_eq!(block.block_id, 0);
+    assert_eq!(bytes, b"qrstuvwxyzabcdef");
 
-    let mut saw_block_data = false;
-    let mut saw_source_done = false;
-    while !saw_block_data || !saw_source_done {
-        let packet = common::recv_packet(&mut capture.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include payload");
-        if lossless_session::decode_block_data(payload).is_some() {
-            saw_block_data = true;
-            continue;
-        }
-        if let Some((_, LosslessSessionControl::SourceDone { .. })) =
-            lossless_session::decode_control(payload)
-        {
-            saw_source_done = true;
-        }
-    }
-
-    runtime
-        .deliver(
-            session_id,
-            common::plain_status_frame(session_id, RECEIVER_NODE_ID, 0, NeedReport::Complete),
-        )
-        .await;
+    let done = common::recv_packet(&mut capture.packet_rx).await;
+    assert!(matches!(
+        lossless_session::decode_control(done.tcp_payload().unwrap()),
+        Some((_, LosslessSessionControl::SourceDone { round_id: 0 }))
+    ));
     assert_eq!(
         timeout(Duration::from_secs(5), session.wait())
             .await
-            .expect("sender wait should not time out"),
+            .unwrap(),
         SessionOutcome::Completed,
-        "sender should still complete once the receiver reports complete after grace expiry"
+        "no peer joined the quorum, so no report was required"
     );
 }
 

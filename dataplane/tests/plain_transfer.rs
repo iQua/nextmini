@@ -122,7 +122,8 @@ async fn plain_receiver_reports_complete_on_source_done_and_writes_sink() {
     timeout(Duration::from_secs(2), receiver_task)
         .await
         .expect("receiver task should stop")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 
     let sink = sink.lock().await;
     assert_eq!(&sink[..16], b"abcdefghijklmnop");
@@ -254,7 +255,8 @@ async fn plain_receiver_replies_complete_on_later_source_done_after_local_comple
     timeout(Duration::from_secs(2), &mut receiver_task)
         .await
         .expect("receiver task should stop")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -323,7 +325,8 @@ async fn plain_receiver_gc_exits_after_passive_complete_idle_timeout() {
     timeout(Duration::from_secs(3), &mut receiver_task)
         .await
         .expect("receiver should eventually GC after passive-complete idle timeout")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 
     drop(tx);
 }
@@ -430,7 +433,8 @@ async fn plain_receiver_waits_for_source_done_before_completion() {
     timeout(Duration::from_secs(2), receiver_task)
         .await
         .expect("receiver task should stop after SourceDone confirms completion")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 
     assert_eq!(&*sink.lock().await, b"abcdefghijklmnop");
 }
@@ -579,7 +583,8 @@ async fn plain_receiver_resends_ready_for_identical_manifest_replay() {
     timeout(Duration::from_secs(2), receiver_task)
         .await
         .expect("receiver task should stop")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -695,7 +700,8 @@ async fn plain_receiver_ignores_conflicting_manifest_after_install() {
     timeout(Duration::from_secs(2), receiver_task)
         .await
         .expect("receiver task should stop after SourceDone confirms completion")
-        .expect("receiver task should exit cleanly");
+        .expect("receiver task should exit cleanly")
+        .expect("receiver should not fail");
 
     assert_eq!(&*sink.lock().await, b"abcdefghijklmnop");
 }

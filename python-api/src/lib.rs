@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use pyo3::conversion::IntoPyObject;
@@ -17,8 +17,7 @@ use pyo3::prelude::PyModuleMethods;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
 use pyo3_async_runtimes::tokio::future_into_py;
-use tokio::sync::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -62,21 +61,24 @@ async fn store_session_handle(
 
 #[cfg(feature = "python-extension")]
 async fn wait_for_session_handle(
-    mut session: LosslessSessionHandle,
+    session: &mut LosslessSessionHandle,
     timeout_ms: Option<u64>,
-) -> bool {
-    if let Some(ms) = timeout_ms {
-        match tokio::time::timeout(Duration::from_millis(ms), session.wait()).await {
-            Ok(outcome) => outcome == SessionOutcome::Completed,
+) -> PyResult<bool> {
+    let result = if let Some(ms) = timeout_ms {
+        match tokio::time::timeout(Duration::from_millis(ms), session.wait_result()).await {
+            Ok(outcome) => outcome,
             Err(_) => {
                 session.abort();
                 let _ = session.wait().await;
-                false
+                return Ok(false);
             }
         }
     } else {
-        session.wait().await == SessionOutcome::Completed
-    }
+        session.wait_result().await
+    };
+    result
+        .map(|outcome| outcome == SessionOutcome::Completed)
+        .map_err(PyRuntimeError::new_err)
 }
 
 fn rt() -> &'static tokio::runtime::Runtime {
@@ -87,6 +89,34 @@ fn rt() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("unable to create tokio runtime for nextmini_py")
     })
+}
+
+/// Keep the same future alive across signal checks so a pending send or a timeout
+/// is never restarted. Dropping it on KeyboardInterrupt cancels the wait.
+fn block_on<F: Future + Send>(py: Python<'_>, future: F) -> PyResult<F::Output>
+where
+    F::Output: Send,
+{
+    let mut future = std::pin::pin!(future);
+    loop {
+        let result = py.detach(|| {
+            rt().block_on(async {
+                tokio::time::timeout(Duration::from_millis(50), future.as_mut()).await
+            })
+        });
+        match result {
+            Ok(value) => return Ok(value),
+            Err(_) => py.check_signals()?,
+        }
+    }
+}
+
+fn file_io<T: Send + 'static>(
+    py: Python<'_>,
+    op: impl FnOnce() -> PyResult<T> + Send + 'static,
+) -> PyResult<T> {
+    block_on(py, rt().spawn_blocking(op))?
+        .map_err(|err| PyRuntimeError::new_err(format!("file operation failed: {err}")))?
 }
 
 fn init_tracing_subscriber() {
@@ -111,20 +141,15 @@ struct PacketReceiver {
 impl PacketReceiver {
     #[pyo3(signature = (timeout_ms=None))]
     fn recv(&self, timeout_ms: Option<u64>, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let inner = self.inner.clone();
-        let maybe_delivery = Python::detach(py, move || {
-            rt().block_on(async move {
-                match timeout_ms {
-                    Some(ms) => tokio::time::timeout(
-                        std::time::Duration::from_millis(ms),
-                        inner.lock().await.recv(),
-                    )
+        let maybe_delivery = block_on(py, async {
+            let receive = async { self.inner.lock().await.recv().await };
+            match timeout_ms {
+                Some(ms) => tokio::time::timeout(Duration::from_millis(ms), receive)
                     .await
                     .unwrap_or_default(),
-                    None => inner.lock().await.recv().await,
-                }
-            })
-        });
+                None => receive.await,
+            }
+        })?;
         maybe_delivery
             .map(|delivery| delivery_to_pyobject(py, delivery))
             .transpose()
@@ -245,19 +270,59 @@ struct Dataplane {
     session_registry: SessionRegistry,
     #[cfg(feature = "python-extension")]
     buffer_registry: BufferRegistry,
-    event_stash: Arc<Mutex<VecDeque<PythonEvent>>>,
+    event_stash: EventStash,
 }
 
 impl Dataplane {
     #[cfg(feature = "python-extension")]
-    fn remember_session(&self, session: LosslessSessionHandle) -> u64 {
-        rt().block_on(store_session_handle(&self.session_registry, session))
+    fn start_receiver(
+        &self,
+        handle: &LosslessRuntimeHandle,
+        sid: u64,
+        source_node_id: usize,
+        src_port: Option<u16>,
+        dst_port: Option<u16>,
+        file: Option<std::fs::File>,
+    ) -> impl Future<Output = PyResult<u64>> + use<> {
+        let handle = handle.clone();
+        let sessions = self.session_registry.clone();
+        let buffers = self.buffer_registry.clone();
+        let route = session::runtime::TransportRoute {
+            src_ip: self
+                .cfg
+                .node_id
+                .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
+            dst_ip: source_node_id.ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
+            src_port: src_port.unwrap_or(self.cfg.user_space_client_port),
+            dst_port: dst_port.unwrap_or(self.cfg.user_space_server_port),
+        };
+        let buffer = file.is_none().then(|| Arc::new(Mutex::new(Vec::new())));
+        let cfg = session::runtime::ReceiverRequest {
+            session_id: sid,
+            route,
+            local_node_id: self.cfg.node_id,
+            sink_buffer: buffer.clone(),
+            sink_file: file.map(|file| Arc::new(Mutex::new(file))),
+            progress: Some(Arc::new(session::runtime::ReceiverProgress::default())),
+        };
+        async move {
+            let session = handle.start_receiver(cfg).await.map_err(|err| {
+                PyRuntimeError::new_err(format!(
+                    "lossless receiver start rejected session {sid}: {err}"
+                ))
+            })?;
+            if let Some(buffer) = buffer {
+                buffers.lock().await.insert(sid, buffer);
+            }
+            Ok(store_session_handle(&sessions, session).await)
+        }
     }
 
     /// Shared body of `send_data` and `send_data_from_file`.
     #[allow(clippy::too_many_arguments)]
     fn send_source(
         &self,
+        py: Python<'_>,
         group_id: u64,
         dest_ip: &str,
         receiver_ids: Vec<usize>,
@@ -317,12 +382,14 @@ impl Dataplane {
                     ready_grace_ms: runtime_config.ready_grace_ms,
                     peer_report_timeout_ms: runtime_config.peer_report_timeout_ms,
                 };
-                let session = rt().block_on(handle.start_sender(cfg)).map_err(|err| {
-                    PyRuntimeError::new_err(format!(
-                        "lossless sender preflight rejected session {sid}: {err}"
-                    ))
+                return block_on(py, async {
+                    let session = handle.start_sender(cfg).await.map_err(|err| {
+                        PyRuntimeError::new_err(format!(
+                            "lossless sender preflight rejected session {sid}: {err}"
+                        ))
+                    })?;
+                    Ok(store_session_handle(&self.session_registry, session).await)
                 })?;
-                return Ok(self.remember_session(session));
             }
         }
 
@@ -330,12 +397,6 @@ impl Dataplane {
         let _ = total_bytes;
 
         Ok(sid)
-    }
-
-    #[cfg(feature = "python-extension")]
-    fn remember_buffer_sink(&self, session_id: u64, buf: Arc<Mutex<Vec<u8>>>) {
-        let mut guard = rt().block_on(self.buffer_registry.lock());
-        guard.insert(session_id, buf);
     }
 }
 
@@ -362,10 +423,13 @@ fn map_file_bytes(path: &std::path::Path) -> PyResult<Bytes> {
 
 #[pymethods]
 impl Dataplane {
+    /// Plain and Cloudcast sessions accept blocks up to 65,451 bytes. For FEC,
+    /// each encoded symbol must fit in 65,443 bytes.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (group_id, dest_ip, receiver_ids, buffer, *, block_size=8500, src_port=None, dst_port=None))]
     fn send_data(
         &self,
+        py: Python<'_>,
         group_id: u64,
         dest_ip: &str,
         receiver_ids: Vec<usize>,
@@ -375,6 +439,7 @@ impl Dataplane {
         dst_port: Option<u16>,
     ) -> PyResult<u64> {
         self.send_source(
+            py,
             group_id,
             dest_ip,
             receiver_ids,
@@ -393,6 +458,7 @@ impl Dataplane {
     #[pyo3(signature = (group_id, dest_ip, receiver_ids, path, *, block_size=8500, src_port=None, dst_port=None))]
     fn send_data_from_file(
         &self,
+        py: Python<'_>,
         group_id: u64,
         dest_ip: &str,
         receiver_ids: Vec<usize>,
@@ -401,8 +467,9 @@ impl Dataplane {
         src_port: Option<u16>,
         dst_port: Option<u16>,
     ) -> PyResult<u64> {
-        let source = map_file_bytes(&path)?;
+        let source = file_io(py, move || map_file_bytes(&path))?;
         self.send_source(
+            py,
             group_id,
             dest_ip,
             receiver_ids,
@@ -413,10 +480,10 @@ impl Dataplane {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None))]
     fn receive_data(
         &self,
+        py: Python<'_>,
         group_id: u64,
         source_node_id: usize,
         src_port: Option<u16>,
@@ -428,35 +495,10 @@ impl Dataplane {
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
-                let sink_buf = Arc::new(Mutex::new(Vec::new()));
-                let route = session::runtime::TransportRoute {
-                    src_ip: self
-                        .cfg
-                        .node_id
-                        .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-                    dst_ip: source_node_id
-                        .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-                    src_port: src_port.unwrap_or(self.cfg.user_space_client_port),
-                    dst_port: dst_port.unwrap_or(self.cfg.user_space_server_port),
-                };
-                let cfg = session::runtime::ReceiverRequest {
-                    session_id: sid,
-                    route,
-                    local_node_id: self.cfg.node_id,
-                    sink_buffer: Some(sink_buf.clone()),
-                    sink_file: None,
-                    progress: Some(Arc::new(session::runtime::ReceiverProgress::default())),
-                };
-                // Direct registration - both sender and receiver compute same session_id
-                let session = rt().block_on(handle.start_receiver(cfg)).map_err(|err| {
-                    PyRuntimeError::new_err(format!(
-                        "lossless receiver start rejected session {sid}: {err}"
-                    ))
-                })?;
-                let session_id = session.id();
-                self.remember_buffer_sink(session_id, sink_buf);
-                self.remember_session(session);
-                return Ok(session_id);
+                return block_on(
+                    py,
+                    self.start_receiver(handle, sid, source_node_id, src_port, dst_port, None),
+                )?;
             }
         }
 
@@ -466,10 +508,10 @@ impl Dataplane {
         Ok(sid)
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (group_id, source_node_id, output_path, *, src_port=None, dst_port=None))]
     fn receive_data_to_file(
         &self,
+        py: Python<'_>,
         group_id: u64,
         source_node_id: usize,
         output_path: &str,
@@ -480,52 +522,40 @@ impl Dataplane {
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
-                let path = std::path::Path::new(output_path);
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|err| {
-                        PyRuntimeError::new_err(format!(
-                            "failed to create receiver output directory {parent:?}: {err}"
-                        ))
-                    })?;
-                }
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(path)
-                    .map_err(|err| {
-                        PyRuntimeError::new_err(format!(
-                            "failed to open receiver output file {output_path}: {err}"
-                        ))
-                    })?;
-                let route = session::runtime::TransportRoute {
-                    src_ip: self
-                        .cfg
-                        .node_id
-                        .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-                    dst_ip: source_node_id
-                        .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-                    src_port: src_port.unwrap_or(self.cfg.user_space_client_port),
-                    dst_port: dst_port.unwrap_or(self.cfg.user_space_server_port),
-                };
-                let cfg = session::runtime::ReceiverRequest {
-                    session_id: sid,
-                    route,
-                    local_node_id: self.cfg.node_id,
-                    sink_buffer: None,
-                    sink_file: Some(Arc::new(Mutex::new(file))),
-                    progress: Some(Arc::new(session::runtime::ReceiverProgress::default())),
-                };
-                let session = rt().block_on(handle.start_receiver(cfg)).map_err(|err| {
-                    PyRuntimeError::new_err(format!(
-                        "lossless receiver start rejected session {sid}: {err}"
-                    ))
+                let output_path = output_path.to_owned();
+                let file = file_io(py, move || {
+                    let path = std::path::Path::new(&output_path);
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent).map_err(|err| {
+                            PyRuntimeError::new_err(format!(
+                                "failed to create receiver output directory {parent:?}: {err}"
+                            ))
+                        })?;
+                    }
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .open(path)
+                        .map_err(|err| {
+                            PyRuntimeError::new_err(format!(
+                                "failed to open receiver output file {output_path}: {err}"
+                            ))
+                        })
                 })?;
-                let session_id = session.id();
-                self.remember_session(session);
-                return Ok(session_id);
+                return block_on(
+                    py,
+                    self.start_receiver(
+                        handle,
+                        sid,
+                        source_node_id,
+                        src_port,
+                        dst_port,
+                        Some(file),
+                    ),
+                )?;
             }
         }
 
@@ -535,7 +565,6 @@ impl Dataplane {
         Ok(sid)
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None))]
     fn receive_data_async<'py>(
         &self,
@@ -551,49 +580,10 @@ impl Dataplane {
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
-                let handle = handle.clone();
-                let session_registry = self.session_registry.clone();
-                let buffer_registry = self.buffer_registry.clone();
-                let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-                let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
-                let local_node_id = self.cfg.node_id;
-                let base_addr = self.cfg.user_space_base_addr;
-                let netmask = self.cfg.local_netmask;
-
-                return future_into_py(py, async move {
-                    let sink_buf = Arc::new(Mutex::new(Vec::new()));
-                    let route = session::runtime::TransportRoute {
-                        src_ip: local_node_id.ip_addr(base_addr, netmask),
-                        dst_ip: source_node_id.ip_addr(base_addr, netmask),
-                        src_port: sp,
-                        dst_port: dp,
-                    };
-                    let cfg = session::runtime::ReceiverRequest {
-                        session_id: sid,
-                        route,
-                        local_node_id,
-                        sink_buffer: Some(sink_buf.clone()),
-                        sink_file: None,
-                        progress: Some(Arc::new(session::runtime::ReceiverProgress::default())),
-                    };
-
-                    // Direct registration - both sender and receiver compute same session_id
-                    let session = handle.start_receiver(cfg).await.map_err(|err| {
-                        PyRuntimeError::new_err(format!(
-                            "lossless receiver start rejected session {sid}: {err}"
-                        ))
-                    })?;
-                    let session_id = session.id();
-
-                    {
-                        let mut guard = buffer_registry.lock().await;
-                        guard.insert(session_id, sink_buf);
-                    }
-
-                    let _ = store_session_handle(&session_registry, session).await;
-
-                    Ok(session_id)
-                });
+                return future_into_py(
+                    py,
+                    self.start_receiver(handle, sid, source_node_id, src_port, dst_port, None),
+                );
             }
         }
 
@@ -607,16 +597,36 @@ impl Dataplane {
         })
     }
 
+    /// Return True on completion and False on abort or timeout. A local sink
+    /// failure raises RuntimeError with its cause. Ctrl-C interrupts the wait
+    /// and leaves the transfer available for a later wait.
     #[pyo3(signature = (session_id, timeout_ms=None))]
-    fn lossless_wait(&self, session_id: u64, timeout_ms: Option<u64>) -> PyResult<bool> {
+    fn lossless_wait(
+        &self,
+        py: Python<'_>,
+        session_id: u64,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<bool> {
         #[cfg(feature = "python-extension")]
         {
-            let session = rt().block_on(async {
-                let mut guard = self.session_registry.lock().await;
-                guard.remove(&session_id)
-            });
-            if let Some(session) = session {
-                return Ok(rt().block_on(wait_for_session_handle(session, timeout_ms)));
+            let session = block_on(py, async {
+                self.session_registry.lock().await.remove(&session_id)
+            })?;
+            if let Some(mut session) = session {
+                return match block_on(py, wait_for_session_handle(&mut session, timeout_ms)) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        // An interrupted caller can resume waiting for the same transfer.
+                        block_on(py, async {
+                            self.session_registry
+                                .lock()
+                                .await
+                                .entry(session_id)
+                                .or_insert(session);
+                        })?;
+                        Err(err)
+                    }
+                };
             }
         }
         // feature disabled ⇒ nothing to wait for
@@ -640,12 +650,12 @@ impl Dataplane {
                         let mut guard = session_registry.lock().await;
                         guard.remove(&session_id)
                     };
-                    let ok = match session {
-                        Some(session) => wait_for_session_handle(session, timeout_ms).await,
-                        None => false,
-                    };
-
-                    Ok(ok)
+                    match session {
+                        Some(mut session) => {
+                            wait_for_session_handle(&mut session, timeout_ms).await
+                        }
+                        None => Ok(false),
+                    }
                 });
             }
         }
@@ -658,84 +668,87 @@ impl Dataplane {
 
     #[cfg(feature = "python-extension")]
     #[pyo3(signature = (session_id, consume=true))]
-    fn get_data_buffer(&self, session_id: u64, consume: bool) -> PyResult<PacketView> {
-        let buf_arc = {
-            let guard = rt().block_on(self.buffer_registry.lock());
-            guard
-                .get(&session_id)
-                .cloned()
-                .ok_or_else(|| PyKeyError::new_err(format!("no buffer for session {session_id}")))?
-        };
+    fn get_data_buffer(
+        &self,
+        py: Python<'_>,
+        session_id: u64,
+        consume: bool,
+    ) -> PyResult<PacketView> {
+        block_on(py, async {
+            let buf_arc = {
+                let guard = self.buffer_registry.lock().await;
+                guard.get(&session_id).cloned().ok_or_else(|| {
+                    PyKeyError::new_err(format!("no buffer for session {session_id}"))
+                })?
+            };
 
-        let bytes = {
-            let mut guard = rt().block_on(buf_arc.lock());
+            let bytes = {
+                let mut guard = buf_arc.lock().await;
+                if consume {
+                    Bytes::from(std::mem::take(&mut *guard))
+                } else {
+                    Bytes::copy_from_slice(&guard)
+                }
+            };
+
             if consume {
-                Bytes::from(std::mem::take(&mut *guard))
-            } else {
-                Bytes::copy_from_slice(&guard)
+                let mut guard = self.buffer_registry.lock().await;
+                guard.remove(&session_id);
             }
-        };
 
-        if consume {
-            let mut guard = rt().block_on(self.buffer_registry.lock());
-            guard.remove(&session_id);
-        }
-
-        Ok(PacketView::from_bytes(bytes))
+            Ok(PacketView::from_bytes(bytes))
+        })?
     }
 
     #[new]
-    fn new(config_path: &str) -> PyResult<Self> {
-        let toml_str = std::fs::read_to_string(config_path)
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to read config: {e}")))?;
-        let mut initial_cfg = LocalConfig::from_toml_str(&toml_str)
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to parse config: {e}")))?;
-        initial_cfg.enable_local_interface = false;
-        initial_cfg.config_path = config_path.to_string();
-        initial_cfg.populate_runtime_defaults();
+    fn new(py: Python<'_>, config_path: &str) -> PyResult<Self> {
+        block_on(py, async {
+            let toml_str = tokio::fs::read_to_string(config_path)
+                .await
+                .map_err(|e| PyRuntimeError::new_err(format!("failed to read config: {e}")))?;
+            let mut initial_cfg = LocalConfig::from_toml_str(&toml_str)
+                .map_err(|e| PyRuntimeError::new_err(format!("failed to parse config: {e}")))?;
+            initial_cfg.enable_local_interface = false;
+            initial_cfg.config_path = config_path.to_string();
+            initial_cfg.populate_runtime_defaults();
 
-        let conductor = rt().block_on(async { Conductor::new(initial_cfg.clone()).await });
-        let processor = conductor.processor_handle();
-        let mut cfg = conductor.local_config();
-        cfg.config_path = config_path.to_string();
-        let controller = conductor.controller_handle();
+            let conductor = Conductor::new(initial_cfg).await;
+            let processor = conductor.processor_handle();
+            let mut cfg = conductor.local_config();
+            cfg.config_path = config_path.to_string();
+            let controller = conductor.controller_handle();
 
-        #[cfg(feature = "python-extension")]
-        let lossless_runtime = conductor.lossless_runtime_handle();
-
-        // enters the bindings runtime so tokio::spawn inside PythonInterfaceHandle::new() succeeds
-        let py_if = {
-            let _rt_guard = rt().enter();
-
-            PythonInterfaceHandle::new(cfg.channel_capacity, cfg.channel_backpressure)
-        };
-
-        processor.connect_python_interface(py_if.clone());
-        rt().block_on(controller.attach_python_interface(py_if.clone()));
-
-        let conductor_task = rt().spawn(async move {
-            conductor.run().await;
-        });
-
-        #[cfg(feature = "python-extension")]
-        let session_registry = Arc::new(Mutex::new(HashMap::new()));
-        #[cfg(feature = "python-extension")]
-        let buffer_registry = Arc::new(Mutex::new(HashMap::new()));
-
-        Ok(Self {
-            cfg,
-            py_if,
-            processor,
-            controller,
-            _conductor_task: conductor_task,
             #[cfg(feature = "python-extension")]
-            lossless_runtime: Some(lossless_runtime),
+            let lossless_runtime = conductor.lossless_runtime_handle();
+
+            let py_if = PythonInterfaceHandle::new(cfg.channel_capacity, cfg.channel_backpressure);
+            processor.connect_python_interface(py_if.clone());
+            controller.attach_python_interface(py_if.clone()).await;
+
+            let conductor_task = rt().spawn(async move {
+                conductor.run().await;
+            });
+
             #[cfg(feature = "python-extension")]
-            session_registry,
+            let session_registry = Arc::new(Mutex::new(HashMap::new()));
             #[cfg(feature = "python-extension")]
-            buffer_registry,
-            event_stash: Arc::new(Mutex::new(VecDeque::new())),
-        })
+            let buffer_registry = Arc::new(Mutex::new(HashMap::new()));
+
+            Ok(Self {
+                cfg,
+                py_if,
+                processor,
+                controller,
+                _conductor_task: conductor_task,
+                #[cfg(feature = "python-extension")]
+                lossless_runtime: Some(lossless_runtime),
+                #[cfg(feature = "python-extension")]
+                session_registry,
+                #[cfg(feature = "python-extension")]
+                buffer_registry,
+                event_stash: EventStash::default(),
+            })
+        })?
     }
 
     #[pyo3(signature = (src_node_id, src_port=None, dst_port=None))]
@@ -752,7 +765,7 @@ impl Dataplane {
         let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
         let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
         let flow_id = Packet::flow_id_from_parts(src_ip, sp, dst_ip, dp);
-        let rx = rt().block_on(self.py_if.register_receiver(flow_id));
+        let rx = block_on(py, self.py_if.register_receiver(flow_id))?;
         Py::new(
             py,
             PacketReceiver {
@@ -776,7 +789,7 @@ impl Dataplane {
         let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
         let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
         let flow_id = Packet::flow_id_from_parts(src_ip, sp, dst_ip, dp);
-        let rx = rt().block_on(self.py_if.register_receiver(flow_id));
+        let rx = block_on(py, self.py_if.register_receiver(flow_id))?;
         Py::new(
             py,
             PacketReceiver {
@@ -785,9 +798,11 @@ impl Dataplane {
         )
     }
 
+    /// Send one IPv4/TCP payload of at most 65,495 bytes.
     #[pyo3(signature = (dst_node_id, frozen, src_port=None, dst_port=None))]
     fn send_to_node(
         &self,
+        py: Python<'_>,
         dst_node_id: usize,
         frozen: PacketView,
         src_port: Option<u16>,
@@ -800,41 +815,40 @@ impl Dataplane {
             (dst_node_id as NodeId).ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask);
         let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
         let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
-        self.transmit_python_payload(src_ip, dst_ip, sp, dp, body)
+        Self::transmit_python_payload(py, &self.processor, src_ip, dst_ip, sp, dp, body)
     }
 
     #[pyo3(signature = (label))]
-    fn create_group(&self, label: String) -> PyResult<()> {
-        rt().block_on(async {
+    fn create_group(&self, py: Python<'_>, label: String) -> PyResult<()> {
+        block_on(
+            py,
             self.controller
-                .send(DataplaneToController::CreateGroup { label })
-                .await;
-        });
-        Ok(())
+                .send(DataplaneToController::CreateGroup { label }),
+        )
     }
 
     #[pyo3(signature = (group_id))]
-    fn join_group(&self, group_id: usize) -> PyResult<()> {
-        rt().block_on(async {
+    fn join_group(&self, py: Python<'_>, group_id: usize) -> PyResult<()> {
+        block_on(
+            py,
             self.controller
-                .send(DataplaneToController::JoinGroup { group_id })
-                .await;
-        });
-        Ok(())
+                .send(DataplaneToController::JoinGroup { group_id }),
+        )
     }
 
     #[pyo3(signature = (group_id))]
-    fn leave_group(&self, group_id: usize) -> PyResult<()> {
-        rt().block_on(async {
+    fn leave_group(&self, py: Python<'_>, group_id: usize) -> PyResult<()> {
+        block_on(py, async {
             self.controller
                 .send(DataplaneToController::LeaveGroup { group_id })
                 .await;
-        });
-        self.emit_python_event(PythonEvent::LocalMemberLeft {
-            group_id,
-            node_id: self.cfg.node_id,
-        });
-        Ok(())
+            self.py_if
+                .publish_event(PythonEvent::LocalMemberLeft {
+                    group_id,
+                    node_id: self.cfg.node_id,
+                })
+                .await;
+        })
     }
 
     /// Set multicast DAG edges for a group (directed edges).
@@ -842,13 +856,17 @@ impl Dataplane {
     /// Intended for external optimizers (e.g. LP solvers) that want the controller to install a
     /// specific multicast tree without rewriting unicast routes.
     #[pyo3(signature = (group_id, edges))]
-    fn set_group_routes(&self, group_id: usize, edges: Vec<(u32, u32)>) -> PyResult<()> {
-        rt().block_on(async {
+    fn set_group_routes(
+        &self,
+        py: Python<'_>,
+        group_id: usize,
+        edges: Vec<(u32, u32)>,
+    ) -> PyResult<()> {
+        block_on(
+            py,
             self.controller
-                .send(DataplaneToController::SetGroupRoutes { group_id, edges })
-                .await;
-        });
-        Ok(())
+                .send(DataplaneToController::SetGroupRoutes { group_id, edges }),
+        )
     }
 
     /// Set multiple multicast trees for a group.
@@ -858,6 +876,7 @@ impl Dataplane {
     #[pyo3(signature = (group_id, trees))]
     fn set_group_routes_multi(
         &self,
+        py: Python<'_>,
         group_id: usize,
         trees: Vec<(usize, Vec<(u32, u32)>)>,
     ) -> PyResult<()> {
@@ -870,20 +889,23 @@ impl Dataplane {
             })
             .collect();
 
-        rt().block_on(async {
+        block_on(
+            py,
             self.controller
-                .send(DataplaneToController::SetGroupRoutesMulti { group_id, trees })
-                .await;
-        });
-        Ok(())
+                .send(DataplaneToController::SetGroupRoutesMulti { group_id, trees }),
+        )
     }
 
     #[pyo3(signature = (timeout_ms=None))]
-    fn group_is_ready(&self, timeout_ms: Option<u64>) -> PyResult<Option<(usize, String, usize)>> {
+    fn group_is_ready(
+        &self,
+        py: Python<'_>,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<Option<(usize, String, usize)>> {
         let timeout = timeout_ms.map(Duration::from_millis);
-        let matched = self.wait_for_event_matching(timeout, |event| {
+        let matched = self.wait_for_event_matching(py, timeout, |event| {
             matches!(event, PythonEvent::GroupCreated { .. })
-        });
+        })?;
 
         match matched {
             Some(PythonEvent::GroupCreated {
@@ -898,12 +920,13 @@ impl Dataplane {
     #[pyo3(signature = (group_id, timeout_ms=None))]
     fn wait_for_local_membership(
         &self,
+        py: Python<'_>,
         group_id: usize,
         timeout_ms: Option<u64>,
     ) -> PyResult<bool> {
         let timeout = timeout_ms.map(Duration::from_millis);
         let local_node = self.cfg.node_id;
-        let matched = self.wait_for_event_matching(timeout, |event| {
+        let matched = self.wait_for_event_matching(py, timeout, |event| {
             matches!(
                 event,
                 PythonEvent::LocalMemberJoined {
@@ -911,7 +934,7 @@ impl Dataplane {
                     node_id
                 } if *gid == group_id && *node_id == local_node
             )
-        });
+        })?;
 
         Ok(matched.is_some())
     }
@@ -919,13 +942,14 @@ impl Dataplane {
     #[pyo3(signature = (group_id, src_node_id, min_routes=1, timeout_ms=None))]
     fn wait_for_group_routes(
         &self,
+        py: Python<'_>,
         group_id: usize,
         src_node_id: usize,
         min_routes: usize,
         timeout_ms: Option<u64>,
     ) -> PyResult<bool> {
         let timeout = timeout_ms.map(Duration::from_millis);
-        let matched = self.wait_for_event_matching(timeout, |event| {
+        let matched = self.wait_for_event_matching(py, timeout, |event| {
             matches!(
                 event,
                 PythonEvent::GroupRoutesInstalled {
@@ -934,7 +958,7 @@ impl Dataplane {
                     routes,
                 } if *gid == group_id && *sid == src_node_id && routes.len() >= min_routes
             )
-        });
+        })?;
 
         Ok(matched.is_some())
     }
@@ -942,10 +966,11 @@ impl Dataplane {
     /// Waits for the topology to be ready (all nodes connected and routes installed).
     /// Returns True if topology is ready, False if timeout occurred.
     #[pyo3(signature = (timeout_ms=None))]
-    fn wait_for_topology_ready(&self, timeout_ms: Option<u64>) -> PyResult<bool> {
+    fn wait_for_topology_ready(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<bool> {
         let timeout = timeout_ms.map(Duration::from_millis);
-        let matched = self
-            .wait_for_event_matching(timeout, |event| matches!(event, PythonEvent::TopologyReady));
+        let matched = self.wait_for_event_matching(py, timeout, |event| {
+            matches!(event, PythonEvent::TopologyReady)
+        })?;
 
         Ok(matched.is_some())
     }
@@ -995,83 +1020,85 @@ impl Dataplane {
 
 impl Dataplane {
     fn transmit_python_payload(
-        &self,
+        py: Python<'_>,
+        processor: &ProcessorHandle,
         src_ip: Ipv4Addr,
         dst_ip: Ipv4Addr,
         src_port: u16,
         dst_port: u16,
         body: Bytes,
     ) -> PyResult<u64> {
-        let message_id = next_py_message_id();
+        // The unicast wrapper uses minimal IPv4 and TCP headers, without session options.
+        const MAX_PAYLOAD: usize = u16::MAX as usize - 20 - 20;
+        if body.len() > MAX_PAYLOAD {
+            return Err(PyRuntimeError::new_err(format!(
+                "payload of {} bytes exceeds the {MAX_PAYLOAD}-byte IPv4/TCP limit",
+                body.len()
+            )));
+        }
         let packet = Packet::build_ipv4_tcp_packet(src_ip, src_port, dst_ip, dst_port, &body);
-        self.processor.process_packet_blocking(packet);
-
-        Ok(message_id)
+        block_on(py, processor.process_packet(packet))?;
+        Ok(next_py_message_id())
     }
 
     fn wait_for_event_matching<F>(
         &self,
+        py: Python<'_>,
         timeout: Option<Duration>,
-        mut matcher: F,
-    ) -> Option<PythonEvent>
+        matcher: F,
+    ) -> PyResult<Option<PythonEvent>>
     where
-        F: FnMut(&PythonEvent) -> bool,
+        F: FnMut(&PythonEvent) -> bool + Send,
     {
-        let deadline = timeout.map(|dur| Instant::now() + dur);
+        block_on(py, async {
+            let wait = self.event_stash.next_matching(&self.py_if, matcher);
+            match timeout {
+                Some(duration) => tokio::time::timeout(duration, wait)
+                    .await
+                    .unwrap_or_default(),
+                None => wait.await,
+            }
+        })
+    }
+}
 
-        // First, check the stash
-        {
-            let mut stash = rt().block_on(self.event_stash.lock());
-            // We need to find the first matching event, remove it, and keep the rest in order.
-            // VecDeque doesn't have a "remove_first_matching" that preserves order easily without iteration.
-            // We can iterate indices.
-            for i in 0..stash.len() {
-                if matcher(&stash[i]) {
-                    return stash.remove(i);
+#[derive(Default)]
+struct EventStash {
+    pending: std::sync::Mutex<VecDeque<PythonEvent>>,
+    changed: Notify,
+}
+
+impl EventStash {
+    async fn next_matching(
+        &self,
+        py_if: &PythonInterfaceHandle,
+        mut matcher: impl FnMut(&PythonEvent) -> bool,
+    ) -> Option<PythonEvent> {
+        loop {
+            // With the GIL released, another waiter may receive our event. Register
+            // before looking in the stash to also cover that race during the lookup.
+            let changed = self.changed.notified();
+            {
+                let mut pending = self.pending.lock().expect("event stash poisoned");
+                if let Some(index) = pending.iter().position(&mut matcher) {
+                    return pending.remove(index);
                 }
             }
-        }
 
-        // If not found in stash, poll the channel
-        loop {
-            if let Some(dl) = deadline
-                && Instant::now() >= dl
-            {
-                return None;
-            }
-
-            let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-            let event = self.recv_event_with_timeout(remaining)?;
-
+            let event = tokio::select! {
+                _ = changed => continue,
+                event = py_if.next_event() => event?,
+            };
             if matcher(&event) {
                 return Some(event);
-            } else {
-                // Not a match, stash it at the back
-                rt().block_on(self.event_stash.lock()).push_back(event);
             }
+            // An await after dequeue would let cancellation discard another waiter's event.
+            self.pending
+                .lock()
+                .expect("event stash poisoned")
+                .push_back(event);
+            self.changed.notify_waiters();
         }
-    }
-
-    fn recv_event_with_timeout(&self, timeout: Option<Duration>) -> Option<PythonEvent> {
-        match timeout {
-            Some(duration) => {
-                let handle = self.py_if.clone();
-                rt().block_on(async {
-                    tokio::time::timeout(duration, handle.next_event())
-                        .await
-                        .ok()
-                        .flatten()
-                })
-            }
-            None => rt().block_on(self.py_if.next_event()),
-        }
-    }
-
-    fn emit_python_event(&self, event: PythonEvent) {
-        let handle = self.py_if.clone();
-        rt().block_on(async move {
-            handle.publish_event(event).await;
-        });
     }
 }
 
@@ -1137,5 +1164,107 @@ mod file_source_tests {
     #[test]
     fn rejects_missing_file() {
         assert!(map_file_bytes(&temp_path("missing")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn timed_out_python_waiters_preserve_every_unmatched_event() {
+        const EVENTS: usize = 2_048;
+        let events = PythonInterfaceHandle::new(1, true);
+        let stash = Arc::new(EventStash::default());
+        for node_id in 0..EVENTS {
+            events
+                .publish_event(PythonEvent::LocalMemberJoined {
+                    group_id: 1,
+                    node_id,
+                })
+                .await;
+        }
+
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let events = events.clone();
+            let stash = stash.clone();
+            waiters.spawn(async move {
+                for _ in 0..32 {
+                    let wait =
+                        stash.next_matching(&events, |e| matches!(e, PythonEvent::TopologyReady));
+                    assert!(tokio::time::timeout(Duration::ZERO, wait).await.is_err());
+                }
+            });
+        }
+        waiters.join_all().await;
+
+        // Drain both the stash and the channel up to a marker sent after cancellation.
+        events.publish_event(PythonEvent::TopologyReady).await;
+        let mut seen = Vec::new();
+        while let Some(PythonEvent::LocalMemberJoined { node_id, .. }) =
+            stash.next_matching(&events, |_| true).await
+        {
+            seen.push(node_id);
+        }
+        assert_eq!(seen.len(), EVENTS, "a cancelled waiter lost an event");
+        seen.sort_unstable();
+        assert!(seen.into_iter().eq(0..EVENTS));
+    }
+
+    #[tokio::test]
+    async fn concurrent_python_waits_receive_each_others_stashed_events() {
+        let events = PythonInterfaceHandle::new(1, true);
+        let stash = EventStash::default();
+        let waits = async {
+            // Poll both waiters first, then deliver their events in reverse order.
+            tokio::join!(
+                biased;
+                stash.next_matching(&events, |event| matches!(event, PythonEvent::LocalMemberJoined { group_id: 1, .. })),
+                stash.next_matching(&events, |event| matches!(event, PythonEvent::TopologyReady)),
+                async {
+                    events.publish_event(PythonEvent::TopologyReady).await;
+                    events.publish_event(PythonEvent::LocalMemberJoined { group_id: 1, node_id: 2 }).await;
+                }
+            )
+        };
+        let (joined, ready, ()) = tokio::time::timeout(Duration::from_secs(1), waits)
+            .await
+            .expect("both waiters must wake even when the other saw their event");
+        assert!(matches!(
+            joined,
+            Some(PythonEvent::LocalMemberJoined {
+                group_id: 1,
+                node_id: 2
+            })
+        ));
+        assert!(matches!(ready, Some(PythonEvent::TopologyReady)));
+        assert!(stash.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn python_payload_rejects_an_oversize_ipv4_packet_before_submission() {
+        let processors = {
+            let _guard = rt().enter();
+            ProcessorHandle::new(LocalConfig {
+                num_packet_processors: 1,
+                ..Default::default()
+            })
+        };
+        Python::attach(|py| {
+            let send = |size| {
+                Dataplane::transmit_python_payload(
+                    py,
+                    &processors,
+                    Ipv4Addr::LOCALHOST,
+                    Ipv4Addr::LOCALHOST,
+                    0,
+                    0,
+                    Bytes::from(vec![0; size]),
+                )
+            };
+            assert!(send(65_495).is_ok());
+            assert!(send(65_496).is_err());
+        });
     }
 }

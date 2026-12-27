@@ -1,12 +1,10 @@
 use std::collections::BTreeMap;
 
 use nextmini_messages::lossless_session::{
-    self, LosslessSessionMode, NeedBlock, NeedReport, max_fec_need_blocks,
+    LosslessSessionBlockSymbol, LosslessSessionMode, NeedBlock, NeedReport, max_fec_need_blocks,
 };
-use tracing::warn;
 
 use crate::node::packet::{LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE};
-use crate::node::session::api::InboundFrame;
 use crate::node::session::fec as session_fec;
 use crate::node::session::fec::{BlockParams, Decoder};
 use crate::node::session::plan::SymbolGeometry;
@@ -34,7 +32,6 @@ struct FecReceiverStats {
     repair_symbols: u64,
     duplicate_symbols: u64,
     complete_block_symbols: u64,
-    invalid_symbols: u64,
     decode_attempts: u64,
     decode_successes: u64,
     decode_insufficient_symbols: u64,
@@ -54,15 +51,10 @@ impl FecReceiverStats {
             repair_symbols: 0,
             duplicate_symbols: 0,
             complete_block_symbols: 0,
-            invalid_symbols: 0,
             decode_attempts: 0,
             decode_successes: 0,
             decode_insufficient_symbols: 0,
         }
-    }
-
-    fn record_invalid(&mut self, _tree_id: u16) {
-        self.invalid_symbols = self.invalid_symbols.saturating_add(1);
     }
 
     fn record_complete_block(&mut self, _tree_id: u16) {
@@ -118,96 +110,43 @@ impl FecReceiver {
         }
     }
 
-    /// Handle one FEC symbol frame.
-    pub(super) async fn handle_block_symbol_frame(
+    pub(super) async fn handle_symbol(
         &mut self,
         shared: &mut super::ReceiverShared,
-        frame: InboundFrame,
-    ) {
-        let Some(manifest) = shared.manifest.as_ref() else {
-            return;
-        };
-        let LosslessSessionMode::Fec(fec_mode) = manifest.mode.clone() else {
-            return;
-        };
-        let Some((_, symbol, payload)) = lossless_session::decode_block_symbol(&frame.bytes) else {
-            return;
-        };
-        if manifest.validate_block_symbol(&symbol).is_err() {
-            self.stats.record_invalid(symbol.tree_id);
-            return;
-        }
-        if payload.len() != self.geometry.symbol_size() {
-            self.stats.record_invalid(symbol.tree_id);
-            return;
-        }
-        if shared.complete_blocks.contains(&symbol.block_id) {
+        symbol: LosslessSessionBlockSymbol,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let block_id = symbol.block_id;
+        if shared.complete_blocks.contains(&block_id) {
             self.stats.record_complete_block(symbol.tree_id);
-            return;
+            return Ok(());
         }
-
-        if fec_mode.scheme_kind().is_none() {
-            self.stats.record_invalid(symbol.tree_id);
-            return;
-        }
-
-        if !self.accept_symbol(shared, &fec_mode, &symbol, payload.to_vec()) {
-            return;
-        }
-        let _ = self
-            .try_decode_fec_block(shared, symbol.block_id, &fec_mode)
-            .await;
-    }
-
-    fn accept_symbol(
-        &mut self,
-        shared: &mut super::ReceiverShared,
-        fec_mode: &nextmini_messages::lossless_session::LosslessSessionFecMode,
-        symbol: &nextmini_messages::lossless_session::LosslessSessionBlockSymbol,
-        stored_payload: Vec<u8>,
-    ) -> bool {
-        let state = self.blocks.entry(symbol.block_id).or_default();
-        if state.symbols.contains_key(&symbol.symbol_id) {
+        let block_state = self.blocks.entry(block_id).or_default();
+        let std::collections::btree_map::Entry::Vacant(entry) =
+            block_state.symbols.entry(symbol.symbol_id)
+        else {
             self.stats.record_duplicate(symbol.tree_id);
-            return false;
-        }
+            return Ok(());
+        };
         shared.mark_first_payload_unit();
-        state.symbols.insert(symbol.symbol_id, stored_payload);
+        entry.insert(payload.to_vec());
+        let source_symbols = self.geometry.source_symbols();
         self.stats
-            .record_accepted(symbol.tree_id, symbol.symbol_id, fec_mode.symbols_per_block);
-        true
-    }
-
-    /// Attempt to decode a complete-enough FEC block.
-    async fn try_decode_fec_block(
-        &mut self,
-        shared: &mut super::ReceiverShared,
-        block_id: u64,
-        fec_mode: &nextmini_messages::lossless_session::LosslessSessionFecMode,
-    ) -> bool {
-        let Some(plan) = shared.plan else {
-            return false;
-        };
-        let Some(block_state) = self.blocks.get(&block_id) else {
-            return false;
-        };
-        let Ok(source_symbols) = usize::try_from(fec_mode.symbols_per_block) else {
-            return false;
-        };
+            .record_accepted(symbol.tree_id, symbol.symbol_id, source_symbols as u32);
         if block_state.symbols.len() < source_symbols {
-            return false;
+            return Ok(());
         }
-        let Some(block_len) = plan.block_len(block_id) else {
-            return false;
-        };
+        let block_len = shared
+            .plan
+            .and_then(|plan| plan.block_len(block_id))
+            .ok_or("invalid FEC block index")?;
         if let Some(block) = systematic_block_payload(
             block_state,
             source_symbols,
             self.geometry.symbol_size(),
             block_len,
         ) {
-            self.complete_block(shared, block_id, block).await;
-            return true;
+            return self.complete_block(shared, block_id, block).await;
         }
 
         let params = BlockParams::new(
@@ -219,12 +158,9 @@ impl FecReceiver {
         let mut received = Vec::with_capacity(block_state.symbols.len());
 
         for (&symbol_id, payload) in &block_state.symbols {
-            if payload.len() != self.geometry.symbol_size() {
-                return false;
-            }
             // RaptorQ's initial ESI range is systematic source data; later
             // ESIs are repair symbols from the same source block encoder.
-            if symbol_id < fec_mode.symbols_per_block {
+            if symbol_id < source_symbols as u32 {
                 received.push(decoder.source_symbol(symbol_id, payload.clone()));
             } else {
                 received.push(decoder.coded_symbol(symbol_id, payload.clone()));
@@ -238,39 +174,18 @@ impl FecReceiver {
         };
         self.stats.record_decode(decode_status);
         let Ok(output) = decode_result else {
-            return false;
-        };
-
-        let Some(block_capacity) = output
-            .source_symbols
-            .len()
-            .checked_mul(self.geometry.symbol_size())
-        else {
-            warn!(
-                session_id = shared.session_id,
-                block_id,
-                symbol_size = self.geometry.symbol_size(),
-                "Lossless receiver overflowed FEC block allocation geometry"
-            );
-            return false;
+            return Ok(());
         };
         let mut block = Vec::new();
-        if block.try_reserve_exact(block_capacity).is_err() {
-            warn!(
-                session_id = shared.session_id,
-                block_id,
-                block_capacity,
-                "Lossless receiver failed to reserve space for decoded FEC block"
-            );
-            return false;
-        }
+        block
+            .try_reserve_exact(source_symbols * self.geometry.symbol_size())
+            .map_err(|err| format!("failed to allocate decoded FEC block {block_id}: {err}"))?;
         for symbol in output.source_symbols {
             block.extend_from_slice(&symbol);
         }
         block.truncate(block_len);
 
-        self.complete_block(shared, block_id, block).await;
-        true
+        self.complete_block(shared, block_id, block).await
     }
 
     async fn complete_block(
@@ -278,13 +193,10 @@ impl FecReceiver {
         shared: &mut super::ReceiverShared,
         block_id: u64,
         block: Vec<u8>,
-    ) {
-        shared.write_block(block_id, &block).await;
-        shared.complete_blocks.insert(block_id);
+    ) -> Result<(), String> {
+        shared.write_block(block_id, &block).await?;
         self.blocks.remove(&block_id);
-        if shared.has_all_blocks() {
-            shared.mark_object_complete();
-        }
+        Ok(())
     }
 
     /// Compute how many additional source-equivalent symbols are still needed.
