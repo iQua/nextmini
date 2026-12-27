@@ -92,13 +92,10 @@ def test_nodes_that_start_together_all_reach_each_other():
             src, dst = pair
             return any(net.hosts[src].ping(net.address(dst)) for _ in range(3))
 
-        configured = [i for i in range(net.size) if net.has_address(i)]
-        pairs = list(combinations(configured, 2))
+        pairs = list(combinations(range(net.size), 2))
         with ThreadPoolExecutor(max_workers=8) as pool:
             dead = [(i + 1, j + 1) for (i, j), ok in zip(pairs, pool.map(answers, pairs)) if not ok]
         assert not dead, f"{len(dead)} of {len(pairs)} node pairs lost their link: {dead}"
-        if len(configured) < net.size:
-            pytest.xfail("The controller sent a node another message before its start-up reply")
 
 
 class NoReconnections(AssertionError):

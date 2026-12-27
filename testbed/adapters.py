@@ -205,13 +205,9 @@ restart_on_disconnect = true
     def wait_ready(self):
         for i, node in enumerate(self.nodes):
             node.wait_for(lambda node=node: "topology state is ready" in node.logs(), "topology")
-            # Only nodes that start together can miss their address. Their test checks it.
-            if not self.mesh and not self.has_address(i):
-                raise RuntimeError(f"Wrong TUN address on {node.name}")
-
-    def has_address(self, i):
-        addr = self.hosts[i].run("ip", "-4", "-o", "address", "show", "dev", "nm0")
-        return f" {self.address(i)}/" in addr
+            addr = self.hosts[i].run("ip", "-4", "-o", "address", "show", "dev", "nm0")
+            if f" {self.address(i)}/" not in addr:
+                raise RuntimeError(f"Wrong TUN address: {addr}")
 
     def address(self, i):
         return f"10.0.0.{i % self.size + 1}"
