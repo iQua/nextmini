@@ -119,6 +119,50 @@ async fn tcp_bounds_pending_handshakes_and_releases_slots_after_the_deadline() {
 }
 
 #[tokio::test]
+async fn a_listener_that_cannot_accept_waits_before_it_tries_again() {
+    // `accept` fails at once on a socket that is readable and does not listen.
+    let (listener, _) = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, stream) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        drop(peer.unwrap());
+        stream.unwrap()
+    };
+    let descriptor = std::os::fd::OwnedFd::from(listener.into_std().unwrap());
+    let listener = TcpListener::from_std(descriptor.into()).unwrap();
+
+    let (lines, mut attempts) = mpsc::unbounded_channel();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || LineSender(lines.clone()))
+        .finish();
+    let _log = tracing::subscriber::set_default(subscriber);
+    let server = TcpServer::new(
+        LocalConfig::default(),
+        ProcessorHandle::new(LocalConfig::default()),
+        reporter(),
+    );
+    let _ = timeout(Duration::from_millis(350), server.serve(listener)).await;
+    let mut failed = 0;
+    while let Ok(line) = attempts.try_recv() {
+        failed += usize::from(line.contains("Failed to accept"));
+    }
+    assert!((1..=5).contains(&failed), "{failed} attempts");
+}
+
+struct LineSender(mpsc::UnboundedSender<String>);
+impl std::io::Write for LineSender {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.send(String::from_utf8_lossy(line).into_owned());
+        Ok(line.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
 async fn tcp_admits_every_valid_peer_of_a_burst_above_the_handshake_limit() {
     // Every handshake has arrived before the only worker accepts the first peer.
     let peers = MAX_PENDING_HANDSHAKES + 36;
