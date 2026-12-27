@@ -50,11 +50,10 @@ impl LocalReader {
     pub async fn run(&mut self) {
         loop {
             tokio::select! {
-                msg = self.shutdown_receiver.recv() => {
-                    if let Ok(ShutdownMessage::Shutdown) = msg {
-                            info!("LocalReader received shutdown signal, stopping...");
-                            break;
-                    }
+                // also stops when the handle is gone
+                _ = self.shutdown_receiver.recv() => {
+                    info!("LocalReader received shutdown signal, stopping...");
+                    break;
                 }
                 // receives packets with TSO support
                 result = self.device.recv_multiple(
