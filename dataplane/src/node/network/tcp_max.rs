@@ -1,4 +1,4 @@
-use std::io::{self, Cursor, Error, ErrorKind};
+use std::io::{self, Error, ErrorKind};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use tracing::{error, info, warn};
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::network::interface::{NetworkInterfaceHandle, NetworkStream};
+use crate::node::network::listener::{serve_tcp, startup_failed};
 use crate::node::network::scope::TransportScope;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
@@ -29,67 +30,35 @@ impl TcpMaxServer {
     pub async fn start_listening(&mut self, addr: &str) {
         let listener = match TcpListener::bind(addr).await {
             Ok(listener) => listener,
-            Err(e) => {
-                error!("Failed to bind to address {}: {}", addr, e);
-                return;
-            }
+            Err(error) => return startup_failed("TCP max", addr, error),
         };
 
-        let mut first_byte = [0u8; 1];
+        self.serve(listener).await;
+    }
 
-        loop {
-            let (mut stream, socket_addr) = match listener.accept().await {
-                Ok((stream, socket_addr)) => {
-                    info!("Connection accepted from {:?}.", socket_addr);
-                    (stream, socket_addr)
-                }
-                Err(_) => {
-                    error!("Failed to accept TCP connection");
-                    continue;
-                }
-            };
-
-            // disables Nagle's algorithm to reduce extra latency in the outer TCP
-            if let Err(e) = stream.set_nodelay(true) {
-                warn!("Failed to set TCP_NODELAY on accepted MAX stream: {}", e);
+    pub(super) async fn serve(&self, listener: TcpListener) {
+        serve_tcp(listener, |mut stream| {
+            let processors = self.processors.clone();
+            async move {
+                let flow_id = match stream.read_u8().await? {
+                    0x05 => Self::handle_socks5_request(&mut stream).await?,
+                    0x06 => stream.read_u128().await?,
+                    _ => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "unsupported max protocol",
+                        ));
+                    }
+                };
+                processors.inbound_max_request(flow_id, stream).await;
+                Ok(())
             }
-
-            // reads the first byte to determine the protocol
-            if let Err(e) = stream.read_exact(&mut first_byte).await {
-                error!("Failed to read first byte: {}", e);
-                continue;
-            }
-
-            // handles an inbound connection based on its protocol
-            let flow_id = match first_byte[0] {
-                // indicates a SOCKS5 protocol request, typically from an external client
-                0x05 => self.handle_socks5_request(&mut stream).await,
-                // indicates a TCP max protocol request from within Nextmini nodes
-                0x06 => self.handle_tcp_max_request(&mut stream).await,
-                _ => {
-                    error!("Unsupported protocol");
-                    continue;
-                }
-            };
-
-            // extracts the flow ID from the SOCKS5 protocol or TCP max request
-            match flow_id {
-                Ok(flow_id) => {
-                    // asks the processor to splice the upstream
-                    self.processors.inbound_max_request(flow_id, stream).await;
-
-                    info!("Connected to {:?}.", socket_addr);
-                }
-                Err(e) => {
-                    error!("Failed to handle request: {}", e);
-                    continue;
-                }
-            }
-        }
+        })
+        .await;
     }
 
     /// Handles connection request from an external client using the SOCKS5 protocol.
-    async fn handle_socks5_request(&self, stream: &mut TcpStream) -> io::Result<FlowId> {
+    async fn handle_socks5_request(stream: &mut TcpStream) -> io::Result<FlowId> {
         // reads the number of verfication methods supported
         let mut nmethods = [0u8; 1];
         stream.read_exact(&mut nmethods).await?;
@@ -164,27 +133,6 @@ impl TcpMaxServer {
                 stream.write_all(&[0x05, 0xff]).await?;
                 Err(Error::new(ErrorKind::NotFound, "Unsupported request type"))
             }
-        }
-    }
-
-    /// Handles connection request from a TCP max client.
-    async fn handle_tcp_max_request(&self, stream: &mut TcpStream) -> io::Result<FlowId> {
-        let mut flow_id_buf = [0u8; 16];
-
-        if let Err(e) = stream.read_exact(&mut flow_id_buf).await {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                format!("Failed to read flow ID: {}", e),
-            ));
-        }
-
-        let mut cursor = Cursor::new(&flow_id_buf);
-        match cursor.read_u128().await {
-            Ok(id) => Ok(id),
-            Err(e) => Err(Error::new(
-                ErrorKind::InvalidData,
-                format!("Failed to parse flow ID: {}", e),
-            )),
         }
     }
 }

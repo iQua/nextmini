@@ -278,8 +278,15 @@ async fn handle_connection(
                             node_id, private_network_addr, public_network_addr
                         );
 
+                        let new_node = Node {
+                            id: node_id as i32,
+                            private_network_name: private_network_name.clone(),
+                            private_network_addr,
+                            public_network_addr,
+                        };
+
                         // checks if the node ID is already used and registers immediately
-                        let connected_node_count = {
+                        let (connected_node_count, mut startup_writer) = {
                             let mut node_ws_guard = node_ws.write().await;
 
                             if node_ws_guard.contains_key(&node_id) {
@@ -291,6 +298,36 @@ async fn handle_connection(
                                 continue;
                             }
 
+                            // Saves the address before the node counts as connected. Its neighbours would
+                            // otherwise read the address of its last run.
+                            if let Err(e) = sqlx::query(
+                                r#"
+                                INSERT INTO nodes (id, private_network_name, private_network_addr, public_network_addr)
+                                VALUES ($1, $2, $3, $4)
+                                ON CONFLICT (id) DO UPDATE SET
+                                    private_network_name = EXCLUDED.private_network_name,
+                                    private_network_addr = EXCLUDED.private_network_addr,
+                                    public_network_addr = EXCLUDED.public_network_addr
+                                "#,
+                            )
+                            .bind(new_node.id)
+                            .bind(&new_node.private_network_name)
+                            .bind(&new_node.private_network_addr)
+                            .bind(&new_node.public_network_addr)
+                            .execute(&*db_pool)
+                            .await
+                            {
+                                error!(
+                                    "Failed to save the address of node {}: {}. Closing its connection.",
+                                    node_id, e
+                                );
+                                break;
+                            }
+
+                            // Holds back other tasks' messages, which must not overtake the StartUp
+                            // response. Like them, locks the map before the writer.
+                            let startup_writer = write_arc.lock().await;
+
                             // inserts immediately after check to reserve this node_id
                             node_ws_guard.insert(node_id, write_arc.clone());
                             let count_after_insert = node_ws_guard.len();
@@ -300,48 +337,16 @@ async fn handle_connection(
                                 node_id, count_after_insert
                             );
 
-                            count_after_insert
+                            (count_after_insert, startup_writer)
                         };
 
-                        // note: We keep nodes in node_ws even if setup fails. The websocket connection is established, so the
-                        // node is considered connected even if configuration failed.
+                        // note: We keep nodes in node_ws even if a later step fails. The websocket connection is established, so
+                        // the node is considered connected.
 
-                        // checks if the node ID is correct
                         info!(
                             "Registered new node {} with private address {} and public address {}.",
-                            node_id, private_network_addr, public_network_addr,
+                            node_id, new_node.private_network_addr, new_node.public_network_addr,
                         );
-
-                        let new_node = Node {
-                            id: node_id as i32,
-                            private_network_name: private_network_name.clone(),
-                            private_network_addr,
-                            public_network_addr,
-                        };
-
-                        // inserts the new node into the database
-                        match sqlx::query(
-                            r#"
-                            INSERT INTO nodes (id, private_network_name, private_network_addr, public_network_addr)
-                            VALUES ($1, $2, $3, $4)
-                            ON CONFLICT (id) DO UPDATE SET
-                                private_network_name = EXCLUDED.private_network_name,
-                                private_network_addr = EXCLUDED.private_network_addr,
-                                public_network_addr = EXCLUDED.public_network_addr
-                            "#,
-                        )
-                        .bind(new_node.id)
-                        .bind(&new_node.private_network_name)
-                        .bind(&new_node.private_network_addr)
-                        .bind(&new_node.public_network_addr)
-                        .execute(&*db_pool)
-                        .await {
-                            Ok(_) => info!("Node {} added to database", node_id),
-                            Err(e) => {
-                                error!("Failed to insert node {} into database: {}. Continuing with partial setup.", node_id, e);
-                                // Don't remove from node_ws - the websocket is connected
-                            }
-                        }
 
                         // finds the node specification for the current node
                         let node_spec = config
@@ -374,12 +379,7 @@ async fn handle_connection(
                                 continue;
                             }
                         };
-                        match write_arc
-                            .lock()
-                            .await
-                            .send(Message::binary(msg_bytes))
-                            .await
-                        {
+                        match startup_writer.send(Message::binary(msg_bytes)).await {
                             Ok(_) => info!("Sent StartUp response to node {}.", node_id),
                             Err(e) => {
                                 error!(
@@ -388,6 +388,8 @@ async fn handle_connection(
                                 );
                             }
                         }
+
+                        drop(startup_writer);
 
                         current_node_id = Some(node_id);
 
@@ -1589,10 +1591,62 @@ mod tests {
     use crate::models::{DbGroupRoute, Group};
     use nextmini_messages::{ControllerToDataplane, GroupRouteTree};
     use serde_json::json;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
 
-    use super::{
-        build_group_routes_snapshot_trees, encode_group_routes_snapshot_payload, reset_requested,
-    };
+    use super::*;
+
+    #[tokio::test]
+    async fn a_node_is_not_connected_before_its_address_is_saved() {
+        // This socket stands in for the database.
+        let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(database.local_addr().unwrap().port());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (node, stream) = tokio::join!(connect_async(url), async {
+            accept_async(listener.accept().await.unwrap().0).await
+        });
+        let (mut node, _) = node.unwrap();
+        let (write, read) = stream.unwrap().split();
+        let node_ws = NodeWriterMap::default();
+        tokio::spawn(handle_connection(
+            read,
+            write,
+            ConnectionContext {
+                db_pool: Arc::new(PgPoolOptions::new().connect_lazy_with(options)),
+                config: Config::default(),
+                node_ws: node_ws.clone(),
+                new_node_connected_sender: broadcast::channel(1).0,
+                topology_neighbors: Arc::default(),
+                multicast_snapshot_needed: false,
+            },
+        ));
+        let request = DataplaneToController::StartUp {
+            private_network_name: String::new(),
+            private_network_addr: "127.0.0.1:1".into(),
+            public_network_addr: "127.0.0.1:1".into(),
+            node_id: Some(1),
+        };
+        let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            node.send(request).await.unwrap();
+            let (query, _) = database.accept().await.unwrap();
+            let connected = node_ws.try_read().is_ok_and(|nodes| nodes.contains_key(&1));
+            assert!(!connected, "others can read the address of its last run");
+
+            // A node whose address cannot be saved is turned away.
+            drop(query);
+            let reply = node.next().await;
+            assert!(!matches!(reply, Some(Ok(_))), "{reply:?}");
+            assert!(node_ws.read().await.is_empty());
+        })
+        .await
+        .expect("the registration ends when the database fails");
+    }
 
     #[test]
     fn resets_database_only_on_explicit_request() {

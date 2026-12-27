@@ -1,5 +1,7 @@
 import shutil
 import socket
+from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
 
 from .lab import Lab, run
 
@@ -8,6 +10,7 @@ class Direct:
     """A pair on one switch. Overlays use the same physical network."""
 
     size = 2
+    delay_ms = 0
     lab = None
 
     def __enter__(self):
@@ -28,7 +31,7 @@ class Direct:
         self.hosts = [self.lab.host(f"node{i + 1}") for i in range(self.size)]
         self.underlay = [f"192.0.2.{i + 1}" for i in range(self.size)]
         for host, ip in zip(self.hosts, self.underlay):
-            host.connect(self.lan, f"{ip}/24")
+            host.connect(self.lan, f"{ip}/24", delay_ms=self.delay_ms)
 
     def wait_ready(self):
         if not self.hosts[0].ping(self.address(-1)):
@@ -98,15 +101,19 @@ Endpoint = {self.underlay[peer]}:{port}
 
 
 class Nextmini(Direct):
-    def __init__(self, protocol, size=2):
+    """A chain of nodes that start in order, or a full mesh of nodes that start together."""
+
+    def __init__(self, protocol, size=2, *, mesh=False, delay_ms=0):
         self.protocol = protocol
         self.size = size
+        self.mesh = mesh
+        self.delay_ms = delay_ms
 
     def start(self):
         super().start()
         self.control = self.lab.host("control")
         self.control.connect(self.lan, "192.0.2.254/24")
-        if self.size == 3:
+        if self.size == 3 and not self.mesh:
             # Enforce transit through node 2 even if the controller installs a shortcut.
             for i in (0, 2):
                 self.hosts[i].run(
@@ -115,7 +122,8 @@ class Nextmini(Direct):
 
         self._postgres()
         self.port = self.control.port()
-        edges = [[i, i + 1] for i in range(1, self.size)]
+        ids = range(1, self.size + 1)
+        edges = [list(edge) for edge in (combinations(ids, 2) if self.mesh else zip(ids, ids[1:]))]
         (self.lab.path / "config.toml").write_text(f"""port = {self.port}
 max_server_port = 0
 protocol = "{self.protocol}"
@@ -134,7 +142,7 @@ password = ""
         if self.protocol == "quic":
             run("cert-gen", cwd=self.lab.path)
         self._controller()
-        self.nodes = [self._node(i) for i in range(self.size)]
+        self._start_nodes([None] * self.size)
 
     def _postgres(self):
         # Only this namespace can reach the temporary trust-authenticated cluster.
@@ -167,6 +175,13 @@ password = ""
         self.controller.wait_for(
             lambda: f"listening on port {self.port}" in self.controller.logs(), "controller"
         )
+
+    def _start_nodes(self, ports):
+        if self.mesh:
+            with ThreadPoolExecutor(self.size) as pool:
+                self.nodes = list(pool.map(self._node, range(self.size), ports))
+        else:
+            self.nodes = [self._node(i, port) for i, port in enumerate(ports)]
 
     def _node(self, i, port=None):
         host = self.hosts[i]
@@ -240,7 +255,7 @@ tun_interface_name = "nm0"
         for node in self.nodes:
             node.stop(kill=True)
         self.restart_controller()
-        self.nodes = [self._node(i, port) for i, port in enumerate(ports)]
+        self._start_nodes(ports)
 
 
 def adapter(name):

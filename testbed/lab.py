@@ -99,6 +99,7 @@ class Host:
         self.ns = ns
         self.prefix = ("ip", "netns", "exec", ns)
         self.ports = 0
+        self._listener_ports = None
 
     def run(self, *args, **kwargs):
         return run(*self.prefix, *args, **kwargs)
@@ -109,7 +110,7 @@ class Host:
         self.lab.children.append(child)
         return child
 
-    def bind(self, address="0.0.0.0", kind=socket.SOCK_STREAM):
+    def bind(self, address="0.0.0.0", kind=socket.SOCK_STREAM, *, port=0):
         # Sockets keep their namespace when the calling thread switches back.
         with open("/proc/thread-self/ns/net") as original, open(f"/run/netns/{self.ns}") as ns:
             os.setns(ns.fileno(), os.CLONE_NEWNET)
@@ -117,12 +118,20 @@ class Host:
                 sock = socket.socket(socket.AF_INET, kind)
             finally:
                 os.setns(original.fileno(), os.CLONE_NEWNET)
-        sock.bind((address, 0))
+        sock.bind((address, port))
         return sock
 
     def port(self, kind=socket.SOCK_STREAM):
-        with self.bind(kind=kind) as sock:
-            return sock.getsockname()[1]
+        # An outgoing connection can take an ephemeral port between this
+        # probe and the listener starting. Assign each listener its own port.
+        if self._listener_ports is None:
+            low, high = map(int, self.run("cat", "/proc/sys/net/ipv4/ip_local_port_range").split())
+            self._listener_ports = (p for p in range(65535, 1023, -1) if not low <= p <= high)
+        port = next(self._listener_ports, None)
+        if port is None:
+            raise RuntimeError(f"No non-ephemeral listener ports left in {self.ns}")
+        with self.bind(kind=kind, port=port):
+            return port
 
     def ping(self, address):
         return (

@@ -712,7 +712,9 @@ impl Dataplane {
             initial_cfg.config_path = config_path.to_string();
             initial_cfg.populate_runtime_defaults();
 
-            let conductor = Conductor::new(initial_cfg).await;
+            let conductor = Conductor::new(initial_cfg)
+                .await
+                .map_err(|e| PyRuntimeError::new_err(format!("failed to start the node: {e}")))?;
             let processor = conductor.processor_handle();
             let mut cfg = conductor.local_config();
             cfg.config_path = config_path.to_string();

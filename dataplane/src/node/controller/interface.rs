@@ -49,17 +49,20 @@ pub struct ControllerInterfaceHandle {
 impl ControllerInterfaceHandle {
     pub async fn new(
         config: LocalConfig,
-    ) -> (
-        Self,
-        LosslessRuntimeHandle,
-        ControllerReporterHandle,
-        FlowStatsReporterHandle,
-    ) {
+    ) -> Result<
+        (
+            Self,
+            LosslessRuntimeHandle,
+            ControllerReporterHandle,
+            FlowStatsReporterHandle,
+        ),
+        String,
+    > {
         // creates an unbounded channel, the 'northbridge', for sending messages to the controller
         let (northbridge_sender, northbridge_receiver) = mpsc::unbounded_channel();
 
         // connects to the controller over WebSockets
-        let (config, processors, ws_stream) = ControllerInterfaceHandle::connect(config).await;
+        let (config, processors, ws_stream) = ControllerInterfaceHandle::connect(config).await?;
 
         let (sender_stream, receiver_stream) = ws_stream.split();
 
@@ -155,21 +158,24 @@ impl ControllerInterfaceHandle {
             controller_receiver.run().await;
         });
 
-        (
+        Ok((
             controller_interface,
             lossless_runtime,
             reporter,
             flowstats_reporter,
-        )
+        ))
     }
 
     pub async fn connect(
         mut config: LocalConfig,
-    ) -> (
-        LocalConfig,
-        ProcessorHandle,
-        WebSocketStream<MaybeTlsStream<TcpStream>>,
-    ) {
+    ) -> Result<
+        (
+            LocalConfig,
+            ProcessorHandle,
+            WebSocketStream<MaybeTlsStream<TcpStream>>,
+        ),
+        String,
+    > {
         let url = url::Url::parse(&config.controller_addr).unwrap();
         let mut ws_stream: WebSocketStream<MaybeTlsStream<TcpStream>>;
         let connect_timeout = Duration::from_millis(config.controller_connect_timeout_ms.max(1));
@@ -220,17 +226,16 @@ impl ControllerInterfaceHandle {
             .expect("Failed to send the startup message to the controller");
 
         // waits for the controller's response
-        if let Some(response) = ws_stream.next().await {
-            // updates the local configuration with settings from the controller
-            config.update(response);
-        } else {
-            error!("No response has been received from controller.");
-        }
+        let Some(response) = ws_stream.next().await else {
+            return Err("the controller closed the connection without a reply".into());
+        };
+        // updates the local configuration with settings from the controller
+        config.update(response)?;
 
         // starts the processor actor
         let processors = ProcessorHandle::new(config.clone());
 
-        (config, processors, ws_stream)
+        Ok((config, processors, ws_stream))
     }
 
     /// Sends a message to the controller.

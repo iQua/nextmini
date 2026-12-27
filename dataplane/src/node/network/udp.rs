@@ -7,12 +7,14 @@ use bytes::BytesMut;
 use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::node::RECEIVE_BUF_SIZE;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::network::interface::{NetworkInterfaceHandle, NetworkStream};
+use crate::node::network::listener::startup_failed;
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::{Packet, PacketBuf};
 use crate::node::processor::ProcessorHandle;
@@ -54,12 +56,13 @@ impl UdpServer {
     pub async fn start_listening(&mut self, addr: &str) {
         let raw_socket = match UdpSocket::bind(addr).await {
             Ok(sock) => sock,
-            Err(e) => {
-                error!("Failed to bind UDP socket on {addr}: {e}");
-                return;
-            }
+            Err(error) => return startup_failed("UDP", addr, error),
         };
 
+        self.serve(raw_socket).await;
+    }
+
+    pub(super) async fn serve(&self, raw_socket: UdpSocket) {
         configure_socket_buffers(&raw_socket);
 
         let socket = Arc::new(raw_socket);
@@ -227,7 +230,7 @@ impl UdpClient {
         let (packet_sender, packet_receiver) = mpsc::channel(self.config.channel_capacity);
         let socket_for_recv = socket.clone();
 
-        tokio::spawn(async move {
+        let receive_task = tokio::spawn(async move {
             let mut recv_buf = BytesMut::new();
             loop {
                 match receive(&socket_for_recv, &mut recv_buf).await {
@@ -253,7 +256,9 @@ impl UdpClient {
             }
         });
 
-        UdpStream::new(socket, remote_addr, packet_receiver)
+        let mut stream = UdpStream::new(socket, remote_addr, packet_receiver);
+        stream.receive_task = Some(AbortOnDropHandle::new(receive_task));
+        stream
     }
 }
 
@@ -262,6 +267,8 @@ pub struct UdpStream {
     pub socket: Arc<UdpSocket>,
     pub remote_addr: SocketAddr,
     pub receiver: mpsc::Receiver<PacketBuf>,
+    // Only the client owns a socket reader. Server peers share the listener.
+    pub(super) receive_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl UdpStream {
@@ -274,6 +281,7 @@ impl UdpStream {
             socket,
             remote_addr,
             receiver,
+            receive_task: None,
         }
     }
 }
@@ -421,5 +429,29 @@ mod tests {
             let received = received.expect("the receive task stopped");
             assert!(received.as_slice() == sent, "datagram {round} was damaged");
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_idle_udp_client_stream_releases_its_socket() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpClient {
+            config: LocalConfig::default(),
+        };
+        let stream = client
+            .connect(
+                2,
+                &peer.local_addr().unwrap().to_string(),
+                TransportScope::Default,
+            )
+            .await;
+        let socket = Arc::downgrade(&stream.socket);
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while socket.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("UDP receive task retained the old client socket");
     }
 }
