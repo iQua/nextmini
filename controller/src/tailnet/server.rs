@@ -1,0 +1,346 @@
+//! HTTP/1 handles discovery and the upgrade. Only authenticated Noise records carry HTTP/2.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use data_encoding::BASE64;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Incoming};
+use hyper::header::{CONNECTION, CONTENT_TYPE, HeaderValue, RETRY_AFTER, UPGRADE};
+use hyper::server::conn::{http1, http2};
+use hyper::service::service_fn;
+use hyper::upgrade::{OnUpgrade, Upgraded};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use sqlx::PgPool;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{Id, JoinSet};
+use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsAcceptor;
+use tracing::{error, info};
+
+use super::TailnetConfig;
+use super::address::user_id;
+use super::keys::{MachineKey, ServerKey};
+use super::messages::{KeyResponse, Login, RegisterRequest, RegisterResponse, User};
+use super::noise::{Handshake, handshake};
+use super::state::{Answer, Tailnet};
+use super::stream::NoiseStream;
+
+const HEADERS: usize = 8 * 1024;
+const BODY: usize = 1024 * 1024;
+const PROTOCOL: &str = "tailscale-control-protocol";
+type Reply = Response<Full<Bytes>>;
+type Call = (RegisterRequest, oneshot::Sender<Reply>);
+type Session = (NoiseStream<TokioIo<Upgraded>>, MachineKey, u16);
+
+pub struct Server {
+    listener: TcpListener,
+    key: Arc<ServerKey>,
+    tls: Option<TlsAcceptor>,
+}
+
+fn full(total: usize, unregistered: usize) -> bool {
+    total >= 1000 || unregistered >= 100
+}
+
+impl Server {
+    pub async fn bind(config: &TailnetConfig) -> Result<Self> {
+        let tls = config.tls()?;
+        let key = Arc::new(ServerKey::load_or_create(&config.key_file)?);
+        let listener = TcpListener::bind(config.listen)
+            .await
+            .with_context(|| format!("Cannot bind tailnet.listen at {}", config.listen))?;
+        Ok(Self { listener, key, tls })
+    }
+
+    pub async fn start(self, pool: PgPool) -> Result<()> {
+        let state = Tailnet::start(pool).await?;
+        info!(address = %self.listener.local_addr()?, "Listening for Tailscale clients");
+        tokio::spawn(self.run(state));
+        Ok(())
+    }
+
+    async fn run(self, state: Tailnet) {
+        let mut connections = JoinSet::new();
+        let mut refusing = JoinSet::new();
+        let mut clients = HashMap::<Id, (IpAddr, bool)>::new();
+        let (changes, mut updates) = mpsc::channel(1000);
+        loop {
+            tokio::select! {
+                biased;
+                Some((id, registered)) = updates.recv() => {
+                    if let Some(client) = clients.get_mut(&id) {
+                        client.1 = registered;
+                    }
+                }
+                Some(done) = connections.join_next_with_id() => {
+                    let id = match done { Ok((id, ())) => id, Err(e) => e.id() };
+                    clients.remove(&id);
+                }
+                Some(_) = refusing.join_next() => {}
+                // TLS refusals also need a timeout and a bound on simultaneous handshakes.
+                accepted = self.listener.accept(), if refusing.len() < 100 => {
+                    let (socket, peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            error!(error = %e, "Failed to accept tailnet connection");
+                            sleep(Duration::from_secs(1)).await;
+                            continue;
+                        }
+                    };
+                    let ip = peer.ip().to_canonical();
+                    let pending = clients.values().filter(|c| **c == (ip, false)).count();
+                    let (key, tls) = (self.key.clone(), self.tls.clone());
+                    if full(clients.len(), pending) {
+                        refusing.spawn(async move { let _ = accept(socket, tls, &key, true).await; });
+                        continue;
+                    }
+                    let (state, changes) = (state.clone(), changes.clone());
+                    let handle = connections.spawn(async move {
+                        if let Ok(Some(session)) = accept(socket, tls, &key, false).await {
+                            serve(session, state, changes).await;
+                        }
+                    });
+                    clients.insert(handle.id(), (ip, false));
+                }
+            }
+        }
+    }
+}
+
+async fn accept(
+    socket: TcpStream,
+    tls: Option<TlsAcceptor>,
+    key: &ServerKey,
+    busy: bool,
+) -> Result<Option<Session>> {
+    timeout(Duration::from_secs(10), async {
+        socket.set_nodelay(true)?;
+        match tls {
+            Some(tls) => upgrade(tls.accept(socket).await?, key, busy).await,
+            None => upgrade(socket, key, busy).await,
+        }
+    })
+    .await?
+}
+
+async fn upgrade(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    key: &ServerKey,
+    busy: bool,
+) -> Result<Option<Session>> {
+    let (tx, mut rx) = mpsc::channel(1);
+    let tx = &tx;
+    let service = service_fn(|mut req: Request<Incoming>| async move {
+        Ok::<_, Infallible>(if busy {
+            unavailable()
+        } else if let Err(code) = read_body(req.body_mut()).await {
+            response(code, "")
+        } else {
+            outer(req, key, tx)
+        })
+    });
+    http1::Builder::new()
+        .keep_alive(false)
+        .max_header_size(HEADERS)
+        .max_buf_size(HEADERS)
+        .serve_connection(TokioIo::new(io), service)
+        .with_upgrades()
+        .await?;
+    let Ok((upgrade, handshake)) = rx.try_recv() else {
+        return Ok(None);
+    };
+    let mut io = TokioIo::new(upgrade.await?);
+    io.write_all(&handshake.response).await?;
+    io.flush().await?;
+    let mut stream = NoiseStream::new(io, handshake.records);
+    stream.authenticate().await?;
+    Ok(Some((stream, handshake.machine, handshake.version)))
+}
+
+fn outer(
+    req: Request<Incoming>,
+    key: &ServerKey,
+    tx: &mpsc::Sender<(OnUpgrade, Handshake)>,
+) -> Reply {
+    match (req.method(), req.uri().path()) {
+        (&Method::GET, "/key") => {
+            return json(&KeyResponse {
+                legacy_public_key: MachineKey::default(),
+                public_key: key.public(),
+            });
+        }
+        (&Method::POST, "/ts2021") => {}
+        _ => return response(StatusCode::NOT_FOUND, ""),
+    }
+    let Some(init) = req
+        .headers()
+        .get("x-tailscale-handshake")
+        .and_then(|h| BASE64.decode(h.as_bytes()).ok())
+        .filter(|_| {
+            req.headers()
+                .get(UPGRADE)
+                .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(PROTOCOL.as_bytes()))
+        })
+    else {
+        return response(StatusCode::BAD_REQUEST, "Expected a Tailscale upgrade");
+    };
+    let handshake = match handshake(key, &init) {
+        Ok(session) => session,
+        Err(e) => return response(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if tx.try_send((hyper::upgrade::on(req), handshake)).is_err() {
+        return unavailable();
+    }
+    let mut reply = response(StatusCode::SWITCHING_PROTOCOLS, "");
+    reply
+        .headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    reply
+        .headers_mut()
+        .insert(UPGRADE, HeaderValue::from_static(PROTOCOL));
+    reply
+}
+
+async fn serve((stream, machine, cap): Session, state: Tailnet, changes: mpsc::Sender<(Id, bool)>) {
+    let (tx, mut calls) = mpsc::channel::<Call>(1);
+    let service = service_fn(move |req| {
+        let tx = tx.clone();
+        async move { Ok::<_, Infallible>(inner(req, tx).await) }
+    });
+    let http = http2::Builder::new(TokioExecutor::new())
+        .max_header_list_size(HEADERS as u32)
+        .max_concurrent_streams(16)
+        .serve_connection(TokioIo::new(stream), service);
+
+    // Keep driving HTTP/2 while serializing registration attempts on this connection.
+    let registrations = async {
+        while let Some((req, mut reply)) = calls.recv().await {
+            let answer = tokio::select! {
+                _ = reply.closed() => continue,
+                answer = state.register(machine, cap, req) => answer,
+            };
+            match answer {
+                Answer::Registered(_) | Answer::LoggedOut => {
+                    let registered = matches!(answer, Answer::Registered(_));
+                    let _ = changes.send((tokio::task::id(), registered)).await;
+                }
+                Answer::Refused => sleep(Duration::from_secs(1)).await,
+                _ => {}
+            }
+            let _ = reply.send(registration(answer));
+        }
+    };
+    tokio::select! { _ = http => {}, _ = registrations => {} }
+}
+
+// Keep one bounded buffer even when a peer sends many very small frames.
+async fn read_body(body: &mut Incoming) -> Result<Vec<u8>, StatusCode> {
+    if body.size_hint().lower() > BODY as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() {
+            if data.len() > BODY - bytes.len() {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes)
+}
+
+async fn inner(req: Request<Incoming>, tx: mpsc::Sender<Call>) -> Reply {
+    let (head, mut body) = req.into_parts();
+    let body = match read_body(&mut body).await {
+        Ok(body) => body,
+        Err(code) => return response(code, ""),
+    };
+    match (&head.method, head.uri.path()) {
+        (&Method::POST, "/machine/register") => {}
+        (&Method::POST, "/machine/map") => {
+            return response(
+                StatusCode::NOT_IMPLEMENTED,
+                "Peer maps are not available yet",
+            );
+        }
+        _ => return response(StatusCode::NOT_IMPLEMENTED, ""),
+    }
+    let Ok(req) = serde_json::from_slice(&body) else {
+        return response(StatusCode::BAD_REQUEST, "Invalid registration");
+    };
+    let (reply, rx) = oneshot::channel();
+    if tx.send((req, reply)).await.is_err() {
+        return unavailable();
+    }
+    rx.await.unwrap_or_else(|_| unavailable())
+}
+
+fn registration(answer: Answer) -> Reply {
+    match answer {
+        Answer::Registered(name) => {
+            let id = user_id(&name);
+            json(&RegisterResponse::Registered {
+                user: User {
+                    id,
+                    display_name: name.clone(),
+                },
+                login: Login {
+                    id,
+                    provider: "local".into(),
+                    login_name: name.clone(),
+                    display_name: name,
+                },
+                machine_authorized: true,
+            })
+        }
+        Answer::LoggedOut => json(&serde_json::json!({})),
+        Answer::Refused => json(&RegisterResponse::Refused {
+            error: "Invalid or expired auth key".into(),
+        }),
+        Answer::MissingKey => json(&RegisterResponse::Refused {
+            error: "This server needs an auth key".into(),
+        }),
+        Answer::Invalid => response(StatusCode::BAD_REQUEST, "Invalid registration"),
+        Answer::NotFound => response(StatusCode::NOT_FOUND, ""),
+        Answer::Failed => response(StatusCode::INTERNAL_SERVER_ERROR, "Registration failed"),
+        Answer::Busy => unavailable(),
+    }
+}
+
+fn response(status: StatusCode, body: impl Into<Bytes>) -> Reply {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = status;
+    response
+}
+
+fn json(value: &impl serde::Serialize) -> Reply {
+    let Ok(bytes) = serde_json::to_vec(value) else {
+        return response(StatusCode::INTERNAL_SERVER_ERROR, "");
+    };
+    let mut reply = response(StatusCode::OK, bytes);
+    reply
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    reply
+}
+
+fn unavailable() -> Reply {
+    let mut reply = response(StatusCode::SERVICE_UNAVAILABLE, "");
+    reply
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    reply
+}
+
+#[cfg(all(test, feature = "postgres-tests"))]
+mod tests;

@@ -16,6 +16,7 @@ pub mod keys;
 pub mod messages;
 pub mod noise;
 pub mod record;
+pub mod server;
 mod settings;
 mod state;
 pub mod store;
