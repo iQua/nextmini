@@ -6,3 +6,10 @@ full_mesh_config = { n_nodes = 3 }
 
 [routing]
 protocol = "shortest_path"
+
+[db]
+user = "postgres"
+password = ""
+host = "postgres"
+database = "nextmini"
+port = "5432"

@@ -7,6 +7,8 @@ The dataplane configuration file (typically `config.toml` or `node.toml`) define
 
 ## Startup CLI Inputs
 
+Boolean options require a value. The CLI column shows an example for each one. Use `true` to enable an option or `false` to disable it.
+
 | Input | Default | Description |
 |-------|---------|-------------|
 | `CONTROLLER_ADDR` (positional) | unset | Optional positional override for `controller_addr`. When provided, it takes precedence over values from the config file and CLI flags. |
@@ -39,8 +41,8 @@ The dataplane configuration file (typically `config.toml` or `node.toml`) define
 | `public_network_addr` | `String` | `""` | `--public-network-addr` | Explicit IPv4 address for public network interface (auto-detected when empty). |
 | `public_network_port` | `String` | `"8080"` | `--public-network-port` | Port for public network communication. |
 | `tun_interface_name` | `String` | `"utun"` | `--tun-interface-name` | Name of the TUN interface. |
-| `mtu` | `i32` | `1400` | `--mtu` | MTU of the TUN interface (max 6400). |
-| `enable_local_interface` | `bool` | `true` | `--enable-local-interface` | Enable kernel TUN interface. Set to `false` when using Python API. |
+| `mtu` | `i32` | `1400` | `--mtu` | TUN MTU in bytes. Use a positive value supported by the interface. The dataplane casts it to `u16` without a range check. |
+| `enable_local_interface` | `bool` | `true` | `--enable-local-interface false` | Enable the kernel TUN interface. Disable it when using the Python API. |
 
 ## Processing Configuration
 
@@ -49,19 +51,18 @@ The dataplane configuration file (typically `config.toml` or `node.toml`) define
 | `num_tun_queues` | `usize` | `1` | `--num-tun-queues` | Number of TUN queues. |
 | `num_packet_processors` | `usize` | `0` | `--num-packet-processors` | Number of packet processors (0 = use CPU count). |
 | `channel_capacity` | `usize` | `1000` | `--channel-capacity` | Capacity for channels between actors. |
+| `fanout_pending_capacity` | `usize` | `channel_capacity` | `--fanout-pending-capacity` | Pending packets per child before the scheduler queue. Values below 1 become 1. Larger buffers delay backpressure. |
 | `queue_capacity` | `usize` | `1000` | `--queue-capacity` | Capacity of scheduler queues. |
-| `channel_backpressure` | `bool` | `false` | `--channel-backpressure` | Apply backpressure instead of dropping when channels are full. This is required for collaborative multi-tree FEC sessions with more than one configured tree id; sender preflight rejects that mode otherwise. |
+| `channel_backpressure` | `bool` | `false` | `--channel-backpressure true` | Wait for space when a packet channel is full. With the default setting, a full channel can drop packets. |
 
-## Protocol Configuration
+## Transport and Scheduling
 
-Dataplane transport settings are documented in [Transport Configuration](/docs/config/transport), including CLI usage and examples for `protocol` and `quic_congestion_control`.
-
-## Scheduling Configuration
+The [controller](/docs/config/controller) selects the link protocol and scheduling discipline for all nodes. Each dataplane configures its own queue drop strategy and [QUIC congestion control](/docs/config/transport).
 
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
-| `scheduler_type` | `SchedulingDiscipline` | `fifo` | `--scheduler-type` | Scheduler discipline: `fifo` or `wrr`. |
-| `scheduler_drop_strategy` | `DropStrategy` | `taildrop` | `--scheduler-drop-strategy` | Drop strategy: `taildrop` or `red` (Random Early Detection). |
+| `quic_congestion_control` | `CongestionControl` | `bbr` | `--quic-congestion-control` | QUIC server congestion control, either `bbr` or `cubic`. |
+| `scheduler_drop_strategy` | `DropStrategy` | `TailDrop` | `--scheduler-drop-strategy` | Use `TailDrop` or `Red` in TOML and `tail-drop` or `red` on the command line. |
 
 ## Processing Mode
 
@@ -89,7 +90,7 @@ These fields are maintained at runtime and should not be treated as user tuning 
 
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
-| `enforce_tcp_order` | `bool` | `true` | `--enforce-tcp-order` | Reorder TCP packets by sequence number before delivery. |
+| `enforce_tcp_order` | `bool` | `true` | `--enforce-tcp-order false` | Reorder TCP packets by sequence number before delivery. |
 | `delay_tolerance` | `u64` | `500` | `--delay-tolerance` | Max microseconds to hold a flow waiting for missing TCP segment. |
 | `backlog_tolerance` | `u64` | `0` | `--backlog-tolerance` | Max queued TCP packets before forcing delivery (0 = disabled). |
 
@@ -100,30 +101,31 @@ These fields are maintained at runtime and should not be treated as user tuning 
 | `user_space_client_port` | `u16` | `45535` | `--user-space-client-port` | User-space client port. |
 | `user_space_server_port` | `u16` | `8888` | `--user-space-server-port` | User-space server port. |
 
-## Metrics and Reconnection
+## Metrics
 
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
 | `metrics_collection_interval` | `u64` | `5` | `--metrics-collection-interval` | Metrics collection interval in seconds. |
-| `restart_on_disconnect` | `bool` | `false` | `--restart-on-disconnect` | Restart node when connection to controller is lost. |
 
 ## Auto-Configuration (Namespace Mode)
 
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
-| `auto_enable_ip_forward` | `bool` | `false` | `--auto-enable-ip-forward` | Automatically enable IPv4 forwarding. |
-| `auto_add_forward_rules` | `bool` | `false` | `--auto-add-forward-rules` | Add FORWARD rules for namespace traffic, including bridge-internal peer traffic and bridge-to-outbound traffic. |
-| `auto_add_nat` | `bool` | `false` | `--auto-add-nat` | Add MASQUERADE rule for namespace subnet. |
+| `auto_enable_ip_forward` | `bool` | `false` | `--auto-enable-ip-forward true` | Automatically enable IPv4 forwarding. |
+| `auto_add_forward_rules` | `bool` | `false` | `--auto-add-forward-rules true` | Add FORWARD rules for namespace traffic, including bridge-internal peer traffic and bridge-to-outbound traffic. |
+| `auto_add_nat` | `bool` | `false` | `--auto-add-nat true` | Add a MASQUERADE rule for the namespace subnet. |
+
+These options change the host network namespace for the duration of the run. They are off by default. Use a dedicated Linux test host. The manager removes the rules it inserted and restores forwarding if it enabled it. Only one run at a time can reserve the forwarding setting. The rule options require `ip`, `iptables` and an IPv4 default route.
 
 ## Namespace Mode Configuration
 
-These settings control multi-node deployment on a single machine using Linux namespaces.
+With `n_nodes` greater than 1 on Linux, the manager places each node in a network namespace. Each bridge and its node interfaces use a fixed `/22` prefix.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `bridge_name` | `String` | `"isobr0"` | Linux bridge name for namespace isolation. |
+| `bridge_name` | `String` | `"isobr0"` | The default selects a unique bridge name for each run. Set another name to reserve it exclusively. Startup fails if the name is in use. |
 | `bridge_ip` | `String` | `"172.16.8.1"` | IPv4 address for the bridge. |
-| `subnet` | `u8` | `16` | Subnet mask length (CIDR). |
+| `subnet` | `u8` | `16` | Prefix length for the NAT source network calculated from `bridge_ip`. Used only when `auto_add_nat` is enabled. |
 | `interval_between_spawn` | `u64` | `50` | Milliseconds between node creation. |
 | `carrier_max_wait_ms` | `u64` | `20000` | Max wait time for veth interface carrier. |
 | `carrier_poll_interval_ms` | `u64` | `100` | Poll interval for carrier checks. |
@@ -132,4 +134,17 @@ These settings control multi-node deployment on a single machine using Linux nam
 
 ## Lossless Session Configuration
 
-See [Lossless Session Configuration](/docs/config/lossless) for the full configuration details, sample `[lossless_runtime_config]` block, and runtime Python interop notes.
+See [Lossless Session Configuration](/docs/config/lossless) for the `[lossless_runtime_config]` fields and an example.
+
+## Namespace Integration Tests
+
+The [ns-lossless example](/docs/examples/networking/ns-lossless) generates a TOML-only `[integration_test]` table for the `python-extension` build of `nextmini`. The harness is disabled by default. Use `examples/ns-lossless/generate.py` to keep the controller topology, node roles and trees in sync.
+
+| Fields | Purpose |
+|--------|---------|
+| `enabled`, `case_name`, `group_label` | Enable the harness and name the case and multicast group. |
+| `source_node_id`, `receiver_ids` | Identify the sender and receivers. The other nodes act as routers. |
+| `artifact_dir`, `payload_path`, `synthetic_payload`, `payload_size` | Set the output directory and choose a file or a synthetic payload of the given size in bytes. |
+| `group_timeout_ms`, `receive_timeout_ms` | Limit the time spent on group setup and reception, in milliseconds. |
+| `src_port`, `dst_port`, `block_size` | Set the session ports and block size in bytes. |
+| `[[integration_test.trees]]` | Supply a `tree_id` and directed `edges` for each tree. The source requires at least one tree. |

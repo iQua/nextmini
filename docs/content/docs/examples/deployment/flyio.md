@@ -1,163 +1,27 @@
 ---
-title: "Fly.io Deployment"
-description: "Runbook for deploying Nextmini controller and dataplane nodes on Fly.io."
+title: "Fly.io deployment"
+description: "Build the controller and node images and check the IPv4 requirements for a two-node deployment."
 ---
 
-This runbook condenses the original deployment notes and scripts into a reproducible sequence.
+The controller listens on IPv4 `0.0.0.0:3000`. The TCP nodes also listen on IPv4 and advertise an IPv4 address from `eth0`. There is no controller setting for an IPv6 listener. The default Fly.io private IPv6 network alone cannot connect these services.
 
-## Prerequisites
+**Cloud deployment was not run.** The templates require a private IPv4 path to the controller and between nodes, plus access to `/dev/net/tun` on both nodes. Verify these prerequisites before creating billable resources. Use the [local example](/docs/examples/local/simple) if you only have an IPv6 private network.
 
-- `flyctl` installed and authenticated.
-- A checked-out copy of this repository.
-- A target Fly region (examples below use `iad`).
+## Check the image builds
 
-```bash
-flyctl auth login
-flyctl auth whoami
-```
-
-## Operational Constraints
-
-- Deploy in this order: database, then controller, then dataplane nodes.
-- Fly private networking is IPv6-first; controller should bind on `[::]:3000`.
-- PostgreSQL must run on at least `shared-cpu-2x` (512MB). `shared-cpu-1x` is typically insufficient.
-- Disable PostgreSQL SSL for this configuration (`ALTER SYSTEM SET ssl = off`).
-- Each dataplane app needs a unique `node_id` in its mounted `node-config.toml`.
-- `examples/flyio/node-config.toml` assumes `private_network_interface = "eth0"`.
-
-## Deployment Workflow
-
-### Option A: Automated script
+From the repository root, use the complete Rust workspace as the Docker build context.
 
 ```bash
-cd examples/flyio
-chmod +x deploy.sh
-./deploy.sh
+docker build -f examples/flyio/Dockerfile.controller .
+docker build -f examples/flyio/Dockerfile.dataplane .
 ```
 
-The script performs the full sequence and creates per-node temporary configs.
+## Deployment template
 
-### Option B: Manual sequence
+`examples/flyio/controller-config.toml` has two nodes and explicit routes in both directions. Adapt `examples/flyio/node-config.toml` to your reachable IPv4 controller endpoint and node interface. A name that resolves only to an IPv6 address will fail. Keep the database private and use disposable data. Check the database configuration and the provisioning commands together before deployment.
 
-Set names and sizing:
+With an authenticated `flyctl` and a suitable network, `bash examples/flyio/deploy.sh` creates a database app, a controller app and two node apps. Choose unused names. The node names append `-node-1` and `-node-2` to the controller name. The script creates temporary configuration files and stops if app creation fails. Check each app with `flyctl status -a APP_NAME` and confirm both nodes report their local topology as ready.
 
-```bash
-export DB_APP_NAME=nextmini-db
-export CONTROLLER_APP_NAME=nextmini-controller
-export REGION=iad
-export NUM_NODES=2
-```
+## Remove only this deployment
 
-1. Deploy PostgreSQL:
-
-```bash
-flyctl postgres create \
-  --name "$DB_APP_NAME" \
-  --region "$REGION" \
-  --initial-cluster-size 1 \
-  --vm-size shared-cpu-2x \
-  --volume-size 1
-
-# Create user/db expected by controller-config.toml
-echo -e "CREATE USER pgusr WITH PASSWORD 'pgpwrd' SUPERUSER;\nCREATE DATABASE nextmini OWNER pgusr;\n\\q" | \
-  flyctl postgres connect -a "$DB_APP_NAME"
-
-# Required for current sqlx setup in this deployment
-echo -e "ALTER SYSTEM SET ssl = off;\nSELECT pg_reload_conf();\n\\q" | \
-  flyctl postgres connect -a "$DB_APP_NAME"
-
-DB_MACHINE_ID=$(flyctl machine list -a "$DB_APP_NAME" -q | head -1 | tr -d '[:space:]')
-flyctl machine restart "$DB_MACHINE_ID" -a "$DB_APP_NAME"
-```
-
-2. Deploy controller:
-
-```bash
-flyctl apps create "$CONTROLLER_APP_NAME" || true
-sed -i.bak "s/host = \".*\\.internal\"/host = \"$DB_APP_NAME.internal\"/" examples/flyio/controller-config.toml
-
-flyctl deploy \
-  --config examples/flyio/fly.controller.toml \
-  --dockerfile examples/flyio/Dockerfile.controller \
-  --build-arg CARGO_PROFILE=release \
-  --ha=false
-```
-
-3. Deploy dataplane nodes:
-
-```bash
-for i in $(seq 1 "$NUM_NODES"); do
-  NODE_APP_NAME="nextmini-node-$i"
-  TMP_NODE_CONFIG="/tmp/node-config-$i.toml"
-  TMP_FLY_CONFIG="/tmp/fly.node-$i.toml"
-
-  flyctl apps create "$NODE_APP_NAME" || true
-
-  cp examples/flyio/node-config.toml "$TMP_NODE_CONFIG"
-  sed -i.bak "s/node_id = [0-9]*/node_id = $i/" "$TMP_NODE_CONFIG"
-
-  cp examples/flyio/fly.dataplane.toml "$TMP_FLY_CONFIG"
-  sed -i.bak "s/app = \"nextmini-node-1\"/app = \"$NODE_APP_NAME\"/" "$TMP_FLY_CONFIG"
-  sed -i.bak "s|local_path = \"examples/flyio/node-config.toml\"|local_path = \"$TMP_NODE_CONFIG\"|" "$TMP_FLY_CONFIG"
-  sed -i.bak '/^\[build\]/,/^$/d' "$TMP_FLY_CONFIG"
-
-  flyctl deploy \
-    --config "$TMP_FLY_CONFIG" \
-    --dockerfile examples/flyio/Dockerfile.dataplane \
-    --build-arg CARGO_PROFILE=release \
-    --ha=false
-
-  rm -f "$TMP_NODE_CONFIG" "$TMP_NODE_CONFIG.bak" "$TMP_FLY_CONFIG" "$TMP_FLY_CONFIG.bak"
-done
-
-rm -f examples/flyio/controller-config.toml.bak
-```
-
-## Verification
-
-```bash
-flyctl status -a "$CONTROLLER_APP_NAME"
-flyctl logs -a "$CONTROLLER_APP_NAME" | grep -Ei "listening|node|connected"
-
-flyctl status -a nextmini-node-1
-flyctl logs -a nextmini-node-1 | grep -Ei "websocket|controller|connected"
-```
-
-Optional database check:
-
-```bash
-flyctl postgres connect -a "$DB_APP_NAME"
-# then in psql:
-# \c nextmini
-# SELECT * FROM nodes;
-```
-
-## Cleanup Workflow
-
-### Option A: Cleanup script
-
-```bash
-cd examples/flyio
-chmod +x cleanup.sh
-./cleanup.sh
-```
-
-`cleanup.sh` deletes all apps matching `nextmini-*` after confirmation.
-
-### Option B: Manual teardown (reverse order)
-
-```bash
-for i in $(seq 1 "$NUM_NODES"); do
-  flyctl apps destroy "nextmini-node-$i" -y
-done
-
-flyctl apps destroy "$CONTROLLER_APP_NAME" -y
-flyctl apps destroy "$DB_APP_NAME" -y
-```
-
-Optional post-checks:
-
-```bash
-flyctl apps list | grep nextmini- || true
-flyctl volumes list
-```
+Keep the names of the apps that were actually created, including after a partial deployment. Pass those exact names to `bash examples/flyio/cleanup.sh APP_NAME ...` in node, controller, database order. Confirm each removal separately. Removing the database can destroy data.

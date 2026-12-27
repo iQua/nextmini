@@ -14,7 +14,7 @@ Unlike [Namespace Flow Example](/docs/examples/networking/ns-flow), this example
 - local Postgres bootstrapped with `bash utils/start-database.sh`
 - Rust toolchain unless you already have built `controller` and `nextmini` release binaries
 
-If you reuse an existing `nextmini-database` container, it must publish host port `5432`; the controller connects from the host to `127.0.0.1:5432`.
+The launcher asks the development helper to verify its database container before each run. Reserve `127.0.0.1:5432` for this disposable database. An unrelated listener or an unlabeled container with the same name will prevent startup.
 
 ## Run one transfer
 
@@ -34,7 +34,7 @@ The script escalates to `sudo` itself for the namespace setup. Running it withou
 The generated dataplane config also enables host bridge `FORWARD` rules automatically so namespace
 nodes can reach each other on hosts where `bridge-nf-call-iptables=1`.
 
-`run.sh` expects `127.0.0.1:3000` to be free for the local controller. If another controller or container is already listening on that port, stop it before starting a case.
+`run.sh` expects `127.0.0.1:3000` to be free for the local controller. Choose an isolated host where this port is free.
 
 Named case presets:
 
@@ -150,7 +150,7 @@ The verifier compares every receiver artifact against `artifacts/source.bin` and
 
 ## Cleanup
 
-The runner performs best-effort cleanup automatically, including failure paths. If you need to clean up manually:
+The runner signals the processes it started on exit. The namespace manager removes the network devices. If the runner was interrupted, use the configuration of the affected case to stop its recorded processes.
 
 ```bash
 sudo ./examples/ns-lossless/cleanup.sh --config examples/ns-lossless/artifacts/plain-1r/dataplane-config.toml

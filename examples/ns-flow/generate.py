@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--db-host",
         type=str,
-        default="170.16.8.2",
+        default="postgres",
         help="Postgres host as seen by the controller container.",
     )
     parser.add_argument(

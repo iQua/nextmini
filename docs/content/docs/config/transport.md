@@ -1,37 +1,25 @@
 ---
 title: "Transport Configuration"
-description: "Describes transport protocol selection and related inter-node communication knobs."
+description: "Select the link protocol on the controller and tune QUIC congestion control on each node."
 ---
 
-The dataplane supports multiple transport protocols for inter-node communication. The default protocol is **TCP**.
+## Controller settings
 
-### Runtime Configuration
-
-All tuning happens through the standard dataplane configuration (`config.toml` or CLI flags):
-
-#### Configuration file
-
-```toml
-# Transport protocol: tcp (default) | udp | quic
-protocol = "tcp"
-
-# When using QUIC, configure congestion control (bbr | cubic)
-# quic_congestion_control = "bbr"
-```
-
-To use QUIC instead of TCP:
+The [controller](/docs/config/controller) sends the link protocol and scheduling discipline to each node at startup. Put these fields at the top of the controller's `config.toml`, before any TOML table.
 
 ```toml
 protocol = "quic"
-quic_congestion_control = "bbr"
+scheduler_type = "fifo"
 ```
 
-#### CLI Flags
+The link protocol defaults to `tcp`. Use `udp` for datagrams or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
 
-Use `--protocol quic --quic-congestion-control cubic` on the CLI to switch to QUIC with CUBIC congestion control, and use `--protocol udp` to run dataplane links over UDP.
+## Dataplane settings
 
-### Operational Notes
+For QUIC links, each server uses BBR by default. To select CUBIC, put the following in the node's configuration file or pass `--quic-congestion-control cubic` to `nextmini`.
 
-The server keeps QUIC keep-alives enabled so idle tunnels remain established during quiet periods. MTU behavior is controlled by `LocalConfig.mtu`, so reduce that value when paths require tighter framing. On connection failures, endpoints retry automatically up to 10 times before aborting; if a node does not join, inspect dataplane logs for the remote address and failure reason.
+```toml
+quic_congestion_control = "cubic"
+```
 
-The Python bindings always send a single TCP frame per `send_to_node` call; the OS networking stack handles any link-layer segmentation automatically, and the dataplane clamps lossless chunk sizes to respect the configured MTU. That keeps configuration simple — set `mtu` once, and both the Rust dataplane and the Python bindings inherit the same envelope.
+The QUIC client trusts the certificate in its local `server_cert.pem`. Separate dataplane image builds generate different self-signed certificates. For an isolated experiment, run all nodes from the same image build. If a connection fails, check the dataplane logs for the peer address and TLS error. The client makes up to ten connection attempts.

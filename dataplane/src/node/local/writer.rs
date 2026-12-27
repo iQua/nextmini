@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
@@ -7,10 +8,17 @@ use tokio::time::{Duration, Instant};
 use tracing::{error, info};
 use tun_rs::AsyncDevice;
 
-use crate::node::FlowId;
 use crate::node::config::{Feature, LocalConfig};
 use crate::node::local::interface::{LocalInterfaceMessage, ShutdownMessage};
 use crate::node::packet::Packet;
+use crate::node::{FlowId, NodeId};
+
+#[cfg(target_os = "linux")]
+use super::writer_tso::GroBatch;
+#[cfg(target_os = "linux")]
+use tun_rs::IDEAL_BATCH_SIZE as BATCH_SIZE;
+#[cfg(not(target_os = "linux"))]
+const BATCH_SIZE: usize = 128;
 
 pub enum LocalWriter {
     Sequential(SequentialLocalWriter),
@@ -24,23 +32,22 @@ impl LocalWriter {
         shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
         packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
     ) -> Self {
-        match &config.feature {
-            Feature::Sequential => LocalWriter::Sequential(SequentialLocalWriter::new(
-                device,
+        let writer = BatchLocalWriter::new(config.node_id, device);
+        let (enforce, gap_timeout, backlog) = config.reorder_tolerances();
+        if config.feature == Feature::Concurrent && enforce {
+            Self::Concurrent(Box::new(ConcurrentLocalWriterProducer::new(
+                writer,
                 shutdown_receiver,
                 packet_receiver,
-            )),
-            Feature::Concurrent => {
-                let (enforce, gap_timeout, backlog) = config.reorder_tolerances();
-                LocalWriter::Concurrent(Box::new(ConcurrentLocalWriterProducer::new(
-                    device,
-                    shutdown_receiver,
-                    packet_receiver,
-                    gap_timeout,
-                    backlog,
-                    enforce,
-                )))
-            }
+                gap_timeout,
+                backlog,
+            )))
+        } else {
+            Self::Sequential(SequentialLocalWriter {
+                writer,
+                shutdown_receiver,
+                packet_receiver,
+            })
         }
     }
 
@@ -52,57 +59,86 @@ impl LocalWriter {
     }
 }
 
+struct BatchLocalWriter {
+    node_id: NodeId,
+    device: Arc<AsyncDevice>,
+    #[cfg(target_os = "linux")]
+    gro: GroBatch,
+}
+
+impl BatchLocalWriter {
+    fn new(node_id: NodeId, device: Arc<AsyncDevice>) -> Self {
+        Self {
+            node_id,
+            device,
+            #[cfg(target_os = "linux")]
+            gro: GroBatch::new(),
+        }
+    }
+
+    async fn write(&mut self, packets: &[Packet]) {
+        #[cfg(target_os = "linux")]
+        for batch in super::writer_tso::batches(packets) {
+            if let Err(error) = self.gro.send(&self.device, batch).await {
+                error!(node_id = self.node_id, flow_id = %batch[0].flow_id, packets = batch.len(),
+                    %error, "TUN batch write failed. Some packets may have been dropped");
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        for packet in packets {
+            let bytes = packet.bytes();
+            let result = self
+                .device
+                .send(bytes)
+                .await
+                .and_then(|n| check_write(n, bytes.len()));
+            if let Err(error) = result {
+                error!(node_id = self.node_id, flow_id = %packet.flow_id, %error, "TUN packet write failed. Packet dropped");
+            }
+        }
+    }
+}
+
+pub(super) fn check_write(written: usize, expected: usize) -> io::Result<()> {
+    if written != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            format!("TUN wrote {written} of {expected} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+fn drain_ready(receiver: &mut mpsc::Receiver<LocalInterfaceMessage>, pending: &mut Vec<Packet>) {
+    while pending.len() < BATCH_SIZE
+        && let Ok(LocalInterfaceMessage::WritePacket(packet)) = receiver.try_recv()
+    {
+        pending.push(packet);
+    }
+}
+
 pub struct SequentialLocalWriter {
-    device: Arc<AsyncDevice>, // each device is shared by both LocalReader and LocalWriter actors
+    writer: BatchLocalWriter,
     shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
     packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
 }
 
 impl SequentialLocalWriter {
-    fn new(
-        device: Arc<AsyncDevice>,
-        shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
-        packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
-    ) -> Self {
-        Self {
-            device,
-            shutdown_receiver,
-            packet_receiver,
-        }
-    }
-
-    async fn run(&mut self) {
+    pub async fn run(&mut self) {
+        let mut pending = Vec::with_capacity(BATCH_SIZE);
         loop {
             tokio::select! {
-                msg = self.shutdown_receiver.recv() => {
-                    if let Ok(ShutdownMessage::Shutdown) = msg {
-                            info!("LocalWriter received shutdown signal, stopping...");
-                            break;
-                    }
+                _ = self.shutdown_receiver.recv() => {
+                    info!("LocalWriter received shutdown signal, stopping...");
+                    break;
                 }
                 msg = self.packet_receiver.recv() => {
-                    if let Some(LocalInterfaceMessage::WritePacket(packet)) = msg {
-                        let mut buffer = vec![packet];
-
-                        while let Ok(message) = self.packet_receiver.try_recv() {
-                            match message {
-                                LocalInterfaceMessage::WritePacket(p) => {
-                                    buffer.push(p);
-                                }
-                            }
-                        }
-
-                        for packet in buffer {
-                            let buf = packet.bytes();
-                            if self.device.try_send(buf).is_err()
-                                && let Err(e) = self.device.send(buf).await {
-                                    error!(
-                                        "Failed to write packet to the TUN device: {}. Dropped.",
-                                        e
-                                    );
-                                }
-                        };
-                    }
+                    let Some(LocalInterfaceMessage::WritePacket(packet)) = msg else { break };
+                    pending.push(packet);
+                    drain_ready(&mut self.packet_receiver, &mut pending);
+                    self.writer.write(&pending).await;
+                    pending.clear();
                 }
             }
         }
@@ -150,23 +186,21 @@ impl Ord for SequencedPacket {
 pub struct ConcurrentLocalWriterProducer {
     shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
     packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
-    device: Arc<AsyncDevice>,
+    writer: BatchLocalWriter,
     queue_map: Arc<Mutex<HashMap<FlowId, BinaryHeap<SequencedPacket>>>>,
     active_flows: Arc<Mutex<HashSet<FlowId>>>,
     queue_not_empty: Arc<Notify>,
     expected_seq_map: Arc<Mutex<HashMap<FlowId, u32>>>,
     gap_deadlines: Arc<Mutex<HashMap<FlowId, Instant>>>,
-    enforce_order: bool,
 }
 
 impl ConcurrentLocalWriterProducer {
     fn new(
-        device: Arc<AsyncDevice>,
+        writer: BatchLocalWriter,
         shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
         packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
         gap_timeout: Option<Duration>,
         backlog_tolerance: usize,
-        enforce_order: bool,
     ) -> Self {
         let queue_map = Arc::new(Mutex::new(HashMap::new()));
         let active_flows = Arc::new(Mutex::new(HashSet::new()));
@@ -174,113 +208,91 @@ impl ConcurrentLocalWriterProducer {
         let expected_seq_map = Arc::new(Mutex::new(HashMap::new()));
         let gap_deadlines = Arc::new(Mutex::new(HashMap::new()));
 
-        if enforce_order {
-            let consumer = ConcurrentLocalWriterConsumer {
-                shutdown_receiver: shutdown_receiver.resubscribe(),
-                queue_map: queue_map.clone(),
-                active_flows: active_flows.clone(),
-                device: device.clone(),
-                queue_not_empty: queue_not_empty.clone(),
-                expected_seq_map: expected_seq_map.clone(),
-                gap_deadlines: gap_deadlines.clone(),
-                gap_timeout,
-                backlog_tolerance,
-                enforce_order,
-            };
+        let consumer = ConcurrentLocalWriterConsumer {
+            shutdown_receiver: shutdown_receiver.resubscribe(),
+            queue_map: queue_map.clone(),
+            active_flows: active_flows.clone(),
+            writer: BatchLocalWriter::new(writer.node_id, writer.device.clone()),
+            queue_not_empty: queue_not_empty.clone(),
+            expected_seq_map: expected_seq_map.clone(),
+            gap_deadlines: gap_deadlines.clone(),
+            gap_timeout,
+            backlog_tolerance,
+        };
 
-            tokio::spawn(async move {
-                let mut consumer = consumer;
-                consumer.run().await;
-            });
-        }
+        tokio::spawn(async move {
+            let mut consumer = consumer;
+            consumer.run().await;
+        });
 
         Self {
             shutdown_receiver,
             packet_receiver,
-            device,
+            writer,
             queue_map,
             active_flows,
             queue_not_empty,
             expected_seq_map,
             gap_deadlines,
-            enforce_order,
         }
     }
 
-    async fn run(&mut self) {
+    pub async fn run(&mut self) {
         loop {
             tokio::select! {
                 msg = self.packet_receiver.recv() => {
-                    if let Some(LocalInterfaceMessage::WritePacket(packet)) = msg {
-                        let flow_id = packet.flow_id;
+                    let Some(LocalInterfaceMessage::WritePacket(packet)) = msg else { break };
+                    let flow_id = packet.flow_id;
 
-                        if !packet.is_tcp_data() {
-                            if self.enforce_order {
-                                if packet.is_tcp_syn() {
-                                    let start = packet.seq_num().wrapping_add(1);
-                                    let mut exp = self.expected_seq_map.lock().await;
-                                    exp.insert(flow_id, start);
+                    if !packet.is_tcp_data() {
+                        // seeds on SYN; keep expectation monotonic on FIN/RST
+                        if packet.is_tcp_syn() {
+                            let start = packet.seq_num().wrapping_add(1);
+                            let mut exp = self.expected_seq_map.lock().await;
+                            exp.insert(flow_id, start);
 
-                                    let mut active = self.active_flows.lock().await;
-                                    active.insert(flow_id);
-
-                                    let mut deadlines = self.gap_deadlines.lock().await;
-                                    deadlines.remove(&flow_id);
-                                } else if packet.is_tcp_fin_or_rst() {
-                                    let fin_next = packet.seq_num().wrapping_add(1);
-                                    let mut exp = self.expected_seq_map.lock().await;
-                                    exp.entry(flow_id).and_modify(|e| {
-                                        if SequencedPacket::seq_less(*e, fin_next) {
-                                            *e = fin_next;
-                                        }
-                                    }).or_insert(fin_next);
-
-                                    let mut deadlines = self.gap_deadlines.lock().await;
-                                    deadlines.remove(&flow_id);
-                                }
-                            }
-
-                            // sends the packet immediately to the TUN interface
-                            let buf = packet.bytes();
-                            if self.device.try_send(buf).is_err()
-                                && let Err(e) = self.device.send(buf).await {
-                                    error!("Failed to write packet to the TUN device: {}. Dropped.", e);
-                                }
-
-                            continue;
-                        }
-
-                        // sends the packet immediately to the TUN interface if we are not enforcing TCP order
-                        if !self.enforce_order {
-                            let buf = packet.bytes();
-                            if self.device.try_send(buf).is_err()
-                                && let Err(e) = self.device.send(buf).await {
-                                    error!("Failed to write packet to the TUN device: {}. Dropped.", e);
-                                }
-
-                            continue;
-                        }
-
-                        let sequenced_packet = SequencedPacket { seq: packet.seq_num(), packet };
-
-                        {
-                            let mut q = self.queue_map.lock().await;
-                            let heap = q.entry(flow_id).or_insert_with(BinaryHeap::new);
-                            heap.push(sequenced_packet);
-                        }
-                        {
                             let mut active = self.active_flows.lock().await;
                             active.insert(flow_id);
+
+                            let mut deadlines = self.gap_deadlines.lock().await;
+                            deadlines.remove(&flow_id);
+                        } else if packet.is_tcp_fin_or_rst() {
+                            // do not remove expectation; FIN may arrive out of order
+                            let fin_next = packet.seq_num().wrapping_add(1);
+                            let mut exp = self.expected_seq_map.lock().await;
+
+                            exp.entry(flow_id).and_modify(|e| {
+                                // keeps it monotonic in TCP sequence space
+                                if SequencedPacket::seq_less(*e, fin_next) {
+                                    *e = fin_next;
+                                }
+                            }).or_insert(fin_next);
+
+                            let mut deadlines = self.gap_deadlines.lock().await;
+                            deadlines.remove(&flow_id);
                         }
 
-                        self.queue_not_empty.notify_one();
+                        self.writer.write(std::slice::from_ref(&packet)).await;
+                        continue;
                     }
+
+                    let sequenced_packet = SequencedPacket { seq: packet.seq_num(), packet };
+                    {
+                        let mut q = self.queue_map.lock().await;
+                        let heap = q.entry(flow_id).or_insert_with(BinaryHeap::new);
+                        heap.push(sequenced_packet);
+                    }
+
+                    {
+                        let mut active = self.active_flows.lock().await;
+                        active.insert(flow_id);
+                    }
+
+                    self.queue_not_empty.notify_one();
                 }
-                msg = self.shutdown_receiver.recv() => {
-                    if let Ok(ShutdownMessage::Shutdown) = msg {
-                        info!("ConcurrentLocalWriter producer received shutdown signal, stopping...");
-                        break;
-                    }
+                _ = self.shutdown_receiver.recv() => {
+                    info!("ConcurrentLocalWriter producer received shutdown signal, stopping...");
+                    break;
                 }
             }
         }
@@ -288,11 +300,10 @@ impl ConcurrentLocalWriterProducer {
 }
 
 struct ConcurrentLocalWriterConsumer {
-    enforce_order: bool,
     shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
     queue_map: Arc<Mutex<HashMap<FlowId, BinaryHeap<SequencedPacket>>>>,
     active_flows: Arc<Mutex<HashSet<FlowId>>>,
-    device: Arc<AsyncDevice>,
+    writer: BatchLocalWriter,
     queue_not_empty: Arc<Notify>,
     expected_seq_map: Arc<Mutex<HashMap<FlowId, u32>>>,
     gap_deadlines: Arc<Mutex<HashMap<FlowId, Instant>>>,
@@ -302,20 +313,17 @@ struct ConcurrentLocalWriterConsumer {
 
 impl ConcurrentLocalWriterConsumer {
     async fn run(&mut self) {
-        if !self.enforce_order {
-            return;
-        }
+        let mut pending_packets = Vec::with_capacity(BATCH_SIZE);
 
         loop {
             tokio::select! {
-                msg = self.shutdown_receiver.recv() => {
-                    if let Ok(ShutdownMessage::Shutdown) = msg {
-                        info!("ConcurrentLocalWriter consumer received shutdown signal, stopping...");
-                        break;
-                    }
+                _ = self.shutdown_receiver.recv() => {
+                    info!("ConcurrentLocalWriter consumer received shutdown signal, stopping...");
+                    break;
                 }
                 _ = self.queue_not_empty.notified() => {
-                    loop {
+                    'drain: loop {
+                        // snapshots active flows
                         let flow_ids: Vec<FlowId> = {
                             let active = self.active_flows.lock().await;
                             active.iter().copied().collect()
@@ -328,6 +336,11 @@ impl ConcurrentLocalWriterConsumer {
 
                         for flow_id in flow_ids {
                             'per_flow: loop {
+                                if pending_packets.len() == BATCH_SIZE {
+                                    // Resume ready queues after this bounded write, even without a new arrival.
+                                    self.queue_not_empty.notify_one();
+                                    break 'drain;
+                                }
                                 let top_seq_opt = {
                                     let q = self.queue_map.lock().await;
                                     q.get(&flow_id).and_then(|h| h.peek().map(|sp| sp.seq))
@@ -346,14 +359,11 @@ impl ConcurrentLocalWriterConsumer {
                                     }
                                 };
 
-                        let expected = {
-                            let mut exp = self.expected_seq_map.lock().await;
-                            match exp.get(&flow_id).copied() {
-                                Some(e) => e,
-                                None => {
-                                            exp.insert(flow_id, top_seq);
-                                            top_seq
-                                        }
+                                let expected = {
+                                    let mut exp = self.expected_seq_map.lock().await;
+                                    match exp.get(&flow_id).copied() {
+                                        Some(e) => e,
+                                        None => { exp.insert(flow_id, top_seq); top_seq }
                                     }
                                 };
 
@@ -363,26 +373,15 @@ impl ConcurrentLocalWriterConsumer {
                                         if let Some(peek) = h.peek() {
                                             if SequencedPacket::seq_less(peek.seq, expected) {
                                                 h.pop()
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
+                                            } else { None }
+                                        } else { None }
+                                    } else { None }
                                 };
 
                                 if let Some(stale) = maybe_stale {
-                                    let packet = stale.packet;
-                                    let buf = packet.bytes();
-                                    if self.device.try_send(buf).is_err()
-                                        && let Err(e) = self.device.send(buf).await {
-                                            error!("Failed to write stale packet to the TUN device: {}. Dropped.", e);
-                                        }
-
+                                    pending_packets.push(stale.packet);
                                     progressed_any = true;
+
                                     continue 'per_flow;
                                 }
 
@@ -391,7 +390,6 @@ impl ConcurrentLocalWriterConsumer {
                                         let q = self.queue_map.lock().await;
                                         q.get(&flow_id).map(|h| h.len()).unwrap_or(0)
                                     };
-
                                     if backlog_len >= self.backlog_tolerance {
                                         {
                                             let mut deadlines = self.gap_deadlines.lock().await;
@@ -424,9 +422,11 @@ impl ConcurrentLocalWriterConsumer {
                                             let exp = self.expected_seq_map.lock().await;
                                             *exp.get(&flow_id).unwrap_or(&expected)
                                         };
+
                                         let payload = packet.tcp_payload_len() as u32;
                                         let fin_inc = if packet.is_tcp_fin_or_rst() { 1 } else { 0 };
                                         let next_expected = exp_now.wrapping_add(payload + fin_inc);
+
                                         {
                                             let mut exp = self.expected_seq_map.lock().await;
                                             let e = exp.entry(flow_id).or_insert(next_expected);
@@ -435,17 +435,11 @@ impl ConcurrentLocalWriterConsumer {
                                             }
                                         }
 
-                                        let buf = packet.bytes();
-                                        if self.device.try_send(buf).is_err()
-                                            && let Err(e) = self.device.send(buf).await {
-                                                error!("Failed to write packet to the TUN device: {}. Dropped.", e);
-                                            }
-
+                                        pending_packets.push(packet);
                                         {
                                             let mut deadlines = self.gap_deadlines.lock().await;
                                             deadlines.remove(&flow_id);
                                         }
-
                                         progressed_any = true;
 
                                         let is_empty = {
@@ -455,6 +449,7 @@ impl ConcurrentLocalWriterConsumer {
                                                 None => true,
                                             }
                                         };
+
                                         if is_empty {
                                             let mut active = self.active_flows.lock().await;
                                             active.remove(&flow_id);
@@ -479,36 +474,36 @@ impl ConcurrentLocalWriterConsumer {
                                     continue 'per_flow;
                                 }
 
+                                let now = Instant::now();
+                                let mut arm_timer = false;
                                 let mut advance_expected = false;
 
-                                if let Some(gap_timeout) = self.gap_timeout {
-                                    let now = Instant::now();
-                                    let mut arm_timer = false;
-
-                                    {
-                                        let mut deadlines = self.gap_deadlines.lock().await;
-                                        match deadlines.get(&flow_id).copied() {
-                                            Some(deadline) => {
-                                                if now >= deadline {
-                                                    deadlines.remove(&flow_id);
-                                                    advance_expected = true;
-                                                }
-                                            }
-                                            None => {
-                                                deadlines.insert(flow_id, now + gap_timeout);
-                                                arm_timer = true;
+                                {
+                                    let mut deadlines = self.gap_deadlines.lock().await;
+                                    match deadlines.get(&flow_id).copied() {
+                                        Some(deadline) => {
+                                            if now >= deadline {
+                                                deadlines.remove(&flow_id);
+                                                advance_expected = true;
                                             }
                                         }
+                                        None => {
+                                            if let Some(timeout) = self.gap_timeout {
+                                                deadlines.insert(flow_id, now + timeout);
+                                            }
+                                            arm_timer = true;
+                                        }
                                     }
+                                }
 
-                                    if arm_timer {
+                                if arm_timer
+                                    && let Some(timeout) = self.gap_timeout {
                                         let notify = self.queue_not_empty.clone();
                                         tokio::spawn(async move {
-                                            tokio::time::sleep(gap_timeout).await;
+                                            tokio::time::sleep(timeout).await;
                                             notify.notify_one();
                                         });
                                     }
-                                }
 
                                 if advance_expected {
                                     {
@@ -528,9 +523,13 @@ impl ConcurrentLocalWriterConsumer {
                         }
 
                         if !progressed_any {
+                            // no in-order progress possible right now
                             break;
                         }
                     }
+
+                    self.writer.write(&pending_packets).await;
+                    pending_packets.clear();
                 }
             }
         }
@@ -540,6 +539,40 @@ impl ConcurrentLocalWriterConsumer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_ready_drain_including_first_packet_and_keeps_fifo_order() {
+        let (tx, mut rx) = mpsc::channel(1146);
+        let mut pending = vec![Packet::from_vec(Vec::new())];
+        pending[0].flow_id = 0;
+        for seq in 1..1146 {
+            let mut packet = Packet::from_vec(Vec::new());
+            packet.flow_id = seq;
+            tx.try_send(LocalInterfaceMessage::WritePacket(packet))
+                .unwrap();
+        }
+        drain_ready(&mut rx, &mut pending);
+        assert_eq!(pending.len(), BATCH_SIZE);
+        assert!(
+            pending
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.flow_id == i as u128)
+        );
+        let LocalInterfaceMessage::WritePacket(next) = rx.try_recv().unwrap();
+        assert_eq!(next.flow_id, BATCH_SIZE as u128);
+    }
+
+    #[test]
+    fn accepts_only_complete_tun_writes() {
+        assert!(check_write(1400, 1400).is_ok());
+        for written in [0, 1, 1399] {
+            assert_eq!(
+                check_write(written, 1400).unwrap_err().kind(),
+                io::ErrorKind::WriteZero
+            );
+        }
+    }
 
     #[test]
     fn seq_less_orders_increasing_values() {

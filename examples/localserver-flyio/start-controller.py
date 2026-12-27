@@ -103,7 +103,7 @@ def main():
     print("PostgreSQL:           localhost:5432")
     print()
     print("Next Steps:")
-    print(f"1. Run: uv run deploy-flyio.py --public-ip {public_ip} --nodes 2")
+    print(f"1. Run: uv run deploy-flyio.py --public-ip {public_ip} --nodes 10")
     print("2. Check logs: docker compose logs -f controller")
     print("3. Stop services: docker compose down")
     print()

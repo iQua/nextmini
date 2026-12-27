@@ -15,7 +15,7 @@ docker compose build; docker compose up
 To start, run an `iperf3` server in `node4`:
 
 ```bash
-docker exec -it node4 /bin/bash
+docker compose exec node4 /bin/bash
 ```
 
 ```bash
@@ -25,7 +25,7 @@ node4:/var/nextmini# iperf3 -s
 Similarly, run the `iperf3` client in `node1` to connect to `node4`, with its Nextmini IP address `10.0.0.4`:
 
 ```bash
-docker exec -it node1 /bin/bash
+docker compose exec node1 /bin/bash
 ```
 
 ```bash
@@ -120,7 +120,7 @@ With this configuration, Nextmini will create all the routes, such as `1 → 2`,
 To view the exact routes created and stored in the database, open a new terminal and run:
 
 ```bash
-docker exec -it postgres psql -U pgusr -d nextmini -c "SELECT * FROM routes ORDER BY src_node_id, dst_node_id;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT * FROM routes ORDER BY src_node_id, dst_node_id;"
 ```
 
 Example output you can see in the terminal:
