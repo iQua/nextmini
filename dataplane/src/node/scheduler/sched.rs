@@ -179,6 +179,8 @@ impl SchedulerHandle {
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
     use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
@@ -313,6 +315,36 @@ mod tests {
             .expect("the replaced socket outlived its peer")
             .unwrap();
         assert_eq!(read, 0);
+    }
+
+    #[tokio::test]
+    async fn writer_sends_a_burst_of_packets_in_one_turn() {
+        let processors = ProcessorHandle::new(LocalConfig::default());
+        let (interface, _peer) = connected_interface(&processors).await;
+        let queue = Arc::new(FifoQueue::new(256));
+        let packet = Packet::build_ipv4_tcp_packet(
+            Ipv4Addr::new(10, 0, 0, 1),
+            4000,
+            Ipv4Addr::new(10, 0, 0, 2),
+            5000,
+            b"waiting",
+        );
+        for _ in 0..256 {
+            assert!(queue.enqueue(packet.clone()).is_ok());
+        }
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let mut writer = SchedulerWriter::new(
+            queue.clone(),
+            interface,
+            Arc::new(Notify::new()),
+            None,
+            receiver,
+        );
+
+        // After one poll the writer has either sent the queue or left it to its next turn.
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(pin!(writer.run()).poll(&mut context).is_pending());
+        assert!(queue.is_empty());
     }
 
     #[tokio::test]

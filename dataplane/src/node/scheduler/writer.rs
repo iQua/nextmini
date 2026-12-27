@@ -9,7 +9,12 @@ use crate::node::scheduler::queue::SchedulerQueue;
 use crate::node::scheduler::sched::SchedulerWriterMessage;
 use crate::node::scheduler::token_bucket::TokenBucket;
 
-const MAX_PAYLOAD_BATCH_PACKETS: usize = 32;
+/// Packets that one round may send. Each round ends with a yield, and Tokio resumes the writer
+/// only when its worker has nothing else to run. So this also limits the rate of the link.
+const MAX_ROUND_PACKETS: usize = 256;
+
+/// The same for a link with a rate limit. A new limit takes effect only after the round.
+const MAX_LIMITED_ROUND_PACKETS: usize = 32;
 
 /// The consumer in the scheduler.
 pub struct SchedulerWriter {
@@ -91,9 +96,13 @@ impl SchedulerWriter {
             }
 
             // Collect and send packets from scheduler queues
+            let limit = if self.token_bucket.is_some() {
+                MAX_LIMITED_ROUND_PACKETS
+            } else {
+                MAX_ROUND_PACKETS
+            };
             let mut batch = Vec::new();
-            self.queue
-                .collect_packets(&mut batch, MAX_PAYLOAD_BATCH_PACKETS);
+            self.queue.collect_packets(&mut batch, limit);
             let drained = batch.len();
             self.send_packets(&mut batch).await;
             if drained > 0
