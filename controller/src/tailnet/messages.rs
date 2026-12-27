@@ -20,12 +20,18 @@ pub struct RegisterRequest {
     pub node_key: NodeKey,
     #[serde(default)]
     pub old_node_key: NodeKey,
+    #[serde(default, deserialize_with = "auth")]
     pub auth: Option<RegisterAuth>,
     #[serde(default, deserialize_with = "expiry")]
     pub expiry: Option<String>,
     pub hostinfo: Option<Hostinfo>,
     #[serde(default)]
     pub ephemeral: bool,
+}
+
+// Serde's type errors can quote credentials supplied in the wrong JSON shape.
+fn auth<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RegisterAuth>, D::Error> {
+    Option::deserialize(d).map_err(|_| D::Error::custom("invalid registration auth"))
 }
 
 // Go's zero time means no requested expiry. A past nonzero time means logout.
@@ -330,6 +336,13 @@ mod tests {
         let req: RegisterRequest = from_str(&logout).unwrap();
         assert!(req.auth.is_none());
         assert_eq!(req.expiry.as_deref(), Some("1970-01-01T00:02:03Z"));
+    }
+
+    #[test]
+    fn malformed_auth_is_never_echoed_in_registration_errors() {
+        let malformed = REGISTER.replace(r#"{"AuthKey":"fixture"}"#, r#""fixture""#);
+        let error = from_str::<RegisterRequest>(&malformed).err().unwrap();
+        assert!(!error.to_string().contains("fixture"));
     }
 
     #[test]
