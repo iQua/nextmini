@@ -235,7 +235,7 @@ impl ReorderQueue {
         &mut self,
         id: FlowId,
         gaps: &mut BTreeSet<(Instant, FlowId)>,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
         backlog: usize,
     ) -> Option<Packet> {
         let seq = self.packets.peek()?.seq;
@@ -245,16 +245,12 @@ impl ReorderQueue {
             return self.packets.pop().map(|p| p.packet);
         }
         if seq != expected && (backlog == 0 || self.packets.len() < backlog) {
-            let delay = timeout?;
-            let now = Instant::now();
-            let deadline = self.deadline.get_or_insert_with(|| {
-                let at = now + delay;
+            if self.deadline.is_none() {
+                let at = deadline?;
+                self.deadline = Some(at);
                 gaps.insert((at, id));
-                at
-            });
-            if now < *deadline {
-                return None;
             }
+            return None;
         }
         self.clear_gap(id, gaps);
         let packet = self.packets.pop()?.packet;
@@ -264,12 +260,11 @@ impl ReorderQueue {
     }
 }
 
-async fn next_gap(gaps: &BTreeSet<(Instant, FlowId)>) -> FlowId {
-    let Some(&(deadline, id)) = gaps.first() else {
+async fn next_gap(gaps: &BTreeSet<(Instant, FlowId)>) {
+    let Some(&(deadline, _)) = gaps.first() else {
         return std::future::pending().await;
     };
     tokio::time::sleep_until(deadline).await;
-    id
 }
 
 pub struct ConcurrentLocalWriterProducer {
@@ -291,18 +286,27 @@ impl ConcurrentLocalWriterProducer {
         let mut batch = Vec::with_capacity(BATCH_SIZE);
 
         loop {
-            let mut drain = tokio::select! {
+            tokio::select! {
                 biased;
                 _ = self.shutdown_receiver.recv() => break,
-                id = next_gap(&gaps) => Some(id),
+                _ = next_gap(&gaps) => {},
                 count = self.packet_receiver.recv_many(&mut messages, BATCH_SIZE) => {
                     if count == 0 {
                         break;
                     }
-                    None
                 }
-            };
+            }
 
+            // A TUN write can outlast a gap. Include packets already waiting in
+            // the channel before releasing any flow, even across several writes.
+            let read_at = Instant::now();
+            let deadline = self.gap_timeout.map(|delay| read_at + delay);
+            if gaps.first().is_some_and(|&(at, _)| at <= read_at) {
+                let queued = self.packet_receiver.len();
+                self.packet_receiver.recv_many(&mut messages, queued).await;
+            }
+
+            let mut drain = None;
             let mut incoming = messages.drain(..).flat_map(packets);
             let mut ready = std::iter::from_fn(|| {
                 loop {
@@ -311,7 +315,7 @@ impl ConcurrentLocalWriterProducer {
                     if let Some(id) = drain.take()
                         && let Some(flow) = flows.get_mut(&id)
                         && let Some(packet) =
-                            flow.pop_ready(id, &mut gaps, self.gap_timeout, self.backlog_tolerance)
+                            flow.pop_ready(id, &mut gaps, deadline, self.backlog_tolerance)
                     {
                         if !flow.packets.is_empty() {
                             drain = Some(id);
@@ -319,7 +323,13 @@ impl ConcurrentLocalWriterProducer {
                         return Some(packet);
                     }
 
-                    let packet = incoming.next()?;
+                    let Some(packet) = incoming.next() else {
+                        let &(_, id) = gaps.first().filter(|(at, _)| *at <= read_at)?;
+                        // Resume at the first segment beyond the expired gap.
+                        flows.get_mut(&id)?.expected = None;
+                        drain = Some(id);
+                        continue;
+                    };
                     let id = packet.flow_id;
                     if !packet.is_tcp_data() {
                         if packet.is_tcp_syn() || packet.is_tcp_fin_or_rst() {
@@ -355,21 +365,25 @@ impl ConcurrentLocalWriterProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
 
     pub(super) enum Sink {
         Tun(BatchLocalWriter),
         Recorded(Vec<Vec<u8>>),
-        Sequences(mpsc::UnboundedSender<u32>),
+        Sequences(mpsc::UnboundedSender<u32>, Option<oneshot::Receiver<()>>),
     }
 
     impl Sink {
         pub(super) async fn write(&mut self, batch: &[Packet]) {
             match self {
                 Self::Tun(writer) => writer.write(batch).await,
-                Self::Sequences(out) => {
+                Self::Sequences(out, pause) => {
                     assert!(batch.len() <= BATCH_SIZE);
                     for packet in batch {
                         out.send(packet.seq_num()).unwrap();
+                    }
+                    if let Some(resume) = pause.take() {
+                        resume.await.unwrap();
                     }
                 }
                 Self::Recorded(batches) => {
@@ -402,11 +416,19 @@ mod tests {
 
     impl OrderedWriter {
         fn start(timeout: Option<Duration>, backlog: usize) -> Self {
+            Self::with_write_pause(timeout, backlog, None)
+        }
+
+        fn with_write_pause(
+            timeout: Option<Duration>,
+            backlog: usize,
+            pause: Option<oneshot::Receiver<()>>,
+        ) -> Self {
             let (input, packet_receiver) = mpsc::channel(BATCH_SIZE * 3);
             let (shutdown, shutdown_receiver) = broadcast::channel(1);
             let (tx, output) = mpsc::unbounded_channel();
             let mut writer = ConcurrentLocalWriterProducer {
-                writer: Sink::Sequences(tx),
+                writer: Sink::Sequences(tx, pause),
                 shutdown_receiver,
                 packet_receiver,
                 gap_timeout: timeout,
@@ -426,6 +448,29 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(1), self.output.recv()).await,
                 Ok(Some(seq))
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fills_a_gap_from_packets_received_during_a_slow_write() {
+        // Also put the missing packet beyond the first channel batch.
+        for extra in [0, BATCH_SIZE as u32] {
+            let (resume, pause) = oneshot::channel();
+            let mut w =
+                OrderedWriter::with_write_pause(Some(Duration::from_micros(500)), 0, Some(pause));
+            w.input.try_send(segment(1, 0, b"a")).unwrap();
+            w.input.try_send(segment(3, 0, b"c")).unwrap();
+            w.expect(1).await;
+            tokio::time::advance(Duration::from_micros(100)).await;
+            for seq in 4..4 + extra {
+                w.input.try_send(segment(seq, 0, b"x")).unwrap();
+            }
+            w.input.try_send(segment(2, 0, b"b")).unwrap();
+            tokio::time::advance(Duration::from_micros(900)).await;
+            resume.send(()).unwrap();
+            for seq in 2..4 + extra {
+                w.expect(seq).await;
+            }
         }
     }
 
