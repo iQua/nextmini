@@ -231,6 +231,27 @@ async fn free_name(db: &mut PgConnection, host: &str, own_id: i64) -> Result<Str
     anyhow::bail!("tailnet names exhausted")
 }
 
+// Retry only when another transaction claimed the name or node key.
+fn raced<T>(result: &sqlx::Result<T>) -> bool {
+    matches!(result, Err(sqlx::Error::Database(e)) if e.is_unique_violation()
+        && matches!(e.constraint(), Some("tailnet_nodes_name_key" | "tailnet_nodes_node_key_key")))
+}
+
+async fn save_report(db: &mut PgConnection, node: &Device) -> Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE tailnet_nodes SET name = $1, reported = $2
+         WHERE id = $3 AND node_key = $4 AND machine_key = $5",
+    )
+    .bind(&node.name)
+    .bind(Json(&node.reported))
+    .bind(node.id)
+    .bind(node.node_key.0)
+    .bind(node.machine_key.0)
+    .execute(db)
+    .await;
+    Ok(!raced(&updated) && updated?.rows_affected() == 1)
+}
+
 pub enum Registration {
     Known(Device),
     Renewed(Device),
@@ -253,12 +274,22 @@ pub async fn register(
     }
     loop {
         let mut tx = pool.begin().await?;
-        if let Some(node) = find(&mut tx, req.node_key).await? {
-            return Ok(if node.machine_key == machine {
-                Known(node)
-            } else {
-                WrongMachine
-            });
+        if let Some(mut node) = find(&mut tx, req.node_key).await? {
+            if node.machine_key != machine {
+                return Ok(WrongMachine);
+            }
+            if let Some(host) = &req.hostinfo
+                && host.hostname != node.reported.hostinfo.hostname
+            {
+                check_host(host)?;
+                node.name = free_name(&mut tx, &host.hostname, node.id).await?;
+                node.reported.hostinfo.hostname.clone_from(&host.hostname);
+                if !save_report(&mut tx, &node).await? {
+                    continue;
+                }
+                tx.commit().await?;
+            }
+            return Ok(Known(node));
         }
         if req.old_node_key != NodeKey::default() {
             let renewal = sqlx::query(
@@ -270,7 +301,7 @@ pub async fn register(
             .bind(machine.0)
             .fetch_optional(&mut *tx)
             .await;
-            if matches!(&renewal, Err(sqlx::Error::Database(e)) if e.is_unique_violation()) {
+            if raced(&renewal) {
                 continue;
             }
             if let Some(row) = renewal? {
@@ -307,7 +338,7 @@ pub async fn register(
         let name = free_name(&mut tx, &reported.hostinfo.hostname, 0).await?;
         let row = sqlx::query(
             "INSERT INTO tailnet_nodes (machine_key, node_key, user_name, name, ephemeral, reported)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING *",
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
         )
         .bind(machine.0)
         .bind(req.node_key.0)
@@ -315,14 +346,14 @@ pub async fn register(
         .bind(name)
         .bind(ephemeral || req.ephemeral)
         .bind(Json(reported))
-        .fetch_optional(&mut *tx)
-        .await?;
-        // A concurrent insert won the name or node key. Roll back the grant and recheck both.
-        if let Some(row) = row {
-            let node = device(row)?;
-            tx.commit().await?;
-            return Ok(Created(node));
+        .fetch_one(&mut *tx)
+        .await;
+        if raced(&row) {
+            continue;
         }
+        let node = device(row?)?;
+        tx.commit().await?;
+        return Ok(Created(node));
     }
 }
 
@@ -357,23 +388,11 @@ pub async fn update_reported(
             report.disco_key = Some(req.disco_key);
         }
         report.endpoints = req.endpoints.iter().take(MAX_ENDPOINTS).copied().collect();
-        let updated = sqlx::query(
-            "UPDATE tailnet_nodes SET name = $1, reported = $2
-             WHERE id = $3 AND node_key = $4 AND machine_key = $5",
-        )
-        .bind(&node.name)
-        .bind(Json(&node.reported))
-        .bind(node.id)
-        .bind(req.node_key.0)
-        .bind(machine.0)
-        .execute(&mut *tx)
-        .await;
-        if matches!(&updated, Err(sqlx::Error::Database(e)) if e.is_unique_violation()) {
+        if !save_report(&mut tx, &node).await? {
             continue;
         }
-        let saved = updated?.rows_affected() == 1;
         tx.commit().await?;
-        return Ok(saved.then_some(node));
+        return Ok(Some(node));
     }
 }
 
@@ -576,6 +595,13 @@ mod postgres_tests {
             .execute(&pool)
             .await?;
         assert!(matches!(join(&pool, 1, &req).await?, Created(_)));
+        // A broken sequence is a database error, not a name collision.
+        sqlx::query("ALTER SEQUENCE tailnet_nodes_id_seq RESTART WITH 1")
+            .execute(&pool)
+            .await?;
+        let next = request(2, &issue(&pool, "alice").await?);
+        assert!(join(&pool, 2, &next).await.is_err());
+        assert!(matches!(join(&pool, 2, &next).await?, Created(_)));
         Ok(())
     }
 
@@ -590,7 +616,13 @@ mod postgres_tests {
             Refused
         ));
         assert!(matches!(join(&pool, 1, &request(1, &a)).await?, Created(_)));
-        assert!(matches!(join(&pool, 1, &request(1, &b)).await?, Known(_)));
+        let mut reconnect = request(1, &b);
+        reconnect.hostinfo.as_mut().unwrap().hostname = "Changed Name".into();
+        let Known(owner) = join(&pool, 1, &reconnect).await? else {
+            panic!()
+        };
+        assert_eq!(owner.name, "changed-name");
+        assert_eq!(owner.user_name, "alice");
         assert!(matches!(
             join(&pool, 2, &request(1, &b)).await?,
             WrongMachine
