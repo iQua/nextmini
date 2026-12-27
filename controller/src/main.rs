@@ -16,9 +16,11 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use sqlx::{Pool, Postgres};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -45,6 +47,7 @@ use crate::utils::{
 };
 
 type Socket = WebSocketStream<TcpStream>;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct ConnectionContext {
@@ -139,18 +142,12 @@ async fn main() -> AnyResult<()> {
 
         let context = context.clone();
         tokio::spawn(async move {
-            let ws_stream = match accept_async(stream).await {
-                Ok(ws) => ws,
-                Err(e) => {
-                    error!(
-                        "Failed to accept WebSocket connection from {}: {}. Skipping.",
-                        peer, e
-                    );
-                    return;
-                }
-            };
-
-            if let Err(error) = handle_connection(ws_stream, context).await {
+            let result: AnyResult<()> = async {
+                let socket = timeout(FRAME_TIMEOUT, accept_async(stream)).await??;
+                handle_connection(socket, context).await
+            }
+            .await;
+            if let Err(error) = result {
                 warn!(%peer, %error, "Control connection ended");
             }
         });
@@ -158,9 +155,11 @@ async fn main() -> AnyResult<()> {
 }
 
 async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> AnyResult<()> {
-    let Some(Message::Binary(data)) = socket.next().await.transpose()? else {
+    let Some(Message::Binary(data)) = timeout(FRAME_TIMEOUT, socket.next()).await?.transpose()?
+    else {
         anyhow::bail!("Expected a binary StartUp message");
     };
+    let deadline = Instant::now() + FRAME_TIMEOUT;
     let DataplaneToController::StartUp {
         node_id: Some(node_id),
         private_network_name,
@@ -176,16 +175,16 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         private_network_addr,
         public_network_addr,
     };
-    let Some(mut session) = context.nodes.join(node).await? else {
+    let Some(mut session) = timeout_at(deadline, context.nodes.join(node)).await?? else {
         let refusal = CloseFrame {
             code: CloseCode::Policy,
             reason: format!("node ID {node_id} is already in use").into(),
         };
-        socket.send(Message::Close(Some(refusal))).await?;
+        timeout_at(deadline, socket.send(Message::Close(Some(refusal)))).await??;
         return Ok(());
     };
 
-    let result = serve(&mut socket, &context, &mut session).await;
+    let result = serve(&mut socket, &context, &mut session, deadline).await;
     context.nodes.leave(session.key).await;
     info!("Connection closed for node {node_id}.");
     result
@@ -195,10 +194,41 @@ async fn serve(
     socket: &mut Socket,
     context: &ConnectionContext,
     session: &mut Session,
+    mut deadline: Instant,
+) -> AnyResult<()> {
+    timeout_at(deadline, send_initial_state(socket, context, session)).await??;
+    while let Some(frame) = next_frame(socket, &mut session.queue, deadline).await? {
+        // Only inbound frames extend the deadline. A pong confirms all earlier
+        // reports, so finish handling each one before polling for another frame.
+        deadline = Instant::now() + FRAME_TIMEOUT;
+        match frame {
+            Message::Close(_) => break,
+            Message::Binary(data) => {
+                let message = match rmp_serde::from_slice(&data) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        warn!(node_id = session.key.id, %error, "Invalid dataplane message");
+                        continue;
+                    }
+                };
+                timeout_at(
+                    deadline,
+                    handle_report(socket, context, &session.key, message),
+                )
+                .await??;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn send_initial_state(
+    socket: &mut Socket,
+    context: &ConnectionContext,
+    session: &mut Session,
 ) -> AnyResult<()> {
     let config = context.config.as_ref();
-    let db_pool = context.db_pool.as_ref();
-    let nodes = &context.nodes;
     let node_id = session.key.id;
     let node_spec = config
         .nodes
@@ -227,272 +257,178 @@ async fn serve(
         socket.send(encode(&message)?).await?;
     }
 
-    // A pong confirms every preceding report. Handle each frame completely
-    // before polling for the next one, including when a database write waits.
-    while !session.queue.is_closed() {
-        let frame = tokio::select! {
-            queued = session.queue.recv() => {
-                let Some(message) = queued else { break; };
-                socket.send(message).await?;
-                continue;
+    Ok(())
+}
+
+/// Keep the receive deadline across queued writes, even if the peer stops reading.
+async fn next_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    queue: &mut mpsc::Receiver<Message>,
+    deadline: Instant,
+) -> AnyResult<Option<Message>> {
+    timeout_at(deadline, async {
+        while !queue.is_closed() {
+            tokio::select! {
+                queued = queue.recv() => {
+                    let Some(message) = queued else { break; };
+                    socket.send(message).await?;
+                }
+                frame = socket.next() => return Ok(frame.transpose()?),
             }
-            frame = socket.next() => frame.transpose()?,
-        };
-        let data = match frame {
-            None | Some(Message::Close(_)) => break,
-            Some(Message::Binary(data)) => data,
-            _ => continue,
-        };
-        let message = match rmp_serde::from_slice(&data) {
-            Ok(message) => message,
-            Err(error) => {
-                warn!(node_id, %error, "Invalid dataplane message");
-                continue;
+        }
+        Ok(None)
+    })
+    .await?
+}
+
+async fn handle_report(
+    socket: &mut Socket,
+    context: &ConnectionContext,
+    key: &nodes::Key,
+    message: DataplaneToController,
+) -> AnyResult<()> {
+    let config = context.config.as_ref();
+    let db_pool = context.db_pool.as_ref();
+    let nodes = &context.nodes;
+    let node_id = key.id;
+    match message {
+        DataplaneToController::StartUp { .. } => {
+            anyhow::bail!("Repeated StartUp from node {node_id}")
+        }
+        DataplaneToController::Metrics { metrics } => {
+            for metric in metrics {
+                if metric.bytes != 0
+                    && let Err(e) = db::insert_metric(db_pool, &metric).await
+                {
+                    error!(node_id, flow_id = ?metric.flow_id, "Failed to insert metric: {e}");
+                }
             }
-        };
-        match message {
-            DataplaneToController::StartUp { .. } => {
-                anyhow::bail!("Repeated StartUp from node {node_id}")
+        }
+        DataplaneToController::NodeTopologyReady { node_id: reported } => {
+            if reported != node_id {
+                warn!(
+                    node_id,
+                    reported, "Using the registered ID for NodeTopologyReady"
+                );
             }
-            DataplaneToController::Metrics { metrics } => {
-                for metric in metrics {
-                    if metric.bytes != 0
-                        && let Err(e) = db::insert_metric(db_pool, &metric).await
-                    {
-                        error!(node_id, flow_id = ?metric.flow_id, "Failed to insert metric: {e}");
+            nodes.ready(key).await?;
+        }
+        DataplaneToController::UserFlowStart { flows } => {
+            for flow_start in flows {
+                match sqlx::query(
+                    r#"
+                    UPDATE flows
+                    SET start_time = $2
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(flow_start.controller_id)
+                .bind(flow_start.start_time)
+                .execute(db_pool)
+                .await
+                {
+                    Ok(result) => {
+                        if result.rows_affected() > 0 {
+                            info!(
+                                "Recorded start_time {} for user space flow {}.",
+                                flow_start.start_time, flow_start.controller_id
+                            );
+                        } else {
+                            warn!(
+                                "User space flow {} not found when recording start_time.",
+                                flow_start.controller_id
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        error!(
+                            "Failed to update start_time for user space flow {}: {}.",
+                            flow_start.controller_id, e
+                        );
                     }
                 }
             }
-            DataplaneToController::NodeTopologyReady { node_id: reported } => {
-                if reported != node_id {
-                    warn!(
-                        node_id,
-                        reported, "Using the registered ID for NodeTopologyReady"
-                    );
-                }
-                nodes.ready(&session.key).await?;
-            }
-            DataplaneToController::UserFlowStart { flows } => {
-                for flow_start in flows {
+        }
+        DataplaneToController::FlowFinished { flows } => {
+            for flow_finished in flows {
+                let flow_id = flow_finished.flow_id;
+                let controller_id = flow_finished.controller_id;
+
+                if let Some(id) = controller_id {
+                    // user space flow with controller_id
+                    info!("Received FlowFinished message for user space flow {}.", id);
+
                     match sqlx::query(
                         r#"
                         UPDATE flows
-                        SET start_time = $2
+                        SET is_finished = TRUE, finish_time = $2, start_time = COALESCE(start_time, $3)
                         WHERE id = $1
                         "#,
                     )
-                    .bind(flow_start.controller_id)
-                    .bind(flow_start.start_time)
+                    .bind(id)
+                    .bind(flow_finished.finish_time)
+                    .bind(flow_finished.start_time)
+                    .execute(db_pool)
+                    .await
+                    {
+                        Ok(result) => {
+                            if result.rows_affected() > 0 {
+                                info!("Marked user space flow {} as finished.", id);
+                            } else {
+                                warn!("User space flow {} not found in database.", id);
+                            }
+                        }
+                        Err(e) => {
+                            error!("Failed to update user space flow {}: {}.", id, e);
+                        }
+                    }
+                } else {
+                    // application flows reading from TUN interface without controller_id
+                    let flow_id_slice = flow_id.as_ref();
+                    let start_time = flow_finished.start_time;
+                    let finish_time = flow_finished.finish_time;
+
+                    info!(
+                        "Received FlowFinished message for application flow [{}.{}.{}.{}:{} → {}.{}.{}.{}:{}] at start_time {} and finish_time {}.",
+                        flow_id_slice[0],
+                        flow_id_slice[1],
+                        flow_id_slice[2],
+                        flow_id_slice[3],
+                        u16::from_be_bytes([flow_id_slice[8], flow_id_slice[9]]),
+                        flow_id_slice[4],
+                        flow_id_slice[5],
+                        flow_id_slice[6],
+                        flow_id_slice[7],
+                        u16::from_be_bytes([flow_id_slice[10], flow_id_slice[11]]),
+                        start_time,
+                        finish_time
+                    );
+
+                    // updates the flow as finished (only if it already exists)
+                    // if AppFlowStart hasn't arrived yet, this update will be ignored
+                    match sqlx::query(
+                        r#"
+                        UPDATE app_flows
+                        SET is_finished = TRUE, finish_time = $3
+                        WHERE flow_id = $1 AND start_time = $2
+                        "#,
+                    )
+                    .bind(flow_id_slice)
+                    .bind(start_time)
+                    .bind(finish_time)
                     .execute(db_pool)
                     .await
                     {
                         Ok(result) => {
                             if result.rows_affected() > 0 {
                                 info!(
-                                    "Recorded start_time {} for user space flow {}.",
-                                    flow_start.start_time, flow_start.controller_id
+                                    "Marked application flow as finished (start_time: {}).",
+                                    start_time
                                 );
                             } else {
                                 warn!(
-                                    "User space flow {} not found when recording start_time.",
-                                    flow_start.controller_id
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            error!(
-                                "Failed to update start_time for user space flow {}: {}.",
-                                flow_start.controller_id, e
-                            );
-                        }
-                    }
-                }
-            }
-            DataplaneToController::FlowFinished { flows } => {
-                for flow_finished in flows {
-                    let flow_id = flow_finished.flow_id;
-                    let controller_id = flow_finished.controller_id;
-
-                    if let Some(id) = controller_id {
-                        // user space flow with controller_id
-                        info!("Received FlowFinished message for user space flow {}.", id);
-
-                        match sqlx::query(
-                            r#"
-                            UPDATE flows
-                            SET is_finished = TRUE, finish_time = $2, start_time = COALESCE(start_time, $3)
-                            WHERE id = $1
-                            "#,
-                        )
-                        .bind(id)
-                        .bind(flow_finished.finish_time)
-                        .bind(flow_finished.start_time)
-                        .execute(db_pool)
-                        .await
-                        {
-                            Ok(result) => {
-                                if result.rows_affected() > 0 {
-                                    info!("Marked user space flow {} as finished.", id);
-                                } else {
-                                    warn!("User space flow {} not found in database.", id);
-                                }
-                            }
-                            Err(e) => {
-                                error!("Failed to update user space flow {}: {}.", id, e);
-                            }
-                        }
-                    } else {
-                        // application flows reading from TUN interface without controller_id
-                        let flow_id_slice = flow_id.as_ref();
-                        let start_time = flow_finished.start_time;
-                        let finish_time = flow_finished.finish_time;
-
-                        info!(
-                            "Received FlowFinished message for application flow [{}.{}.{}.{}:{} → {}.{}.{}.{}:{}] at start_time {} and finish_time {}.",
-                            flow_id_slice[0],
-                            flow_id_slice[1],
-                            flow_id_slice[2],
-                            flow_id_slice[3],
-                            u16::from_be_bytes([flow_id_slice[8], flow_id_slice[9]]),
-                            flow_id_slice[4],
-                            flow_id_slice[5],
-                            flow_id_slice[6],
-                            flow_id_slice[7],
-                            u16::from_be_bytes([flow_id_slice[10], flow_id_slice[11]]),
-                            start_time,
-                            finish_time
-                        );
-
-                        // updates the flow as finished (only if it already exists)
-                        // if AppFlowStart hasn't arrived yet, this update will be ignored
-                        match sqlx::query(
-                            r#"
-                            UPDATE app_flows
-                            SET is_finished = TRUE, finish_time = $3
-                            WHERE flow_id = $1 AND start_time = $2
-                            "#,
-                        )
-                        .bind(flow_id_slice)
-                        .bind(start_time)
-                        .bind(finish_time)
-                        .execute(db_pool)
-                        .await
-                        {
-                            Ok(result) => {
-                                if result.rows_affected() > 0 {
-                                    info!(
-                                        "Marked application flow as finished (start_time: {}).",
-                                        start_time
-                                    );
-                                } else {
-                                    warn!(
-                                        "FlowFinished for non-existent flow [{}.{}.{}.{}:{} → {}.{}.{}.{}:{}] (start_time: {}). \
-                                        Either AppFlowStart hasn't arrived or flow_id was reused.",
-                                        flow_id_slice[0],
-                                        flow_id_slice[1],
-                                        flow_id_slice[2],
-                                        flow_id_slice[3],
-                                        u16::from_be_bytes([flow_id_slice[8], flow_id_slice[9]]),
-                                        flow_id_slice[4],
-                                        flow_id_slice[5],
-                                        flow_id_slice[6],
-                                        flow_id_slice[7],
-                                        u16::from_be_bytes([flow_id_slice[10], flow_id_slice[11]]),
-                                        start_time
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                error!("Failed to update application flow: {}.", e);
-                            }
-                        }
-                    }
-                }
-            }
-            DataplaneToController::AppFlowStart { appflows } => {
-                for appflow in appflows {
-                    let flow_id_slice = appflow.flow_id.as_ref();
-                    let start_time = appflow.start_time;
-
-                    // checks if the record already exists to avoid consuming sequence numbers
-                    match sqlx::query(
-                        r#"
-                        SELECT 1 FROM app_flows WHERE flow_id = $1 AND start_time = $2
-                        "#,
-                    )
-                    .bind(flow_id_slice)
-                    .bind(start_time)
-                    .fetch_optional(db_pool)
-                    .await
-                    {
-                        Ok(Some(_)) => {
-                            // if the record already exists, skips insertion
-                            info!(
-                                "Duplicate AppFlowStart ignored (flow_id + start_time already exists)."
-                            );
-                            continue;
-                        }
-                        Ok(None) => {
-                            // if the record doesn't exist, proceeds with insertion
-                        }
-                        Err(e) => {
-                            error!("Failed to check app flow existence: {}.", e);
-                            continue;
-                        }
-                    }
-
-                    // inserts the new record
-                    match sqlx::query(
-                        r#"
-                        INSERT INTO app_flows (flow_id, start_time, src_node_id, dst_node_id, is_finished)
-                        VALUES ($1, $2, $3, $4, FALSE)
-                        "#,
-                    )
-                    .bind(flow_id_slice)
-                    .bind(start_time)
-                    .bind(appflow.src_node_id as i32)
-                    .bind(appflow.dst_node_id as i32)
-                    .execute(db_pool)
-                    .await
-                    {
-                        Ok(_) => {
-                            info!(
-                                "Registered new app flow from node {} to {} at start_time {}.",
-                                appflow.src_node_id, appflow.dst_node_id, start_time
-                            );
-                        }
-                        Err(e) => error!("Failed to insert app flow: {}.", e),
-                    }
-                }
-            }
-            DataplaneToController::RouteAssigned { assignments } => {
-                for assignment in assignments {
-                    let flow_id = assignment.flow_id;
-                    let route_id = assignment.route_id;
-                    let start_time = assignment.time;
-                    let flow_id_slice = flow_id.as_ref();
-
-                    // updates route_id in app_flows table (only if flow already exists)
-                    match sqlx::query(
-                        r#"
-                        UPDATE app_flows
-                        SET route_id = $1
-                        WHERE flow_id = $2 AND start_time = $3
-                        "#,
-                    )
-                    .bind(route_id as i32)
-                    .bind(flow_id_slice)
-                    .bind(start_time)
-                    .execute(db_pool)
-                    .await
-                    {
-                        Ok(result) => {
-                            if result.rows_affected() == 0 {
-                                error!("RouteAssigned for non-existent flow.");
-                            } else {
-                                info!(
-                                    "Updated route_id={} for flow [{}.{}.{}.{}:{} → {}.{}.{}.{}:{}] (start_time: {}).",
-                                    route_id,
+                                    "FlowFinished for non-existent flow [{}.{}.{}.{}:{} → {}.{}.{}.{}:{}] (start_time: {}). \
+                                    Either AppFlowStart hasn't arrived or flow_id was reused.",
                                     flow_id_slice[0],
                                     flow_id_slice[1],
                                     flow_id_slice[2],
@@ -508,120 +444,224 @@ async fn serve(
                             }
                         }
                         Err(e) => {
-                            error!("Failed to update app_flows.route_id: {}.", e);
+                            error!("Failed to update application flow: {}.", e);
                         }
                     }
                 }
             }
-            DataplaneToController::CreateGroup { label } => {
-                match create_group(
-                    db_pool,
-                    &label,
-                    node_id,
-                    config.multicast_pool_base,
-                    config.multicast_pool_mask,
+        }
+        DataplaneToController::AppFlowStart { appflows } => {
+            for appflow in appflows {
+                let flow_id_slice = appflow.flow_id.as_ref();
+                let start_time = appflow.start_time;
+
+                // checks if the record already exists to avoid consuming sequence numbers
+                match sqlx::query(
+                    r#"
+                    SELECT 1 FROM app_flows WHERE flow_id = $1 AND start_time = $2
+                    "#,
                 )
+                .bind(flow_id_slice)
+                .bind(start_time)
+                .fetch_optional(db_pool)
                 .await
                 {
-                    Ok(group) => match group.group_ip.parse::<Ipv4Addr>() {
-                        Ok(group_ip) => {
-                            let response = ControllerToDataplane::GroupCreated {
-                                group_id: group.id as usize,
-                                group_ip,
-                                src_node_id: group.src_node_id as usize,
-                            };
+                    Ok(Some(_)) => {
+                        // if the record already exists, skips insertion
+                        info!(
+                            "Duplicate AppFlowStart ignored (flow_id + start_time already exists)."
+                        );
+                        continue;
+                    }
+                    Ok(None) => {
+                        // if the record doesn't exist, proceeds with insertion
+                    }
+                    Err(e) => {
+                        error!("Failed to check app flow existence: {}.", e);
+                        continue;
+                    }
+                }
 
-                            let sent = socket.send(encode(&response)?).await;
-                            broadcast_group_directory(db_pool, nodes).await?;
-                            sent?;
+                // inserts the new record
+                match sqlx::query(
+                    r#"
+                    INSERT INTO app_flows (flow_id, start_time, src_node_id, dst_node_id, is_finished)
+                    VALUES ($1, $2, $3, $4, FALSE)
+                    "#,
+                )
+                .bind(flow_id_slice)
+                .bind(start_time)
+                .bind(appflow.src_node_id as i32)
+                .bind(appflow.dst_node_id as i32)
+                .execute(db_pool)
+                .await
+                {
+                    Ok(_) => {
+                        info!(
+                            "Registered new app flow from node {} to {} at start_time {}.",
+                            appflow.src_node_id, appflow.dst_node_id, start_time
+                        );
+                    }
+                    Err(e) => error!("Failed to insert app flow: {}.", e),
+                }
+            }
+        }
+        DataplaneToController::RouteAssigned { assignments } => {
+            for assignment in assignments {
+                let flow_id = assignment.flow_id;
+                let route_id = assignment.route_id;
+                let start_time = assignment.time;
+                let flow_id_slice = flow_id.as_ref();
+
+                // updates route_id in app_flows table (only if flow already exists)
+                match sqlx::query(
+                    r#"
+                    UPDATE app_flows
+                    SET route_id = $1
+                    WHERE flow_id = $2 AND start_time = $3
+                    "#,
+                )
+                .bind(route_id as i32)
+                .bind(flow_id_slice)
+                .bind(start_time)
+                .execute(db_pool)
+                .await
+                {
+                    Ok(result) => {
+                        if result.rows_affected() == 0 {
+                            error!("RouteAssigned for non-existent flow.");
+                        } else {
+                            info!(
+                                "Updated route_id={} for flow [{}.{}.{}.{}:{} → {}.{}.{}.{}:{}] (start_time: {}).",
+                                route_id,
+                                flow_id_slice[0],
+                                flow_id_slice[1],
+                                flow_id_slice[2],
+                                flow_id_slice[3],
+                                u16::from_be_bytes([flow_id_slice[8], flow_id_slice[9]]),
+                                flow_id_slice[4],
+                                flow_id_slice[5],
+                                flow_id_slice[6],
+                                flow_id_slice[7],
+                                u16::from_be_bytes([flow_id_slice[10], flow_id_slice[11]]),
+                                start_time
+                            );
                         }
-                        Err(e) => error!(
-                            "Invalid group IP {} stored for group {}: {}",
-                            group.group_ip, group.id, e
-                        ),
-                    },
-                    Err(e) => error!(
-                        "Failed to create multicast group \"{}\" for node {}: {}",
-                        label, node_id, e
-                    ),
+                    }
+                    Err(e) => {
+                        error!("Failed to update app_flows.route_id: {}.", e);
+                    }
                 }
             }
-            DataplaneToController::JoinGroup { group_id } => {
-                if let Err(e) = add_group_member(db_pool, group_id as i32, node_id).await {
-                    error!("Node {} failed to join group {}: {}", node_id, group_id, e);
-                } else {
-                    info!("Node {} joined multicast group {}.", node_id, group_id);
-                }
-            }
-            DataplaneToController::LeaveGroup { group_id } => {
-                if let Err(e) = remove_group_member(db_pool, group_id as i32, node_id).await {
-                    error!("Node {} failed to leave group {}: {}", node_id, group_id, e);
-                } else {
-                    info!("Node {} left multicast group {}.", node_id, group_id);
-                }
-            }
-            DataplaneToController::SetGroupRoutes { group_id, edges } => {
-                let trees = vec![GroupRouteTree {
-                    tree_id: 0,
-                    weight: None,
-                    edges,
-                }];
-                if let Err(e) = handle_set_group_routes_update(
-                    db_pool,
-                    nodes,
-                    node_id,
-                    group_id,
-                    trees,
-                    "SetGroupRoutes",
-                )
-                .await
-                {
-                    error!(
-                        "SetGroupRoutes: failed to update routes for group {}: {}",
-                        group_id, e
-                    );
-                }
-            }
-            DataplaneToController::SetGroupRoutesMulti { group_id, trees } => {
-                if let Err(e) = handle_set_group_routes_update(
-                    db_pool,
-                    nodes,
-                    node_id,
-                    group_id,
-                    trees,
-                    "SetGroupRoutesMulti",
-                )
-                .await
-                {
-                    error!(
-                        "SetGroupRoutesMulti: failed to update routes for group {}: {}",
-                        group_id, e
-                    );
-                }
-            }
+        }
+        DataplaneToController::CreateGroup { label } => {
+            match create_group(
+                db_pool,
+                &label,
+                node_id,
+                config.multicast_pool_base,
+                config.multicast_pool_mask,
+            )
+            .await
+            {
+                Ok(group) => match group.group_ip.parse::<Ipv4Addr>() {
+                    Ok(group_ip) => {
+                        let response = ControllerToDataplane::GroupCreated {
+                            group_id: group.id as usize,
+                            group_ip,
+                            src_node_id: group.src_node_id as usize,
+                        };
 
-            DataplaneToController::ProbeLinkResult {
-                probe_id,
-                from_node_id,
-                to_node_id,
-                bandwidth_mbps,
-            } => {
-                info!(
-                    "Probe {} result: node {} → node {} = {:.2} Mbps",
-                    probe_id, from_node_id, to_node_id, bandwidth_mbps,
+                        let sent = socket.send(encode(&response)?).await;
+                        broadcast_group_directory(db_pool, nodes).await?;
+                        sent?;
+                    }
+                    Err(e) => error!(
+                        "Invalid group IP {} stored for group {}: {}",
+                        group.group_ip, group.id, e
+                    ),
+                },
+                Err(e) => error!(
+                    "Failed to create multicast group \"{}\" for node {}: {}",
+                    label, node_id, e
+                ),
+            }
+        }
+        DataplaneToController::JoinGroup { group_id } => {
+            if let Err(e) = add_group_member(db_pool, group_id as i32, node_id).await {
+                error!("Node {} failed to join group {}: {}", node_id, group_id, e);
+            } else {
+                info!("Node {} joined multicast group {}.", node_id, group_id);
+            }
+        }
+        DataplaneToController::LeaveGroup { group_id } => {
+            if let Err(e) = remove_group_member(db_pool, group_id as i32, node_id).await {
+                error!("Node {} failed to leave group {}: {}", node_id, group_id, e);
+            } else {
+                info!("Node {} left multicast group {}.", node_id, group_id);
+            }
+        }
+        DataplaneToController::SetGroupRoutes { group_id, edges } => {
+            let trees = vec![GroupRouteTree {
+                tree_id: 0,
+                weight: None,
+                edges,
+            }];
+            if let Err(e) = handle_set_group_routes_update(
+                db_pool,
+                nodes,
+                node_id,
+                group_id,
+                trees,
+                "SetGroupRoutes",
+            )
+            .await
+            {
+                error!(
+                    "SetGroupRoutes: failed to update routes for group {}: {}",
+                    group_id, e
                 );
-                if let Err(e) = sqlx::query(
-                    "INSERT INTO probe_results (probe_id, from_node_id, to_node_id, bandwidth_mbps) VALUES ($1, $2, $3, $4)"
-                )
-                    .bind(probe_id as i64)
-                    .bind(from_node_id as i32)
-                    .bind(to_node_id as i32)
-                    .bind(bandwidth_mbps)
-                    .execute(db_pool)
-                    .await
-                {
-                    error!("Failed to insert probe result: {}", e);
-                }
+            }
+        }
+        DataplaneToController::SetGroupRoutesMulti { group_id, trees } => {
+            if let Err(e) = handle_set_group_routes_update(
+                db_pool,
+                nodes,
+                node_id,
+                group_id,
+                trees,
+                "SetGroupRoutesMulti",
+            )
+            .await
+            {
+                error!(
+                    "SetGroupRoutesMulti: failed to update routes for group {}: {}",
+                    group_id, e
+                );
+            }
+        }
+
+        DataplaneToController::ProbeLinkResult {
+            probe_id,
+            from_node_id,
+            to_node_id,
+            bandwidth_mbps,
+        } => {
+            info!(
+                "Probe {} result: node {} → node {} = {:.2} Mbps",
+                probe_id, from_node_id, to_node_id, bandwidth_mbps,
+            );
+            if let Err(e) = sqlx::query(
+                "INSERT INTO probe_results (probe_id, from_node_id, to_node_id, bandwidth_mbps) VALUES ($1, $2, $3, $4)"
+            )
+                .bind(probe_id as i64)
+                .bind(from_node_id as i32)
+                .bind(to_node_id as i32)
+                .bind(bandwidth_mbps)
+                .execute(db_pool)
+                .await
+            {
+                error!("Failed to insert probe result: {}", e);
             }
         }
     }
@@ -1474,6 +1514,112 @@ mod tests {
         );
         assert_eq!(read_control(&mut node).await, probe);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn reading_the_next_frame_flushes_the_automatic_pong() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (node, controller) = tokio::join!(connect_async(url), async {
+            accept_async(listener.accept().await.unwrap().0).await
+        });
+        let (mut node, _) = node.unwrap();
+        let mut controller = controller.unwrap();
+        let counter = 19u64.to_be_bytes().to_vec();
+        node.send(Message::Ping(counter.clone().into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            controller.next().await,
+            Some(Ok(Message::Ping(_)))
+        ));
+        tokio::select! {
+            seen = controller.next() => panic!("unexpected second frame: {seen:?}"),
+            pong = tokio::time::timeout(Duration::from_secs(1),node.next()) => {
+                assert_eq!(pong.unwrap().unwrap().unwrap(),Message::Pong(counter.into()));
+            }
+        }
+    }
+
+    #[cfg(feature = "postgres-tests")]
+    #[sqlx::test]
+    async fn thirty_seconds_without_a_frame_frees_the_node_id(
+        pool: Pool<Postgres>,
+    ) -> AnyResult<()> {
+        crate::db::apply_schema(&mut *pool.acquire().await?).await?;
+        let context = context(pool);
+        let mut silent = join(&context, 1, "192.0.2.1:1").await;
+        assert!(matches!(
+            read_control(&mut silent).await,
+            ControllerToDataplane::StartUp { .. }
+        ));
+        assert!(matches!(
+            read_control(&mut silent).await,
+            ControllerToDataplane::InstallRoutes { .. }
+        ));
+        assert!(matches!(
+            read_control(&mut silent).await,
+            ControllerToDataplane::InstallGroupDirectory { .. }
+        ));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert_eq!(context.nodes.ids().await?, [1]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        wait_for_leave(&context, 1).await;
+        let mut replacement = join(&context, 1, "192.0.2.1:2").await;
+        assert!(matches!(
+            read_control(&mut replacement).await,
+            ControllerToDataplane::StartUp { node_id: 1, .. }
+        ));
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres-tests")]
+    #[sqlx::test]
+    async fn only_inbound_frames_extend_the_deadline(pool: Pool<Postgres>) -> AnyResult<()> {
+        crate::db::apply_schema(&mut *pool.acquire().await?).await?;
+        let context = context(pool);
+        let mut node = join(&context, 1, "192.0.2.1:1").await;
+        read_control(&mut node).await;
+        read_control(&mut node).await;
+        read_control(&mut node).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        let ping = Message::Ping(vec![7].into());
+        node.send(ping).await?;
+        assert_eq!(node.next().await.unwrap()?, Message::Pong(vec![7].into()));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        assert_eq!(context.nodes.ids().await?, [1]);
+        let probe = ControllerToDataplane::ProbeLink {
+            remote_node_id: 2,
+            probe_id: 1,
+            probe_bytes: 99,
+        };
+        context.nodes.send(1, encode(&probe)?).await?;
+        assert_eq!(read_control(&mut node).await, probe);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        wait_for_leave(&context, 1).await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_socket_write_cannot_hold_the_node_id() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (stream, _stalled) = tokio::io::duplex(1);
+        let mut socket = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Message::binary(vec![1, 2, 3])).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let result = next_frame(&mut socket, &mut rx, start + FRAME_TIMEOUT).await;
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        assert!(start.elapsed() >= Duration::from_secs(30));
+        assert!(start.elapsed() <= Duration::from_secs(31));
     }
 
     #[test]

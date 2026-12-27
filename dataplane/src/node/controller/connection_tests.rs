@@ -274,7 +274,7 @@ async fn a_pong_only_confirms_reports_written_before_its_ping() {
     ));
 
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
     tokio::time::resume();
     let ping = timeout(Duration::from_secs(2), socket.next())
         .await
@@ -319,4 +319,59 @@ async fn an_unanswered_startup_times_out_and_retries() {
         next
     });
     assert_eq!(node.unwrap().0.config.max_server_port, 0);
+}
+
+#[tokio::test]
+async fn a_silent_controller_gets_a_ping_after_ten_seconds_then_is_replaced() {
+    let (listener, mut socket, node) = start().await;
+    node.send(Up::JoinGroup { group_id: 1 }).await;
+    assert!(matches!(receive(&mut socket).await, Up::JoinGroup { .. }));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    let frame = timeout(Duration::from_secs(1), socket.next())
+        .await
+        .expect("no 10s ping")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, Message::Ping(_)));
+    // Do not read or flush again. The automatic pong must stay in the controller.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(21)).await;
+    tokio::time::resume();
+    let mut next = accept(&listener).await;
+    reply(&mut next, 0).await;
+    install(&mut next).await;
+}
+
+#[tokio::test]
+async fn a_changed_startup_setting_is_identified_even_for_an_invalid_new_subnet() {
+    let (listener, mut socket, node) = start().await;
+    let startup = |mask| Down::StartUp {
+        node_id: 1,
+        net_mask: mask,
+        virtual_base_addr: node.config.virtual_base_addr,
+        user_space_base_addr: node.config.user_space_base_addr,
+        external_base_addr: node.config.external_base_addr,
+        max_server_port: 0,
+        protocol: Protocol::Tcp,
+        scheduler_type: SchedulingDiscipline::Fifo,
+        node_spec: NodeSpec {
+            node_id: 1,
+            operating_mode: OperatingMode::Normal,
+        },
+    };
+    let changed = startup(Ipv4Addr::BROADCAST);
+    assert_eq!(
+        super::connection::changed_setting(&node.config, &changed),
+        "net_mask"
+    );
+    socket.close(None).await.unwrap();
+    let mut next = accept(&listener).await;
+    send(&mut next, changed).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(2), next.next()).await.unwrap(),
+        None | Some(Ok(Message::Close(_)) | Err(_))
+    ));
+    assert_eq!(node.config.local_netmask, Ipv4Addr::new(255, 255, 0, 0));
 }

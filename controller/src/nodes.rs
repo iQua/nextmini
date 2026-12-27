@@ -321,9 +321,9 @@ impl Registry {
     }
 }
 
-async fn save_address(pool: &PgPool, join: Join) -> (Join, Result<()>) {
+async fn save_address(pool: &PgPool, mut join: Join) -> (Join, Result<()>) {
     let node = &join.node;
-    let result = sqlx::query(
+    let save = sqlx::query(
         "INSERT INTO nodes (id, private_network_name, private_network_addr, public_network_addr)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (id) DO UPDATE SET
@@ -335,9 +335,13 @@ async fn save_address(pool: &PgPool, join: Join) -> (Join, Result<()>) {
     .bind(&node.private_network_name)
     .bind(&node.private_network_addr)
     .bind(&node.public_network_addr)
-    .execute(pool)
-    .await;
-    (join, result.map(|_| ()).map_err(Into::into))
+    .execute(pool);
+    // A timed-out join must release its reservation even if the database stalls.
+    let result = tokio::select! {
+        result = save => result.map(|_| ()).map_err(Into::into),
+        _ = join.reply.closed() => Err(anyhow::anyhow!("Registration cancelled")),
+    };
+    (join, result)
 }
 
 #[cfg(test)]
@@ -375,6 +379,7 @@ mod tests {
         assert_eq!(new.queue.recv().await.unwrap(), msg);
         assert_eq!(nodes.active.len(), 2);
     }
+
     #[test]
     fn only_current_sessions_count_towards_readiness() {
         let mut config = Config::default();

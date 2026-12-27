@@ -6,7 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use nextmini_messages::{ControllerToDataplane, DataplaneToController};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::{Duration, Instant, interval_at, sleep, timeout};
+use tokio::time::{Duration, Instant, interval_at, sleep, sleep_until, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::{info, warn};
@@ -14,8 +14,8 @@ use tracing::{info, warn};
 use crate::node::config::LocalConfig;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-const PING_INTERVAL: Duration = Duration::from_secs(30);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 const QUEUE_LIMIT: usize = 16_384;
 
 pub(super) enum Event {
@@ -29,6 +29,7 @@ pub(super) async fn start(
 ) -> Result<(LocalConfig, mpsc::UnboundedReceiver<Event>), String> {
     let (socket, frame) = connect(&config, None).await?;
     let original = startup_reply(&frame)?;
+    validate_subnet(&original)?;
     config.update(Ok(frame))?;
     let (state, events) = mpsc::unbounded_channel();
     let connection = Connection {
@@ -49,17 +50,24 @@ fn startup_reply(frame: &Message) -> Result<ControllerToDataplane, String> {
         ));
     };
     let reply = rmp_serde::from_slice(bytes).map_err(|e| format!("cannot parse StartUp: {e}"))?;
+    if !matches!(reply, ControllerToDataplane::StartUp { .. }) {
+        return Err(format!(
+            "expected StartUp from the controller, got {reply:?}"
+        ));
+    }
+    Ok(reply)
+}
+
+fn validate_subnet(reply: &ControllerToDataplane) -> Result<(), String> {
     let ControllerToDataplane::StartUp {
         node_id,
         virtual_base_addr,
         user_space_base_addr,
         net_mask,
         ..
-    } = &reply
+    } = reply
     else {
-        return Err(format!(
-            "expected StartUp from the controller, got {reply:?}"
-        ));
+        return Err("expected StartUp from the controller".into());
     };
     // LocalConfig::update computes both addresses and expects the ID to fit the subnet.
     let offset = u32::try_from(*node_id).map_err(|_| format!("invalid node ID {node_id}"))?;
@@ -74,7 +82,38 @@ fn startup_reply(frame: &Message) -> Result<ControllerToDataplane, String> {
             ));
         }
     }
-    Ok(reply)
+    Ok(())
+}
+
+// The full reply is compared for equality. Identify the first difference in
+// the log even if the new subnet would make the old node ID invalid.
+pub(super) fn changed_setting(config: &LocalConfig, reply: &ControllerToDataplane) -> &'static str {
+    use ControllerToDataplane::StartUp;
+    match reply {
+        StartUp { node_id, .. } if *node_id != config.node_id => "node_id",
+        StartUp { net_mask, .. } if *net_mask != config.local_netmask => "net_mask",
+        StartUp {
+            virtual_base_addr, ..
+        } if *virtual_base_addr != config.virtual_base_addr => "virtual_base_addr",
+        StartUp {
+            user_space_base_addr,
+            ..
+        } if *user_space_base_addr != config.user_space_base_addr => "user_space_base_addr",
+        StartUp {
+            external_base_addr, ..
+        } if *external_base_addr != config.external_base_addr => "external_base_addr",
+        StartUp {
+            max_server_port, ..
+        } if *max_server_port != config.max_server_port => "max_server_port",
+        StartUp { protocol, .. } if *protocol != config.protocol => "protocol",
+        StartUp { scheduler_type, .. } if *scheduler_type != config.scheduler_type => {
+            "scheduler_type"
+        }
+        StartUp { node_spec, .. } if node_spec.operating_mode != config.operating_mode => {
+            "node_spec.operating_mode"
+        }
+        _ => "node_spec",
+    }
 }
 
 async fn attempt(config: &LocalConfig) -> Result<(Socket, Message), String> {
@@ -96,7 +135,7 @@ async fn attempt(config: &LocalConfig) -> Result<(Socket, Message), String> {
         node_id: Some(config.node_id),
     };
     let bytes = rmp_serde::to_vec(&startup).map_err(|e| e.to_string())?;
-    let reply = timeout(STARTUP_TIMEOUT, async {
+    let reply = timeout(FRAME_TIMEOUT, async {
         socket.send(Message::binary(bytes)).await?;
         socket.next().await.transpose()
     })
@@ -134,12 +173,13 @@ async fn connect(
                     }
                     warn!(
                         node_id,
+                        setting = changed_setting(config, &reply),
                         ?original,
                         ?reply,
                         "Controller setting changed, restart the node to apply it"
                     );
                 }
-                let _ = timeout(STARTUP_TIMEOUT, socket.close(None)).await;
+                let _ = timeout(FRAME_TIMEOUT, socket.close(None)).await;
             }
             Err(reason) if original.is_none() => {
                 warn!(node_id, %reason, "Cannot register with the controller, retrying")
@@ -206,10 +246,13 @@ impl Connection {
 
     async fn session(&mut self, socket: &mut Socket) -> Result<(), String> {
         let mut interval = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        let mut deadline = Instant::now() + FRAME_TIMEOUT;
         let mut next_ping: u64 = 1;
         loop {
             let send = tokio::select! {
+                _ = sleep_until(deadline) => return Err("no frame from the controller for 30s".into()),
                 frame = socket.next() => {
+                    deadline = Instant::now() + FRAME_TIMEOUT;
                     match frame.transpose().map_err(|e| e.to_string())? {
                         None | Some(Message::Close(_)) => return Err("controller closed the socket".into()),
                         Some(Message::Binary(bytes)) => {
@@ -234,7 +277,10 @@ impl Connection {
                 }
                 _ = self.state.closed() => return Ok(()),
             };
-            socket.send(send).await.map_err(|e| e.to_string())?;
+            timeout_at(deadline, socket.send(send))
+                .await
+                .map_err(|_| "controller write timed out")?
+                .map_err(|e| e.to_string())?;
         }
     }
 }
