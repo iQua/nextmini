@@ -1,6 +1,7 @@
 //! One owner applies committed changes, even when the reply can no longer be delivered.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::error::Error;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use sqlx::PgPool;
@@ -136,22 +137,27 @@ async fn run(
                     Ok(Some(Refused)) if job.req.auth.is_none() => Answer::MissingKey,
                     Ok(Some(Refused)) => Answer::Refused,
                     Ok(Some(WrongMachine)) => Answer::NotFound,
-                    Ok(Some(Known(node) | Renewed(node) | Created(node, None))) => {
+                    Ok(Some(Known(node) | Renewed(node))) => {
                         let user = node.user_name.clone();
                         nodes.insert(node.id, node);
                         Answer::Registered(user)
                     }
-                    Ok(Some(Created(node, Some(key)))) => {
-                        let count = counts.entry(key).or_insert(0u64);
-                        *count += 1;
-                        info!(node_id = node.id, count = *count, "Registered tailnet node with reusable key");
+                    Ok(Some(Created(node, key))) => {
+                        if let Some(key) = key {
+                            let count = counts.entry(key).or_insert(0u64);
+                            *count += 1;
+                            info!(node_id = node.id, count = *count, "Registered tailnet node with reusable key");
+                        } else {
+                            info!(node_id = node.id, "Registered tailnet node with single-use key");
+                        }
                         let user = node.user_name.clone();
                         nodes.insert(node.id, node);
                         Answer::Registered(user)
                     }
                     Err(StoreError::InvalidHost) => Answer::Invalid,
                     Err(e) => {
-                        error!(error = %e, "Could not store tailnet registration");
+                        // Display omits PostgreSQL's DETAIL, which can contain a whole row.
+                        error!(error = %e, cause = e.source(), "Could not store tailnet registration");
                         Answer::Failed
                     }
                 };
@@ -234,9 +240,9 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || write.try_clone().unwrap())
             .finish();
-        let task = tokio::spawn(run(pool, rx, Default::default()).with_subscriber(log));
+        let task = tokio::spawn(run(pool.clone(), rx, Default::default()).with_subscriber(log));
         let actor = Tailnet(send);
-        for (n, key) in [(1, &a), (1, &b), (2, &a), (3, &b)] {
+        for (n, key) in [(1, &a), (1, &b), (2, &a), (3, &b), (3, &b)] {
             let Answer::Registered(user) = actor
                 .register(MachineKey([n; 32]), 148, request(n, key, None))
                 .await
@@ -245,10 +251,41 @@ mod tests {
             };
             assert_eq!(user, if n == 3 { "bob" } else { "al\u{202e}ice" });
         }
+        // PostgreSQL's DETAIL includes the rejected row, including the wire keys.
+        sqlx::query("ALTER TABLE tailnet_nodes ADD CONSTRAINT reject_new CHECK (id < 4)")
+            .execute(&pool)
+            .await?;
+        assert!(matches!(
+            actor
+                .register(MachineKey([4; 32]), 148, request(5, &a, None))
+                .await,
+            Answer::Failed
+        ));
+        store::drop_tables(&pool).await?;
+        assert!(matches!(
+            actor
+                .register(MachineKey([6; 32]), 148, request(6, &a, None))
+                .await,
+            Answer::Failed
+        ));
         drop(actor);
         task.await?;
         let text = std::io::read_to_string(read)?;
         assert!(!text.contains(['\u{202e}']) && !text.contains(&a) && !text.contains(&b));
+        assert!(!text.contains(&"04".repeat(32)) && !text.contains(&"05".repeat(32)));
+        assert!(
+            text.lines()
+                .any(|line| line.contains("ERROR") && line.contains("reject_new"))
+        );
+        assert!(text.lines().any(|line| line.contains("ERROR")
+            && line.contains("tailnet_nodes")
+            && line.contains("does not exist")));
+        let single = text
+            .lines()
+            .filter(|line| line.contains("single-use"))
+            .collect::<Vec<_>>();
+        assert_eq!(single.len(), 1);
+        assert!(single[0].contains("node_id=3"));
         assert!(text.lines().any(|line| line.contains("WARN")
             && line.contains("bob")
             && line.contains("al\\u{202e}ice")

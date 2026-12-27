@@ -43,7 +43,12 @@ impl ServerKey {
                 let mut secret = Zeroizing::new([0; 32]);
                 let mut public = [0; 32];
                 let damaged = "Incomplete or damaged tailnet key_file. Restore it from backup";
-                ensure!(file.metadata()?.len() == 64, damaged);
+                let len = file.metadata()?.len();
+                ensure!(
+                    len != 0,
+                    "Empty tailnet key_file. Restore it from backup or delete it if no client has joined yet"
+                );
+                ensure!(len == 64, damaged);
                 file.read_exact(&mut *secret).context(damaged)?;
                 file.read_exact(&mut public).context(damaged)?;
                 let key = Self(StaticSecret::from(*secret));
@@ -192,12 +197,18 @@ mod tests {
         assert!(error.to_string().contains("chmod 600"));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         assert_eq!(ServerKey::load_or_create(&path)?.public(), first);
-        for len in [0, 16, 32, 64, 65] {
+        let recovery = "or delete it if no client has joined yet";
+        for len in [16, 32, 64, 65] {
             fs::write(&path, vec![0; len])?;
-            assert!(ServerKey::load_or_create(&path).is_err());
+            let error = ServerKey::load_or_create(&path).unwrap_err();
             assert!(fs::read(&path)? == vec![0; len]);
+            assert!(!error.to_string().contains(recovery));
         }
+        fs::write(&path, [])?;
+        let error = ServerKey::load_or_create(&path).unwrap_err();
+        assert!(fs::read(&path)?.is_empty());
         fs::remove_file(&path)?;
+        assert!(error.to_string().contains(recovery));
         Ok(())
     }
 }
