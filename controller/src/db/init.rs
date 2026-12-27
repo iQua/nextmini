@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgConnection, PgPool};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::utils::merge_all_routes;
@@ -45,6 +45,13 @@ async fn initialize(pool: &PgPool, config: &Config, reset: bool) -> Result<()> {
     if !seeded {
         seed_routes(&mut tx, config).await?;
         seed_custom_flows(&mut tx, config).await?;
+    } else if !config.routes.is_empty()
+        || !config.flows.is_empty()
+        || (config.routing.protocol.is_some() && config.topology.edges.iter().any(|(a, b)| a != b))
+    {
+        warn!(
+            "The database already holds an experiment. Configured routes and flows were not applied. Use --reset-db or a new database to apply them."
+        );
     }
     tx.commit().await?;
     Ok(())
@@ -97,6 +104,48 @@ async fn seed_custom_flows(conn: &mut PgConnection, config: &Config) -> Result<(
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests {
     use super::*;
+
+    #[sqlx::test]
+    async fn warns_once_when_a_kept_experiment_skips_configured_seeds(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        use tracing::instrument::WithSubscriber;
+
+        let routes = "[[routes]]\nroute = [1, 2]";
+        let flows = "[[flows]]\nsrc_node_id = 1\ndst_node_id = 2\nflow_spec = { flow_len = { Bytes = 10 } }";
+        let generated = "[topology]\nedges = [[1, 2]]\n[routing]\nprotocol = 'shortest_path'";
+        for (settings, expected) in [
+            (routes, 0), // first start
+            (routes, 1),
+            (flows, 1),
+            (generated, 1),
+            (&format!("{routes}\n{flows}\n{generated}"), 1),
+            ("[topology]\nedges = [[1, 2]]", 0),
+            (
+                "[topology]\nedges = [[1, 1]]\n[routing]\nprotocol = 'shortest_path'",
+                0,
+            ),
+            ("", 0),
+        ] {
+            let config = toml::from_str(settings)?;
+            let (reader, writer) = std::io::pipe()?;
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(std::sync::Mutex::new(writer))
+                .finish();
+            initialize(&pool, &config, false)
+                .with_subscriber(subscriber)
+                .await?;
+            let log = std::io::read_to_string(reader)?;
+            let warnings = log.lines().filter(|line| {
+                line.contains("routes and flows were not applied")
+                    && line.contains("--reset-db")
+                    && line.contains("new database")
+            });
+            assert_eq!(warnings.count(), expected, "{settings}: {log}");
+        }
+        Ok(())
+    }
 
     // Requires a disposable PostgreSQL instance with permission to create test databases.
     #[sqlx::test]
