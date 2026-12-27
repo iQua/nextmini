@@ -1714,18 +1714,28 @@ mod tests {
         assert_ne!(context.config.max_server_port, 0);
 
         let mut first = join(&context, 1, "192.0.2.1:8080").await;
+        let mut previous = None;
         for address in ["192.0.2.3:8080", "192.0.2.4:9090"] {
             let mut third = join(&context, 3, address).await;
             assert_eq!(
-                peer_address(&mut third).await,
+                peer_address(&mut third, None).await,
                 (1, "192.0.2.1:8080".into()),
                 "the new node learns about a node that it has no link to"
             );
-            assert_eq!(peer_address(&mut first).await, (3, address.into()));
+            // Both startup handlers can send node 3's first address to node 1.
+            assert_eq!(
+                peer_address(&mut first, previous).await,
+                (3, address.into())
+            );
+            previous = Some((3, address));
             third.close(None).await.unwrap();
-            while context.node_ws.read().await.contains_key(&3) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while context.node_ws.read().await.contains_key(&3) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("node 3 did not disconnect");
         }
         Ok(())
     }
@@ -1733,6 +1743,7 @@ mod tests {
     #[cfg(feature = "postgres-tests")]
     async fn peer_address(
         node: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+        previous: Option<(usize, &str)>,
     ) -> (usize, String) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1741,13 +1752,14 @@ mod tests {
                     remote_node_id,
                     remote_addr,
                 }) = rmp_serde::from_slice(&message.into_data())
+                    && Some((remote_node_id, remote_addr.as_str())) != previous
                 {
                     return (remote_node_id, remote_addr);
                 }
             }
         })
         .await
-        .expect("no address arrived")
+        .expect("no new peer address arrived")
     }
 
     #[test]
