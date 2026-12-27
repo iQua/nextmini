@@ -271,7 +271,7 @@ async fn handle_connection(
                         );
 
                         // checks if the node ID is already used and registers immediately
-                        let connected_node_count = {
+                        let (connected_node_count, mut startup_writer) = {
                             let mut node_ws_guard = node_ws.write().await;
 
                             if node_ws_guard.contains_key(&node_id) {
@@ -283,6 +283,10 @@ async fn handle_connection(
                                 continue;
                             }
 
+                            // Holds back other tasks' messages, which must not overtake the StartUp
+                            // response. Like them, locks the map before the writer.
+                            let startup_writer = write_arc.lock().await;
+
                             // inserts immediately after check to reserve this node_id
                             node_ws_guard.insert(node_id, write_arc.clone());
                             let count_after_insert = node_ws_guard.len();
@@ -292,7 +296,7 @@ async fn handle_connection(
                                 node_id, count_after_insert
                             );
 
-                            count_after_insert
+                            (count_after_insert, startup_writer)
                         };
 
                         // note: We keep nodes in node_ws even if setup fails. The websocket connection is established, so the
@@ -366,12 +370,7 @@ async fn handle_connection(
                                 continue;
                             }
                         };
-                        match write_arc
-                            .lock()
-                            .await
-                            .send(Message::binary(msg_bytes))
-                            .await
-                        {
+                        match startup_writer.send(Message::binary(msg_bytes)).await {
                             Ok(_) => info!("Sent StartUp response to node {}.", node_id),
                             Err(e) => {
                                 error!(
@@ -380,6 +379,8 @@ async fn handle_connection(
                                 );
                             }
                         }
+
+                        drop(startup_writer);
 
                         current_node_id = Some(node_id);
 
@@ -1586,8 +1587,68 @@ mod tests {
     use crate::models::{DbGroupRoute, Group};
     use nextmini_messages::{ControllerToDataplane, GroupRouteTree};
     use serde_json::json;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
 
-    use super::{build_group_routes_snapshot_trees, encode_group_routes_snapshot_payload};
+    use super::*;
+
+    #[tokio::test]
+    async fn sends_the_startup_reply_before_messages_from_other_tasks() {
+        // This socket stands in for the database. A registration waits for it once the node is listed.
+        let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(database.local_addr().unwrap().port());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (node, stream) = tokio::join!(connect_async(url), async {
+            accept_async(listener.accept().await.unwrap().0).await
+        });
+        let (mut node, _) = node.unwrap();
+        let (write, read) = stream.unwrap().split();
+        let node_ws = NodeWriterMap::default();
+        tokio::spawn(handle_connection(
+            read,
+            write,
+            ConnectionContext {
+                db_pool: Arc::new(PgPoolOptions::new().connect_lazy_with(options)),
+                config: Config::default(),
+                node_ws: node_ws.clone(),
+                new_node_connected_sender: broadcast::channel(1).0,
+                topology_neighbors: Arc::default(),
+                multicast_snapshot_needed: false,
+            },
+        ));
+        let request = DataplaneToController::StartUp {
+            private_network_name: String::new(),
+            private_network_addr: "127.0.0.1:1".into(),
+            public_network_addr: "127.0.0.1:1".into(),
+            node_id: Some(1),
+        };
+        let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
+
+        let first = tokio::time::timeout(Duration::from_secs(10), async {
+            node.send(request).await.unwrap();
+            let (registration, _) = database.accept().await.unwrap();
+            let other = rmp_serde::to_vec(&ControllerToDataplane::TopologyReady).unwrap();
+            // Another task sends as soon as it can. Only then does the registration go on.
+            let (sent, ()) = tokio::join!(
+                biased;
+                async { node_ws.read().await[&1].lock().await.send(Message::binary(other)).await },
+                async { drop(registration) },
+            );
+            sent.unwrap();
+            node.next().await.unwrap().unwrap().into_data()
+        })
+        .await
+        .expect("the registration and the other task finish");
+        let first: ControllerToDataplane = rmp_serde::from_slice(&first).unwrap();
+        assert!(
+            matches!(first, ControllerToDataplane::StartUp { node_id: 1, .. }),
+            "the node received {first:?} first"
+        );
+    }
 
     #[test]
     fn reconnect_snapshot_encodes_empty_routes_for_nonparticipant_node() {

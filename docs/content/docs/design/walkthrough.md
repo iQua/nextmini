@@ -584,7 +584,7 @@ Inside the connection handler, `DataplaneToController::StartUp` drives node onbo
 
 - reserve node id in `node_ws`
 - upsert node metadata into DB
-- build/send `ControllerToDataplane::StartUp`
+- build/send `ControllerToDataplane::StartUp`, while messages from other tasks to this node wait
 - send `AddNode` for neighbors
 - send `InstallRoutes`
 - optionally send multicast snapshots (`InstallGroupDirectory` and `InstallGroupRoutes`)
