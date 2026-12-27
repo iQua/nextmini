@@ -4,5 +4,6 @@
 
 pub mod frame;
 pub mod keys;
+pub mod messages;
 pub mod noise;
 pub mod record;
