@@ -327,9 +327,39 @@ mod tests {
     }
 
     #[test]
-    fn rejects_contradictory_node_counts() {
-        let result = toml::from_str::<Topology>("n_nodes = 4\nedges = [[1, 2], [2, 3]]");
-        assert!(result.is_err());
+    fn custom_topology_keeps_nodes_without_links() {
+        for settings in ["n_nodes = 4\nedges = [[1, 2], [2, 3]]", "n_nodes = 4"] {
+            let topology: Topology = toml::from_str(settings).unwrap();
+            assert_eq!(topology.n_nodes, Some(4));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_node_counts_with_the_configured_and_actual_sizes() {
+        for (settings, configured, actual) in [
+            ("n_nodes = 0", 0, 0),
+            ("n_nodes = 2\nedges = [[1, 2], [2, 3]]", 2, 3),
+            (
+                "n_nodes = 5\ntype = 'ring'\nring_config = { n_nodes = 4 }",
+                5,
+                4,
+            ),
+            (
+                "n_nodes = 3\ntype = 'ring'\nring_config = { n_nodes = 4 }",
+                3,
+                4,
+            ),
+        ] {
+            let error = toml::from_str::<Topology>(settings).unwrap_err();
+            assert!(
+                error.message().contains(&format!("n_nodes = {configured}")),
+                "{error}"
+            );
+            assert!(
+                error.message().contains(&format!("{actual} nodes")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

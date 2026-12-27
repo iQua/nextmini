@@ -96,17 +96,19 @@ impl TryFrom<TopologyConfig> for Topology {
             node_ids.extend([a, b]);
             links.insert((a.min(b), a.max(b)));
         }
-        let count = (!node_ids.is_empty()).then_some(node_ids.len());
+        let count = node_ids.len();
+        let preset = input.topology_type.is_some();
         if let Some(n) = input.n_nodes
-            && (n == 0 || count.is_some_and(|actual| n != actual))
+            && (n == 0 || n < count || (preset && n > count))
         {
-            return Err(TopologyError::InvalidConfig(
-                "n_nodes must be positive and match the topology".into(),
-            ));
+            let requirement = if preset { "exactly" } else { "at least" };
+            return Err(TopologyError::InvalidConfig(format!(
+                "n_nodes = {n} must be positive and account for {requirement} {count} nodes in this topology"
+            )));
         }
         info!("Total number of edges in the topology: {}", links.len());
         Ok(Self {
-            n_nodes: count.or(input.n_nodes),
+            n_nodes: input.n_nodes.or((count > 0).then_some(count)),
             edges: links.into_iter().collect(),
         })
     }
