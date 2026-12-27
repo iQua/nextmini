@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "python-extension")]
-use std::sync::Arc;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
-#[cfg(feature = "python-extension")]
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
+#[cfg(feature = "python-extension")]
+use tokio::sync::watch;
 use tokio::time::{Duration, Instant, interval, timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async, tungstenite::protocol::Message,
@@ -42,7 +40,7 @@ pub struct ControllerInterfaceHandle {
     pub processors: ProcessorHandle,
     northbridge_sender: mpsc::UnboundedSender<DataplaneToController>,
     #[cfg(feature = "python-extension")]
-    python_interface: Arc<Mutex<Option<PythonInterfaceHandle>>>,
+    python_interface: watch::Sender<Option<PythonInterfaceHandle>>,
 }
 
 /// The handle for the controller interface, which allows sending messages to the controller.
@@ -73,14 +71,14 @@ impl ControllerInterfaceHandle {
         };
 
         #[cfg(feature = "python-extension")]
-        let python_interface = Arc::new(Mutex::new(None));
+        let (python_interface, python_receiver) = watch::channel(None);
 
         let controller_interface = Self {
             config: config.clone(),
             processors: processors.clone(),
             northbridge_sender,
             #[cfg(feature = "python-extension")]
-            python_interface: python_interface.clone(),
+            python_interface,
         };
 
         let reporter = ControllerReporterHandle::new(
@@ -131,7 +129,7 @@ impl ControllerInterfaceHandle {
             reporter: reporter.clone(),
             user_space_client,
             #[cfg(feature = "python-extension")]
-            python_interface,
+            python_interface: python_receiver,
             lossless_runtime: lossless_runtime.clone(),
             lossless_unicast,
             topology_ready: false,
@@ -250,8 +248,7 @@ impl ControllerInterfaceHandle {
 
     #[cfg(feature = "python-extension")]
     pub async fn attach_python_interface(&self, interface: PythonInterfaceHandle) {
-        let mut guard = self.python_interface.lock().await;
-        *guard = Some(interface);
+        self.python_interface.send_replace(Some(interface));
     }
 }
 
@@ -307,7 +304,7 @@ pub struct ControllerToDataplaneReceiver {
     user_space_client: UserSpaceFlows,
 
     #[cfg(feature = "python-extension")]
-    python_interface: Arc<Mutex<Option<PythonInterfaceHandle>>>,
+    python_interface: watch::Receiver<Option<PythonInterfaceHandle>>,
 
     lossless_runtime: LosslessRuntimeHandle,
     lossless_unicast: LosslessUnicastFlowManager,
@@ -500,7 +497,7 @@ impl ControllerToDataplaneReceiver {
 
                 // Emit Python event so Python code can wait for topology ready
                 #[cfg(feature = "python-extension")]
-                if let Some(py_if) = self.python_handle().await {
+                if let Some(py_if) = self.python_handle() {
                     py_if.publish_event(PythonEvent::TopologyReady).await;
                 }
 
@@ -519,7 +516,7 @@ impl ControllerToDataplaneReceiver {
                 );
 
                 #[cfg(feature = "python-extension")]
-                if let Some(py_if) = self.python_handle().await {
+                if let Some(py_if) = self.python_handle() {
                     py_if
                         .publish_event(PythonEvent::GroupCreated {
                             group_id,
@@ -541,7 +538,7 @@ impl ControllerToDataplaneReceiver {
                 self.processors.update_group_directory(groups.clone()).await;
 
                 #[cfg(feature = "python-extension")]
-                if let Some(py_if) = self.python_handle().await {
+                if let Some(py_if) = self.python_handle() {
                     py_if
                         .publish_event(PythonEvent::GroupDirectoryUpdated { entries: groups })
                         .await;
@@ -628,7 +625,7 @@ impl ControllerToDataplaneReceiver {
                 self.maybe_send_local_topology_ready().await;
 
                 #[cfg(feature = "python-extension")]
-                if let Some(py_if) = self.python_handle().await {
+                if let Some(py_if) = self.python_handle() {
                     py_if
                         .publish_event(PythonEvent::GroupRoutesInstalled {
                             group_id,
@@ -982,8 +979,8 @@ impl ControllerToDataplaneReceiver {
     }
 
     #[cfg(feature = "python-extension")]
-    async fn python_handle(&self) -> Option<PythonInterfaceHandle> {
-        self.python_interface.lock().await.clone()
+    fn python_handle(&self) -> Option<PythonInterfaceHandle> {
+        self.python_interface.borrow().clone()
     }
 }
 
@@ -1009,8 +1006,6 @@ impl ControllerInterfaceHandle {
         let config = LocalConfig::default();
         let processors = ProcessorHandle::new(config.clone());
         let (northbridge_sender, northbridge_receiver) = mpsc::unbounded_channel();
-        #[cfg(feature = "python-extension")]
-        let python_interface = Arc::new(Mutex::new(None));
 
         (
             Self {
@@ -1018,7 +1013,7 @@ impl ControllerInterfaceHandle {
                 processors,
                 northbridge_sender,
                 #[cfg(feature = "python-extension")]
-                python_interface,
+                python_interface: watch::channel(None).0,
             },
             northbridge_receiver,
         )
@@ -1066,12 +1061,14 @@ mod tests {
         let (_, receiver_stream) = websocket.split();
 
         let (northbridge_sender, _northbridge_receiver) = mpsc::unbounded_channel();
+        #[cfg(feature = "python-extension")]
+        let (python_interface, python_receiver) = watch::channel(None);
         let controller = ControllerInterfaceHandle {
             config: config.clone(),
             processors: processors.clone(),
             northbridge_sender,
             #[cfg(feature = "python-extension")]
-            python_interface: Arc::new(Mutex::new(None)),
+            python_interface,
         };
         let reporter = ControllerReporterHandle::new(controller.clone(), 3600);
         let flowstats = FlowStatsReporterHandle::new(controller.clone(), config.clone());
@@ -1095,7 +1092,7 @@ mod tests {
                 reporter,
                 user_space_client,
                 #[cfg(feature = "python-extension")]
-                python_interface: Arc::new(Mutex::new(None)),
+                python_interface: python_receiver,
                 lossless_runtime,
                 lossless_unicast,
                 topology_ready: false,
@@ -1116,6 +1113,42 @@ mod tests {
             },
             server_task,
         )
+    }
+
+    #[cfg(feature = "python-extension")]
+    #[tokio::test]
+    async fn sends_events_only_to_the_latest_attached_python_interface() {
+        use futures_util::FutureExt;
+
+        let config = LocalConfig::default();
+        let processors = ProcessorHandle::new(config.clone());
+        let runtime =
+            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
+        let (mut receiver, server) = test_receiver(config, processors, runtime).await;
+        let controller = receiver.controller.clone();
+        let first = PythonInterfaceHandle::new(1, false);
+        let second = PythonInterfaceHandle::new(1, false);
+        let group = |group_id| ControllerToDataplane::GroupCreated {
+            group_id,
+            group_ip: Ipv4Addr::new(239, 1, 1, 1),
+            src_node_id: 3,
+        };
+        receiver.process_control_msg(group(1)).await;
+        controller.attach_python_interface(first.clone()).await;
+        receiver.process_control_msg(group(2)).await;
+        controller.attach_python_interface(second.clone()).await;
+        receiver.process_control_msg(group(3)).await;
+        assert!(matches!(
+            first.next_event().now_or_never(),
+            Some(Some(PythonEvent::GroupCreated { group_id: 2, .. }))
+        ));
+        assert!(first.next_event().now_or_never().is_none());
+        assert!(matches!(
+            second.next_event().now_or_never(),
+            Some(Some(PythonEvent::GroupCreated { group_id: 3, .. }))
+        ));
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
