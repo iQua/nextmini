@@ -36,10 +36,18 @@ and across a three-node chain. Firewall rules prevent the chain endpoints from b
 the middle node. The tests use real TUN interfaces, a private Postgres cluster
 and a controller. They check ping, UDP, single and parallel TCP checksums,
 node replacement and controller replacement. For max mode they also open many
-short connections, count the open files afterwards and cut off a node. After the controller restarts,
-traffic can still flow while the nodes have no control sessions. That precise
-failure is a strict pytest `xfail`. An unexpected pass calls for checking
-registration and removing the marker.
+short connections, count the open files afterwards and cut off a node.
+
+After a controller restart, all nodes must reconnect within 15 seconds and pass
+a ping. The three-node restart tests keep checksummed transfers running while
+the controller is down. They check delivery counts and recorded flow times for
+a long flow, one that ends during the outage and one inserted after reconnect.
+The suite also runs this check with lossless unicast over TCP.
+
+A ten-node TCP mesh must keep the same sockets across a controller restart.
+Another test blocks one node's controller traffic for 40 seconds. Pings between
+nodes must keep working. A flow inserted during the cut must start after the
+node reconnects, with one control connection per node.
 
 The suite also checks NAT mappings from two outside servers, traffic shaping,
 cleanup after failure, direct routing, WireGuard and official Tailscale nodes.

@@ -20,12 +20,22 @@ Boolean options require a value. The CLI column shows an example for each one. U
 
 Supply a host, a `host:port` pair or a `ws://` URL. The node prefixes bare addresses with `ws://`. Use a trusted network. The controller does not support TLS, so a `wss://` address stops startup.
 
-There is no automatic reconnect. Remove `restart_on_disconnect` and the `--restart-on-disconnect` flag from older configurations.
+The node reconnects automatically. Remove `restart_on_disconnect` and the `--restart-on-disconnect` flag from older configurations. Neither is needed.
+
+The node pings the controller every 10 seconds. Each side closes the connection after 30 seconds without an incoming frame. After a disconnect the node waits up to 500 ms before trying again. After each failed attempt it waits 2 to 2.5 seconds. The startup exchange has its own 30-second limit.
+
+A duplicate node ID stops the first startup. On reconnect the node retries while the controller releases the previous connection. A dropped Python `Dataplane` object keeps its node ID until the process exits.
+
+Traffic can continue over existing links. New connections, including max mode connections, can use known addresses. A broken peer link can stay down if the peer restarts at the same address while the controller is unavailable.
+
+The node keeps up to 16,384 outgoing messages, including flow reports awaiting confirmation. It drops the oldest when the queue fills. On reconnect it logs the time offline and the numbers kept and dropped. Metrics keep their original timestamps. A network cut can lose about 30 seconds of metrics that the node wrote before detecting the cut. Queue overflow can lose more.
+
+Restart the nodes after changing the topology or other controller settings. A running node keeps its original settings and refuses a changed startup reply. Also restart the nodes after `--reset-db` or switching databases. See [Restarts and new experiments](/docs/config/controller#restarts-and-new-experiments).
 
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
 | `controller_addr` | `String` | unset | `--controller-addr` | Required here or on the command line, for example `ws://192.168.1.1:3000`. |
-| `controller_connect_timeout_ms` | `u64` | `5000` | (not exposed) | Timeout in milliseconds for the initial WebSocket connection to the controller. Config-file only. |
+| `controller_connect_timeout_ms` | `u64` | `5000` | (not exposed) | Timeout in milliseconds for each WebSocket connection attempt, including reconnects. Config-file only. |
 
 ## Node Identity
 

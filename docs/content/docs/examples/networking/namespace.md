@@ -88,7 +88,7 @@ These results came from earlier ring runs on a dedicated test VM. Some runs used
 Example controller log output:
 
 ```
-controller  | 2026-01-01T00:46:20.187730Z  INFO controller::new_node: All dataplane nodes have connected. It takes 55.40 seconds since the first node arrived.
+controller  | 2026-01-01T00:46:20.187730Z  INFO controller::nodes: All dataplane nodes have connected. It takes 55.40 seconds since the first node arrived.
 ```
 
 First check the initial memory consumption:

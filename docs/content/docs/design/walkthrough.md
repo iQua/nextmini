@@ -15,7 +15,7 @@ Linear walkthrough plan:
 4. Node onboarding and topology-wide readiness coordination.
 5. DB-driven live sync for routes/flows/group trees.
 6. Dataplane startup and conductor orchestration.
-7. Controller control-plane receiver inside dataplane.
+7. Dataplane control connection and state across reconnects.
 8. Local TUN I/O, processor routing, scheduler forwarding.
 9. Max-mode connector plus user-space/lossless flow paths.
 10. Python embedding (`python-api`) and end-to-end lifecycle recap.
@@ -348,1096 +348,94 @@ Two details that matter later in runtime flow:
 - `FlowSpec::validate` enforces transport-specific invariants (for example, duration-based lossless flows must carry `flow_rate`).
 - `RoutingTableEntry.forward_mode` allows the dataplane to treat unicast and multicast forwarding differently while using one route-install channel.
 
-### Step 3: starts in `controller/src/main.rs`.
+### Step 3. Accept a controller connection
 
-The controller process initializes tracing, reads `config.toml`, initializes Postgres, computes topology neighbors, starts DB notification listeners, and then accepts websocket connections from dataplane nodes.
+In `controller/src/main.rs`, `main` loads the configuration, opens PostgreSQL,
+starts the node registry and database listeners, and accepts TCP connections.
+Each connection gets its own task. The task owns the WebSocket for its entire
+lifetime. A slow handshake or write cannot block the accept loop.
 
-This is the central control-plane event loop.
+The first binary frame must be a `StartUp` with a node ID. In
+`controller/src/nodes.rs`, the registry reserves that ID while PostgreSQL
+saves the address. A second registration for the same ID receives a policy
+close with the reason. Other nodes can still join, leave and receive updates.
 
-When a node joins, the controller tells it the address of each live neighbor (`AddNode`), and each of them the address of the new node (`AddNodeAddress`). If the experiment uses max mode or the SOCKS5 proxy, the new node also exchanges addresses with every other live node through `AddNodeAddress`. A node that rejoins does the same, so its peers always have its current address.
-
-```bash
-LC_ALL=C LANG=C sed -n '1,220p' controller/src/main.rs
-```
-
-```rust
-mod config;
-mod db;
-mod db_sync;
-mod models;
-mod new_node;
-mod route_ser;
-mod routing;
-mod topology;
-mod utils;
-
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::Ipv4Addr;
-use std::sync::Arc;
-use std::time::Duration;
-
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
-use sqlx::{Pool, Postgres};
-use tokio::net::TcpSocket;
-use tokio::net::TcpStream;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::{accept_async, tungstenite::Message};
-use tracing::{error, info, warn};
-
-use anyhow::Result as AnyResult;
-use nextmini_messages::{
-    ControllerToDataplane, DataplaneToController, GroupDirectoryEntry, GroupRouteTree,
-};
-
-use crate::config::{Config, get_config};
-use crate::db::{
-    add_group_member, create_group, init_db, load_group_directory, load_group_members,
-    remove_group_member, setup_flow_notification, setup_group_notification,
-    setup_route_notification,
-};
-use crate::db_sync::spawn_db_sync;
-use crate::models::{DbGroupRoute, DbRoute, Node, Route};
-use crate::new_node::{NodeConnectedEvent, TopologyEvent, new_node_connected};
-use crate::utils::{
-    StartupResponseParams, build_group_routes_for_node_multitree, build_routes_for_node,
-    build_startup_response, canonicalize_group_route_trees,
-};
-
-type WebSocketReader = SplitStream<WebSocketStream<TcpStream>>;
-pub type WebSocketWriter = SplitSink<WebSocketStream<TcpStream>, Message>;
-pub type NodeWriterMap = Arc<RwLock<HashMap<usize, Arc<Mutex<WebSocketWriter>>>>>;
-
-struct ConnectionContext {
-    db_pool: Arc<Pool<Postgres>>,
-    config: Config,
-    node_ws: NodeWriterMap,
-    new_node_connected_sender: broadcast::Sender<TopologyEvent>,
-    topology_neighbors: Arc<Vec<Vec<i32>>>,
-    multicast_snapshot_needed: bool,
-}
-
-fn build_neighbor_index(edges: &[(u32, u32)]) -> Vec<Vec<i32>> {
-    let mut max_node_id = 0usize;
-    for &(a, b) in edges {
-        max_node_id = max_node_id.max(a as usize).max(b as usize);
-    }
-
-    let mut neighbors: Vec<Vec<i32>> = vec![Vec::new(); max_node_id.saturating_add(1)];
-    for &(a, b) in edges {
-        let a = a as usize;
-        let b = b as usize;
-
-        if a < neighbors.len() {
-            neighbors[a].push(b as i32);
-        }
-        if b < neighbors.len() {
-            neighbors[b].push(a as i32);
-        }
-    }
-
-    for list in &mut neighbors {
-        if list.len() > 1 {
-            list.sort_unstable();
-            list.dedup();
-        }
-    }
-
-    neighbors
-}
-
-#[tokio::main]
-async fn main() -> AnyResult<()> {
-    tracing_subscriber::fmt().init();
-    let reset = reset_requested(
-        &std::env::args_os().skip(1).collect::<Vec<_>>(),
-        std::env::var("CONTROLLER_RESET_DB").ok().as_deref(),
-    )?;
-    let mut config = get_config("config.toml")?;
-    let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
-
-    let listen_backlog = expected_node_count.saturating_mul(2).clamp(1024, 131_072) as u32;
-    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.port));
-    let listener = match TcpSocket::new_v4().and_then(|socket| {
-        let _ = socket.set_reuseaddr(true);
-        socket.bind(addr)?;
-        socket.listen(listen_backlog)
-    }) {
-        Ok(listener) => listener,
-        Err(e) => anyhow::bail!("Failed to bind controller port {}: {e}", config.port),
-    };
-    let db_pool = Arc::new(init_db(&config, reset).await?);
-    info!(
-        "The controller is now listening on port {} (backlog requested: {}).",
-        config.port, listen_backlog
-    );
-
-    let node_ws: NodeWriterMap = Arc::new(RwLock::new(HashMap::new()));
-
-    // Connections share the index and no longer need a copy of the full edge list.
-    let topology_neighbors = Arc::new(build_neighbor_index(&std::mem::take(
-        &mut config.topology.edges,
-    )));
-    let multicast_snapshot_needed = match sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM groups) OR EXISTS (SELECT 1 FROM group_routes)",
-    )
-    .fetch_one(&*db_pool)
-    .await
-    {
-        Ok(enabled) => enabled,
-        Err(e) => {
-            warn!(
-                "Failed to determine multicast snapshot state ({}); sending snapshots by default.",
-                e
-            );
-            true
-        }
-    };
-
-    // Set up a channel for a background task to process the event as a new node connects.
-    let event_capacity = expected_node_count.saturating_mul(2).max(1024);
-    let (new_node_connected_sender, new_node_connected_receiver) =
-        broadcast::channel::<TopologyEvent>(event_capacity);
-
-    // Spawn the centralized node connection coordinator.
-    tokio::spawn(new_node_connected(
-        new_node_connected_receiver,
-        config.clone(),
-        node_ws.clone(),
-        db_pool.clone(),
-    ));
-
-    let (db_event_sender, db_event_receiver) = mpsc::channel(256);
-    spawn_db_sync(
-        db_pool.clone(),
-        node_ws.clone(),
-        db_event_receiver,
-        config.flow_transport,
-    );
-
-    // Set up database notifications.
-    setup_route_notification(db_pool.clone(), db_event_sender.clone()).await;
-    setup_flow_notification(db_pool.clone(), db_event_sender.clone()).await;
-    setup_group_notification(db_pool.clone(), db_event_sender.clone()).await;
-    setup_probe_notification(db_pool.clone(), db_event_sender.clone()).await;
-
-    loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(result) => result,
-            Err(e) => {
-                error!(
-                    "Failed to accept an incoming connection: {}. \
-                     This can happen when the process hits the file descriptor limit (ulimit -n). \
-                     Retrying in 1s.",
-                    e
-                );
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        let peer = match stream.peer_addr() {
-            Ok(p) => p,
-            Err(e) => {
-                error!("Missing peer address on accepted stream: {}. Skipping.", e);
-                continue;
-            }
-        };
-
-        info!("New connection from {}.", peer);
-
-        let db_pool = Arc::clone(&db_pool);
-        let config = config.clone();
-        let node_ws = Arc::clone(&node_ws);
-        let new_node_connected_sender = new_node_connected_sender.clone();
-        let topology_neighbors = Arc::clone(&topology_neighbors);
-        let context = ConnectionContext {
-            db_pool,
-            config,
-            node_ws,
-            new_node_connected_sender,
-            topology_neighbors,
-            multicast_snapshot_needed,
-        };
-
-        tokio::spawn(async move {
-            let ws_stream = match accept_async(stream).await {
-                Ok(ws) => ws,
-                Err(e) => {
-                    error!(
-                        "Failed to accept WebSocket connection from {}: {}. Skipping.",
-                        peer, e
-                    );
-                    return;
-                }
-            };
-
-            let (write, read) = ws_stream.split();
-            handle_connection(read, write, context).await;
-        });
-    }
-}
-
-async fn handle_connection(
-    mut read: WebSocketReader,
-    write: WebSocketWriter,
-    context: ConnectionContext,
-```
-
-Inside the connection handler, `DataplaneToController::StartUp` drives node onboarding:
-
-- upsert node metadata into DB, then list the node in `node_ws`; other nodes read its address only after that
-- build/send `ControllerToDataplane::StartUp`, while messages from other tasks to this node wait
-- send `AddNode` for neighbors
-- send `InstallRoutes`
-- optionally send multicast snapshots (`InstallGroupDirectory` and `InstallGroupRoutes`)
-
-The same handler also receives metrics, flow-finished signals, group create/join/leave, and tree updates from dataplanes.
-
-```bash
-LC_ALL=C LANG=C sed -n '217,560p' controller/src/main.rs
-```
+The registry keeps a bounded queue per node. A failed `try_send` removes
+that session so the node can reconnect and get fresh state. A late disconnect
+can only remove the session that owns the same queue.
 
 ```rust
-async fn handle_connection(
-    mut read: WebSocketReader,
-    write: WebSocketWriter,
-    context: ConnectionContext,
-) {
-    let ConnectionContext {
-        db_pool,
-        config,
-        node_ws,
-        new_node_connected_sender,
-        topology_neighbors,
-        multicast_snapshot_needed,
-    } = context;
-    let write_arc = Arc::new(Mutex::new(write));
-    let mut current_node_id = None;
+fn current(&mut self, key: &Key) -> Option<&mut Peer> {
+    let queue = key.queue.upgrade()?;
+    self.active
+        .get_mut(&key.id)
+        .filter(|peer| queue.same_channel(&peer.queue))
+}
 
-    while let Some(msg) = read.next().await {
-        match msg {
-            Ok(Message::Binary(data)) => {
-                let dataplane_msg = match rmp_serde::from_slice::<DataplaneToController>(&data) {
-                    Ok(msg) => msg,
-                    Err(e) => {
-                        error!("Failed to parse dataplane message: {}.", e);
-                        continue;
-                    }
-                };
-
-                match dataplane_msg {
-                    DataplaneToController::StartUp {
-                        private_network_name,
-                        private_network_addr,
-                        public_network_addr,
-                        node_id: maybe_node_id,
-                    } => {
-                        info!(
-                            "Received StartUp message from {} (public), {} (private), requested ID: {:?}.",
-                            &public_network_addr, &private_network_addr, maybe_node_id
-                        );
-
-                        // assigns a node ID as the dataplane node requests
-                        let Some(node_id) = maybe_node_id else {
-                            error!("Startup message missing node_id; rejecting connection.");
-                            continue;
-                        };
-
-                        info!(
-                            "Node with ID {} is attempting to connect (private: {}, public: {}).",
-                            node_id, private_network_addr, public_network_addr
-                        );
-
-                        // checks if the node ID is already used and registers immediately
-                        let connected_node_count = {
-                            let mut node_ws_guard = node_ws.write().await;
-
-                            if node_ws_guard.contains_key(&node_id) {
-                                error!(
-                                    "Node ID {} is already used. This connection will be rejected.",
-                                    node_id
-                                );
-
-                                continue;
-                            }
-
-                            // inserts immediately after check to reserve this node_id
-                            node_ws_guard.insert(node_id, write_arc.clone());
-                            let count_after_insert = node_ws_guard.len();
-
-                            info!(
-                                "Node {} successfully inserted into node_ws. Total nodes now: {}.",
-                                node_id, count_after_insert
-                            );
-
-                            count_after_insert
-                        };
-
-                        // note: We keep nodes in node_ws even if setup fails. The websocket connection is established, so the
-                        // node is considered connected even if configuration failed.
-
-                        // checks if the node ID is correct
-                        info!(
-                            "Registered new node {} with private address {} and public address {}.",
-                            node_id, private_network_addr, public_network_addr,
-                        );
-
-                        let new_node = Node {
-                            id: node_id as i32,
-                            private_network_name: Some(private_network_name.clone()),
-                            private_network_addr,
-                            public_network_addr,
-                        };
-
-                        // inserts the new node into the database
-                        match sqlx::query(
-                            r#"
-                            INSERT INTO nodes (id, private_network_name, private_network_addr, public_network_addr)
-                            VALUES ($1, $2, $3, $4)
-                            ON CONFLICT (id) DO UPDATE SET
-                                private_network_name = EXCLUDED.private_network_name,
-                                private_network_addr = EXCLUDED.private_network_addr,
-                                public_network_addr = EXCLUDED.public_network_addr
-                            "#,
-                        )
-                        .bind(new_node.id)
-                        .bind(&new_node.private_network_name)
-                        .bind(&new_node.private_network_addr)
-                        .bind(&new_node.public_network_addr)
-                        .execute(&*db_pool)
-                        .await {
-                            Ok(_) => info!("Node {} added to database", node_id),
-                            Err(e) => {
-                                error!("Failed to insert node {} into database: {}. Continuing with partial setup.", node_id, e);
-                                // Don't remove from node_ws - the websocket is connected
-                            }
-                        }
-
-                        // finds the node specification for the current node
-                        let node_spec = config
-                            .nodes
-                            .iter()
-                            .find(|node| node.node_id == node_id)
-                            .cloned();
-
-                        // sends the startup response
-                        let response = build_startup_response(StartupResponseParams {
-                            node_id,
-                            net_mask: config.net_mask,
-                            virtual_base_addr: config.base_addr,
-                            user_space_base_addr: config.user_space_base_addr,
-                            external_base_addr: config.external_base_addr,
-                            max_server_port: config.max_server_port,
-                            protocol: config.protocol.clone(),
-                            scheduler_type: config.scheduler_type,
-                            node_spec,
-                        });
-
-                        // Safely encode and send StartUp response
-                        let msg_bytes = match rmp_serde::to_vec(&response) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                error!(
-                                    "Failed to encode StartUp response for node {}: {}",
-                                    node_id, e
-                                );
-                                continue;
-                            }
-                        };
-                        match write_arc
-                            .lock()
-                            .await
-                            .send(Message::binary(msg_bytes))
-                            .await
-                        {
-                            Ok(_) => info!("Sent StartUp response to node {}.", node_id),
-                            Err(e) => {
-                                error!(
-                                    "Failed to send StartUp response to node {}: {}.",
-                                    node_id, e
-                                );
-                            }
-                        }
-
-                        current_node_id = Some(node_id);
-
-                        // Fetch neighbor nodes only (instead of scanning the whole node table). If the
-                        // topology has no edges, skip neighbor wiring but still continue with startup
-                        // (routes, multicast snapshots, and NodeConnected event emission).
-                        let neighbor_ids =
-                            topology_neighbors.get(node_id).cloned().unwrap_or_default();
-
-                        if !neighbor_ids.is_empty() {
-                            let nodes: Vec<Node> = match sqlx::query_as(
-                                "SELECT * FROM nodes WHERE id = ANY($1)",
-                            )
-                            .bind(&neighbor_ids)
-                            .fetch_all(&*db_pool)
-                            .await
-                            {
-                                Ok(nodes) => nodes,
-                                Err(e) => {
-                                    error!(
-                                        "Failed to fetch neighbor nodes for node {}: {}. Skipping neighbor setup.",
-                                        node_id, e
-                                    );
-                                    Vec::new()
-                                }
-                            };
-
-                            // establishes connections between the new node and its neighbors by sending AddNode messages
-                            for node in nodes {
-                                // determines the address to use (private or public)
-                                // if two nodes share the same private network name, then we use the private
-                                // network address for this connection; otherwise, we use the public network
-                                // address.
-                                let addr = if node.private_network_name
-                                    == Some(private_network_name.clone())
-                                {
-                                    node.private_network_addr
-                                } else {
-                                    node.public_network_addr
-                                };
-
-                                // sends an AddNode message to the new node
-                                let msg = ControllerToDataplane::AddNode {
-                                    remote_node_id: node.id as usize,
-                                    remote_addr: addr,
-                                };
-
-                                // informs the new node to connect to the existing node
-                                match write_arc
-                                    .lock()
-                                    .await
-                                    .send({
-                                        match rmp_serde::to_vec(&msg) {
-                                            Ok(buf) => Message::binary(buf),
-                                            Err(e) => {
-                                                error!(
-                                                    "Failed to encode AddNode for {}: {}.",
-                                                    node.id, e
-                                                );
-                                                continue;
-                                            }
-                                        }
-                                    })
-                                    .await
-                                {
-                                    Ok(_) => info!(
-                                        "Sent an AddNode message for node {} to node {}.",
-                                        node.id, node_id
-                                    ),
-                                    Err(e) => error!(
-                                        "Failed to send an AddNode message to node {}: {}.",
-                                        node_id, e
-                                    ),
-                                }
-                            }
-                        }
-
-                        // installs routes (always send, even if empty, so dataplane can mark routes_installed)
-                        info!("Installing routes for node {}.", node_id);
-
-                        let routes = match sqlx::query_as(
-                            r#"SELECT route_id, src_node_id, dst_node_id, edges FROM routes"#,
-                        )
-                        .fetch_all(&*db_pool)
-                        .await
-                        {
-                            Ok(rows) => rows
-                                .into_iter()
-                                .map(|row: DbRoute| {
-                                    // converts i32 to u32 edges
-                                    let edges: Vec<(i32, i32)> =
-                                        serde_json::from_value(row.edges.clone())
-                                            .unwrap_or_default();
-                                    let edges: Vec<(u32, u32)> = edges
-                                        .into_iter()
-                                        .map(|(a, b)| (a as u32, b as u32))
-                                        .collect();
-
-                                    Route {
-                                        route_id: row.route_id as usize,
-                                        src_node_id: row.src_node_id as u32,
-                                        dst_node_id: row.dst_node_id as u32,
-                                        edges,
-                                    }
-                                })
-                                .collect::<Vec<_>>(),
-                            Err(e) => {
-                                error!(
-                                    "Failed to fetch routes for node {}: {}. Sending empty route list.",
-                                    node_id, e
-                                );
-                                Vec::new()
-                            }
-                        };
-
-                        // Always send InstallRoutes (even empty) so dataplane sets routes_installed = true
-                        let msg = build_routes_for_node(routes, node_id as u32)
-                            .unwrap_or(ControllerToDataplane::InstallRoutes { routes: vec![] });
-                        match write_arc
-                            .lock()
-                            .await
-                            .send({
-                                match rmp_serde::to_vec(&msg) {
-                                    Ok(buf) => Message::binary(buf),
-                                    Err(e) => {
-                                        error!(
-                                            "Failed to encode InstallRoutes for {}: {}.",
-                                            node_id, e
-                                        );
-                                        continue;
-                                    }
-                                }
-                            })
-                            .await
-                        {
-                            Ok(_) => {
-                                info!("Sent an InstallRoutes message to node {}.", node_id)
-                            }
-                            Err(e) => error!(
-                                "Failed to send InstallRoutes message to node {}: {}.",
-                                node_id, e
-                            ),
-                        }
-
-                        if multicast_snapshot_needed {
-                            if let Err(e) =
-                                send_multicast_state_to_node(&db_pool, node_id, &write_arc).await
-                            {
-                                error!(
-                                    "Failed to send multicast state to node {} during startup: {}.",
-                                    node_id, e
-                                );
-                            }
-                        } else {
-                            let message =
-                                ControllerToDataplane::InstallGroupDirectory { groups: Vec::new() };
-                            match rmp_serde::to_vec(&message) {
-                                Ok(payload) => {
-                                    if let Err(e) =
-                                        write_arc.lock().await.send(Message::binary(payload)).await
-                                    {
-                                        error!(
-                                            "Failed to send InstallGroupDirectory to node {}: {}",
-                                            node_id, e
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    error!(
-                                        "Failed to encode InstallGroupDirectory for node {}: {}",
-                                        node_id, e
-                                    );
-                                }
-                            }
-                        }
-
-                        // as a new node connects, checks if all the expected nodes are now connected
-                        info!(
-                            "Node {} setup completed successfully. At the time of insertion, there were {} nodes connected.",
-                            node_id, connected_node_count
-                        );
-
-                        let _ = new_node_connected_sender.send(TopologyEvent::NodeConnected(
-                            NodeConnectedEvent {
+fn leave(&mut self, key: &Key) {
+    if self.current(key).is_some() {
+        self.active.remove(&key.id);
+    }
+}
 ```
 
-### Step 4: once nodes connect, a background coordinator (`new_node_connected`) waits for expected topology membership, then broadcasts additional control data in order.
+### Step 4. Send the current state and declare readiness
 
-Order of operations:
-1. `SetLinkRate`
-2. `AddFlows`
-3. `TopologyReady` only after every node reports local topology readiness
+The registry returns the peers already connected and queues the new address
+for those peers in the same turn. For a pair of neighbors the later join
+receives `AddNode` and dials. The earlier join receives `AddNodeAddress`.
+When the max port is enabled, other peers also learn each other's addresses.
 
-```bash
-LC_ALL=C LANG=C sed -n '1,240p' controller/src/new_node.rs
-```
+The connection task sends `StartUp` before any other message. It calls
+`node_state` after registration so updates made while it reads PostgreSQL
+are queued behind the snapshot. The same sequence runs on every join.
 
 ```rust
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Instant;
-
-use tokio::time::Duration;
-
-use futures_util::SinkExt;
-use sqlx::{Pool, Postgres};
-use tokio::sync::{Mutex, RwLock, broadcast};
-use tokio_tungstenite::tungstenite::Message;
-use tracing::{error, info, warn};
-
-use nextmini_messages::{ControllerToDataplane, FlowTransport, TokenBucketSpec};
-
-use crate::NodeWriterMap;
-use crate::WebSocketWriter;
-use crate::config::Config;
-use crate::models::{DbFlow, DbFlowRoute};
-use crate::utils::build_flows_for_node;
-
-// Event to be sent when a new node has connected to the controller.
-#[derive(Debug, Clone)]
-pub struct NodeConnectedEvent {
-    pub node_id: usize,
-    pub connected_node_count: usize,
-}
-
-#[derive(Debug, Clone)]
-pub enum TopologyEvent {
-    NodeConnected(NodeConnectedEvent),
-    NodeLocallyReady { node_id: usize },
-}
-
-/// A background task that checks if all the expected nodes have connected, and performs additional
-/// processing when this occurs.
-pub async fn new_node_connected(
-    mut event_receiver: broadcast::Receiver<TopologyEvent>,
-    config: Config,
-    node_ws: Arc<RwLock<HashMap<usize, Arc<Mutex<WebSocketWriter>>>>>,
-    db_pool: Arc<Pool<Postgres>>,
-) {
-    let mut config_dispatched = false;
-    let mut topology_ready_sent = false;
-    let mut start_time = None;
-    let expected_node_count = config.topology.compute_node_count();
-    let mut connected_nodes = HashSet::new();
-    let mut locally_ready_nodes = HashSet::new();
-
-    loop {
-        let event = match event_receiver.recv().await {
-            Ok(event) => event,
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                warn!(
-                    "New node coordinator lagged; skipped {} events. Continuing.",
-                    skipped
-                );
-                continue;
-            }
-            Err(broadcast::error::RecvError::Closed) => break,
-        };
-
-        match event {
-            TopologyEvent::NodeConnected(event) => {
-                if !connected_nodes.insert(event.node_id) {
-                    continue;
-                }
-
-                if start_time.is_none() {
-                    start_time = Some(Instant::now());
-                    info!("The first node has connected. Starting the timer.");
-                }
-
-                if let Some(expected_node_count) = expected_node_count {
-                    if connected_nodes.len() == expected_node_count && !config_dispatched {
-                        config_dispatched = true;
-
-                        // waits for all links to be established
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-
-                        info!(
-                            "All {} nodes are now connected. Sending link rates and flows to all nodes.",
-                            expected_node_count
-                        );
-
-                        // waits for all nodes to receive the AddNode messages
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        send_link_rates(config.clone(), node_ws.clone()).await;
-
-                        // waits for all link rates to be set before sending the flows
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        send_flows(node_ws.clone(), db_pool.clone(), config.flow_transport).await;
-
-                        let duration_secs = match start_time {
-                            Some(t0) => t0.elapsed().as_secs_f32(),
-                            None => 0.0,
-                        };
-                        info!(
-                            "All dataplane nodes have connected. It takes {:.2} seconds since the first node arrived.",
-                            duration_secs
-                        );
-                    } else if !config_dispatched {
-                        info!(
-                            "Node {} connected. At time of insertion, {} nodes were connected (including this one), out of {} expected.",
-                            event.node_id, event.connected_node_count, expected_node_count
-                        );
-                    }
-                }
-            }
-            TopologyEvent::NodeLocallyReady { node_id } => {
-                if locally_ready_nodes.insert(node_id) {
-                    info!(
-                        "Dataplane node {} reports its local topology is ready.",
-                        node_id
-                    );
-                }
-            }
-        }
-
-        maybe_broadcast_topology_ready(
-            expected_node_count,
-            &connected_nodes,
-            &locally_ready_nodes,
-            &mut topology_ready_sent,
-            node_ws.clone(),
-        )
-        .await;
-    }
-}
-
-async fn maybe_broadcast_topology_ready(
-    expected_node_count: Option<usize>,
-    connected_nodes: &HashSet<usize>,
-    locally_ready_nodes: &HashSet<usize>,
-    topology_ready_sent: &mut bool,
-    node_ws: NodeWriterMap,
-) {
-    let Some(expected_node_count) = expected_node_count else {
-        return;
-    };
-
-    if *topology_ready_sent {
-        return;
-    }
-
-    if connected_nodes.len() == expected_node_count
-        && locally_ready_nodes.len() == expected_node_count
-    {
-        *topology_ready_sent = true;
-
-        info!(
-            "All dataplane nodes have finished wiring their topologies. Broadcasting topology-ready signal."
-        );
-
-        send_topology_ready(node_ws).await;
-    }
-}
-
-async fn send_flows(
-    node_ws: NodeWriterMap,
-    db_pool: Arc<Pool<Postgres>>,
-    flow_transport: FlowTransport,
-) {
-    let db_flows: Vec<DbFlow> =
-        match sqlx::query_as("SELECT * FROM flows WHERE is_finished = false")
-            .fetch_all(&*db_pool)
-            .await
-        {
-            Ok(flows) => flows,
-            Err(e) => {
-                error!("Failed to fetch flows from database: {}.", e);
-                return;
-            }
-        };
-
-    // Query all flow routes for route pinning
-    let flow_routes: Vec<DbFlowRoute> = match sqlx::query_as("SELECT * FROM flow_routes")
-        .fetch_all(&*db_pool)
-        .await
-    {
-        Ok(routes) => routes,
-        Err(e) => {
-            error!("Failed to fetch flow routes from database: {}.", e);
-            Vec::new()
-        }
-    };
-
-    let node_ws_guard = node_ws.read().await;
-
-    for (&node_id, writer) in node_ws_guard.iter() {
-        let flows: Vec<DbFlow> = db_flows
-            .iter()
-            .filter(|flow| flow.src_node_id == node_id as i32 || flow.dst_node_id == node_id as i32)
-            .cloned()
-            .collect();
-
-        if !flows.is_empty() {
-            info!(
-                "Adding {} controller flows ({:?}) to node {}.",
-                flows.len(),
-                flow_transport,
-                node_id
-            );
-
-            let msg = build_flows_for_node(flows, &flow_routes, flow_transport);
-
-            match writer
-                .lock()
-                .await
-                .send(Message::binary(match rmp_serde::to_vec(&msg) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        error!("Failed to encode controller message: {}", e);
-                        continue;
-                    }
-                }))
-                .await
-            {
-                Ok(_) => {
-                    info!("Successfully sent flows to node {}.", node_id);
-                }
-                Err(e) => {
-                    error!("Failed to send flows to node {}: {}.", node_id, e);
-                }
-            }
-        }
-```
-
-### Step 5: live synchronization path.
-
-Database listeners emit `DbEvent`s and `spawn_db_sync` translates those into incremental websocket pushes:
-
-- route table recomputation -> `InstallRoutes`
-- new flow insert -> `AddFlows`
-- multicast membership/tree change -> `InstallGroupRoutes`
-
-```bash
-LC_ALL=C LANG=C sed -n '1,240p' controller/src/db_sync.rs
-```
-
-```rust
-use std::collections::HashSet;
-use std::sync::Arc;
-
-use futures_util::SinkExt;
-use sqlx::{Pool, Postgres};
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
-use tracing::{error, info, warn};
-
-use nextmini_messages::{ControllerToDataplane, FlowTransport};
-
-use crate::db::{DbEvent, RecomputedGroupRoutes};
-use crate::models::{DbFlow, DbFlowRoute, DbRoute, Route};
-use crate::utils::{
-    build_flows_for_node, build_group_routes_for_node_multitree, build_routes_for_node,
-};
-use crate::{NodeWriterMap, WebSocketWriter};
-
-pub fn spawn_db_sync(
-    db_pool: Arc<Pool<Postgres>>,
-    node_ws: NodeWriterMap,
-    mut receiver: mpsc::Receiver<DbEvent>,
-    flow_transport: FlowTransport,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Some(event) = receiver.recv().await {
-            match event {
-                DbEvent::RoutesChanged => {
-                    if let Err(e) = sync_routes(&db_pool, &node_ws).await {
-                        error!("Failed to sync routes: {}", e);
-                    }
-                }
-                DbEvent::FlowInserted { flow_id } => {
-                    if let Err(e) = sync_flow(&db_pool, &node_ws, flow_transport, flow_id).await {
-                        error!("Failed to sync flow {}: {}", flow_id, e);
-                    }
-                }
-                DbEvent::GroupRoutesSync {
-                    group_id,
-                    prior_member_node_id,
-                } => {
-                    if let Err(e) =
-                        sync_group_routes(&db_pool, &node_ws, group_id, prior_member_node_id).await
-                    {
-                        error!("Failed to sync group routes for group {}: {}", group_id, e);
-                    }
-                }
-            }
-        }
-        warn!("DB sync task exiting: event channel closed.");
-    })
-}
-
-async fn sync_routes(db_pool: &Pool<Postgres>, node_ws: &NodeWriterMap) -> anyhow::Result<()> {
-    info!("Syncing routes into dataplane connections.");
-
-    let routes_db: Vec<DbRoute> = sqlx::query_as::<_, DbRoute>("SELECT * FROM routes")
-        .fetch_all(db_pool)
-        .await?;
-
-    let routes: Vec<Route> = routes_db
-        .iter()
-        .map(|r| {
-            let edges_i32: Vec<(i32, i32)> =
-                serde_json::from_value(r.edges.clone()).unwrap_or_default();
-            let edges: Vec<(u32, u32)> = edges_i32
-                .into_iter()
-                .map(|(a, b)| (a as u32, b as u32))
-                .collect();
-
-            Route {
-                route_id: r.route_id as usize,
-                src_node_id: r.src_node_id as u32,
-                dst_node_id: r.dst_node_id as u32,
-                edges,
-            }
-        })
-        .collect();
-
-    let send_targets: Vec<(usize, Arc<tokio::sync::Mutex<WebSocketWriter>>)> = {
-        let guard = node_ws.read().await;
-        guard
-            .iter()
-            .map(|(node_id, writer)| (*node_id, Arc::clone(writer)))
-            .collect()
-    };
-
-    for (node_id, writer) in send_targets {
-        if let Some(msg) = build_routes_for_node(routes.clone(), node_id as u32) {
-            let msg_binary = rmp_serde::to_vec(&msg)?;
-            if let Err(e) = writer.lock().await.send(Message::binary(msg_binary)).await {
-                error!("Failed to install routes on node {}: {}", node_id, e);
-            } else {
-                info!("Installed routes on node {}.", node_id);
-            }
-        } else {
-            warn!("No routes to install for node {}.", node_id);
-        }
-    }
-
-    Ok(())
-}
-
-async fn sync_flow(
-    db_pool: &Pool<Postgres>,
-    node_ws: &NodeWriterMap,
-    flow_transport: FlowTransport,
-    flow_id: i32,
-) -> anyhow::Result<()> {
-    let flow = sqlx::query_as::<_, DbFlow>("SELECT * FROM flows WHERE id = $1")
-        .bind(flow_id)
-        .fetch_one(db_pool)
-        .await?;
-
-    // Query for any route pinning for this flow
-    let flow_routes: Vec<DbFlowRoute> =
-        sqlx::query_as::<_, DbFlowRoute>("SELECT * FROM flow_routes WHERE flow_id = $1")
-            .bind(flow_id)
-            .fetch_all(db_pool)
-            .await?;
-
-    let msg = build_flows_for_node(vec![flow.clone()], &flow_routes, flow_transport);
-    let msg_binary = rmp_serde::to_vec(&msg)?;
-
-    let src_node_id = flow.src_node_id as usize;
-    let dst_node_id = flow.dst_node_id as usize;
-
-    send_to_node(node_ws, src_node_id, &msg_binary, flow_id, "source").await;
-    send_to_node(node_ws, dst_node_id, &msg_binary, flow_id, "destination").await;
-    Ok(())
-}
-
-async fn sync_group_routes(
-    db_pool: &Pool<Postgres>,
-    node_ws: &NodeWriterMap,
-    group_id: i32,
-    prior_member_node_id: Option<u32>,
-) -> anyhow::Result<()> {
-    let Some(plan) = crate::db::recompute_group_routes(group_id, db_pool).await? else {
-        return Ok(());
-    };
-
-    let nodes_to_notify = multicast_nodes_to_notify(&plan, prior_member_node_id);
-    if nodes_to_notify.is_empty() {
+socket.send(encode(&response)?).await?;
+let peers = std::mem::take(&mut session.peers);
+for message in node_state(context, node_id, peers, session.topology_ready).await? {
+    if session.queue.is_closed() {
         return Ok(());
     }
+    socket.send(encode(&message)?).await?;
+}
+```
 
-    let send_targets: Vec<(u32, Arc<tokio::sync::Mutex<WebSocketWriter>>)> = {
-        let guard = node_ws.read().await;
-        nodes_to_notify
-            .iter()
-            .filter_map(|node| {
-                guard
-                    .get(&(*node as usize))
-                    .map(|writer| (*node, Arc::clone(writer)))
-            })
-            .collect()
-    };
+The snapshot includes peer addresses, outgoing link rates, routes in route ID
+order, the group directory, per-group routes and unfinished flows involving
+this node. Empty tables clear stale entries. A controller that already
+declared `TopologyReady` sends it at the end.
 
-    if send_targets.is_empty() {
-        warn!(
-            "No active websocket connections available for multicast group {} update.",
-            group_id
-        );
-        return Ok(());
+Each node reports local readiness after installing its routes and directory.
+When all expected nodes are ready, the controller sends rates again, then
+`TopologyReady`. Rates apply only to existing links. When a later session
+reports ready, the controller repeats its neighbors' rates toward that node.
+
+### Step 5. Send live updates
+
+PostgreSQL listeners feed `spawn_db_sync` in `controller/src/db_sync.rs`.
+An insertion, update or deletion in `routes` triggers a full route refresh.
+The last deletion sends an empty table.
+
+```rust
+async fn sync_routes(db_pool: &Pool<Postgres>, nodes: &Nodes) -> anyhow::Result<()> {
+    let ids = nodes.ids().await?;
+    let routes = load_routes(db_pool).await?;
+    for id in ids {
+        let msg = routes_for_node(routes.clone(), id);
+        nodes.send(id, encode(&msg)?).await?;
     }
-
-    for (node_id, writer) in send_targets {
-        let routes = match build_group_routes_for_node_multitree(
-            plan.group.id as usize,
-            plan.group.src_node_id as u32,
-            &plan.trees,
-            node_id,
-            &plan.member_node_set,
-        ) {
-            Ok(routes) => routes,
-            Err(e) => {
-                error!(
-                    "Failed to build multi-tree InstallGroupRoutes payload for group {} node {}: {}",
-                    plan.group.id, node_id, e
-                );
-                continue;
-            }
-        };
-        let message = ControllerToDataplane::InstallGroupRoutes {
-            group_id: plan.group.id as usize,
-            src_node_id: plan.group.src_node_id as usize,
-            routes,
-        };
-        let payload = rmp_serde::to_vec(&message)?;
-        if let Err(e) = writer.lock().await.send(Message::binary(payload)).await {
-            error!(
-                "Failed to send InstallGroupRoutes for group {} to node {}: {}",
-                plan.group.id, node_id, e
-            );
-        } else {
-            info!(
-                "Pushed InstallGroupRoutes for group {} to node {}.",
-                plan.group.id, node_id
-            );
-        }
-    }
-
     Ok(())
 }
-
-fn multicast_nodes_to_notify(
-    plan: &RecomputedGroupRoutes,
-    prior_member_node_id: Option<u32>,
-) -> HashSet<u32> {
-    let mut nodes: HashSet<u32> = plan
-        .trees
-        .iter()
-        .flat_map(|tree| tree.edges.iter().flat_map(|(a, b)| [*a, *b]))
-        .collect();
-    nodes.extend(plan.dag_nodes.iter().copied());
-    nodes.insert(plan.group.src_node_id as u32);
-    nodes.extend(plan.member_node_ids.iter().copied());
-    if let Some(node_id) = prior_member_node_id {
-        nodes.insert(node_id);
-    }
-    nodes
-}
-
-async fn send_to_node(
-    node_ws: &NodeWriterMap,
-    node_id: usize,
-    msg_binary: &[u8],
-    flow_id: i32,
-    label: &str,
-) {
-    let ws_arc_opt = { node_ws.read().await.get(&node_id).cloned() };
-    let Some(ws_arc) = ws_arc_opt else {
-        return;
-    };
-
-    match ws_arc
-        .lock()
-        .await
-        .send(Message::binary(msg_binary.to_vec()))
 ```
+
+Flow inserts go to both endpoints. A group membership change recomputes
+routes and notifies affected nodes, including a member that just left.
+A probe request for a disconnected node is logged and dropped.
+
+The connection task finishes handling each incoming frame before reading the
+next one. When the node receives a pong, the controller has already processed
+the reports that preceded the corresponding ping.
 
 Controller route/message construction lives in `controller/src/utils.rs`.
 
@@ -1964,8 +962,14 @@ async fn deploy(config: LocalConfig) {
 
     // spawns the Conductor task with the receiver
     tracker.spawn(async move {
-        let conductor = Conductor::new(config).await;
-        conductor.run().await;
+        match Conductor::new(config).await {
+            Ok(conductor) => conductor.run().await,
+            Err(e) => {
+                error!("Failed to start Nextmini: {e}");
+                // The tracker treats a task that returns as a normal finish.
+                std::process::exit(1);
+            }
+        }
     });
 
     tracker.close();
@@ -1982,13 +986,10 @@ async fn deploy(config: LocalConfig) {
 }
 ```
 
-`Conductor` is the orchestrator that assembles dataplane subsystems.
-
-Construction path (`Conductor::new`):
-- build `ProcessorHandle`
-- establish controller interface handle
-- build flow-stats reporter handle
-- build local interface handle
+`Conductor::new` awaits the controller's startup reply. The controller
+interface uses the resulting settings to create the processors and reporters.
+The conductor connects the local interface to those processors. Replacing
+the controller socket later leaves these actors in place.
 
 Run path (`Conductor::start`):
 - launch selected network servers (`tcp`/`udp`/`quic`)
@@ -2042,10 +1043,10 @@ pub struct Conductor {
 }
 
 impl Conductor {
-    pub async fn new(config: LocalConfig) -> Self {
+    pub async fn new(config: LocalConfig) -> Result<Self, String> {
         // connects the processors with its downstream local interface writers to send packets out
         let (controller_interface, lossless_runtime, reporter, flowstats_reporter) =
-            ControllerInterfaceHandle::new(config.clone()).await;
+            ControllerInterfaceHandle::new(config.clone()).await?;
 
         #[cfg(not(feature = "python-extension"))]
         let _ = lossless_runtime;
@@ -2056,7 +1057,23 @@ impl Conductor {
             LocalInterfaceHandle::new(config.clone(), processors.clone(), flowstats_reporter);
         processors.connect_local_interface(local_interface.clone());
 
-        Conductor {
+        #[cfg(feature = "python-extension")]
+        if config.integration_test.enabled {
+            let py_if =
+                PythonInterfaceHandle::new(config.channel_capacity, config.channel_backpressure);
+            processors.connect_python_interface(py_if.clone());
+            controller_interface
+                .attach_python_interface(py_if.clone())
+                .await;
+            integration_test::spawn(
+                config.clone(),
+                controller_interface.clone(),
+                lossless_runtime.clone(),
+                py_if,
+            );
+        }
+
+        Ok(Conductor {
             config,
             local_interface,
             processors,
@@ -2065,7 +1082,7 @@ impl Conductor {
             controller: controller_interface,
             #[cfg(feature = "python-extension")]
             lossless_runtime,
-        }
+        })
     }
 
     pub async fn run(&self) {
@@ -2222,445 +1239,92 @@ impl Conductor {
         self.controller.clone()
 ```
 
-### Step 7: the dataplane-side control receiver.
+### Step 7. Keep the dataplane running across disconnects
 
-`ControllerInterfaceHandle::new` opens websocket to controller and spawns sender/receiver actors.
-`process_control_msg` applies controller directives to live dataplane state:
-- add peers (`AddNode`/`AddNodeAddress`)
-- install routes
-- set link rates
-- register flows
-- install group directory/routes
-- flush deferred setup when `TopologyReady` arrives
-
-```bash
-sed -n '1,240p' dataplane/src/node/controller/interface.rs
-```
+`ControllerInterfaceHandle::new` in `dataplane/src/node/controller/interface.rs`
+gets the first startup reply before it creates packet processors. The
+connection task owns the WebSocket. A separate task handles controller
+messages, so waiting for a peer dial does not delay control pings.
 
 ```rust
-use std::collections::HashMap;
-use std::net::Ipv4Addr;
+let (config, events) = connection::start(config, northbridge_receiver).await?;
+let processors = ProcessorHandle::new(config.clone());
+```
 
-use futures::stream::{SplitSink, SplitStream};
-use futures::{SinkExt, StreamExt};
-use rand::Rng;
-use tokio::net::TcpStream;
-use tokio::sync::mpsc;
-#[cfg(feature = "python-extension")]
-use tokio::sync::watch;
-use tokio::time::{Duration, interval, timeout};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async, tungstenite::protocol::Message,
-};
-use tracing::{error, info, warn};
+In `dataplane/src/node/controller/connection.rs`, the node sends a ping
+every 10 seconds. Either side closes after 30 seconds without a frame.
+The controller also limits writes to 30 seconds. After a loss the node waits
+a random 0 to 500 ms, then reconnects. If an attempt fails it waits 2 to 2.5
+seconds before trying again. A changed startup reply leaves the original
+settings in use. Restart the nodes after changing controller settings or
+the topology, even if the startup reply stays the same.
 
-use nextmini_messages::{
-    ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupId,
-};
+The connection task keeps up to 16,384 messages, dropping the oldest first.
+It retains these reports until a pong confirms them.
 
-use crate::node::config::LocalConfig;
-use crate::node::controller::flowstats::FlowStatsReporterHandle;
-use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::flow::UserSpaceFlows;
-use crate::node::network::interface::NetworkInterfaceHandle;
-use crate::node::network::tcp_max::TcpMaxClient;
-use crate::node::processor::ProcessorHandle;
-#[cfg(feature = "python-extension")]
-use crate::node::python::interface::{PythonEvent, PythonInterfaceHandle};
-use crate::node::scheduler::sched::SchedulerHandle;
-use crate::node::session::api::LosslessRuntimeHandle;
-use crate::node::controller::lossless_unicast::LosslessUnicastFlowManager;
+```rust
+let repeat = matches!(
+    msg,
+    DataplaneToController::UserFlowStart { .. }
+        | DataplaneToController::AppFlowStart { .. }
+        | DataplaneToController::RouteAssigned { .. }
+        | DataplaneToController::FlowFinished { .. }
+);
+```
 
-#[derive(Clone)]
-pub struct ControllerInterfaceHandle {
-    pub config: LocalConfig,
-    pub processors: ProcessorHandle,
-    northbridge_sender: mpsc::UnboundedSender<DataplaneToController>,
-    #[cfg(feature = "python-extension")]
-    python_interface: watch::Sender<Option<PythonInterfaceHandle>>,
+Each ping carries a counter. A pong confirms reports sent before that ping,
+even if several pongs were combined. Unconfirmed reports are sent again in
+order after reconnecting. Metrics, probe results and group calls are never
+repeated after a write. A network cut can lose about 30 seconds of metrics
+before detection. A longer outage can overflow the queue.
+
+A new connection resets the local readiness checks. The node keeps its
+existing links, flow IDs, routing tables and readiness for running transfers.
+
+```rust
+fn new_connection(&mut self) {
+    self.routes_installed = false;
+    self.group_directory_installed = false;
+    self.local_topology_ready_sent = false;
+    // Once ready, the peer may have dialed us. An address learned *during* this
+    // registration does not prove a link exists, even if it precedes AddNode.
+    if self.topology_ready {
+        let known = self.neighbor_addrs.keys();
+        self.connected_scopes
+            .extend(known.map(|&id| (id, TransportScope::Default)));
+    }
+    self.replayed_groups = self.group_routes.keys().copied().collect();
 }
-
-/// The handle for the controller interface, which allows sending messages to the controller.
-impl ControllerInterfaceHandle {
-    pub async fn new(
-        config: LocalConfig,
-    ) -> (
-        Self,
-        LosslessRuntimeHandle,
-        ControllerReporterHandle,
-        FlowStatsReporterHandle,
-    ) {
-        // creates an unbounded channel, the 'northbridge', for sending messages to the controller
-        let (northbridge_sender, northbridge_receiver) = mpsc::unbounded_channel();
-
-        // connects to the controller over WebSockets
-        let (config, processors, ws_stream) = ControllerInterfaceHandle::connect(config).await;
-
-        let (sender_stream, receiver_stream) = ws_stream.split();
-
-        // initializes the controller sender and receiver
-        let mut controller_sender = DataplaneToControllerSender {
-            sender_stream,
-            northbridge_receiver,
-        };
-
-        #[cfg(feature = "python-extension")]
-        let (python_interface, python_receiver) = watch::channel(None);
-
-        let controller_interface = Self {
-            config: config.clone(),
-            processors: processors.clone(),
-            northbridge_sender,
-            #[cfg(feature = "python-extension")]
-            python_interface,
-        };
-
-        let reporter = ControllerReporterHandle::new(
-            controller_interface.clone(),
-            config.metrics_collection_interval,
-        );
-
-        let flowstats_reporter =
-            FlowStatsReporterHandle::new(controller_interface.clone(), config.clone());
-
-        // passes flowstats reporter to routing table for automatic route assignment reporting
-        processors
-            .set_flowstats_reporter(flowstats_reporter.clone())
-            .await;
-
-        // adds flowstats reporter to report flow finish
-        let user_space_client = UserSpaceFlows::new(
-            config.clone(),
-            processors.clone(),
-            flowstats_reporter.clone(),
-        );
-
-        // creates a TCP max client for the processor to use
-        let tcp_max_client =
-            TcpMaxClient::new(config.clone(), processors.clone(), reporter.clone());
-        processors.connect_tcp_max_client(tcp_max_client).await;
-
-        // creates the lossless runtime handle with the correct processors
-        let lossless_runtime =
-            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        processors.connect_lossless_handle(lossless_runtime.clone());
-
-        // creates the controller-facing lossless unicast flow manager with the correct processors
-        let lossless_unicast = LosslessUnicastFlowManager::new(
-            config.clone(),
-            processors.clone(),
-            flowstats_reporter.clone(),
-            lossless_runtime.clone(),
-        );
-
-        let mut controller_receiver = ControllerToDataplaneReceiver {
-            controller: controller_interface.clone(),
-            config: config.clone(),
-            receiver_stream,
-            processors: processors.clone(),
-            reporter: reporter.clone(),
-            user_space_client,
-            #[cfg(feature = "python-extension")]
-            python_interface: python_receiver,
-            lossless_runtime: lossless_runtime.clone(),
-            group_ip_by_id: HashMap::new(),
-            lossless_unicast,
-            topology_ready: false,
-            pending_tcp_flows: Vec::new(),
-            pending_lossless_flows: Vec::new(),
-            expected_neighbor_count: 0,
-            connected_neighbor_count: 0,
-            routes_installed: false,
-            group_directory_installed: false,
-            local_topology_ready_sent: false,
-        };
-
-        tokio::spawn(async move {
-            controller_sender.run().await;
-        });
-        tokio::spawn(async move {
-            controller_receiver.run().await;
-        });
-
-        (
-            controller_interface,
-            lossless_runtime,
-            reporter,
-            flowstats_reporter,
-        )
-    }
-
-    pub async fn connect(
-        mut config: LocalConfig,
-    ) -> (
-        LocalConfig,
-        ProcessorHandle,
-        WebSocketStream<MaybeTlsStream<TcpStream>>,
-    ) {
-        let url = url::Url::parse(&config.controller_addr).unwrap();
-        let mut ws_stream: WebSocketStream<MaybeTlsStream<TcpStream>>;
-        let connect_timeout = Duration::from_millis(config.controller_connect_timeout_ms.max(1));
-
-        loop {
-            let connect_fut = connect_async(url.as_str());
-
-            match timeout(connect_timeout, connect_fut).await {
-                Ok(Ok((ws, _))) => {
-                    ws_stream = ws;
-                    info!("WebSocket handshake has been successfully completed.");
-                    break;
-                }
-                Ok(Err(e)) => {
-                    // Connection attempt failed quickly (e.g., refused, handshake error)
-                    warn!("Failed to connect to the controller: {}. Retrying...", e);
-                }
-                Err(_) => {
-                    // Timed out
-                    warn!(
-                        "Timed out attempting to connect to the controller after {:?}. Retrying...",
-                        connect_timeout
-                    );
-                }
-            }
-
-            // Linear backoff with small jitter (0 - 500ms)
-            let jitter_ms = rand::rng().random_range(0..500);
-            let backoff = Duration::from_secs(2) + Duration::from_millis(jitter_ms);
-
-            tokio::time::sleep(backoff).await;
-        }
-
-        let startup_msg = DataplaneToController::StartUp {
-            private_network_name: config.private_network_name.clone(),
-            private_network_addr: config.private_network_addr.clone()
-                + ":"
-                + &config.private_network_port.clone(),
-            public_network_addr: config.public_network_addr.clone()
-                + ":"
-                + &config.public_network_port.clone(),
-            node_id: config.node_id.to_string().parse().ok(),
-        };
-
-        ws_stream
-            .send(Message::binary(rmp_serde::to_vec(&startup_msg).unwrap()))
-            .await
-            .expect("Failed to send the startup message to the controller");
-
-        // waits for the controller's response
-        if let Some(response) = ws_stream.next().await {
-            // updates the local configuration with settings from the controller
-            config.update(response);
-        } else {
-            error!("No response has been received from controller.");
-        }
-
-        // starts the processor actor
-        let processors = ProcessorHandle::new(config.clone());
-
-        (config, processors, ws_stream)
-    }
-
-    /// Sends a message to the controller.
-    pub async fn send(&self, msg: DataplaneToController) {
-        if let Err(e) = self.northbridge_sender.send(msg) {
-            error!(
-                "Error sending messages to the controller interface actor: {}",
-                e
-            );
-        };
-    }
-
 ```
 
-```bash
-sed -n '330,520p' dataplane/src/node/controller/interface.rs
-```
+A repeated `AddNode` for the same address can reuse a link the node dialed
+or knew when its topology was ready. A changed address clears the remembered
+link scopes for that peer and invalidates the cached group routes.
+
+Identical routes leave running flows pinned to their paths. The node still
+counts the routes as installed and checks whether it can report ready.
 
 ```rust
-            match msg {
-                Message::Binary(data) => {
-                    let ctrl_msg: ControllerToDataplane =
-                        rmp_serde::from_slice(&data).expect("Failed to parse control message");
-                    self.process_control_msg(ctrl_msg).await;
-                }
-                Message::Pong(_) => {
-                    // received a ping message to keep the connection alive. Do nothing.
-                    continue;
-                }
-                _ => {
-                    error!("Received a message that is not a binary or a ping message.");
-                }
-            };
-        }
+ControllerToDataplane::InstallRoutes { routes } => {
+    // Reinstalling the same table would discard the route pins of running flows.
+    if self.routes.as_ref() != Some(&routes) {
+        self.processors.update_routing_table(routes.clone()).await;
+        self.processors.sync_workers().await;
+        self.routes = Some(routes);
     }
-
-    async fn process_control_msg(&mut self, msg: ControllerToDataplane) {
-        match msg {
-            ControllerToDataplane::AddNode {
-                remote_node_id,
-                remote_addr,
-            } => {
-                // creates a new persistent TCP connection to the remote node
-                self.expected_neighbor_count += 1;
-
-                let network_interface = NetworkInterfaceHandle::new_as_client(
-                    self.config.clone(),
-                    remote_node_id,
-                    remote_addr.clone(),
-                    self.processors.clone(),
-                    self.reporter.clone(),
-                )
-                .await;
-
-                let scheduler = SchedulerHandle::new(self.config.clone(), network_interface);
-
-                let _ = self.processors.add_node(remote_node_id, scheduler);
-
-                self.record_neighbor_connected(remote_node_id).await;
-            }
-
-            ControllerToDataplane::AddNodeAddress {
-                remote_node_id,
-                remote_addr,
-            } => self.set_node_address(remote_node_id, remote_addr).await,
-
-            ControllerToDataplane::SetLinkRate { node_id, spec } => {
-                info!(
-                    "The link rate from node {} to node {} is now set to {} bytes/second, with a bucket size of {} bytes.",
-                    self.config.node_id, node_id, spec.rate, spec.bucket_size,
-                );
-
-                self.processors.limit_rate(node_id, spec);
-            }
-
-            ControllerToDataplane::InstallRoutes { routes } => {
-                info!(
-                    "Installing {} routes on node {}.",
-                    routes.len(),
-                    self.config.node_id
-                );
-
-                self.processors.update_routing_table(routes).await;
-                self.routes_installed = true;
-                self.maybe_send_local_topology_ready().await;
-            }
-
-            ControllerToDataplane::AddFlows { flows } => {
-                let mut tcp_flows = Vec::new();
-                let mut lossless_flows = Vec::new();
-
-                for flow in &flows {
-                    match flow.flow_spec.transport {
-                        FlowTransport::Tcp => {
-                            if flow.src_node_id == self.config.node_id {
-                                // this node is the client for this flow
-                                tcp_flows.push(flow.clone());
-                            }
-                        }
-                        FlowTransport::LosslessUnicast => {
-                            if flow.src_node_id == self.config.node_id
-                                || flow.dst_node_id == self.config.node_id
-                            {
-                                lossless_flows.push(flow.clone());
-                            }
-                        }
-                    }
-                }
-
-                if !tcp_flows.is_empty() {
-                    if self.topology_ready {
-                        self.start_tcp_flows(tcp_flows);
-                    } else {
-                        info!(
-                            "Deferring {} user-space TCP flows on node {} until the topology is ready.",
-                            tcp_flows.len(),
-                            self.config.node_id
-                        );
-                        self.pending_tcp_flows.extend(tcp_flows.into_iter());
-                    }
-                }
-
-                if !lossless_flows.is_empty() {
-                    if self.topology_ready {
-                        info!(
-                            "Adding {} lossless unicast flows to node {}.",
-                            lossless_flows.len(),
-                            self.config.node_id
-                        );
-                        self.lossless_unicast.add_flows(lossless_flows);
-                    } else {
-                        info!(
-                            "Deferring {} lossless unicast flows on node {} until the topology is ready.",
-                            lossless_flows.len(),
-                            self.config.node_id
-                        );
-                        self.pending_lossless_flows.extend(lossless_flows);
-                    }
-                }
-            }
-
-            ControllerToDataplane::TopologyReady => {
-                info!(
-                    "Controller signaled that all nodes are connected; topology state is ready on node {}.",
-                    self.config.node_id
-                );
-
-                self.topology_ready = true;
-                self.lossless_runtime.set_topology_ready(true);
-
-                // Emit Python event so Python code can wait for topology ready
-                #[cfg(feature = "python-extension")]
-                if let Some(py_if) = self.python_handle().await {
-                    py_if.publish_event(PythonEvent::TopologyReady).await;
-                }
-
-                self.flush_pending_flows();
-            }
-
-            ControllerToDataplane::GroupCreated {
-                group_id,
-                group_ip,
-                src_node_id,
-            } => {
-                info!(
-                    "Registered multicast group {} ({}) owned by node {}.",
-                    group_id, group_ip, src_node_id
-                );
-
-                #[cfg(feature = "python-extension")]
-                if let Some(py_if) = self.python_handle().await {
-                    py_if
-                        .publish_event(PythonEvent::GroupCreated {
-                            group_id,
-                            src_node_id,
-                            group_ip,
-                        })
-                        .await;
-                }
-            }
-
-            ControllerToDataplane::InstallGroupDirectory { groups } => {
-                info!(
-                    "Installing multicast group directory ({} entries) on node {}.",
-                    groups.len(),
-                    self.config.node_id
-                );
-                self.processors.update_group_directory(groups.clone()).await;
-                self.group_ip_by_id.clear();
-                for entry in &groups {
-                    self.group_ip_by_id.insert(entry.group_id, entry.group_ip);
-                }
-
-                #[cfg(feature = "python-extension")]
-                if let Some(py_if) = self.python_handle().await {
-                    py_if
-                        .publish_event(PythonEvent::GroupDirectoryUpdated { entries: groups })
-                        .await;
-                }
-
-                self.group_directory_installed = true;
-                self.maybe_send_local_topology_ready().await;
+    self.routes_installed = true;
+    self.maybe_send_local_topology_ready().await;
+}
 ```
+
+An unchanged group route snapshot on reconnect keeps lossless admission
+open and still establishes missing tree links. Replayed state and readiness
+produce no extra Python events. Live group route updates still notify Python,
+even when the routes match.
+
+The node remembers every controller flow ID it accepts, including flows
+waiting for readiness. Restart the nodes after `--reset-db` or a database
+switch because IDs may repeat.
 
 ### Step 8. Follow a packet through the dataplane
 
@@ -2709,8 +1373,9 @@ A node accepts up to 256 simultaneous server flows. It allocates a slot only
 for a valid SYN. The tasks in `dataplane/src/node/flow/` wait for packets,
 queue space or the next TCP or pacing deadline. A connection with no
 handshake, data or acknowledgement progress expires after at most 100 seconds.
-Active flows continue if the controller disconnects. The nodes do not
-reconnect to report completions that occur after the disconnect.
+Active flows continue if the controller disconnects. The node reports
+completions after it reconnects, with the original start and finish times.
+An unfinished flow starts again from the beginning if its sending node restarts.
 
 The sender closes its write side after queuing the requested bytes or
 reaching the duration limit. TCP can still retransmit missing segments.
@@ -3998,9 +2663,9 @@ End-to-end runtime sequence recap:
 1. Controller starts, loads config/DB, and waits for websocket nodes.
 2. Dataplane starts, connects to controller, sends `StartUp`.
 3. Controller responds with startup config and peer topology hints.
-4. Controller installs routes/flows/groups; dataplane stages until topology-ready conditions are met.
+4. The controller sends rates, routes, groups and unfinished flows. Nodes start pending flows when ready.
 5. Dataplane local readers + processors + schedulers forward packets, while reporters push metrics and flow events upstream.
-6. DB notifications trigger incremental route/flow/group updates, keeping live nodes converged.
+6. Database notifications deliver live updates. After a disconnect, the node reconnects and receives its full state again.
 7. Python API can embed the same dataplane behavior in-process for experiments and tooling.
 
 Use this page as a code-first map when making changes: start from the step corresponding to your symptom and follow the adjacent modules in this exact order.

@@ -173,10 +173,18 @@ port = "5432"
 
 ### Restarts and new experiments
 
+Update the controller and all nodes together.
+
 The controller keeps the experiment by default. It loads configured routes, generated routes and flows only when **both** `routes` and `flows` are empty.
 
 If either table contains a row, the controller keeps the stored routes, flow IDs, completion state and metrics. It warns once if it skips configured routes or flows. The links and expected node count still come from the current configuration.
 
-To change routes or replay flows, use a new database or run `controller --reset-db` once. This drops and recreates the controller tables and loads the new experiment. Use it only on a disposable database. Do not enable reset in an automatically restarting service. See [environment variables](/docs/config/environment) for the equivalent startup setting.
+To resume the same experiment, restart the controller with the same settings and database. Nodes reconnect automatically. Each receives the connected peers it needs, link rates, routes, multicast state, unfinished flows involving it and the current readiness state. A running node skips flows it has already accepted. A restarted node starts its unfinished flows from the beginning.
+
+Restart the nodes after changing the topology or other controller settings. Some changes, such as the edge list, are absent from the startup reply. A node that detects a different reply logs the difference and keeps retrying with its original settings.
+
+Stop all nodes before using a new database or `--reset-db`, then start them again. Flow IDs can repeat across experiments. A running node could skip a new flow with an old ID or send queued metrics from the previous experiment. Even within one experiment, a network cut can lose about 30 seconds of metrics. A full node queue can drop additional messages.
+
+To change the initial routes or replay flows, use a new database or run `controller --reset-db` once. This drops and recreates the controller tables and loads the new experiment. Use it only on a disposable database. Do not enable reset in an automatically restarting service. See [environment variables](/docs/config/environment) for the equivalent startup setting.
 
 On startup, the controller upgrades existing `INTEGER` columns for `metrics.bytes` and `flows.flow_rate` to `BIGINT`. Allow time and disk space for PostgreSQL to rewrite large tables.
