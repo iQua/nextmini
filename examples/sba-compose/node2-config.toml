@@ -3,7 +3,7 @@ node_id = 2
 public_network_interface = "eno2"
 
 # Public IP address of Boston.
-public_network_addr = "142.150.238.6"
+public_network_addr = "192.0.2.3"
 
 private_network_name = "vm2-private"
 

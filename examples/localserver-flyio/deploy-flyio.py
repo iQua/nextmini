@@ -10,6 +10,7 @@ import argparse
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -93,7 +94,7 @@ def create_fly_config(template_path, output_path, app_name, config_path):
         f.write(content)
 
 
-def deploy_node(repo_root, script_dir, public_ip, node_id, vm_size=None):
+def deploy_node(repo_root, script_dir, public_ip, node_id, temp_dir, vm_size=None):
     """Deploy a single dataplane node."""
     app_name = f"nextmini-node-{node_id}"
 
@@ -104,8 +105,8 @@ def deploy_node(repo_root, script_dir, public_ip, node_id, vm_size=None):
     print()
 
     # Create temporary config files
-    tmp_node_config = f"/tmp/node-config-{node_id}.toml"
-    tmp_fly_config = f"/tmp/fly.node-{node_id}.toml"
+    tmp_node_config = f"{temp_dir}/node-config-{node_id}.toml"
+    tmp_fly_config = f"{temp_dir}/fly.node-{node_id}.toml"
 
     create_node_config(
         script_dir / "node-config.toml.template",
@@ -124,19 +125,8 @@ def deploy_node(repo_root, script_dir, public_ip, node_id, vm_size=None):
         abs_node_config,
     )
 
-    # Check if app exists
-    result = subprocess.run(
-        ["flyctl", "status", "-a", app_name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-
-    if result.returncode != 0:
-        print(f"Creating new app: {app_name}")
-        run_command(["flyctl", "apps", "create", app_name, "--org", "personal"])
-    else:
-        print(f"App exists: {app_name}")
+    # Creation fails if the app already exists. Never take over an existing app.
+    run_command(["flyctl", "apps", "create", app_name, "--org", "personal"])
 
     # Deploy
     print(f"Deploying {app_name}...")
@@ -169,10 +159,6 @@ def deploy_node(repo_root, script_dir, public_ip, node_id, vm_size=None):
     
     run_command(deploy_cmd)
 
-    # Clean up temp files
-    os.remove(tmp_node_config)
-    os.remove(tmp_fly_config)
-
     print(f"Node {node_id} deployed successfully!")
     return app_name
 
@@ -190,8 +176,8 @@ def main():
     parser.add_argument(
         "--nodes",
         type=int,
-        default=2,
-        help="Number of nodes to deploy (default: 2)",
+        default=10,
+        help="Number of nodes to deploy (default: 10)",
     )
     parser.add_argument(
         "--region", default="iad", help="Fly.io region (default: iad)"
@@ -226,7 +212,10 @@ def main():
     deployed_apps = []
     for i in range(1, args.nodes + 1):
         try:
-            app_name = deploy_node(repo_root, script_dir, args.public_ip, i, args.vm_size)
+            with tempfile.TemporaryDirectory() as temp_dir:
+                app_name = deploy_node(
+                    repo_root, script_dir, args.public_ip, i, temp_dir, args.vm_size
+                )
             deployed_apps.append(app_name)
         except Exception as e:
             print(f"Failed to deploy node {i}: {e}")

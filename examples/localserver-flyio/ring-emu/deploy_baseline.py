@@ -6,10 +6,10 @@ This deploys ONLY ringallreduce (no nextmini dataplane) to measure
 bare-metal performance on Fly.io native networking.
 
 Usage:
-    python3 deploy_baseline.py --nodes 7 --region sjc
+    python3 deploy_baseline.py --nodes 10 --region sjc
 
 After deployment:
-    python3 launch_ring_baseline.py --num-nodes 7
+    python3 run_baseline.py --num-nodes 10
 """
 
 import argparse
@@ -63,39 +63,22 @@ def deploy_node(node_num: int, region: str, memory: str, cpu_kind: str, cpus: in
     fly_toml_path = script_dir / f"fly.baseline-{node_num}.toml"
     fly_toml_path.write_text(fly_toml)
     
-    # Check if app exists
-    result = run(["flyctl", "apps", "list"], check=True)
-    app_exists = app_name in result.stdout
-    
-    if not app_exists:
-        print(f"  Creating new app {app_name}...")
-        run(["flyctl", "apps", "create", app_name, "--org", "personal"], check=True)
-    else:
-        print(f"  App {app_name} already exists")
-    
+    # Refuse to deploy over a pre-existing application.
+    run(["flyctl", "apps", "create", app_name, "--org", "personal"])
+
     # Deploy
     print(f"  Deploying to {app_name}...")
     # Use the parent directory for build context so Dockerfile.baseline can access ring-emu/
     parent_dir = script_dir.parent
     
-    # Copy Dockerfile.baseline to parent so it can access ring-emu/
-    dockerfile_content = (script_dir / "Dockerfile.baseline").read_text()
-    temp_dockerfile = parent_dir / "Dockerfile.baseline"
-    temp_dockerfile.write_text(dockerfile_content)
-    
-    try:
-        run([
-            "flyctl", "deploy",
-            "--config", str(fly_toml_path),
-            "--dockerfile", "Dockerfile.baseline",
-            "--app", app_name,
-            "--ha=false",  # Single instance
-        ], cwd=parent_dir, check=True)
-    finally:
-        # Clean up temp dockerfile
-        if temp_dockerfile.exists():
-            temp_dockerfile.unlink()
-    
+    run([
+        "flyctl", "deploy",
+        "--config", str(fly_toml_path),
+        "--dockerfile", str(script_dir / "Dockerfile.baseline"),
+        "--app", app_name,
+        "--ha=false",
+    ], cwd=parent_dir)
+
     print(f"{app_name} deployed")
     
     return app_name
@@ -108,8 +91,8 @@ def main():
     parser.add_argument(
         "--nodes",
         type=int,
-        default=7,
-        help="Number of nodes to deploy (default: 7)"
+        default=10,
+        help="Number of nodes to deploy (default: 10)"
     )
     parser.add_argument(
         "--region",
@@ -170,7 +153,7 @@ def main():
     print(f"   1. Wait ~30 seconds for nodes to be ready")
     print(f"   2. Run baseline test:")
     print(f"      cd {script_dir}")
-    print(f"      python3 launch_ring_baseline.py --num-nodes {args.nodes}")
+    print(f"      python3 run_baseline.py --num-nodes {args.nodes}")
     print()
 
 

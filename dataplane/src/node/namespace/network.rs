@@ -1,11 +1,11 @@
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::process::Command;
 use std::process::Stdio;
-use std::sync::OnceLock;
-use std::{fmt, net::Ipv4Addr, str::FromStr, sync::Arc, time::Instant};
+use std::{fmt, net::Ipv4Addr, str::FromStr, time::Instant};
 
 use futures_util::TryStreamExt;
+use rtnetlink::packet_route::link::{LinkAttribute, LinkMessage};
 use rtnetlink::{
     AddressHandle, Handle, LinkBridge, LinkUnspec, LinkVeth, RouteMessageBuilder, new_connection,
 };
@@ -51,23 +51,6 @@ impl From<std::io::Error> for NetworkError {
     fn from(err: std::io::Error) -> Self {
         NetworkError::Other(err)
     }
-}
-
-static GLOBAL_NETLINK: OnceLock<Arc<Handle>> = OnceLock::new();
-
-async fn get_global_handle() -> Result<Arc<Handle>, NetworkError> {
-    if let Some(h) = GLOBAL_NETLINK.get() {
-        return Ok(h.clone());
-    }
-
-    // initializes once (synchronous new_connection call)
-    let (connection, handle, _) = new_connection()?;
-    tokio::spawn(connection);
-
-    let arc = Arc::new(handle);
-    let _ = GLOBAL_NETLINK.set(arc.clone());
-
-    Ok(arc)
 }
 
 async fn new_connection_with_timeout(
@@ -117,270 +100,376 @@ async fn new_connection_with_timeout(
     ))
 }
 
-pub async fn prepare_net(
-    bridge_name: String,
-    bridge_ip: &str,
-    subnet: u8,
-    idx: usize,
-) -> Result<(u32, u32, u32), NetworkError> {
-    let handle = get_global_handle().await?;
-
-    // creates the bridge if it does not exist
-    let bridge_idx = match get_bridge_idx(&handle, bridge_name.clone()).await {
-        Ok(idx) => idx,
-        Err(_) => create_bridge(bridge_name, bridge_ip, subnet).await?,
-    };
-
-    let (veth_idx, veth2_idx) = create_veth_pair(bridge_idx, idx).await?;
-
-    Ok((bridge_idx, veth_idx, veth2_idx))
+// A successful exclusive add establishes ownership. Keep the name even if the
+// following lookup fails, so that partial setup also has a cleanup path.
+struct OwnedLink {
+    name: String,
+    index: Option<u32>,
 }
 
-async fn get_bridge_idx(handle: &Handle, bridge_name: String) -> Result<u32, NetworkError> {
-    // retrieves bridge index
-    let bridge_idx = handle
-        .link()
-        .get()
-        .match_name(bridge_name)
-        .execute()
-        .try_next()
-        .await?
-        .ok_or_else(|| NetworkError::OperationError("Failed to get bridge index.".to_string()))?
-        .header
-        .index;
-
-    Ok(bridge_idx)
+pub(super) struct RunNetwork {
+    handle: Handle,
+    tag: String,
+    group: u32,
+    links: Vec<OwnedLink>,
+    delete_rules: Vec<Vec<String>>,
+    forwarding_lock: Option<fs::File>,
+    restore_forwarding: bool,
 }
 
-// Create and bring up a bridge.
-async fn create_bridge(name: String, bridge_ip: &str, subnet: u8) -> Result<u32, NetworkError> {
-    let handle = get_global_handle().await?;
-
-    handle
-        .link()
-        .add(LinkBridge::new(&name).build())
-        .execute()
-        .await
-        .map_err(|e| {
-            NetworkError::OperationError(format!(
-                "Create bridge with name {} failed: {}.",
-                name.clone(),
-                e
-            ))
-        })?;
-
-    let bridge_idx = handle
-        .link()
-        .get()
-        .match_name(name)
-        .execute()
-        .try_next()
-        .await?
-        .ok_or_else(|| NetworkError::OperationError("Failed to get bridge index.".to_string()))?
-        .header
-        .index;
-
-    // adds ip address to bridge
-    let bridge_addr = std::net::IpAddr::V4(Ipv4Addr::from_str(bridge_ip)?);
-    AddressHandle::new((*handle).clone())
-        .add(bridge_idx, bridge_addr, subnet)
-        .execute()
-        .await
-        .map_err(|e| {
-            NetworkError::OperationError(format!("Add IP address to bridge failed: {}.", e))
-        })?;
-
-    // sets bridge up
-    handle
-        .link()
-        .set(LinkUnspec::new_with_index(bridge_idx).up().build())
-        .execute()
-        .await
-        .map_err(|e| {
-            NetworkError::OperationError(format!(
-                "Set bridge with idx {} to up failed: {}.",
-                bridge_idx, e
-            ))
-        })?;
-
-    Ok(bridge_idx)
-}
-
-async fn create_veth_pair(bridge_idx: u32, idx: usize) -> Result<(u32, u32), NetworkError> {
-    let handle = get_global_handle().await?;
-
-    // creates veth interfaces with unique names based on idx
-    let veth: String = format!("veth{}a", idx);
-    let veth_2: String = format!("veth{}b", idx);
-
-    handle
-        .link()
-        .add(LinkVeth::new(&veth, &veth_2).build())
-        .execute()
-        .await
-        .map_err(|e| {
-            NetworkError::OperationError(format!(
-                "Create veth pair {} and {} failed: {}.",
-                veth, veth_2, e
-            ))
-        })?;
-
-    let veth_idx = handle
-        .link()
-        .get()
-        .match_name(veth.clone())
-        .execute()
-        .try_next()
-        .await?
-        .ok_or_else(|| NetworkError::OperationError("Failed to get veth index.".to_string()))?
-        .header
-        .index;
-
-    let veth_2_idx = handle
-        .link()
-        .get()
-        .match_name(veth_2.clone())
-        .execute()
-        .try_next()
-        .await?
-        .ok_or_else(|| NetworkError::OperationError("Failed to get veth index.".to_string()))?
-        .header
-        .index;
-
-    // sets master veth to bridge (attach to bridge BEFORE bringing up)
-    handle
-        .link()
-        .set(
-            LinkUnspec::new_with_index(veth_idx)
-                .controller(bridge_idx)
-                .build(),
-        )
-        .execute()
-        .await
-        .map_err(|e| {
-            NetworkError::OperationError(format!(
-                "Set veth with idx {} to bridge with idx {} failed: {}.",
-                veth_idx, bridge_idx, e
-            ))
-        })?;
-
-    // sets master veth up AFTER attaching to bridge
-    // sets master veth to bridge (attach to bridge but DON'T bring up yet)
-    // The veth master side should only be brought up AFTER the peer side is up
-    // to avoid NO-CARRIER state during the race condition window
-    Ok((veth_idx, veth_2_idx))
-}
-
-pub async fn join_veth_to_ns(veth_idx: u32, pid: u32) -> Result<(), NetworkError> {
-    let handle = get_global_handle().await?;
-
-    // sets veth to the process network namespace
-    handle
-        .link()
-        .set(
-            LinkUnspec::new_with_index(veth_idx)
-                .setns_by_pid(pid)
-                .build(),
-        )
-        .execute()
-        .await
-        .map_err(|e| {
-            NetworkError::OperationError(format!(
-                "Set veth with idx {} to process with pid {} failed: {}.",
-                veth_idx, pid, e
-            ))
-        })?;
-
-    Ok(())
-}
-
-pub async fn bring_up_master_veth(veth_idx: u32) -> Result<(), NetworkError> {
-    let handle = get_global_handle().await?;
-
-    // brings up the master veth interface
-    // Note: It's safe to bring this up now even if peer isn't ready yet,
-    // as the carrier state will update automatically when peer comes up
-    handle
-        .link()
-        .set(LinkUnspec::new_with_index(veth_idx).up().build())
-        .execute()
-        .await
-        .map_err(|e| {
-            NetworkError::OperationError(format!(
-                "Set master veth with idx {} to up failed: {}.",
-                veth_idx, e
-            ))
-        })?;
-
-    Ok(())
-}
-
-/// Waits for a veth interface to establish carrier (link to peer).
-/// Uses both interface flags and operstate to determine carrier. Also falls
-/// back to checking /sys/class/net/<ifname>/carrier when available.
-pub async fn wait_for_veth_carrier(
-    veth_idx: u32,
-    max_retries: u32,
-    retry_interval_ms: u64,
-) -> Result<(), NetworkError> {
-    let handle = get_global_handle().await?;
-
-    info!(
-        "Waiting for veth interface {} to establish carrier.",
-        veth_idx
-    );
-
-    for attempt in 1..=max_retries {
-        match handle
-            .link()
-            .get()
-            .match_index(veth_idx)
-            .execute()
-            .try_next()
-            .await
-        {
-            Ok(Some(link)) => {
-                // Checks if the link has carrier
-                // In rtnetlink, we can check the operstate or flags
-                // IFF_LOWER_UP (0x10000) indicates carrier is present
-                let has_carrier = (link.header.flags.bits() & 0x10000) != 0;
-
-                if has_carrier {
-                    info!(
-                        "Veth interface {} established carrier after {} attempts.",
-                        veth_idx, attempt
-                    );
-                    return Ok(());
-                }
-
-                // logs progress in the rare cases where more than 10 attempts were tried
-                if attempt % 10 == 0 {
-                    info!(
-                        "Waiting for veth {} carrier (attempt {} out of {}).",
-                        veth_idx, attempt, max_retries
-                    );
-                }
-            }
-            Ok(None) => {
-                return Err(NetworkError::OperationError(format!(
-                    "Veth interface {} not found.",
-                    veth_idx
-                )));
-            }
-            Err(e) => {
-                error!("Error checking veth {} carrier: {}.", veth_idx, e);
-            }
-        }
-
-        sleep(Duration::from_millis(retry_interval_ms)).await;
+impl RunNetwork {
+    pub(super) fn new(launcher: nix::unistd::Pid) -> Result<Self, NetworkError> {
+        let (connection, handle, _) = new_connection()?;
+        tokio::spawn(connection);
+        Ok(Self {
+            handle,
+            tag: format!("nextmini:{launcher}"),
+            group: rand::random_range(1..=i32::MAX as u32),
+            links: Vec::new(),
+            delete_rules: Vec::new(),
+            forwarding_lock: None,
+            restore_forwarding: false,
+        })
     }
 
-    Err(NetworkError::OperationError(format!(
-        "Veth interface {} failed to establish carrier after {} attempts ({} seconds).",
-        veth_idx,
-        max_retries,
-        (max_retries as u64 * retry_interval_ms) / 1000
-    )))
+    async fn add_link(
+        &mut self,
+        name: &str,
+        mut message: LinkMessage,
+    ) -> Result<u32, NetworkError> {
+        // RTM_NEWLINK uses CREATE | EXCL. Never adopt or retry over a namesake.
+        // Linux applies the group during creation but can ignore IFLA_IFALIAS.
+        message.attributes.push(LinkAttribute::Group(self.group));
+        self.handle
+            .link()
+            .add(message)
+            .execute()
+            .await
+            .map_err(|e| {
+                NetworkError::OperationError(format!("Could not create link '{name}': {e}"))
+            })?;
+        self.links.push(OwnedLink {
+            name: name.into(),
+            index: None,
+        });
+        let link = self
+            .handle
+            .link()
+            .get()
+            .match_name(name)
+            .execute()
+            .try_next()
+            .await?
+            .ok_or_else(|| NetworkError::OperationError(format!("Missing new link '{name}'")))?;
+        if !self.owns(&link) {
+            return Err(NetworkError::OperationError(format!(
+                "Link '{name}' changed during setup"
+            )));
+        }
+        let index = link.header.index;
+        self.links.last_mut().unwrap().index = Some(index);
+        self.handle
+            .link()
+            .set(LinkUnspec::new_with_index(index).alias(&self.tag).build())
+            .execute()
+            .await?;
+        Ok(index)
+    }
+
+    fn owns(&self, link: &LinkMessage) -> bool {
+        link.attributes
+            .iter()
+            .any(|attr| matches!(attr, LinkAttribute::Group(id) if *id == self.group))
+    }
+
+    pub(super) async fn create_bridge(
+        &mut self,
+        name: &str,
+        ip: Ipv4Addr,
+        subnet: u8,
+    ) -> Result<u32, NetworkError> {
+        let bridge = LinkBridge::new(name).build();
+        let index = self.add_link(name, bridge).await?;
+        self.handle
+            .address()
+            .add(index, ip.into(), subnet)
+            .execute()
+            .await?;
+        self.bring_up(index).await?;
+        Ok(index)
+    }
+
+    // A full bridge can be retried on the next shard. A name clash is fatal.
+    pub(super) async fn create_veth(
+        &mut self,
+        bridge: u32,
+        name: &str,
+        peer: &str,
+    ) -> Result<Option<(u32, u32)>, NetworkError> {
+        let pair = LinkVeth::new(name, peer).build();
+        let index = self.add_link(name, pair).await?;
+        let peer_index = self
+            .handle
+            .link()
+            .get()
+            .match_name(peer)
+            .execute()
+            .try_next()
+            .await?
+            .ok_or_else(|| NetworkError::OperationError(format!("Missing veth peer '{peer}'")))?
+            .header
+            .index;
+        let result = self
+            .handle
+            .link()
+            .set(LinkUnspec::new_with_index(index).controller(bridge).build())
+            .execute()
+            .await;
+        if let Err(rtnetlink::Error::NetlinkError(ref e)) = result
+            && e.to_io().raw_os_error() == Some(nix::libc::EXFULL)
+        {
+            self.remove_link(self.links.last().unwrap()).await?;
+            self.links.pop();
+            return Ok(None);
+        }
+        result?;
+        Ok(Some((index, peer_index)))
+    }
+
+    pub(super) async fn join_veth_to_ns(&self, index: u32, pid: u32) -> Result<(), NetworkError> {
+        self.handle
+            .link()
+            .set(LinkUnspec::new_with_index(index).setns_by_pid(pid).build())
+            .execute()
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn bring_up(&self, index: u32) -> Result<(), NetworkError> {
+        self.handle
+            .link()
+            .set(LinkUnspec::new_with_index(index).up().build())
+            .execute()
+            .await?;
+        Ok(())
+    }
+
+    async fn remove_link(&self, link: &OwnedLink) -> Result<(), NetworkError> {
+        let request = self.handle.link().get();
+        let request = match link.index {
+            Some(index) => request.match_index(index),
+            None => request.match_name(&link.name),
+        };
+        // The kernel normally removes a veth when its peer's namespace exits.
+        match request.execute().try_next().await {
+            Ok(Some(current)) if self.owns(&current) => {
+                self.handle
+                    .link()
+                    .del(current.header.index)
+                    .execute()
+                    .await?;
+            }
+            Ok(_) => {}
+            Err(rtnetlink::Error::NetlinkError(e))
+                if e.to_io().raw_os_error() == Some(nix::libc::ENODEV) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn enable_forwarding(&mut self) -> Result<(), NetworkError> {
+        const PATH: &str = "/proc/sys/net/ipv4/ip_forward";
+        // A second opt-in run must not depend on a setting we will undo on exit.
+        let lock = fs::File::open(PATH)?;
+        lock.try_lock()
+            .map_err(|e| NetworkError::OperationError(format!("Cannot reserve {PATH}: {e}")))?;
+        self.forwarding_lock = Some(lock);
+        if fs::read_to_string(PATH)?.trim() == "0" {
+            fs::write(PATH, "1")?;
+            self.restore_forwarding = true;
+        }
+        Ok(())
+    }
+
+    fn add_rule(&mut self, table: &str, chain: &str, args: &[&str]) -> Result<(), NetworkError> {
+        let status = Command::new("iptables")
+            .args(["-w", "2", "-t", table, "-C", chain])
+            .args(args)
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            return Ok(());
+        }
+        let action = if table == "nat" { "-A" } else { "-I" };
+        let mut rule = vec![
+            "-w",
+            "2",
+            "-t",
+            table,
+            action,
+            chain,
+            "-m",
+            "comment",
+            "--comment",
+            &self.tag,
+        ];
+        rule.extend_from_slice(args);
+        if status.code() != Some(1) || !Command::new("iptables").args(&rule).status()?.success() {
+            return Err(NetworkError::OperationError(format!(
+                "Could not install {table} {chain} rule"
+            )));
+        }
+        rule[4] = "-D";
+        self.delete_rules
+            .push(rule.into_iter().map(String::from).collect());
+        Ok(())
+    }
+
+    pub(super) fn add_forward_rules(
+        &mut self,
+        bridge: &str,
+        outbound: &str,
+    ) -> Result<(), NetworkError> {
+        self.add_rule(
+            "filter",
+            "FORWARD",
+            &["-i", bridge, "-o", bridge, "-j", "ACCEPT"],
+        )?;
+        self.add_rule(
+            "filter",
+            "FORWARD",
+            &["-i", bridge, "-o", outbound, "-j", "ACCEPT"],
+        )?;
+        self.add_rule(
+            "filter",
+            "FORWARD",
+            &[
+                "-i",
+                outbound,
+                "-o",
+                bridge,
+                "-m",
+                "state",
+                "--state",
+                "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT",
+            ],
+        )
+    }
+
+    pub(super) fn add_nat(&mut self, cidr: &str, outbound: &str) -> Result<(), NetworkError> {
+        self.add_rule(
+            "nat",
+            "POSTROUTING",
+            &["-s", cidr, "-o", outbound, "-j", "MASQUERADE"],
+        )
+    }
+
+    pub(super) async fn cleanup(&self) {
+        for rule in self.delete_rules.iter().rev() {
+            if !Command::new("iptables")
+                .args(rule)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                error!(?rule, "Failed to remove namespace rule");
+            }
+        }
+        if self.restore_forwarding
+            && let Err(e) = fs::write("/proc/sys/net/ipv4/ip_forward", "0")
+        {
+            error!("Failed to restore IPv4 forwarding: {e}");
+        }
+        for link in self.links.iter().rev() {
+            if let Err(e) = self.remove_link(link).await {
+                error!("Failed to remove namespace link '{}': {e}", link.name);
+            }
+        }
+    }
+}
+
+pub(super) fn outbound_interface() -> Result<String, NetworkError> {
+    let output = Command::new("ip")
+        .args(["-4", "route", "show", "default"])
+        .output()?;
+    let route = String::from_utf8_lossy(&output.stdout);
+    route
+        .split_whitespace()
+        .skip_while(|word| *word != "dev")
+        .nth(1)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            NetworkError::OperationError("No default IPv4 interface for forwarding or NAT".into())
+        })
+}
+
+impl RunNetwork {
+    pub(super) async fn wait_for_veth_carrier(
+        &self,
+        veth_idx: u32,
+        max_retries: u32,
+        retry_interval_ms: u64,
+    ) -> Result<(), NetworkError> {
+        let handle = &self.handle;
+
+        info!(
+            "Waiting for veth interface {} to establish carrier.",
+            veth_idx
+        );
+
+        for attempt in 1..=max_retries {
+            match handle
+                .link()
+                .get()
+                .match_index(veth_idx)
+                .execute()
+                .try_next()
+                .await
+            {
+                Ok(Some(link)) => {
+                    // Checks if the link has carrier
+                    // In rtnetlink, we can check the operstate or flags
+                    // IFF_LOWER_UP (0x10000) indicates carrier is present
+                    let has_carrier = (link.header.flags.bits() & 0x10000) != 0;
+
+                    if has_carrier {
+                        info!(
+                            "Veth interface {} established carrier after {} attempts.",
+                            veth_idx, attempt
+                        );
+                        return Ok(());
+                    }
+
+                    // logs progress in the rare cases where more than 10 attempts were tried
+                    if attempt % 10 == 0 {
+                        info!(
+                            "Waiting for veth {} carrier (attempt {} out of {}).",
+                            veth_idx, attempt, max_retries
+                        );
+                    }
+                }
+                Ok(None) => {
+                    return Err(NetworkError::OperationError(format!(
+                        "Veth interface {} not found.",
+                        veth_idx
+                    )));
+                }
+                Err(e) => {
+                    error!("Error checking veth {} carrier: {}.", veth_idx, e);
+                }
+            }
+
+            sleep(Duration::from_millis(retry_interval_ms)).await;
+        }
+
+        Err(NetworkError::OperationError(format!(
+            "Veth interface {} failed to establish carrier after {} attempts ({} seconds).",
+            veth_idx,
+            max_retries,
+            (max_retries as u64 * retry_interval_ms) / 1000
+        )))
+    }
 }
 
 pub async fn setup_veth_peer(veth_idx: u32, ns_ip: &str, subnet: u8) -> Result<(), NetworkError> {
@@ -501,237 +590,4 @@ pub async fn add_default_route(veth_idx: u32, gateway_ip: &str) -> Result<(), Ne
             )))
         }
     }
-}
-
-/// Enable IPv4 forwarding on the host if disabled.
-pub fn ensure_ip_forward_enabled() -> Result<(), NetworkError> {
-    match fs::read_to_string("/proc/sys/net/ipv4/ip_forward") {
-        Ok(content) if content.trim() == "1" => Ok(()),
-        _ => {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .open("/proc/sys/net/ipv4/ip_forward")
-                .map_err(NetworkError::Other)?;
-            f.write_all(b"1").map_err(NetworkError::Other)?;
-            info!("Enabled net.ipv4.ip_forward=1.");
-            Ok(())
-        }
-    }
-}
-
-/// Add iptables FORWARD rules for namespace bridge traffic.
-pub fn ensure_forward_rules(bridge_name: &str, outbound_if: &str) -> Result<(), NetworkError> {
-    // Bridged namespace traffic can traverse the host FORWARD chain when br_netfilter is enabled.
-    // Accept intra-bridge forwarding so namespace nodes can reach each other on hosts with a
-    // default DROP policy.
-    let check_bridge = Command::new("iptables")
-        .args([
-            "-C",
-            "FORWARD",
-            "-i",
-            bridge_name,
-            "-o",
-            bridge_name,
-            "-j",
-            "ACCEPT",
-        ])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(NetworkError::Other)?;
-    if !check_bridge.success() {
-        let add_bridge = Command::new("iptables")
-            .args([
-                "-I",
-                "FORWARD",
-                "1",
-                "-i",
-                bridge_name,
-                "-o",
-                bridge_name,
-                "-j",
-                "ACCEPT",
-            ])
-            .status()
-            .map_err(NetworkError::Other)?;
-        if !add_bridge.success() {
-            error!(
-                "Failed to apply iptables FORWARD rule: -i {} -o {} -j ACCEPT.",
-                bridge_name, bridge_name
-            );
-        }
-    }
-
-    // First rule: isobr0 -> outbound: ACCEPT
-    let check1 = Command::new("iptables")
-        .args([
-            "-C",
-            "FORWARD",
-            "-i",
-            bridge_name,
-            "-o",
-            outbound_if,
-            "-j",
-            "ACCEPT",
-        ])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(NetworkError::Other)?;
-    if !check1.success() {
-        let add1 = Command::new("iptables")
-            .args([
-                "-I",
-                "FORWARD",
-                "1",
-                "-i",
-                bridge_name,
-                "-o",
-                outbound_if,
-                "-j",
-                "ACCEPT",
-            ])
-            .status()
-            .map_err(NetworkError::Other)?;
-        if !add1.success() {
-            error!(
-                "Failed to apply iptables FORWARD rule: -i {} -o {} -j ACCEPT.",
-                bridge_name, outbound_if
-            );
-        }
-    }
-
-    // Second rule: outbound -> isobr0 RELATED,ESTABLISHED: ACCEPT
-    let check2 = Command::new("iptables")
-        .args([
-            "-C",
-            "FORWARD",
-            "-i",
-            outbound_if,
-            "-o",
-            bridge_name,
-            "-m",
-            "state",
-            "--state",
-            "RELATED,ESTABLISHED",
-            "-j",
-            "ACCEPT",
-        ])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(NetworkError::Other)?;
-    if !check2.success() {
-        let add2 = Command::new("iptables")
-            .args([
-                "-I",
-                "FORWARD",
-                "1",
-                "-i",
-                outbound_if,
-                "-o",
-                bridge_name,
-                "-m",
-                "state",
-                "--state",
-                "RELATED,ESTABLISHED",
-                "-j",
-                "ACCEPT",
-            ])
-            .status()
-            .map_err(NetworkError::Other)?;
-        if !add2.success() {
-            error!(
-                "Failed to apply iptables FORWARD rule: -i {} -o {} -m state --state RELATED,ESTABLISHED -j ACCEPT.",
-                outbound_if, bridge_name
-            );
-        }
-    }
-
-    Ok(())
-}
-
-/// Add a MASQUERADE rule for the namespace subnet on the given outbound interface.
-pub fn ensure_nat_masquerade(subnet_cidr: &str, outbound_if: &str) -> Result<(), NetworkError> {
-    let check = Command::new("iptables")
-        .args([
-            "-t",
-            "nat",
-            "-C",
-            "POSTROUTING",
-            "-s",
-            subnet_cidr,
-            "-o",
-            outbound_if,
-            "-j",
-            "MASQUERADE",
-        ])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(NetworkError::Other)?;
-    if !check.success() {
-        let add = Command::new("iptables")
-            .args([
-                "-t",
-                "nat",
-                "-A",
-                "POSTROUTING",
-                "-s",
-                subnet_cidr,
-                "-o",
-                outbound_if,
-                "-j",
-                "MASQUERADE",
-            ])
-            .status()
-            .map_err(NetworkError::Other)?;
-        if !add.success() {
-            error!(
-                "Failed to ensure NAT MASQUERADE on {} via {}.",
-                subnet_cidr, outbound_if
-            );
-        }
-    }
-    Ok(())
-}
-
-// TODO: Remove NAT rules during namespace cleanup.
-
-pub async fn delete_namespace(bridge_idx: u32) -> Result<(), NetworkError> {
-    let handle = get_global_handle().await?;
-
-    handle.link().del(bridge_idx).execute().await.map_err(|e| {
-        NetworkError::OperationError(format!(
-            "Delete bridge with idx {} failed: {}.",
-            bridge_idx, e
-        ))
-    })?;
-
-    Ok(())
-}
-
-pub async fn delete_link_by_name(link_name: &str) -> Result<(), NetworkError> {
-    let handle = get_global_handle().await?;
-
-    let Some(link) = handle
-        .link()
-        .get()
-        .match_name(link_name.to_string())
-        .execute()
-        .try_next()
-        .await?
-    else {
-        return Ok(());
-    };
-
-    handle
-        .link()
-        .del(link.header.index)
-        .execute()
-        .await
-        .map_err(|e| {
-            NetworkError::OperationError(format!(
-                "Delete link '{}' with idx {} failed: {}.",
-                link_name, link.header.index, e
-            ))
-        })?;
-
-    Ok(())
 }

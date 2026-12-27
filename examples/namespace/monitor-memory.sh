@@ -2,11 +2,12 @@
 set -euo pipefail
 
 # Memory monitoring script for namespace experiments
-# Usage: monitor-memory.sh <n_nodes> <signal_file> <report_file>
+# Usage: monitor-memory.sh <n_nodes> <tmux_signal> <report_file> <compose_file>
 
 n_nodes="${1:-0}"
-signal_file="${2:-}"
+signal_name="${2:-}"
 memory_report="${3:-memory-report.txt}"
+compose_file="${4:-$(dirname "${BASH_SOURCE[0]}")/docker-compose.yml}"
 
 node_count="$n_nodes"
 if [[ "$node_count" == "0" ]]; then
@@ -24,7 +25,6 @@ while ! nc -z localhost 3000 2>/dev/null; do
   sleep 1
 done
 echo "Controller is ready."
-sleep 1
 
 # Record memory before nodes connect
 echo ""
@@ -35,11 +35,11 @@ mem_before=$(free -b | awk '/Mem:/ {print $3}')
 # Follow controller logs from the moment we signal the dataplane.
 since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-# Signal dataplane to start (if signal file specified)
-if [[ -n "$signal_file" ]]; then
+# Release the dataplane only after taking the baseline.
+if [[ -n "$signal_name" ]]; then
   echo ""
   echo "Signaling dataplane to start..."
-  touch "$signal_file"
+  tmux wait-for -S "$signal_name"
 fi
 
 # Wait for all nodes to connect
@@ -51,7 +51,7 @@ while true; do
   # and process substitution doesn't reliably trip `set -e`, causing the script to fall through
   # into the "AFTER" and "Summary" sections prematurely.
   line="$(
-    docker logs --since "$since" controller 2>&1 \
+    docker compose -f "$compose_file" logs --since "$since" controller 2>&1 \
       | grep -F "All dataplane nodes have connected" \
       | tail -n 1 || true
   )"
@@ -66,13 +66,11 @@ while true; do
 
   # If the controller container is missing or stopped, keep waiting (and keep the pane open)
   # so the user can see the failure and intervene (e.g. fix sudo prompt / restart compose).
-  if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'controller'; then
+  if ! docker compose -f "$compose_file" ps --services --status running controller 2>/dev/null | grep -qx 'controller'; then
     echo "Controller container is not running yet; waiting..."
   fi
   sleep 1
 done
-
-sleep 1
 
 # Record memory after nodes connect
 echo ""

@@ -11,8 +11,6 @@ log_level="${RUST_LOG:-info}"
 binary_path="${NEXTMINI_BIN:-${root_dir}/target/release/nextmini}"
 cargo_bin="${CARGO_BIN:-}"
 no_build="false"
-sysctl_only="false"
-apply_sysctl_tuning="true"
 skip_generate="false"
 startup_timeout_seconds="900"
 
@@ -43,8 +41,6 @@ Options:
   --no-build        Skip cargo build and run the existing binary.
   --session NAME    tmux session name (default: nextmini-ns-flow).
   --no-generate     Do not rewrite config files (skip generate.py).
-  --sysctl-only     Apply sysctl tuning and exit.
-  --no-sysctl       Skip sysctl tuning.
   -h, --help        Show this help.
 EOF
 }
@@ -122,38 +118,6 @@ configure_cargo_build() {
   cargo_available="true"
 }
 
-apply_sysctl() {
-  if [[ "$(uname -s)" != "Linux" ]]; then
-    echo "sysctl tuning is only supported on Linux; skipping." >&2
-    return 0
-  fi
-
-  local sudo_cmd=()
-  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-    if ! command -v sudo >/dev/null 2>&1; then
-      echo "sudo is required to apply sysctl tuning, but sudo was not found." >&2
-      return 1
-    fi
-    sudo_cmd=(sudo)
-    sudo -v
-  fi
-
-  local args=(
-    net.ipv4.neigh.default.gc_thresh1=32768
-    net.ipv4.neigh.default.gc_thresh2=65536
-    net.ipv4.neigh.default.gc_thresh3=131072
-    net.core.somaxconn=131070
-    net.core.netdev_max_backlog=262144
-    net.core.netdev_budget=2400
-    net.core.rmem_max=536870912
-    net.core.wmem_max=536870912
-    net.core.rmem_default=2097152
-    net.core.wmem_default=2097152
-  )
-
-  "${sudo_cmd[@]}" sysctl -w "${args[@]}"
-}
-
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --n-nodes) n_nodes="${2:-}"; shift 2 ;;
@@ -168,21 +132,10 @@ while [[ $# -gt 0 ]]; do
     --no-build) no_build="true"; shift ;;
     --session) session_name="${2:-}"; shift 2 ;;
     --no-generate) skip_generate="true"; shift ;;
-    --sysctl-only) sysctl_only="true"; shift ;;
-    --no-sysctl) apply_sysctl_tuning="false"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
 done
-
-if [[ "$sysctl_only" == "true" ]]; then
-  apply_sysctl
-  exit 0
-fi
-
-if [[ "$apply_sysctl_tuning" == "true" ]]; then
-  apply_sysctl
-fi
 
 configure_cargo_build
 
@@ -281,25 +234,26 @@ if [[ "$no_build" != "true" ]]; then
   fi
 fi
 
+compose_exec="$compose_bin -f $(shell_quote "$compose_file") exec -T"
 dataplane_cmd+=" && echo 'Waiting for Postgres to accept connections...'"
-dataplane_cmd+=" && for ((i=1; i<=${startup_timeout_seconds}; i++)); do docker exec postgres pg_isready -U pgusr -d nextmini >/dev/null 2>&1 && break; sleep 1; done"
-dataplane_cmd+=" && docker exec postgres pg_isready -U pgusr -d nextmini >/dev/null 2>&1 || (echo 'Timed out waiting for postgres container (pg_isready).' >&2; exit 1)"
+dataplane_cmd+=" && for ((i=1; i<=${startup_timeout_seconds}; i++)); do $compose_exec postgres pg_isready -U pgusr -d nextmini >/dev/null 2>&1 && break; sleep 1; done"
+dataplane_cmd+=" && $compose_exec postgres pg_isready -U pgusr -d nextmini >/dev/null 2>&1 || (echo 'Timed out waiting for postgres container (pg_isready).' >&2; exit 1)"
 
 if [[ -n "$expected_routes" && "$expected_routes" =~ ^[0-9]+$ && "$expected_routes" -gt 0 ]]; then
   dataplane_cmd+=" && echo 'Waiting for controller to seed ${expected_routes} routes in Postgres...'"
-  dataplane_cmd+=" && for ((i=1; i<=${startup_timeout_seconds}; i++)); do docker exec postgres psql -U pgusr -d nextmini -tAc 'SELECT COUNT(*) FROM routes;' 2>/dev/null | tr -d '[:space:]' | grep -qx '${expected_routes}' && break; sleep 1; done"
-  dataplane_cmd+=" && docker exec postgres psql -U pgusr -d nextmini -tAc 'SELECT COUNT(*) FROM routes;' 2>/dev/null | tr -d '[:space:]' | grep -qx '${expected_routes}' || (echo 'Timed out waiting for controller to seed routes.' >&2; exit 1)"
+  dataplane_cmd+=" && for ((i=1; i<=${startup_timeout_seconds}; i++)); do $compose_exec postgres psql -U pgusr -d nextmini -tAc 'SELECT COUNT(*) FROM routes;' 2>/dev/null | tr -d '[:space:]' | grep -qx '${expected_routes}' && break; sleep 1; done"
+  dataplane_cmd+=" && $compose_exec postgres psql -U pgusr -d nextmini -tAc 'SELECT COUNT(*) FROM routes;' 2>/dev/null | tr -d '[:space:]' | grep -qx '${expected_routes}' || (echo 'Timed out waiting for controller to seed routes.' >&2; exit 1)"
 fi
 
 if [[ -n "$expected_flows" && "$expected_flows" =~ ^[0-9]+$ && "$expected_flows" -gt 0 ]]; then
   dataplane_cmd+=" && echo 'Waiting for controller to seed ${expected_flows} flows in Postgres...'"
-  dataplane_cmd+=" && for ((i=1; i<=${startup_timeout_seconds}; i++)); do docker exec postgres psql -U pgusr -d nextmini -tAc 'SELECT COUNT(*) FROM flows;' 2>/dev/null | tr -d '[:space:]' | grep -qx '${expected_flows}' && break; sleep 1; done"
-  dataplane_cmd+=" && docker exec postgres psql -U pgusr -d nextmini -tAc 'SELECT COUNT(*) FROM flows;' 2>/dev/null | tr -d '[:space:]' | grep -qx '${expected_flows}' || (echo 'Timed out waiting for controller to seed flows.' >&2; exit 1)"
+  dataplane_cmd+=" && for ((i=1; i<=${startup_timeout_seconds}; i++)); do $compose_exec postgres psql -U pgusr -d nextmini -tAc 'SELECT COUNT(*) FROM flows;' 2>/dev/null | tr -d '[:space:]' | grep -qx '${expected_flows}' && break; sleep 1; done"
+  dataplane_cmd+=" && $compose_exec postgres psql -U pgusr -d nextmini -tAc 'SELECT COUNT(*) FROM flows;' 2>/dev/null | tr -d '[:space:]' | grep -qx '${expected_flows}' || (echo 'Timed out waiting for controller to seed flows.' >&2; exit 1)"
 fi
 
 dataplane_cmd+=" && echo \"Waiting for controller at ${controller_host}:${controller_port}...\""
 dataplane_cmd+=" && for ((i=1; i<=${startup_timeout_seconds}; i++)); do (echo >/dev/tcp/${controller_host}/${controller_port}) >/dev/null 2>&1 && break; sleep 1; done"
-dataplane_cmd+=" && (echo >/dev/tcp/${controller_host}/${controller_port}) >/dev/null 2>&1 || (echo 'Timed out waiting for controller port (check: docker logs controller).' >&2; exit 1)"
+dataplane_cmd+=" && (echo >/dev/tcp/${controller_host}/${controller_port}) >/dev/null 2>&1 || (echo 'Timed out waiting for controller port (check controller logs).' >&2; exit 1)"
 dataplane_cmd+=" && sudo -E env RUST_LOG=\"$log_level\" \"$binary_path\" --config-path \"$config_path\""
 
 tmux new-session -d -s "$session_name" -n nsflow bash

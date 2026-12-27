@@ -5,6 +5,8 @@ description: "Deploys controller, Postgres, and three dataplane replicas with Do
 
 This example runs a small Nextmini swarm deployment using `examples/simple-swarm/docker-compose.swarm.yml`. The manager hosts `postgres` and `controller`, and dataplane replicas can run on manager or workers.
 
+The multi-host run has not been verified. Use a dedicated test swarm. The controller and nodes use TCP. Switching to QUIC requires compatible certificates on all nodes. Independently built images generate different certificates.
+
 ## Prerequisites
 
 Prepare at least one Linux host for the swarm manager and one or more worker hosts. On every host:
@@ -44,9 +46,12 @@ docker node ls
 
 ### 3. Deploy the stack from the manager
 
+Check that the stack name `nextmini-simple` is available. PostgreSQL is reachable inside the stack only.
+
 ```bash
 cd /path/to/nextmini/examples/simple-swarm
-docker stack deploy -c docker-compose.swarm.yml nextmini
+docker stack ls
+docker stack deploy -c docker-compose.swarm.yml nextmini-simple
 ```
 
 The stack file sets this startup shape:
@@ -60,22 +65,22 @@ The stack file sets this startup shape:
 Check that all services are running:
 
 ```bash
-docker stack services nextmini
-docker service ps nextmini_postgres
-docker service ps nextmini_controller
-docker service ps nextmini_dataplane
+docker stack services nextmini-simple
+docker service ps nextmini-simple_postgres
+docker service ps nextmini-simple_controller
+docker service ps nextmini-simple_dataplane
 ```
 
 Check dataplane logs for successful controller connection:
 
 ```bash
-docker service logs --tail 100 nextmini_dataplane
+docker service logs --tail 100 nextmini-simple_dataplane
 ```
 
 Optional: open one dataplane container and inspect interfaces:
 
 ```bash
-docker ps --filter name=nextmini_dataplane
+docker ps --filter label=com.docker.swarm.service.name=nextmini-simple_dataplane
 # pick one container ID from the output
 docker exec -it <CONTAINER_ID> ifconfig
 ```
@@ -85,11 +90,5 @@ docker exec -it <CONTAINER_ID> ifconfig
 Remove the deployed stack from the manager:
 
 ```bash
-docker stack rm nextmini
-```
-
-If you are done with this swarm cluster entirely, leave swarm mode on workers and manager:
-
-```bash
-docker swarm leave -f
+docker stack rm nextmini-simple
 ```

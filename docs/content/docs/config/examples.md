@@ -5,13 +5,19 @@ description: "Collects practical TOML snippets for common Nextmini controller an
 
 ## Minimal Controller Configuration
 
+When you include `[db]`, supply all five fields as strings. Replace the password with the one for your disposable PostgreSQL database.
+
 ```toml
 [topology]
 type = "full_mesh"
 full_mesh_config = { n_nodes = 4 }
 
 [db]
+user = "pgusr"
+password = "your-database-password"
 host = "postgres"
+database = "nextmini"
+port = "5432"
 ```
 
 ## Minimal Dataplane Configuration
@@ -69,9 +75,7 @@ private_network_name = "cluster-net"
 node_id = 1
 mtu = 1400
 
-protocol = "tcp"
-scheduler_type = "fifo"
-scheduler_drop_strategy = "taildrop"
+scheduler_drop_strategy = "TailDrop"
 feature = "sequential"
 
 num_tun_queues = 1

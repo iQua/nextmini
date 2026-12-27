@@ -3,7 +3,13 @@ title: "Architectural Design"
 description: "Nextmini: a High-Performance Network Emulation and Experimentation Testbed"
 ---
 
-Nextmini is organized as a small workspace of focused crates: `controller/` for control-plane services (topology, routing, flow installation, multicast lifecycle, and Postgres integration), `dataplane/` (`nextmini` package) for node runtime behavior like network I/O, packet processing, scheduling, and lossless sessions, `messages/` for shared MessagePack protocol types, `python-api/` (`nextmini_py`) for PyO3 bindings, and `raptorq/` for the FEC primitives using RaptorQ.
+The Rust workspace contains five crates.
+
+- `controller/` manages topology, routing, flows, multicast groups and PostgreSQL persistence.
+- `dataplane/` (package `nextmini`) handles network I/O, packet processing, scheduling and lossless sessions. It uses the external `raptorq` crate for forward error correction.
+- `messages/` defines shared MessagePack protocol types.
+- `python-api/` exposes the dataplane to Python through the `nextmini_py` module.
+- `cert-gen/` generates the self-signed certificate used in QUIC experiments.
 
 ### Control plane (`controller`)
 
@@ -23,7 +29,7 @@ Nextmini is organized as a small workspace of focused crates: `controller/` for 
   </figcaption>
 </figure>
 
-The controller accepts dataplane websocket connections, assigns startup parameters (`StartUp`), computes routes from configured topology or explicit route definitions, and pushes updates (`InstallRoutes`, `AddFlows`, multicast directory and route messages). Its most important modules are `controller/src/config.rs` for schema and config shape, `controller/src/db.rs` for Postgres persistence and notifications, and `controller/src/utils.rs` for route construction helpers, including multicast per-node route derivation.
+The controller accepts WebSocket connections from dataplane nodes, assigns startup parameters (`StartUp`), computes routes and pushes updates (`InstallRoutes`, `AddFlows`, multicast directory and route messages). The configuration schema lives in `controller/src/config.rs`. The modules in `controller/src/db/` handle PostgreSQL persistence and notifications. The helpers in `controller/src/utils.rs` derive route entries for each node.
 
 ### Dataplane (`nextmini`)
 

@@ -1,121 +1,58 @@
+name: nextmini-simple
+
+# Docker chooses the subnet. The overlay IDs are independent of container IPs.
 networks:
-    network:
-        driver: bridge
-        ipam:
-            driver: default
-            config:
-                - subnet: 172.16.8.0/24
+  default:
+    internal: true
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: dataplane/Dockerfile
+  cap_add: [NET_ADMIN]
+  devices: [/dev/net/tun]
+  volumes:
+    - ./config.toml:/var/nextmini/config.toml:ro
+  depends_on:
+    controller:
+      condition: service_started
+  healthcheck:
+    test: ["CMD", "test", "-e", "/sys/class/net/utun"]
+    interval: 1s
+    timeout: 2s
+    retries: 60
 
 services:
-    postgres:
-        container_name: postgres
-        image: postgres:alpine
-        hostname: postgres
-        # command: postgres -c max_connections=<number_of_max_connections> -c shared_preload_libraries=pg_stat_statements
-        environment:
-            POSTGRES_USER: pgusr
-            POSTGRES_PASSWORD: pgpwrd
-            POSTGRES_DB: nextmini
-        ports:
-            - "5432:5432"
-        healthcheck:
-            test: ["CMD", "pg_isready", "-U", "pgusr", "-d", "nextmini"]
-            interval: 5s
-            timeout: 3s
-            retries: 30
-        networks:
-            network:
-                ipv4_address: 172.16.8.2
-        volumes:
-            - ../../controller/init.sql:/docker-entrypoint-initdb.d/init.sql
-        restart: unless-stopped
+  postgres:
+    image: postgres:17-alpine
+    # Only the services on this disposable internal network can connect.
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_DB: nextmini
+      TZ: UTC
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "nextmini"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
 
-    controller:
-        container_name: controller
-        hostname: controller
-        image: nextmini_controller
-        build:
-            context: ../../
-            dockerfile: ./controller/Dockerfile
-        networks:
-            network:
-                ipv4_address: 172.16.8.3
-        stdin_open: true
-        volumes:
-            - ./controller-config.toml:/var/nextmini/config.toml
-        depends_on:
-            - postgres
-        ports:
-            - 3000:3000
-        command: /bin/bash -c "sleep 5 && /var/nextmini/controller"
+  controller:
+    build:
+      context: ../..
+      dockerfile: controller/Dockerfile
+    volumes:
+      - ./controller-config.toml:/var/nextmini/config.toml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: /var/nextmini/controller
 
-    node1:
-        container_name: node1
-        hostname: node1
-        image: nextmini_datapath
-        build:
-            context: ../../
-            dockerfile: ./dataplane/Dockerfile
-        networks:
-            network:
-                ipv4_address: 172.16.8.4
-        stdin_open: true
-        privileged: true
-        # environment:
-        #   - RUST_LOG=debug
-        volumes:
-            - ./config.toml:/var/nextmini/config.toml
-            - ../../tools/:/var/nextmini/tools
-        depends_on:
-            - controller
-        cap_add:
-            - NET_ADMIN
-        command: /bin/bash -c "sleep 7 && /var/nextmini/nextmini ws://controller:3000"
-
-    node2:
-        container_name: node2
-        hostname: node2
-        image: nextmini_datapath
-        build:
-            context: ../../
-            dockerfile: ./dataplane/Dockerfile
-        networks:
-            network:
-                ipv4_address: 172.16.8.5
-        stdin_open: true
-        privileged: true
-        # environment:
-        #   - RUST_LOG=debug
-        volumes:
-            - ./config.toml:/var/nextmini/config.toml
-            - ../../tools/:/var/nextmini/tools
-        depends_on:
-            - controller
-            - node1
-        cap_add:
-            - NET_ADMIN
-        command: /bin/bash -c "sleep 7 && /var/nextmini/nextmini ws://controller:3000"
-
-    node3:
-        container_name: node3
-        hostname: node3
-        image: nextmini_datapath
-        build:
-            context: ../../
-            dockerfile: ./dataplane/Dockerfile
-        networks:
-            network:
-                ipv4_address: 172.16.8.6
-        stdin_open: true
-        privileged: true
-        # environment:
-        #   - RUST_LOG=debug
-        volumes:
-            - ./config.toml:/var/nextmini/config.toml
-            - ../../tools/:/var/nextmini/tools
-        depends_on:
-            - controller
-            - node2
-        cap_add:
-            - NET_ADMIN
-        command: /bin/bash -c "sleep 7 && /var/nextmini/nextmini ws://controller:3000"
+  node1:
+    <<: *node
+    command: ["/var/nextmini/nextmini", "--node-id", "1", "ws://controller:3000"]
+  node2:
+    <<: *node
+    command: ["/var/nextmini/nextmini", "--node-id", "2", "ws://controller:3000"]
+  node3:
+    <<: *node
+    command: ["/var/nextmini/nextmini", "--node-id", "3", "ws://controller:3000"]

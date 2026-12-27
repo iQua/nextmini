@@ -14,7 +14,7 @@ This example runs a single-host namespace workload where the controller and Post
 
 Namespace-specific behavior from this example:
 
-- `examples/ns-flow/run.sh` applies Linux `sysctl` tuning for large namespace/veth churn.
+- The launcher leaves host socket buffers, queue limits and neighbour thresholds unchanged.
 - `examples/ns-flow/generate.py` writes `examples/ns-flow/controller-config.toml` and `examples/ns-flow/config.toml`.
 - Generated dataplane config sets `enable_local_interface = false` for namespace flow runs.
 - Generated dataplane config enables host bridge `FORWARD` rules automatically so namespace peers can reach each other on hosts where `bridge-nf-call-iptables=1`.
@@ -50,21 +50,7 @@ Start everything with the orchestration script:
 ./examples/ns-flow/run.sh
 ```
 
-The launcher uses `sudo` internally for `sysctl` tuning and dataplane startup. Running it without a top-level `sudo` avoids root `PATH` issues with user-local Rust installs in `~/.cargo/bin`.
-
-`run.sh` orchestration details:
-
-1. Applies sysctl tuning (unless `--no-sysctl`).
-2. Regenerates config files (unless `--no-generate`).
-3. Starts a tmux session (`nextmini-ns-flow`) with:
-   - left pane: `docker compose up --build` in `examples/ns-flow`
-   - right pane: build dataplane (if needed), wait for Postgres/controller readiness, then launch `nextmini` with `examples/ns-flow/config.toml`
-
-If you only want tuning without startup:
-
-```bash
-./examples/ns-flow/run.sh --sysctl-only
-```
+The launcher generates configuration files unless you pass `--no-generate`. In the `nextmini-ns-flow` tmux session, one pane starts Docker Compose. The other builds the dataplane, waits for the controller to seed the configured routes and flows, then uses `sudo` to start the namespace manager. Start the launcher as your regular user so it can find your Rust toolchain.
 
 ## 3. Verify startup and flow completion
 
@@ -78,14 +64,14 @@ grep -c '^\[\[flows\]\]' examples/ns-flow/controller-config.toml
 Check seeded and finished flows in Postgres:
 
 ```bash
-docker exec postgres psql -U pgusr -d nextmini -c \
+docker compose -f examples/ns-flow/docker-compose.yml exec postgres psql -U pgusr -d nextmini -c \
   "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_finished) AS finished FROM flows;"
 ```
 
 Optional route sanity check:
 
 ```bash
-docker exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS routes FROM routes;"
+docker compose -f examples/ns-flow/docker-compose.yml exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS routes FROM routes;"
 ```
 
 ## 4. Cleanup
@@ -96,4 +82,4 @@ Stop tmux/docker and remove created namespace networking artifacts:
 ./examples/ns-flow/cleanup.sh
 ```
 
-The cleanup script kills the `nextmini-ns-flow` tmux session, brings down `examples/ns-flow/docker-compose.yml`, deletes `veth*` links for configured nodes, and removes `isobr*` bridge shards.
+The script closes the example's tmux session and stops its Compose project. For a custom session, pass the same `--session NAME` as at launch. The namespace manager stops the child processes and removes its own veth pairs, bridges and firewall rules.

@@ -8,8 +8,6 @@ ORIG_ARGS=("$@")
 SESSION_NAME="${SESSION_NAME:-routes-iperf}"
 RESULTS_FILE="${RESULTS_FILE:-$ROOT_DIR/iperf-results.md}"
 CONTROLLER_CONFIG="$ROOT_DIR/controller-config.toml"
-PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(basename "$ROOT_DIR")}"
-NETWORK_NAME="${PROJECT_NAME}_network"
 LOCK_DIR="$ROOT_DIR/.run_routes_tmux.${SESSION_NAME}.lock"
 LOCK_HELD="false"
 COMPOSE_LOGS_SUPPORTS_SINCE="unknown"
@@ -20,10 +18,9 @@ PATH_LABEL=""
 HOPS=""
 HOPS_RANGE=""
 HOPS_LIST=()
-TTY_FLAG="-it"
+TTY_FLAG=""
 ATTACH_TMUX="true"
 PRE_CLEAN="true"
-FORCE_CLEAN="true"
 NO_WAIT="false"
 CONTROLLER_LOGS="true"
 INTERNAL_RUN="false"
@@ -66,7 +63,6 @@ Notes:
   - By default the tmux session is kept; use --kill-tmux to remove it after the run.
   - Controller logs are shown by default; use --no-controller-logs to show `docker compose ps` instead.
   - Use --no-preclean to skip docker compose down before each run.
-  - Use --no-force-clean to skip removing existing node*/controller/postgres containers.
   - The script expands docker-compose.yml nodes and full_mesh_config.n_nodes
     to match the required hop count for each run.
 EOF
@@ -137,7 +133,6 @@ ensure_compose_nodes() {
     {
       echo
       echo "  node${n}:"
-      echo "    container_name: node${n}"
       echo "    hostname: node${n}"
       echo "    image: nextmini_datapath"
       echo "    build:"
@@ -245,49 +240,8 @@ cleanup_all() {
   fi
 }
 
-kill_pid_tree() {
-  local pid="$1"
-  if [[ -z "$pid" || ! "$pid" =~ ^[0-9]+$ ]]; then
-    return 0
-  fi
-  if ! kill -0 "$pid" 2>/dev/null; then
-    return 0
-  fi
-
-  if command -v pkill >/dev/null 2>&1; then
-    pkill -P "$pid" >/dev/null 2>&1 || true
-  elif command -v pgrep >/dev/null 2>&1; then
-    while read -r child; do
-      kill "$child" >/dev/null 2>&1 || true
-    done < <(pgrep -P "$pid" 2>/dev/null || true)
-  fi
-
-  kill "$pid" >/dev/null 2>&1 || true
-  sleep 0.5
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -9 "$pid" >/dev/null 2>&1 || true
-  fi
-}
-
 reset_environment() {
-  local existing_pid=""
-  echo "Resetting previous run (session ${SESSION_NAME})..."
-  if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
-    tmux kill-session -t "$SESSION_NAME" >/dev/null 2>&1 || true
-  fi
-  if [[ -f "$LOCK_DIR/pid" ]]; then
-    existing_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-  fi
-  if [[ -n "$existing_pid" ]]; then
-    kill_pid_tree "$existing_pid"
-  fi
-  rm -rf "$LOCK_DIR" >/dev/null 2>&1 || true
-
-  docker compose down --remove-orphans >/dev/null 2>&1 || true
-  for name in controller postgres $(docker ps -a --format "{{.Names}}" | grep -E "^node[0-9]+$" || true); do
-    docker rm -f "$name" >/dev/null 2>&1 || true
-  done
-  docker network rm "$NETWORK_NAME" >/dev/null 2>&1 || true
+  SESSION_NAME="$SESSION_NAME" bash "$ROOT_DIR/cleanup.sh"
 }
 
 acquire_lock() {
@@ -508,15 +462,19 @@ update_controller_config() {
 ensure_tmux_session() {
   local session="$1"
 
-  if ! tmux has-session -t "$session" 2>/dev/null; then
+  if ! tmux has-session -t "=$session" 2>/dev/null; then
     if ! tmux new-session -d -s "$session" -n routes -c "$ROOT_DIR" 2>/dev/null; then
       tmux new-session -d -s "$session" -n routes
       tmux send-keys -t "$session:0.0" "cd \"$ROOT_DIR\"" C-m
     fi
-    tmux split-window -h -t "$session:0.0"
-    tmux split-window -v -t "$session:0.0"
-    tmux split-window -v -t "$session:0.1"
+    tmux set-option -t "=$session:" @nextmini_routes "$ROOT_DIR"
+    tmux split-window -h -c "$ROOT_DIR" -t "$session:0.0"
+    tmux split-window -v -c "$ROOT_DIR" -t "$session:0.0"
+    tmux split-window -v -c "$ROOT_DIR" -t "$session:0.1"
     tmux select-layout -t "${session}:0" tiled
+  elif [[ $(tmux show-options -qv -t "=$session:" @nextmini_routes) != "$ROOT_DIR" ]]; then
+    echo "Session $session is not owned by this routes example." >&2
+    exit 1
   fi
 
   COMPOSE_PANE="${session}:0.0"
@@ -634,12 +592,8 @@ run_case() {
 
   compose_cmd=""
   compose_cmd+="echo \"=== $(date -u +\"%Y-%m-%dT%H:%M:%SZ\") src=node${src} dst=node${dst} hops=${hops} n_nodes=${required_max} ===\"; "
-  if [[ "$FORCE_CLEAN" == "true" ]]; then
-    compose_cmd+='for name in controller postgres $(docker ps -a --format "{{.Names}}" | grep -E "^node[0-9]+$" || true); do docker rm -f "$name" >/dev/null 2>&1 || true; done; '
-    compose_cmd+="docker network rm \"$NETWORK_NAME\" >/dev/null 2>&1 || true; "
-  fi
   if [[ "$PRE_CLEAN" == "true" ]]; then
-    compose_cmd+="docker compose down --remove-orphans; "
+    compose_cmd+="docker compose down; "
   fi
   compose_cmd+="docker compose up -d --build ${services}; docker compose ps"
 
@@ -656,15 +610,15 @@ run_case() {
 
   append_results_header "$src" "$dst" "$path_label" "$hops"
   tmux send-keys -t "$DST_PANE" \
-    "$ready_cmd; docker exec ${TTY_FLAG} node${dst} bash -lc \"iperf3 -s\"" C-m
+    "$ready_cmd; docker compose exec ${TTY_FLAG} node${dst} bash -lc \"iperf3 -s\"" C-m
 
   local client_cmd
-  client_cmd="$ready_cmd; docker exec ${TTY_FLAG} node${src} bash -lc \"for i in {1..30}; do (echo >/dev/tcp/10.0.0.${dst}/5201) >/dev/null 2>&1 && break; sleep 1; done; iperf3 -c 10.0.0.${dst}\" | tee -a \"$RESULTS_FILE\"; printf '\`\`\`\\n\\n' >> \"$RESULTS_FILE\"; tmux wait-for -S \"$event\""
+  client_cmd="$ready_cmd; docker compose exec ${TTY_FLAG} node${src} bash -lc \"for i in {1..30}; do (echo >/dev/tcp/10.0.0.${dst}/5201) >/dev/null 2>&1 && break; sleep 1; done; iperf3 -c 10.0.0.${dst}\" | tee -a \"$RESULTS_FILE\"; printf '\`\`\`\\n\\n' >> \"$RESULTS_FILE\"; tmux wait-for -S \"$event\""
   tmux send-keys -t "$SRC_PANE" "$client_cmd" C-m
 
   tmux wait-for "$event"
   tmux send-keys -t "$DST_PANE" C-c
-  tmux send-keys -t "$COMPOSE_PANE" "docker compose down --remove-orphans; tmux wait-for -S \"$down_event\"" C-m
+  tmux send-keys -t "$COMPOSE_PANE" "docker compose down; tmux wait-for -S \"$down_event\"" C-m
   tmux wait-for "$down_event"
 }
 
@@ -704,7 +658,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --no-tty)
-      TTY_FLAG="-i"
+      TTY_FLAG="-T"
       shift
       ;;
     --keep-tmux)
@@ -741,10 +695,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-preclean)
       PRE_CLEAN="false"
-      shift
-      ;;
-    --no-force-clean)
-      FORCE_CLEAN="false"
       shift
       ;;
     --keep-config)
@@ -890,7 +840,7 @@ else
 fi
 
 if [[ "$KEEP_TMUX" != "true" ]]; then
-  if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
-    tmux kill-session -t "$SESSION_NAME"
+  if [[ $(tmux show-options -qv -t "=$SESSION_NAME:" @nextmini_routes) == "$ROOT_DIR" ]]; then
+    tmux kill-session -t "=$SESSION_NAME"
   fi
 fi

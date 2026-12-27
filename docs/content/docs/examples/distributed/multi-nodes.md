@@ -69,17 +69,11 @@ docker compose logs --tail 50 node100
 Optional: inspect one container directly:
 
 ```bash
-docker exec -it node1 ifconfig
+docker compose exec node1 ifconfig
 ```
 
 ## Tear down
 
 ```bash
 docker compose down
-```
-
-If you want to fully clear unused artifacts after large runs:
-
-```bash
-docker system prune -a
 ```

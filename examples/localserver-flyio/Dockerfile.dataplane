@@ -52,7 +52,7 @@ COPY --from=builder /app/ring-emu/target/release/ringallreduce /usr/local/bin/ri
 
 # Prepare ring-test directory and files (avoid runtime SSH copy)
 RUN mkdir -p /tmp/ring-test
-COPY examples/localserver-flyio/ring-emu/ring.txt /tmp/ring-test/ring.txt
+COPY examples/localserver-flyio/ring-emu/ring-nextmini.txt /tmp/ring-test/ring.txt
 
 # Config file will be mounted at runtime via fly.toml [files] section
 

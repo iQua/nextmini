@@ -47,8 +47,8 @@ You can also confirm group membership state in Postgres:
 
 ```bash
 cd examples/lp/toy
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT group_id, src_node_id FROM groups;"
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT group_id, member_node_id FROM group_members ORDER BY member_node_id;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, src_node_id FROM groups;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT group_id, node_id FROM group_members ORDER BY group_id, node_id;"
 ```
 
 ## Cleanup
