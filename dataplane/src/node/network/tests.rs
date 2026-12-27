@@ -1,15 +1,17 @@
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use bytes::Bytes;
+use nextmini_messages::{Protocol, RouteForwardingMode, RoutingTableEntry};
 use s2n_quic::{Client, Server, client::Connect};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::interface::{NetworkInterfaceHandle, NetworkStream};
 use super::listener::MAX_PENDING_HANDSHAKES;
 use super::quic::QuicServer;
 use super::scope::TransportScope;
@@ -19,7 +21,9 @@ use super::udp::UdpServer;
 use crate::node::config::LocalConfig;
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
+use crate::node::packet::Packet;
 use crate::node::processor::{ProcessorHandle, ProcessorMessage};
+use crate::node::scheduler::sched::SchedulerHandle;
 
 const WAIT: Duration = Duration::from_secs(2);
 
@@ -289,6 +293,173 @@ async fn quic_keeps_listening_after_a_short_handshake() {
 #[tokio::test]
 async fn quic_keeps_listening_after_an_invalid_scope() {
     quic_join_after(Some(&[0xff; TransportScope::ENCODED_LEN])).await;
+}
+
+struct Node {
+    config: LocalConfig,
+    processors: ProcessorHandle,
+    messages: broadcast::Receiver<ProcessorMessage>,
+    addr: SocketAddr,
+    // Trusts this node's certificate, so it belongs to the peer that dials.
+    quic_client: Option<Client>,
+    _server: AbortOnDropHandle<()>,
+}
+
+impl Node {
+    async fn start(node_id: usize, protocol: Protocol) -> Self {
+        let config = LocalConfig {
+            node_id,
+            protocol: protocol.clone(),
+            num_packet_processors: 2,
+            ..Default::default()
+        };
+        let processors = ProcessorHandle::new(config.clone());
+        let messages = processors.broadcast_sender().subscribe();
+        let mut quic_client = None;
+        let (addr, server) = match protocol {
+            Protocol::Tcp => {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = TcpServer::new(config.clone(), processors.clone(), reporter());
+                (
+                    addr,
+                    tokio::spawn(async move { server.serve(listener).await }),
+                )
+            }
+            Protocol::Udp => {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr = socket.local_addr().unwrap();
+                let server = UdpServer::new(config.clone(), processors.clone(), reporter());
+                (
+                    addr,
+                    tokio::spawn(async move { server.serve(socket).await }),
+                )
+            }
+            Protocol::Quic => {
+                let (endpoint, client) = quic_endpoints();
+                quic_client = Some(client);
+                let addr = endpoint.local_addr().unwrap();
+                let server = QuicServer::new(config.clone(), processors.clone(), reporter());
+                (
+                    addr,
+                    tokio::spawn(async move { server.serve(endpoint).await }),
+                )
+            }
+        };
+        Self {
+            config,
+            processors,
+            messages,
+            addr,
+            quic_client,
+            _server: AbortOnDropHandle::new(server),
+        }
+    }
+
+    async fn dial(&self, peer: &Node) -> SchedulerHandle {
+        let config = self.config.clone();
+        let processors = self.processors.clone();
+        let peer_id = peer.config.node_id;
+        let scope = TransportScope::Default;
+        let interface = if let Some(client) = &peer.quic_client {
+            // The node's own QUIC client reads its certificate from the working directory.
+            let connect = Connect::new(peer.addr).with_server_name("Nextmini");
+            let mut connection = client.connect(connect).await.unwrap();
+            let mut stream = connection.open_bidirectional_stream().await.unwrap();
+            let handshake = scope.encode_handshake(config.node_id);
+            stream
+                .send(Bytes::copy_from_slice(&handshake))
+                .await
+                .unwrap();
+            let stream = NetworkStream::Quic(stream);
+            NetworkInterfaceHandle::new(config, stream, processors, reporter(), peer_id, scope)
+                .await
+        } else {
+            let addr = peer.addr.to_string();
+            NetworkInterfaceHandle::new_as_client(
+                config,
+                peer_id,
+                addr,
+                scope,
+                processors,
+                reporter(),
+            )
+            .await
+        };
+        SchedulerHandle::new(self.config.clone(), interface)
+    }
+
+    async fn accepted(&mut self) {
+        assert!(matches!(
+            timeout(WAIT, self.messages.recv()).await,
+            Ok(Ok(ProcessorMessage::AddNode { .. }))
+        ));
+    }
+
+    fn address(&self) -> Ipv4Addr {
+        (u32::from(self.config.user_space_base_addr) + self.config.node_id as u32).into()
+    }
+
+    async fn delivers_to(&self, peer: &Node) {
+        let packet =
+            Packet::build_ipv4_tcp_packet(self.address(), 4000, peer.address(), 5000, b"payload");
+        let (sender, mut delivered) = mpsc::channel(1);
+        peer.processors
+            .connect_user_space_sender(packet.flow_id, sender);
+        for node in [self, peer] {
+            let route = RoutingTableEntry {
+                route_id: 1,
+                next_hops: vec![peer.config.node_id],
+                src_node_id: self.config.node_id,
+                dst_node_id: peer.config.node_id,
+                forward_mode: RouteForwardingMode::Unicast,
+            };
+            node.processors.update_routing_table(vec![route]).await;
+            node.processors.sync_workers().await;
+        }
+        self.processors.process_packet(packet.clone()).await;
+        let (from, to) = (self.config.node_id, peer.config.node_id);
+        let received = timeout(WAIT, delivered.recv())
+            .await
+            .unwrap_or_else(|_| panic!("node {from} lost its link to node {to}"));
+        assert_eq!(received.unwrap().bytes(), packet.bytes());
+    }
+}
+
+// Each node accepts its peer's link before it registers its own dial, so each
+// one sends on the link that the other one has replaced.
+async fn simultaneous_dials_deliver_both_ways(protocol: Protocol) {
+    let mut a = Node::start(1, protocol.clone()).await;
+    let mut b = Node::start(2, protocol).await;
+    let (to_b, to_a) = tokio::join!(a.dial(&b), b.dial(&a));
+    a.accepted().await;
+    b.accepted().await;
+    a.processors
+        .add_node(2, TransportScope::Default, to_b)
+        .unwrap();
+    b.processors
+        .add_node(1, TransportScope::Default, to_a)
+        .unwrap();
+    // An unread message holds a handle, which would keep a replaced link alive.
+    a.accepted().await;
+    b.accepted().await;
+    a.delivers_to(&b).await;
+    b.delivers_to(&a).await;
+}
+
+#[tokio::test]
+async fn nodes_that_dial_each_other_over_tcp_deliver_both_ways() {
+    simultaneous_dials_deliver_both_ways(Protocol::Tcp).await;
+}
+
+#[tokio::test]
+async fn nodes_that_dial_each_other_over_udp_deliver_both_ways() {
+    simultaneous_dials_deliver_both_ways(Protocol::Udp).await;
+}
+
+#[tokio::test]
+async fn nodes_that_dial_each_other_over_quic_deliver_both_ways() {
+    simultaneous_dials_deliver_both_ways(Protocol::Quic).await;
 }
 
 // The node is compiled both as a binary and as an embeddable library. Exercise

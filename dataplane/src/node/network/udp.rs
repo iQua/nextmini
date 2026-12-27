@@ -57,6 +57,10 @@ impl UdpServer {
             Err(error) => return startup_failed("UDP", addr, error),
         };
 
+        self.serve(raw_socket).await;
+    }
+
+    pub(super) async fn serve(&self, raw_socket: UdpSocket) {
         configure_socket_buffers(&raw_socket);
 
         let socket = Arc::new(raw_socket);
