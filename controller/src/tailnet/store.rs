@@ -1,12 +1,20 @@
 //! Persistent identities only. Online status and expiry timers belong to the caller.
 
 use std::fmt::{self, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use chacha20poly1305::aead::common::getrandom;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgExecutor;
+use sqlx::postgres::PgRow;
+use sqlx::types::{Json, time::OffsetDateTime};
+use sqlx::{PgExecutor, Row};
+
+use super::address::addresses;
+use super::keys::{DiscoKey, MachineKey, NodeKey};
+use super::messages::Hostinfo;
 
 pub async fn create_tables(db: impl PgExecutor<'_>) -> Result<()> {
     sqlx::raw_sql(
@@ -106,6 +114,60 @@ pub async fn create_key(db: impl PgExecutor<'_>, options: KeyOptions<'_>) -> Res
     Ok(JoinKey(text))
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Reported {
+    pub cap: u16,
+    pub disco_key: Option<DiscoKey>,
+    pub endpoints: Vec<SocketAddr>,
+    pub hostinfo: Hostinfo,
+}
+
+impl Reported {
+    pub fn home_derp(&self) -> i64 {
+        self.hostinfo
+            .net_info
+            .as_ref()
+            .map_or(0, |net| net.preferred_derp)
+    }
+}
+
+#[derive(Clone)]
+pub struct Device {
+    pub id: i64,
+    pub addresses: (Ipv4Addr, Ipv6Addr),
+    pub machine_key: MachineKey,
+    pub node_key: NodeKey,
+    pub user_name: String,
+    pub name: String,
+    pub ephemeral: bool,
+    pub created_at: OffsetDateTime,
+    pub reported: Reported,
+}
+
+fn device(row: PgRow) -> Result<Device> {
+    let id = row.try_get("id")?;
+    Ok(Device {
+        id,
+        addresses: addresses(id)?,
+        machine_key: MachineKey(row.try_get("machine_key")?),
+        node_key: NodeKey(row.try_get("node_key")?),
+        user_name: row.try_get("user_name")?,
+        name: row.try_get("name")?,
+        ephemeral: row.try_get("ephemeral")?,
+        created_at: row.try_get("created_at")?,
+        reported: row.try_get::<Json<Reported>, _>("reported")?.0,
+    })
+}
+
+pub async fn load_nodes(db: impl PgExecutor<'_>) -> Result<Vec<Device>> {
+    sqlx::query("SELECT * FROM tailnet_nodes ORDER BY id")
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .map(device)
+        .collect()
+}
+
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests {
     use super::*;
@@ -177,6 +239,7 @@ mod tests {
         .execute(&mut *tx)
         .await?;
         create_tables(&mut *tx).await?;
+        assert!(load_nodes(&mut *tx).await?.is_empty());
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tailnet_auth_keys")
             .fetch_one(&mut *tx)
             .await?;
