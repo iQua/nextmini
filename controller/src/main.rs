@@ -21,6 +21,7 @@ use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use tracing::{error, info, warn};
 
@@ -295,8 +296,16 @@ async fn handle_connection(
                                     "Node ID {} is already used. This connection will be rejected.",
                                     node_id
                                 );
-
-                                continue;
+                                let refusal = CloseFrame {
+                                    code: CloseCode::Policy,
+                                    reason: format!("node ID {node_id} is already in use").into(),
+                                };
+                                let _ = write_arc
+                                    .lock()
+                                    .await
+                                    .send(Message::Close(Some(refusal)))
+                                    .await;
+                                break;
                             }
 
                             // Saves the address before the node counts as connected. Its neighbours would
@@ -1667,6 +1676,29 @@ mod tests {
         })
         .await
         .expect("the registration ends when the database fails");
+    }
+
+    #[tokio::test]
+    async fn a_second_node_with_the_same_id_is_turned_away_with_the_reason() {
+        let context = context(PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new()));
+        // Any open connection stands in for the first node.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (_first, stream) = tokio::join!(connect_async(url), async {
+            accept_async(listener.accept().await.unwrap().0).await
+        });
+        let writer = Arc::new(Mutex::new(stream.unwrap().split().0));
+        context.node_ws.write().await.insert(3, writer.clone());
+
+        let mut second = join(&context, 3, "127.0.0.1:1").await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), second.next())
+            .await
+            .expect("the second node waits forever");
+        let Some(Ok(Message::Close(Some(refusal)))) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(refusal.reason.as_str(), "node ID 3 is already in use");
+        assert!(Arc::ptr_eq(&context.node_ws.read().await[&3], &writer));
     }
 
     /// Needs PostgreSQL at `DATABASE_URL`.
