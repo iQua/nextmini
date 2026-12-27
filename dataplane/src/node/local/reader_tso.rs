@@ -72,6 +72,7 @@ impl LocalReader {
                     };
 
                     // processes each packet
+                    let mut reported = None;
                     for i in 0..num_packets {
                         let packet_size = self.packet_sizes[i];
                         // skips empty packets
@@ -89,7 +90,7 @@ impl LocalReader {
                         }
 
                         // reports packet flow stats (app flow start and flow finish if FIN/RST)
-                        self.flowstats_reporter.report_packet(&packet);
+                        self.flowstats_reporter.report_packet(&packet, &mut reported);
 
                         // sends to the processor for routing and forwarding
                         self.processor.process_packet(packet).await;
