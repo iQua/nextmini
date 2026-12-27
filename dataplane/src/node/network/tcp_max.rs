@@ -1,15 +1,13 @@
 use std::io::{self, Error, ErrorKind};
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout_at};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, interval_at, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
@@ -212,23 +210,19 @@ impl TcpMaxClient {
             }
         };
 
-        let sent = Direction::default();
-        let received = Arc::new(Direction::default());
-        let mut receiver = AbortOnDropHandle::new(tokio::spawn(receive(
-            read,
-            self.processor.clone(),
-            received.clone(),
-        )));
+        let (report, mut reports) = watch::channel(Direction::Unused);
+        let mut receiver =
+            AbortOnDropHandle::new(tokio::spawn(receive(read, self.processor.clone(), report)));
 
         let send = async {
             let mut ticks = interval_at(Instant::now() + TICK, TICK);
-            // A write that took minutes does not count as silence.
-            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            let mut silent = Duration::ZERO;
+            let (mut sent, mut received) = (Direction::Unused, Direction::Unused);
+            let mut active = Instant::now();
             loop {
                 if !batch.is_empty() {
                     framing::write_packets(&mut write, &batch).await?;
-                    batch.iter().for_each(|packet| sent.record(packet));
+                    sent = batch.iter().fold(sent, Direction::after);
+                    active = Instant::now();
                     self.reporter.send(vec![FlowMetric {
                         flow_id,
                         local_node_id: self.config.node_id,
@@ -240,17 +234,17 @@ impl TcpMaxClient {
                 tokio::select! {
                     count = packets.recv_many(&mut batch, WRITE_BATCH), if current => {
                         current = count > 0;
+                        if !current {
+                            // The flow now ends on the newer connection.
+                            sent = Direction::Unused;
+                        }
+                    }
+                    Ok(()) = reports.changed() => {
+                        received = *reports.borrow_and_update();
+                        active = Instant::now();
                     }
                     _ = ticks.tick() => {
-                        let (sent, received) = (sent.take(), received.take());
-                        if (sent | received) & RECENT != 0 {
-                            silent = Duration::ZERO;
-                            continue;
-                        }
-                        silent += TICK;
-                        // After a replacement, the flow ends on another connection.
-                        let sent = if current { sent } else { 0 };
-                        if silent >= allowed_silence(sent, received) {
+                        if active.elapsed() >= allowed_silence(sent, received) {
                             // Sends what arrived in the meantime before it lets go.
                             packets.close();
                             if packets.is_empty() {
@@ -315,9 +309,16 @@ fn keep_alive(stream: &TcpStream) {
     }
 }
 
-/// Hands the packets of a flow to the processors until the connection ends.
-async fn receive(read: OwnedReadHalf, processors: ProcessorHandle, received: Arc<Direction>) {
+/// Hands the packets of a flow to the processors until the connection ends. Reports the state of
+/// this direction when it changes, and once per tick while packets arrive.
+async fn receive(
+    read: OwnedReadHalf,
+    processors: ProcessorHandle,
+    report: watch::Sender<Direction>,
+) {
     let mut read = BufReader::with_capacity(32 * 1024, read);
+    let mut received = Direction::Unused;
+    let mut reported = Instant::now();
     loop {
         // A buffered frame can skip both socket reads, so charge them here. The other tasks of
         // this thread would starve otherwise.
@@ -326,7 +327,12 @@ async fn receive(read: OwnedReadHalf, processors: ProcessorHandle, received: Arc
         }
         match framing::read_packet(&mut read).await {
             Ok(packet) => {
-                received.record(&packet);
+                let before = received;
+                received = received.after(&packet);
+                if received != before || reported.elapsed() >= TICK {
+                    reported = Instant::now();
+                    let _ = report.send(received);
+                }
                 processors.process_packet(packet).await;
             }
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return,
@@ -337,44 +343,35 @@ async fn receive(read: OwnedReadHalf, processors: ProcessorHandle, received: Arc
 
 /// How often a flow checks for silence.
 const TICK: Duration = Duration::from_secs(1);
-/// The last acknowledgement of a closed TCP connection follows its FIN within this time.
-const CLOSED_SILENCE: Duration = Duration::from_secs(1);
+/// The last acknowledgement of a closed TCP connection follows its FIN within this time. It is
+/// longer than a tick, so that the reports of a direction in use cannot look like silence.
+const CLOSED_SILENCE: Duration = Duration::from_secs(2);
 /// For all flows that are not known to be open: UDP, ping, and TCP without a reply.
 const IDLE_SILENCE: Duration = Duration::from_secs(60);
 /// An open TCP connection may be idle. This is the minimum that RFC 5382 asks of a NAT.
 const OPEN_SILENCE: Duration = Duration::from_secs(2 * 3600 + 4 * 60);
 
-/// What one direction of a flow has carried: any packet since the last check, and TCP packets that
-/// leave the application's connection open, close its direction or reset it.
-#[derive(Default)]
-struct Direction(AtomicU8);
-
-const RECENT: u8 = 1;
-const OPEN: u8 = 2;
-const CLOSED: u8 = 4;
-const RESET: u8 = 8;
+/// What the TCP packets in one direction of a flow say about the application's connection. Other
+/// packets say nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Direction {
+    Unused,
+    Open,
+    Closed,
+    Reset,
+}
 
 impl Direction {
-    fn record(&self, packet: &Packet) {
-        let before = self.0.load(Ordering::Relaxed);
-        let state = match packet.tcp_flags() {
-            None => before,
-            Some(flags) if flags & Packet::TCP_RST != 0 => RESET,
-            Some(flags) if flags & Packet::TCP_FIN != 0 => CLOSED,
+    fn after(self, packet: &Packet) -> Self {
+        match packet.tcp_flags() {
+            None => self,
+            Some(flags) if flags & Packet::TCP_RST != 0 => Self::Reset,
+            Some(flags) if flags & Packet::TCP_FIN != 0 => Self::Closed,
             // The same addresses and ports are in use again.
-            Some(flags) if flags & Packet::TCP_SYN != 0 => OPEN,
-            Some(_) if before & (CLOSED | RESET) != 0 => before,
-            Some(_) => OPEN,
-        } | RECENT;
-        // Each direction has one writer. Most packets change nothing.
-        if state != before {
-            self.0.store(state, Ordering::Relaxed);
+            Some(flags) if flags & Packet::TCP_SYN != 0 => Self::Open,
+            Some(_) if self == Self::Unused => Self::Open,
+            Some(_) => self,
         }
-    }
-
-    /// Returns the state and starts a new check.
-    fn take(&self) -> u8 {
-        self.0.fetch_and(!RECENT, Ordering::Relaxed)
     }
 }
 
@@ -382,14 +379,13 @@ impl Direction {
 /// destination may have no way to connect back to the source. So a connection stays while a TCP
 /// connection that uses both of its directions is open. If the replies take another path, only one
 /// direction counts.
-fn allowed_silence(sent: u8, received: u8) -> Duration {
-    let either = sent | received;
-    if either & RESET != 0 || either & (OPEN | CLOSED) == CLOSED {
-        CLOSED_SILENCE
-    } else if sent & (OPEN | CLOSED) != 0 && received & (OPEN | CLOSED) != 0 {
-        OPEN_SILENCE
-    } else {
-        IDLE_SILENCE
+fn allowed_silence(sent: Direction, received: Direction) -> Duration {
+    use Direction::{Closed, Open, Reset, Unused};
+    match (sent, received) {
+        (Reset, _) | (_, Reset) => CLOSED_SILENCE,
+        (Closed, Closed | Unused) | (Unused, Closed) => CLOSED_SILENCE,
+        (Unused, _) | (_, Unused) => IDLE_SILENCE,
+        (Open, _) | (_, Open) => OPEN_SILENCE,
     }
 }
 
@@ -439,18 +435,15 @@ mod tests {
             ),
             (vec![&syn, &syn], vec![&rst, &syn], OPEN_SILENCE),
         ] {
-            let directions = [sent, received].map(|packets| {
-                let direction = Direction::default();
-                packets.iter().for_each(|packet| direction.record(packet));
-                direction.take();
-                direction.take()
+            let [sent, received] = [sent, received].map(|packets| {
+                packets
+                    .into_iter()
+                    .fold(Direction::Unused, Direction::after)
             });
-            let [sent, received] = directions;
-            assert_eq!((sent | received) & RECENT, 0);
             assert_eq!(
                 allowed_silence(sent, received),
                 expected,
-                "{sent} {received}"
+                "{sent:?} {received:?}"
             );
         }
     }

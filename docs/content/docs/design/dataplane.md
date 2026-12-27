@@ -55,7 +55,7 @@ The source and the destination close the connection of a flow when it has been s
 
 | State of the flow | Silence before it closes |
 | --- | --- |
-| TCP that both sides have closed, or that was reset | 1 second |
+| TCP that both sides have closed, or that was reset | 2 seconds |
 | Open TCP that uses the connection in both directions | 2 hours and 4 minutes |
 | Everything else, including UDP, ping and TCP without a reply on this connection | 60 seconds |
 
