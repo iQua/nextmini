@@ -109,7 +109,8 @@ class Nextmini(Direct):
     The protocol "max" stands for TCP with every node in max mode.
     """
 
-    def __init__(self, protocol, size=2, *, mesh=False, delay_ms=0):
+    def __init__(self, protocol, size=2, *, mesh=False, delay_ms=0, flow_transport="tcp"):
+        self.flow_transport = flow_transport
         self.max_mode = protocol == "max"
         self.protocol = "tcp" if self.max_mode else protocol
         self.size = size
@@ -137,6 +138,7 @@ class Nextmini(Direct):
         (self.lab.path / "config.toml").write_text(f"""port = {self.port}
 max_server_port = {MAX_PORT}
 protocol = "{self.protocol}"
+flow_transport = "{self.flow_transport}"
 [topology]
 n_nodes = {self.size}
 edges = {edges}
@@ -151,7 +153,7 @@ password = ""
 {modes}""")
         if self.protocol == "quic":
             run("cert-gen", cwd=self.lab.path)
-        self._controller()
+        self.start_controller()
         self._start_nodes([None] * self.size)
 
     def _postgres(self):
@@ -180,10 +182,12 @@ password = ""
         )
         db.wait_for(lambda: "ready to accept connections" in db.logs(), "Postgres")
 
-    def _controller(self):
+    def start_controller(self):
         self.controller = self.control.start("controller", "controller")
+        # Replayed reports can push the startup line out of the log tail before the first poll.
         self.controller.wait_for(
-            lambda: f"listening on port {self.port}" in self.controller.logs(), "controller"
+            lambda: self.control.run("ss", "-Hlnt", "sport", "=", f":{self.port}"),
+            "controller listener",
         )
 
     def _start_nodes(self, ports):
@@ -232,8 +236,8 @@ tun_interface_name = "nm0"
         )
         return len(sessions.splitlines())
 
-    def registered_ids(self):
-        rows = self.control.run(
+    def query(self, sql):
+        return self.control.run(
             "psql",
             "-h",
             "127.0.0.1",
@@ -241,9 +245,12 @@ tun_interface_name = "nm0"
             str(self.db_port),
             "-U",
             "postgres",
-            "-Atc",
-            "SELECT id FROM nodes ORDER BY id",
+            "-qAtc",
+            sql,
         )
+
+    def registered_ids(self):
+        rows = self.query("SELECT id FROM nodes ORDER BY id")
         return [int(row) for row in rows.splitlines()]
 
     def restart_node(self, i):
@@ -256,7 +263,7 @@ tun_interface_name = "nm0"
 
     def restart_controller(self):
         self.controller.stop(kill=True)
-        self._controller()
+        self.start_controller()
 
     def restart_with_new_node_ports(self):
         # Pick new ports while the previous listeners still hold the old ones.
