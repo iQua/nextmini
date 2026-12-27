@@ -7,6 +7,7 @@ import time
 import pytest
 
 from testbed import tailscale
+from testbed.control import Headscale, Nextmini
 from testbed.lab import Lab, until
 
 EPHEMERAL_LIMIT = 120
@@ -115,16 +116,19 @@ def test_restart_with_used_key_keeps_address(pair):
     client.wait_direct(other, "192.0.2.2")
 
 
+def wait_for_refusal(client):
+    def refused():
+        if client.sock.is_socket():
+            status = client.status()
+            assert not status.get("TailscaleIPs"), "a used key admitted a new node"
+            return any(client.net.control.used_key_error in issue for issue in status["Health"] or [])
+
+    client.daemon.wait_for(refused, "key refusal")
+
+
 def test_used_key_refuses_another_machine(net, pair):
     second = net.client(host(net, 6), "node6", key=pair[0].key)
-
-    def refused():
-        if second.sock.is_socket():
-            status = second.status()
-            assert not status.get("TailscaleIPs"), "a used key admitted another machine"
-            return any(net.control.used_key_error in issue for issue in status["Health"] or [])
-
-    second.daemon.wait_for(refused, "key refusal")
+    wait_for_refusal(second)
     second.daemon.stop()
 
 
@@ -198,3 +202,53 @@ def test_stopped_ephemeral_client_disappears(members):
     # Losing the whole map must not count as removal.
     a, b = clients
     assert a.peer(b) and b.peer(a)
+
+
+def wait_for_registration(client):
+    client.daemon.wait_for(
+        lambda: "machineAuthorized=true" in client.daemon.logs()
+        and "initial fetch failed 501" in client.daemon.logs(),
+        "successful registration followed by unsupported map",
+    )
+    assert client.net.control.query(
+        "SELECT id, name, user_name FROM tailnet_nodes ORDER BY id"
+    ) == "1|node1|testbed"
+
+
+def test_nextmini_registers_a_fresh_client_without_a_map():
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
+        client = net.client(host(net, 1), "node1")
+        wait_for_registration(client)
+        # Without a first map, 1.104.7 generates a different node key on restart.
+        client.stop()
+        client.start()
+        wait_for_refusal(client)
+        assert "Generating a new nodekey." in client.daemon.logs()
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
+
+
+def test_nextmini_reconnect_with_spent_key_and_logout():
+    with Lab() as lab:
+        # Only the stock client writes its state. Give it a first map so it can save
+        # its identity, then switch the same HTTPS endpoint to an empty controller.
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Headscale)
+        client = net.client(host(net, 1), "node1", locked=False)
+        client.wait_ready()
+        client.stop()
+        net.control.stop()
+        net.start(Nextmini)
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "0"
+        net.control.join_key(net.user).replace(client.key)
+        client.start()
+        wait_for_registration(client)
+        assert net.control.query("SELECT used_at IS NOT NULL FROM tailnet_auth_keys") == "t"
+
+        client.stop()
+        client.start()
+        wait_for_registration(client)
+        second = net.client(host(net, 2), "node2", key=client.key)
+        wait_for_refusal(second)
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
+        client.cli("logout")
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "0"

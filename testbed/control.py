@@ -1,15 +1,15 @@
-"""Headscale control service for the isolated tailnet."""
+"""Control services for the isolated tailnet."""
 
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .lab import run
+from .postgres import Postgres
 
 
-class Headscale:
+class Endpoint:
     ip = "192.0.2.254"
-    used_key_error = "authkey already used"
 
     def __init__(self, lab, lan):
         self.host = lab.host("control")
@@ -19,7 +19,6 @@ class Headscale:
         self.url = f"https://{self.ip}:{self.port}"
         self.admission_url = f"{self.url}/verify"
         self.cert = lab.path / "tls.crt"
-        self.config = lab.path / "headscale.yaml"
         run(
             "openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-x509", "-nodes", "-days", "1", "-subj", "/CN=control.test",
@@ -27,8 +26,36 @@ class Headscale:
             "-keyout", "tls.key", "-out", self.cert, cwd=lab.path,
         )
 
+
+class Control:
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+        self.host = endpoint.host
+
+    def stop(self):
+        self.server.stop()
+
+    def join_key(self, user, *, ephemeral=False, reusable=False):
+        args = ["--user", str(user)]
+        if ephemeral:
+            args.append("--ephemeral")
+        if reusable:
+            args.append("--reusable")
+        # Only a path reaches the test, the command line and the client config.
+        with NamedTemporaryFile(mode="w", dir=self.host.lab.path, delete=False) as key:
+            key.write(self._issue(args))
+            return Path(key.name)
+
+
+class Headscale(Control):
+    used_key_error = "authkey already used"
+
+    def _issue(self, args):
+        return self._create("preauthkeys", *args)["key"]
+
     def start(self, relay):
         path = self.host.lab.path
+        self.config = path / "headscale.yaml"
         (path / "derp.yaml").write_text(f"""regions:
   999:
     regionid: 999
@@ -43,12 +70,12 @@ class Headscale:
         derpport: {relay.port}
         stunport: {relay.stun}
 """)
-        self.config.write_text(f"""server_url: {self.url}
-listen_addr: {self.ip}:{self.port}
+        self.config.write_text(f"""server_url: {self.endpoint.url}
+listen_addr: {self.endpoint.ip}:{self.endpoint.port}
 metrics_listen_addr: 127.0.0.1:0
 grpc_listen_addr: 127.0.0.1:0
 unix_socket: {path}/headscale.sock
-tls_cert_path: {self.cert}
+tls_cert_path: {self.endpoint.cert}
 tls_key_path: {path}/tls.key
 noise:
   private_key_path: {path}/noise.key
@@ -82,9 +109,6 @@ derp:
         self.server = self.host.start("headscale", "headscale", "-c", self.config, "serve")
         self.server.wait_for(sock.is_socket, "Headscale socket")
 
-    def stop(self):
-        self.server.stop()
-
     def _create(self, resource, *args):
         return json.loads(
             self.host.run("headscale", "-c", self.config, resource, "create", *args, "-o", "json")
@@ -93,13 +117,33 @@ derp:
     def create_user(self, name):
         return self._create("users", name)["id"]
 
-    def join_key(self, user, *, ephemeral=False, reusable=False):
-        args = ["--user", str(user)]
-        if ephemeral:
-            args.append("--ephemeral")
-        if reusable:
-            args.append("--reusable")
-        # Only a path reaches the test, the command line and the client config.
-        with NamedTemporaryFile(mode="w", dir=self.host.lab.path, delete=False) as key:
-            key.write(self._create("preauthkeys", *args)["key"])
-            return Path(key.name)
+
+class Nextmini(Control):
+    used_key_error = "Invalid or expired auth key"
+    db = None
+
+    def start(self, relay):
+        if self.db is None:
+            self.db = Postgres(self.host)
+        (self.host.lab.path / "config.toml").write_text(f"""port = 0
+{self.db.config}
+[tailnet]
+listen = "{self.endpoint.ip}:{self.endpoint.port}"
+server_url = "{self.endpoint.url}"
+key_file = "tailnet.key"
+tls_cert = "{self.endpoint.cert}"
+tls_key = "tls.key"
+""")
+        self.server = self.host.start("controller", "controller")
+        self.server.wait_for(
+            lambda: "Listening for Tailscale clients" in self.server.logs(), "tailnet listener"
+        )
+
+    def create_user(self, name):
+        return name
+
+    def _issue(self, args):
+        return self.host.run("controller", "tailnet-key", *args, cwd=self.host.lab.path)
+
+    def query(self, sql):
+        return self.db.query(sql)
