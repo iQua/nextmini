@@ -130,3 +130,35 @@ Include a parser or calculation test in `testbed/bench/test_results.py`.
 Run the new scenario against direct and an overlay first. The matrix,
 repetitions, load checks and table are shared. CI runs the end-to-end and
 calculation tests with `./testbed/run e2e`. It never runs a benchmark matrix.
+
+## Split TCP trial
+
+On the `split-t1` branch, run `./testbed/run split` to exercise the separate
+`split-t1` Cargo example. The normal node, controller and link protocol keep
+their existing settings. The example has a fixed path and one permitted
+destination IPv4 address. Use it only in the isolated lab. The test certificate
+authenticates the server. The preceding node's IP filter does not authenticate
+the client.
+
+The lab starts the last node first, then an optional relay, then the entry.
+Each hop listens on an ephemeral UDP port. The entry listens on an ephemeral
+TCP port on loopback. It reads a SOCKS5 IPv4 CONNECT request and reports
+success only after the last node has connected to the server. Each adjacent
+pair shares one QUIC connection. Each application connection gets a separate
+bidirectional stream on each link.
+
+A stream starts with byte `0x07` and the 16-byte Nextmini flow ID in network
+byte order. The reply is a one-byte SOCKS5 result. After a successful reply,
+only application data follows. FIN closes one direction. A failed copy resets
+the stream and aborts the adjacent TCP connection. Each direction has a 64 KiB
+copy buffer. The stream send buffer and receive window are each 1 MiB.
+These streams use separate listeners and cannot carry normal packet links.
+
+For the Linux redirect case the lab gives the application its own UID. A
+private nftables output rule redirects only that UID's TCP connections to
+the remote virtual address. The entry looks up the original destination and
+uses the same stream path. A test process watches the entry's PID and removes
+the table even if the entry is killed. The kernel completes the local TCP
+handshake before the remote dial. A remote refusal therefore resets an
+already connected socket. The server sees the last node as its peer in both
+cases.
