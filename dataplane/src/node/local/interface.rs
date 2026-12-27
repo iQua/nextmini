@@ -106,7 +106,8 @@ impl LocalInterfaceHandle {
         if self.write_senders.is_empty() {
             return;
         }
-        let queue = run.path.flow_id.hash(self.write_senders.len());
+        let flow_id = run.path.flow_id;
+        let queue = flow_id.hash(self.write_senders.len());
         let packets = run.count();
         let dropped = run.try_send(
             &self.write_senders[queue],
@@ -114,7 +115,7 @@ impl LocalInterfaceHandle {
             LocalInterfaceMessage::WritePacket,
         );
         if dropped > 0 {
-            error!(queue, packets, dropped, "The queue of a TUN writer is full");
+            error!(%flow_id, queue, packets, dropped, "TUN writer channel full or closed");
         }
     }
 

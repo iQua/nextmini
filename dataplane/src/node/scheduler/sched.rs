@@ -148,6 +148,7 @@ impl SchedulerHandle {
 
     /// Sends a run without waiting for room.
     pub fn send_run(&self, run: Run) {
+        let flow_id = run.path.flow_id;
         let packets = run.count();
         let dropped = run.try_send(
             &self.reader_sender,
@@ -155,7 +156,7 @@ impl SchedulerHandle {
             SchedulerReaderMessage::InboundPacket,
         );
         if dropped > 0 {
-            error!(packets, dropped, "The queue of a scheduler is full");
+            error!(%flow_id, packets, dropped, "Scheduler channel full or closed");
         }
     }
 

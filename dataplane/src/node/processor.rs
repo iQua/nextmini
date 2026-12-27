@@ -761,6 +761,7 @@ impl SequentialProcHandle {
 
     fn process_run(&self, run: Run) {
         let lane = self.select_processor_ingress_lane(run.path);
+        let flow_id = run.path.flow_id;
         let packets = run.count();
         let dropped = run.try_send(
             &self.packet_senders[lane],
@@ -768,7 +769,7 @@ impl SequentialProcHandle {
             ProcessorPacket::ProcessPacket,
         );
         if dropped > 0 {
-            warn!(lane, packets, dropped, "The queue of a processor is full");
+            warn!(node_id = self.config.node_id, %flow_id, lane, packets, dropped, "Processor channel full or closed");
         }
     }
 
