@@ -6,4 +6,4 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rcgen = { version = "0.14.12", features = ["pem"] }
+rcgen.workspace = true

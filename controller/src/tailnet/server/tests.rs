@@ -1,0 +1,532 @@
+use super::handshake_tests::upgrade_request;
+use super::*;
+use crate::tailnet::noise::tests::client_handshake;
+use crate::tailnet::{
+    keys::NodeKey,
+    store::{self, KeyOptions},
+};
+use h2::client::SendRequest;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use tokio::io::AsyncReadExt;
+use tokio::time::Instant;
+
+async fn listen(pool: &PgPool) -> (SocketAddr, MachineKey) {
+    listen_with_capacity(pool, MAX_CONNECTIONS).await
+}
+
+async fn listen_with_capacity(pool: &PgPool, capacity: usize) -> (SocketAddr, MachineKey) {
+    store::create_tables(pool).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let key = Arc::new(ServerKey::generate().unwrap());
+    let public = key.public();
+    let state = Tailnet::start(pool.clone()).await.unwrap();
+    tokio::spawn(
+        Server {
+            listener,
+            tls: None,
+            key,
+        }
+        .run(state, capacity),
+    );
+    (addr, public)
+}
+
+async fn outer(addr: SocketAddr, request: &str) -> String {
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    // Closing with unread input after a 431 can reset the socket after the reply.
+    if let Err(e) = socket.read_to_end(&mut response).await {
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(response.starts_with(b"HTTP/1.1 431"));
+    }
+    String::from_utf8(response).unwrap()
+}
+
+const GET_KEY: &str = "GET /key?v=148 HTTP/1.1\r\nHost: local\r\n\r\n";
+
+async fn client((addr, server): (SocketAddr, MachineKey), n: u8) -> SendRequest<Bytes> {
+    let (io, records) = upgrade_client(addr, server, n).await;
+    io.set_nodelay(true).unwrap();
+    let (client, conn) = h2::client::handshake(NoiseStream::new(io, records))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    client
+}
+
+async fn upgrade_client(
+    addr: SocketAddr,
+    server: MachineKey,
+    n: u8,
+) -> (TcpStream, crate::tailnet::record::Records) {
+    let (init, finish) = client_handshake(server, n);
+    let mut io = TcpStream::connect(addr).await.unwrap();
+    io.write_all(upgrade_request(&init).as_bytes())
+        .await
+        .unwrap();
+    let mut headers = vec![];
+    while !headers.ends_with(b"\r\n\r\n") {
+        headers.push(io.read_u8().await.unwrap());
+        assert!(headers.len() <= 8192);
+    }
+    let headers = std::str::from_utf8(&headers).unwrap().to_ascii_lowercase();
+    assert!(
+        headers.starts_with("http/1.1 101")
+            && headers.contains("upgrade: tailscale-control-protocol")
+    );
+    let mut response = [0; 51];
+    io.read_exact(&mut response).await.unwrap();
+    (io, finish(&response))
+}
+
+async fn post(client: &SendRequest<Bytes>, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+    let request = Request::post(format!("https://local{path}"))
+        .body(())
+        .unwrap();
+    let (answer, mut tx) = client
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(request, false)
+        .unwrap();
+    tx.send_data(body.into(), true).unwrap();
+    let mut answer = answer.await.unwrap();
+    let mut response = Vec::new();
+    while let Some(data) = answer.body_mut().data().await {
+        response.extend_from_slice(&data.unwrap());
+    }
+    (answer.status(), response)
+}
+
+fn request(n: u8, key: &str) -> Value {
+    json!({"NodeKey":NodeKey([n;32]), "Auth":{"AuthKey":key}, "Hostinfo":{"Hostname":"box"}})
+}
+
+async fn register(client: &SendRequest<Bytes>, request: Value, code: StatusCode) -> Value {
+    let (status, response) = post(
+        client,
+        "/machine/register",
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .await;
+    assert_eq!(status, code);
+    if status == StatusCode::OK {
+        serde_json::from_slice(&response).unwrap()
+    } else {
+        Value::Null
+    }
+}
+
+#[sqlx::test]
+async fn stock_paths_register_reconnect_rotate_and_log_out(pool: PgPool) -> anyhow::Result<()> {
+    let endpoint = listen(&pool).await;
+    let (addr, public) = endpoint;
+    let keys = outer(addr, GET_KEY).await;
+    assert!(keys.starts_with("HTTP/1.1 200"));
+    let body: Value = serde_json::from_str(keys.split_once("\r\n\r\n").unwrap().1)?;
+    assert!(body["publicKey"] == public.to_string());
+    assert!(body["legacyPublicKey"] == MachineKey::default().to_string());
+    assert!(
+        outer(addr, &GET_KEY.replace("/key", "/machine/register"))
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    let a = client(endpoint, 1).await;
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    let ok = StatusCode::OK;
+    let response = register(&a, request(1, &key), ok).await;
+    assert_eq!(response["MachineAuthorized"], true);
+    assert_eq!(
+        response["User"]["ID"],
+        crate::tailnet::address::user_id("alice")
+    );
+    assert_eq!(response["Login"]["LoginName"], "alice");
+    assert_eq!(a.current_max_send_streams(), 16);
+    let (code, body) = post(&a, "/machine/map", b"{}".to_vec()).await;
+    assert_eq!(code, StatusCode::NOT_IMPLEMENTED);
+    assert!(String::from_utf8(body)?.contains("map"));
+    assert_eq!(
+        post(&a, "/key", vec![]).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    drop(a);
+    let a = client(endpoint, 1).await;
+    assert_eq!(register(&a, request(1, &key), ok).await, response);
+    let b = client(endpoint, 55).await;
+    register(&b, request(1, &key), StatusCode::NOT_FOUND).await;
+    let rotate = json!({"NodeKey":NodeKey([2;32]), "OldNodeKey": NodeKey([1;32])});
+    assert_eq!(register(&a, rotate, ok).await, response);
+    let logout = json!({"NodeKey":NodeKey([2;32]),"Expiry":"1969-12-31T19:02:03-05:00"});
+    register(&b, logout.clone(), StatusCode::NOT_FOUND).await;
+    assert_eq!(store::load_nodes(&pool).await?.len(), 1);
+    register(&a, logout, ok).await;
+    assert!(store::load_nodes(&pool).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test]
+async fn one_grant_wins_and_all_bad_keys_get_the_same_delayed_error(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let endpoint = listen(&pool).await;
+    let (a, b) = tokio::join!(client(endpoint, 1), client(endpoint, 55));
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    let ok = StatusCode::OK;
+    let start = Instant::now();
+    let (a1, b1) = tokio::join!(
+        register(&a, request(1, &key), ok),
+        register(&b, request(2, &key), ok)
+    );
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_ne!(
+        a1["MachineAuthorized"] == true,
+        b1["MachineAuthorized"] == true
+    );
+    assert_eq!(store::load_nodes(&pool).await?.len(), 1);
+    let refused = if a1["Error"].is_string() { a1 } else { b1 };
+    assert!(refused["Error"].as_str().unwrap().contains("auth key"));
+    let mut expired = KeyOptions::new("alice");
+    expired.lifetime = Duration::ZERO;
+    let expired = store::create_key(&pool, expired).await?.into_string();
+    let start = Instant::now();
+    let (x, y) = tokio::join!(
+        register(&a, request(3, "wrong"), ok),
+        register(&a, request(4, &expired), ok)
+    );
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(x, refused);
+    assert_eq!(y, refused);
+    let missing = register(&a, json!({"NodeKey":NodeKey([8;32])}), ok).await;
+    assert_eq!(missing["Error"], "This server needs an auth key");
+    Ok(())
+}
+
+#[sqlx::test]
+async fn cancelling_a_busy_registration_delays_the_next_on_that_connection(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let mut client = client(listen(&pool).await, 1).await;
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE tailnet_nodes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let req = Request::post("https://local/machine/register").body(())?;
+    let (_pending, mut body) = client.send_request(req, false)?;
+    let join = json!({"NodeKey":NodeKey([1;32])});
+    body.send_data(serde_json::to_vec(&join)?.into(), true)?;
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *lock)
+        .await?
+        {}
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+
+    // The first write still holds the machine busy, so the next reply has no delay of its own.
+    tokio::time::pause();
+    let start = Instant::now();
+    body.send_reset(h2::Reason::CANCEL);
+    register(&client, join, StatusCode::SERVICE_UNAVAILABLE).await;
+    // The clock can pause between Tokio's millisecond timer ticks.
+    assert_eq!(start.elapsed().as_millis(), 1_000);
+    tokio::time::resume();
+    lock.rollback().await?;
+    Ok(())
+}
+
+// Block either the INSERT or the COMMIT, and close the TCP connection while
+// PostgreSQL is still processing it. No scheduler timing decides the outcome.
+async fn cut(pool: PgPool, during_commit: bool) -> anyhow::Result<()> {
+    store::create_tables(&pool).await?;
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    sqlx::raw_sql(
+        r#"
+        CREATE FUNCTION wait_for_cut() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(42); RETURN NEW; END $$;
+    "#,
+    )
+    .execute(&pool)
+    .await?;
+    let trigger = if during_commit {
+        "CREATE CONSTRAINT TRIGGER hold AFTER INSERT ON tailnet_nodes DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION wait_for_cut()"
+    } else {
+        "CREATE TRIGGER hold AFTER INSERT ON tailnet_nodes
+         FOR EACH ROW EXECUTE FUNCTION wait_for_cut()"
+    };
+    sqlx::raw_sql(trigger).execute(&pool).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(42)")
+        .execute(&mut *tx)
+        .await?;
+    let (actor, task) = Tailnet::spawn(pool.clone(), Default::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server = ServerKey::generate()?;
+    let endpoint = (listener.local_addr()?, server.public());
+    let state = actor.clone();
+    let connection = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.unwrap();
+        let session = accept(io, None, &server).await.unwrap().unwrap();
+        serve(session, state, mpsc::channel(1).0).await;
+    });
+    let (io, records) = upgrade_client(endpoint.0, endpoint.1, 1).await;
+    let (mut client_tx, driver) = h2::client::handshake(NoiseStream::new(io, records)).await?;
+    let driver = tokio::spawn(driver);
+    let req = Request::post("https://local/machine/register").body(())?;
+    let (_pending, mut body) = client_tx.send_request(req, false)?;
+    body.send_data(serde_json::to_vec(&request(1, &key))?.into(), true)?;
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks
+             WHERE locktype='advisory' AND NOT granted AND objid=42
+               AND database = (SELECT oid FROM pg_database WHERE datname=current_database()))",
+        )
+        .fetch_one(&pool)
+        .await?
+        {}
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+    let other = serde_json::from_value(request(9, "wrong"))?;
+    assert!(matches!(
+        actor.register(MachineKey([9; 32]), 148, other).await,
+        Answer::Refused
+    ));
+    driver.abort();
+    assert!(driver.await.is_err());
+    timeout(Duration::from_secs(5), connection).await??;
+    drop(actor);
+    tx.commit().await?;
+    let nodes = task.await?;
+    assert_eq!(nodes.len(), usize::from(during_commit));
+    let rows = store::load_nodes(&pool).await?;
+    assert_eq!(rows.len(), nodes.len());
+    for row in rows {
+        assert_eq!(nodes[&row.id].node_key, row.node_key);
+        assert_eq!(nodes[&row.id].machine_key, row.machine_key);
+    }
+    let client = client(listen(&pool).await, 1).await;
+    let retry = register(&client, request(2, &key), StatusCode::OK).await;
+    if during_commit {
+        assert_eq!(retry["Error"], "Invalid or expired auth key");
+    } else {
+        assert_eq!(retry["MachineAuthorized"], true);
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+async fn disconnect_before_commit_preserves_the_grant(pool: PgPool) -> anyhow::Result<()> {
+    cut(pool, false).await
+}
+
+#[sqlx::test]
+async fn disconnect_during_commit_preserves_the_node_and_spends_the_grant(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    cut(pool, true).await
+}
+
+#[sqlx::test]
+async fn discovery_and_upgrade_refuse_http1_bodies_without_reading_them(pool: PgPool) {
+    let (addr, server) = listen(&pool).await;
+    let (init, _) = client_handshake(server, 1);
+    for request in [GET_KEY.to_owned(), upgrade_request(&init)] {
+        for header in ["Content-Length: 1", "Transfer-Encoding: chunked"] {
+            // Do not send the body. The headers alone must produce a refusal.
+            let request = request.replace("\r\n\r\n", &format!("\r\n{header}\r\n\r\n"));
+            let reply = timeout(Duration::from_secs(2), outer(addr, &request))
+                .await
+                .unwrap();
+            assert!(reply.starts_with("HTTP/1.1 413"));
+        }
+    }
+}
+
+#[sqlx::test]
+async fn handshake_and_http_limits_leave_the_listener_usable(pool: PgPool) -> anyhow::Result<()> {
+    let endpoint = listen(&pool).await;
+    let (addr, server) = endpoint;
+    let mut init = [0; 101];
+    init[..5].copy_from_slice(&[0, 147, 1, 0, 96]);
+    let version = outer(addr, &upgrade_request(&init)).await;
+    assert!(version.contains("148"));
+    assert!(
+        outer(addr, &upgrade_request(&[0; 96]))
+            .await
+            .starts_with("HTTP/1.1 400")
+    );
+    let huge = format!(
+        "GET /key HTTP/1.1\r\nHost: local\r\nX: {}\r\n\r\n",
+        "a".repeat(8192)
+    );
+    assert!(outer(addr, &huge).await.starts_with("HTTP/1.1 431"));
+    let a = client(endpoint, 1).await;
+    let req = Request::post("https://local/machine/register")
+        .header("x", "a".repeat(8192))
+        .body(())?;
+    let (response, _) = a.clone().ready().await?.send_request(req, true)?;
+    assert_eq!(
+        response.await?.status(),
+        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+    );
+    let path = "/machine/register";
+    assert_eq!(
+        post(&a, path, vec![0; 64 * 1024 + 1]).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        post(&a, path, vec![0; 64 * 1024]).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut invalid = request(1, "invalid");
+    invalid["Hostinfo"]["Hostname"] = Value::String("x".repeat(256));
+    register(&a, invalid, StatusCode::BAD_REQUEST).await;
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    for prefix in [
+        b"" as &[u8],
+        b"POST /ts2021 HTTP/1.1\r\n",
+        b"GET /key HTTP/1.1\r\n",
+    ] {
+        let mut cut = TcpStream::connect(addr).await?;
+        cut.write_all(prefix).await?;
+    }
+    let (init, _) = client_handshake(server, 1);
+    let mut cut = TcpStream::connect(addr).await?;
+    cut.write_all(upgrade_request(&init).as_bytes()).await?;
+    drop(cut);
+    for prefix in [b"" as &[u8], &[4, 0], &[4, 0, 19, 1, 2], &[4, 0, 0]] {
+        let (mut cut, _) = upgrade_client(addr, server, 1).await;
+        cut.write_all(prefix).await?;
+    }
+    let (mut io, mut records) = upgrade_client(addr, server, 1).await;
+    let mut wire = Vec::new();
+    records.encode(b"PRI * HTTP/2.", &mut wire)?;
+    io.write_all(&wire).await?;
+    drop(io);
+    let partial = client(endpoint, 1).await;
+    let req = Request::post("https://local/machine/register").body(())?;
+    let (response, mut body) = partial.clone().ready().await?.send_request(req, false)?;
+    body.send_data(serde_json::to_vec(&request(1, &key))?.into(), false)?;
+    // Confirm that the incomplete request hasn't stopped the other streams.
+    assert_eq!(
+        post(&partial, "/other", b"{}".to_vec()).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    drop((partial, response, body));
+    assert!(store::load_nodes(&pool).await?.is_empty());
+    assert_eq!(
+        register(&a, request(2, &key), StatusCode::OK).await["MachineAuthorized"],
+        true
+    );
+    store::drop_tables(&pool).await?;
+    let (status, text) = post(&a, path, serde_json::to_vec(&request(3, &key))?).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let text = String::from_utf8(text)?;
+    assert!(!text.contains(&key) && !text.contains("tailnet_nodes"));
+    Ok(())
+}
+
+#[sqlx::test]
+async fn newcomers_displace_silent_clients_and_leave_registered_clients_alone(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let endpoint = listen(&pool).await;
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    let a = client(endpoint, 1).await;
+    let joined = register(&a, request(1, &key), StatusCode::OK).await;
+    assert_eq!(joined["MachineAuthorized"], true);
+
+    // This connection finishes Noise but leaves a registration body open.
+    let mut partial = client(endpoint, 2).await;
+    let req = Request::post("https://local/machine/register").body(())?;
+    let (response, mut body) = partial.send_request(req, false)?;
+    body.send_data(Bytes::from_static(b"{"), false)?;
+    assert_eq!(
+        post(&partial, "/other", vec![]).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+
+    let mut open = Vec::new();
+    for _ in 1..200 {
+        open.push(TcpStream::connect(endpoint.0).await?);
+    }
+    let reply = timeout(Duration::from_secs(2), outer(endpoint.0, GET_KEY)).await?;
+    assert!(reply.starts_with("HTTP/1.1 200"));
+    assert!(timeout(Duration::from_secs(2), response).await?.is_err());
+    assert!(partial.ready().await.is_err());
+    assert_eq!(register(&a, request(1, &key), StatusCode::OK).await, joined);
+
+    // A response from the 200th pending client proves it was accepted before logout.
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    let b = client(endpoint, 3).await;
+    assert_eq!(register(&b, request(3, &key), StatusCode::OK).await, joined);
+    let last = client(endpoint, 4).await;
+    assert_eq!(
+        post(&last, "/other", vec![]).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        open[0].try_read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let logout = json!({"NodeKey":NodeKey([3;32]),"Expiry":"1970-01-01T00:02:03Z"});
+    register(&b, logout, StatusCode::OK).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), open[0].read(&mut [0])).await??,
+        0
+    );
+    assert!(outer(endpoint.0, GET_KEY).await.starts_with("HTTP/1.1 200"));
+    Ok(())
+}
+
+#[sqlx::test]
+async fn only_registered_clients_at_capacity_close_the_newcomer_and_keep_listening(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    let endpoint = listen_with_capacity(&pool, 2).await;
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    let a = client(endpoint, 1).await;
+    let joined = register(&a, request(1, &key), StatusCode::OK).await;
+    let b = client(endpoint, 2).await;
+    let second = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    assert_eq!(
+        register(&b, request(2, &second), StatusCode::OK).await,
+        joined
+    );
+    let mut extra = TcpStream::connect(endpoint.0).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(2), extra.read(&mut [0])).await??,
+        0
+    );
+    assert_eq!(register(&a, request(1, &key), StatusCode::OK).await, joined);
+    let logout = json!({"NodeKey":NodeKey([2;32]),"Expiry":"1970-01-01T00:02:03Z"});
+    register(&b, logout, StatusCode::OK).await;
+    assert!(outer(endpoint.0, GET_KEY).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(register(&a, request(1, &key), StatusCode::OK).await, joined);
+    Ok(())
+}

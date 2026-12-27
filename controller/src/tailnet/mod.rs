@@ -1,8 +1,8 @@
-//! Tailscale control protocol for auth-key registration and peer maps, following
-//! v1.104.7 (capability 148). The Noise server accepts capability 148 and up.
-//! The caller owns HTTP and streaming. Browser login and MagicDNS are omitted.
+//! Tailscale auth-key registration, following v1.104.7 (capability 148).
+//! The Noise server accepts capability 148 and up. Peer maps, browser login
+//! and MagicDNS are not served yet.
 //!
-//! Limit request bodies to 1 MiB before parsing. The store limits host names to
+//! Limit HTTP/2 request bodies to 64 KiB. The store limits host names to
 //! 255 bytes and rejects NUL in host and user names. Streaming map requests
 //! never update stored data. Logout expiry is unchecked text in the client's
 //! time zone, so parse it with its offset before deciding whether to log out.
@@ -16,4 +16,10 @@ pub mod keys;
 pub mod messages;
 pub mod noise;
 pub mod record;
+pub mod server;
+mod settings;
+mod state;
 pub mod store;
+mod stream;
+
+pub use settings::TailnetConfig;

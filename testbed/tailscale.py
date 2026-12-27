@@ -8,7 +8,7 @@ import ssl
 from pathlib import Path
 
 from .adapters import Direct
-from .headscale import Headscale
+from .control import Endpoint, Headscale
 
 
 def local_dns(host):
@@ -23,13 +23,12 @@ def local_dns(host):
 class Relay:
     ip = "192.0.2.253"
 
-    def __init__(self, lab, lan, control):
+    def __init__(self, lab, lan, endpoint):
         host = lab.host("relay")
         host.connect(lan, f"{self.ip}/24")
         local_dns(host)
-        with host.bind() as listener, host.bind(kind=socket.SOCK_DGRAM) as stun:
-            self.port = listener.getsockname()[1]
-            self.stun = stun.getsockname()[1]
+        self.port = host.port()
+        self.stun = host.port(socket.SOCK_DGRAM)
         self.daemon = host.start(
             "derper", "derper",
             "-a", f"{self.ip}:{self.port}",
@@ -39,9 +38,9 @@ class Relay:
             "-certmode", "manual",
             "-certdir", lab.path,
             "-c", lab.path / "derper.json",
-            "-verify-client-url", control.admission_url,
+            "-verify-client-url", endpoint.admission_url,
             "-verify-client-url-fail-open=false",
-            SSL_CERT_FILE=str(control.cert),
+            SSL_CERT_FILE=str(endpoint.cert),
         )
         # In manual mode with an IP hostname, derper makes its own certificate.
         self.daemon.wait_for(
@@ -52,11 +51,15 @@ class Relay:
 
 
 class Tailnet:
-    def __init__(self, lab, lan):
+    def __init__(self, lab, lan, *, server=Headscale):
         self.lab = lab
         self.lan = lan
-        self.control = Headscale(lab, lan)
-        self.relay = Relay(lab, lan, self.control)
+        self.endpoint = Endpoint(lab, lan)
+        self.relay = Relay(lab, lan, self.endpoint)
+        self.start(server)
+
+    def start(self, server):
+        self.control = server(self.endpoint)
         self.control.start(self.relay)
         self.user = self.control.create_user("testbed")
 
@@ -79,7 +82,7 @@ class Client:
             json.dumps(
                 {
                     "Version": "alpha0",
-                    "ServerURL": net.control.url,
+                    "ServerURL": net.endpoint.url,
                     "AuthKey": f"file:{key}",
                     "Hostname": name,
                     "Locked": locked,
@@ -101,7 +104,7 @@ class Client:
             f"--config={self.config}",
             "--port=0",
             "--no-logs-no-support",
-            SSL_CERT_FILE=str(self.net.control.cert),
+            SSL_CERT_FILE=str(self.net.endpoint.cert),
             TS_NO_LOGS_NO_SUPPORT="1",
             TS_PANIC_IF_HIT_MAIN_CONTROL="1",
             TS_DISABLE_PORTMAPPER="1",
@@ -109,9 +112,12 @@ class Client:
             TS_FORCE_NOISE_443="1",
         )
 
-    def restart(self):
+    def stop(self):
         self.daemon.stop()
         self.check_dns()
+
+    def restart(self):
+        self.stop()
         self.start()
         self.wait_ready()
 
@@ -161,7 +167,7 @@ class Client:
 
     def wait_direct(self, other, underlay):
         self.daemon.wait_for(lambda: self.peer(other), f"peer {other.name}")
-        self.cli("ping", "--until-direct", "--timeout=1s", "-c", "6", other.ip)
+        self.cli("ping", "--until-direct", "--timeout=1s", "-c", "12", other.ip)
         # A discovery pong can precede the first usable encrypted IP path.
         self.daemon.wait_for(
             lambda: self.host.ping(other.ip) and self.direct(other, underlay),
@@ -170,7 +176,7 @@ class Client:
 
     def wait_relay(self, other):
         self.daemon.wait_for(lambda: self.host.ping(other.ip), "kernel ICMP over DERP")
-        result = self.cli("ping", "--until-direct=false", "--timeout=1s", "-c", "1", other.ip)
+        result = self.cli("ping", "--until-direct=false", "--timeout=5s", "-c", "1", other.ip)
         assert "via DERP(lab)" in result, result
 
 

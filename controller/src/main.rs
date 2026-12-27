@@ -6,6 +6,7 @@ mod models;
 mod nodes;
 mod route_ser;
 mod routing;
+mod tailnet_key;
 mod topology;
 mod utils;
 
@@ -27,6 +28,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use tracing::{error, info, warn};
 
 use anyhow::Result as AnyResult;
+use controller::tailnet;
 use nextmini_messages::{
     ControllerToDataplane, DataplaneToController, GroupDirectoryEntry, GroupRouteTree,
 };
@@ -71,18 +73,26 @@ fn reset_requested(args: &[std::ffi::OsString], env: Option<&str>) -> AnyResult<
     match args {
         [] => Ok(matches!(env, Some("1" | "true" | "yes"))),
         [flag] if flag == "--reset-db" => Ok(true),
-        _ => anyhow::bail!("Usage: controller [--reset-db]"),
+        _ => anyhow::bail!(
+            "Usage: controller [--reset-db] | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h]"
+        ),
     }
 }
 
 #[tokio::main]
 async fn main() -> AnyResult<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "tailnet-key") {
+        return tailnet_key::issue(&args).await;
+    }
     tracing_subscriber::fmt().init();
-    let reset = reset_requested(
-        &std::env::args_os().skip(1).collect::<Vec<_>>(),
-        std::env::var("CONTROLLER_RESET_DB").ok().as_deref(),
-    )?;
+    let reset = reset_requested(&args, std::env::var("CONTROLLER_RESET_DB").ok().as_deref())?;
     let config = get_config("config.toml")?;
+    // Check both listeners and the server identity before a requested database reset.
+    let tailnet_server = match &config.tailnet {
+        Some(settings) => Some(tailnet::server::Server::bind(settings).await?),
+        None => None,
+    };
     let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
 
     let listen_backlog = expected_node_count.saturating_mul(2).clamp(1024, 131_072) as u32;
@@ -96,6 +106,9 @@ async fn main() -> AnyResult<()> {
         Err(e) => anyhow::bail!("Failed to bind controller port {}: {e}", config.port),
     };
     let db_pool = Arc::new(init_db(&config, reset).await?);
+    if let Some(server) = tailnet_server {
+        server.start(db_pool.as_ref().clone()).await?;
+    }
     info!(
         "The controller is now listening on port {} (backlog requested: {}).",
         config.port, listen_backlog
