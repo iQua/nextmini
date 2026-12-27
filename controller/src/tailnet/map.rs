@@ -180,7 +180,7 @@ impl Maps {
         // Only the current stream has a strong sender, held in online.
         if sender.upgrade().is_some() {
             self.online.remove(&id);
-            if self.nodes[&id].ephemeral {
+            if self.nodes.get(&id).is_some_and(|node| node.ephemeral) {
                 self.deadlines.insert(id, Instant::now() + self.limit);
             }
             self.changed(id);
@@ -188,21 +188,21 @@ impl Maps {
     }
 
     pub async fn expired(&self, busy: &HashSet<MachineKey>) -> (i64, MachineKey) {
-        let next = self
-            .deadlines
-            .iter()
-            .filter(|(id, _)| !busy.contains(&self.nodes[id].machine_key))
-            .min_by_key(|(_, deadline)| *deadline);
-        let Some((&id, &at)) = next else {
+        let next = self.deadlines.iter().filter_map(|(&id, &at)| {
+            let node = self.nodes.get(&id)?;
+            (!busy.contains(&node.machine_key)).then_some((at, node))
+        });
+        let Some((at, node)) = next.min_by_key(|(at, _)| *at) else {
             return std::future::pending().await;
         };
         sleep_until(at).await;
-        (id, self.nodes[&id].machine_key)
+        (node.id, node.machine_key)
     }
 
     pub fn retry_expiry(&mut self, id: i64) {
-        self.deadlines
-            .insert(id, Instant::now() + Duration::from_secs(1));
+        if let Some(at) = self.deadlines.get_mut(&id) {
+            *at = Instant::now() + Duration::from_secs(1);
+        }
     }
 
     fn changed(&mut self, id: i64) {
@@ -300,5 +300,18 @@ impl Maps {
 impl Default for Maps {
     fn default() -> Self {
         Self::new(Vec::new(), DerpMap::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_failure_cannot_restart_expiry_for_a_removed_row() {
+        let mut maps = Maps::default();
+        // A rejoin can retire the old ID before its DELETE reports a lost COMMIT.
+        maps.retry_expiry(1);
+        assert!(maps.deadlines.is_empty());
     }
 }
