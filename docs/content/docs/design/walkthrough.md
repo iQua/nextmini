@@ -354,6 +354,8 @@ The controller process initializes tracing, reads `config.toml`, initializes Pos
 
 This is the central control-plane event loop.
 
+When a node joins, the controller tells it the address of each live neighbor (`AddNode`), and each of them the address of the new node (`AddNodeAddress`). If the experiment uses max mode or the SOCKS5 proxy, the new node also exchanges addresses with every other live node through `AddNodeAddress`. A node that rejoins does the same, so its peers always have its current address.
+
 ```bash
 LC_ALL=C LANG=C sed -n '1,220p' controller/src/main.rs
 ```
