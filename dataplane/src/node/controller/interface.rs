@@ -147,7 +147,7 @@ struct ControllerToDataplaneReceiver {
     routes: Option<Vec<RoutingTableEntry>>,
     directory: Option<Vec<GroupDirectoryEntry>>,
     group_routes: HashMap<usize, (usize, Vec<GroupRoutingTableEntry>)>,
-    retained_neighbors: HashSet<usize>,
+    replayed_groups: HashSet<usize>,
     neighbor_addrs: HashMap<usize, String>,
     connected_scopes: HashSet<(usize, TransportScope)>,
     routes_installed: bool,
@@ -199,7 +199,7 @@ impl ControllerToDataplaneReceiver {
             routes: None,
             directory: None,
             group_routes: HashMap::new(),
-            retained_neighbors: HashSet::new(),
+            replayed_groups: HashSet::new(),
             neighbor_addrs: HashMap::new(),
             connected_scopes: HashSet::new(),
             routes_installed: false,
@@ -236,8 +236,11 @@ impl ControllerToDataplaneReceiver {
         // Once ready, the peer may have dialed us. An address learned *during* this
         // registration does not prove a link exists, even if it precedes AddNode.
         if self.topology_ready {
-            self.retained_neighbors = self.neighbor_addrs.keys().copied().collect();
+            let known = self.neighbor_addrs.keys();
+            self.connected_scopes
+                .extend(known.map(|&id| (id, TransportScope::Default)));
         }
+        self.replayed_groups = self.group_routes.keys().copied().collect();
     }
 
     async fn process_control_msg(&mut self, msg: ControllerToDataplane) {
@@ -248,14 +251,8 @@ impl ControllerToDataplaneReceiver {
             } => {
                 self.set_node_address(remote_node_id, remote_addr.clone())
                     .await;
-                if !self.retained_neighbors.contains(&remote_node_id) {
-                    self.ensure_scope_connection(
-                        remote_node_id,
-                        remote_addr,
-                        TransportScope::Default,
-                    )
+                self.ensure_scope_connection(remote_node_id, remote_addr, TransportScope::Default)
                     .await;
-                }
             }
 
             ControllerToDataplane::AddNodeAddress {
@@ -414,11 +411,16 @@ impl ControllerToDataplaneReceiver {
                 src_node_id,
                 routes,
             } => {
-                if self
-                    .group_routes
-                    .get(&group_id)
-                    .is_some_and(|(src, prior)| *src == src_node_id && prior == &routes)
+                // Only the first update can be the snapshot. Later updates
+                // complete live Python calls even when their routes are equal.
+                if self.replayed_groups.remove(&group_id)
+                    && self
+                        .group_routes
+                        .get(&group_id)
+                        .is_some_and(|(src, prior)| *src == src_node_id && prior == &routes)
                 {
+                    // The previous installation may have preceded a peer's address.
+                    self.ensure_tree_scope_connections(&routes).await;
                     return;
                 }
                 self.deactivate_lossless_topology().await;
@@ -589,7 +591,6 @@ impl ControllerToDataplaneReceiver {
             if previous == &remote_addr {
                 return;
             }
-            self.retained_neighbors.remove(&remote_node_id);
             self.connected_scopes
                 .retain(|(peer, _)| *peer != remote_node_id);
             self.group_routes.clear();
@@ -1012,26 +1013,96 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn equal_group_routes_leave_lossless_admission_open() {
-        let mut receiver = state();
-        let update = || ControllerToDataplane::InstallGroupRoutes {
+    fn group_update(next_hop: usize) -> ControllerToDataplane {
+        ControllerToDataplane::InstallGroupRoutes {
             group_id: 1,
             src_node_id: 1,
             routes: vec![GroupRoutingTableEntry {
                 group_id: 1,
                 route_id: MULTITREE_STRIDE,
                 src_node_id: 1,
-                next_hops: vec![1],
+                next_hops: vec![next_hop],
             }],
+        }
+    }
+
+    #[cfg(feature = "python-extension")]
+    #[tokio::test]
+    async fn equal_live_group_updates_each_notify_python_of_routes_and_membership() {
+        use futures_util::FutureExt;
+
+        let mut receiver = state();
+        let python = PythonInterfaceHandle::new(1, false);
+        receiver
+            .controller
+            .attach_python_interface(python.clone())
+            .await;
+        // Live set_group_routes calls and rapid leave/join can both repeat the same routes.
+        for _ in 0..2 {
+            receiver.process_control_msg(group_update(1)).await;
+            assert!(matches!(
+                python.next_event().now_or_never(),
+                Some(Some(PythonEvent::GroupRoutesInstalled { group_id: 1, .. }))
+            ));
+            assert!(matches!(
+                python.next_event().now_or_never(),
+                Some(Some(PythonEvent::LocalMemberJoined {
+                    group_id: 1,
+                    node_id: 1
+                }))
+            ));
+            assert!(python.next_event().now_or_never().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_equal_live_update_dials_a_tree_when_the_address_arrives_late() {
+        let mut receiver = state();
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        receiver.process_control_msg(group_update(2)).await;
+        receiver
+            .process_control_msg(ControllerToDataplane::AddNodeAddress {
+                remote_node_id: 2,
+                remote_addr: peer.local_addr().unwrap().to_string(),
+            })
+            .await;
+        receiver.process_control_msg(group_update(2)).await;
+        timeout(Duration::from_secs(2), peer.accept())
+            .await
+            .expect("missing tree link")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_changed_peer_address_invalidates_the_remembered_group_routes() {
+        let mut receiver = state();
+        let before = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let after = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = |peer: &TcpListener| ControllerToDataplane::AddNodeAddress {
+            remote_node_id: 2,
+            remote_addr: peer.local_addr().unwrap().to_string(),
         };
+        receiver.process_control_msg(address(&before)).await;
+        receiver.process_control_msg(group_update(2)).await;
+        let nonce = receiver.latest_group_route_nonce;
+        assert!(receiver.group_routes.contains_key(&1));
+        receiver.new_connection();
+        receiver.process_control_msg(address(&after)).await;
+        assert!(receiver.group_routes.is_empty());
+        receiver.process_control_msg(group_update(2)).await;
+        assert_eq!(receiver.latest_group_route_nonce, nonce + 1);
+    }
+
+    #[tokio::test]
+    async fn replaying_equal_group_routes_leaves_lossless_admission_open() {
+        let mut receiver = state();
         receiver
             .process_control_msg(ControllerToDataplane::InstallGroupDirectory { groups: vec![] })
             .await;
         receiver
             .process_control_msg(ControllerToDataplane::TopologyReady)
             .await;
-        receiver.process_control_msg(update()).await;
+        receiver.process_control_msg(group_update(1)).await;
         let event = timeout(Duration::from_secs(2), receiver.local_event_receiver.recv())
             .await
             .unwrap()
@@ -1039,7 +1110,8 @@ mod tests {
         receiver.handle_local_event(event).await;
         assert!(receiver.lossless_topology_ready);
         let nonce = receiver.latest_group_route_nonce;
-        receiver.process_control_msg(update()).await;
+        receiver.new_connection();
+        receiver.process_control_msg(group_update(1)).await;
         assert!(receiver.lossless_topology_ready);
         assert_eq!(receiver.latest_group_route_nonce, nonce);
     }
@@ -1056,6 +1128,7 @@ mod tests {
             .attach_python_interface(python.clone())
             .await;
         for _ in 0..2 {
+            receiver.new_connection();
             for control in [
                 ControllerToDataplane::InstallGroupDirectory { groups: vec![] },
                 ControllerToDataplane::InstallGroupRoutes {
@@ -1081,6 +1154,18 @@ mod tests {
             Some(PythonEvent::TopologyReady)
         ));
         assert!(python.next_event().now_or_never().is_none());
+        // Only the first update of this group belongs to the snapshot.
+        receiver
+            .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                group_id: 1,
+                src_node_id: 1,
+                routes: vec![],
+            })
+            .await;
+        assert!(matches!(
+            python.next_event().now_or_never(),
+            Some(Some(PythonEvent::GroupRoutesInstalled { group_id: 1, .. }))
+        ));
     }
 
     #[tokio::test]
@@ -1246,12 +1331,11 @@ mod tests {
             })
             .await;
 
-        sleep(LOSSLESS_GROUP_ROUTE_QUIET_PERIOD + Duration::from_millis(20)).await;
-        let initial_ready_event = receiver
-            .local_event_receiver
-            .recv()
-            .await
-            .expect("initial route quiet-period event");
+        let initial_ready_event =
+            timeout(Duration::from_secs(2), receiver.local_event_receiver.recv())
+                .await
+                .expect("initial route quiet-period event")
+                .unwrap();
         receiver.handle_local_event(initial_ready_event).await;
         assert!(receiver.lossless_topology_ready);
 
@@ -1270,14 +1354,6 @@ mod tests {
             processors.process_packet(parked_packet.clone()).await;
         }
 
-        // Exercise a real change. Replaying the current routes skips the barrier.
-        let mut routes = routes;
-        routes.push(GroupRoutingTableEntry {
-            route_id: GROUP_ID * MULTITREE_STRIDE + 1,
-            next_hops: vec![SOURCE_NODE_ID],
-            src_node_id: SOURCE_NODE_ID,
-            group_id: GROUP_ID,
-        });
         let baseline_nonce = processors.sync_snapshot_for_test().0;
         let update_task = tokio::spawn(async move {
             receiver
