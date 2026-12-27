@@ -175,6 +175,22 @@ impl Packet {
         self.tcp_payload_bounds().map(|(start, end)| start..end)
     }
 
+    /// An empty, fragmented or malformed datagram must end the Linux TUN writer's GRO run.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn is_udp_data(&self) -> bool {
+        let buf = self.bytes();
+        if buf.len() <= Self::IP_HLEN + 8
+            || buf[0] != 0x45
+            || buf[9] != 17
+            || Self::is_fragment(buf)
+        {
+            return false;
+        }
+        let udp = &buf[Self::IP_HLEN..];
+        usize::from(BigEndian::read_u16(&buf[2..4])) == buf.len()
+            && usize::from(BigEndian::read_u16(&udp[4..6])) == udp.len()
+    }
+
     /// Payload bytes in an IPv4 fragment can look like TCP flags or options.
     /// Only complete datagrams participate in TCP reordering and flow reporting.
     fn tcp_offset(buf: &[u8]) -> Option<usize> {
@@ -492,6 +508,42 @@ mod tests {
             buf.as_mut_slice()[0] = b'D';
             assert_eq!(buf.as_slice(), b"Data");
         }
+    }
+
+    #[test]
+    fn udp_gro_requires_a_complete_nonempty_unfragmented_datagram() {
+        let mut bytes = vec![0; 29];
+        bytes[0] = 0x45;
+        bytes[3] = 29;
+        bytes[9] = 17;
+        bytes[25] = 9;
+        bytes[6] = 0x40; // DF is not a fragment.
+        let valid = |data: &[u8]| Packet::from_vec(data.to_vec()).is_udp_data();
+        assert!(valid(&bytes));
+        for n in 0..bytes.len() {
+            assert!(!valid(&bytes[..n]));
+        }
+        for (index, value) in [
+            (0, 0x65),
+            (0, 0x46),
+            (0, 0x44),
+            (3, 28),
+            (3, 30),
+            (6, 0x20),
+            (7, 1),
+            (9, 6),
+            (25, 7),
+            (25, 8),
+            (25, 10),
+        ] {
+            let mut invalid = bytes.clone();
+            invalid[index] = value;
+            assert!(!valid(&invalid), "byte {index} = {value}");
+        }
+        bytes.truncate(28);
+        bytes[3] = 28;
+        bytes[25] = 8;
+        assert!(!valid(&bytes));
     }
 
     #[test]

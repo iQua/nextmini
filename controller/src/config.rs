@@ -141,7 +141,7 @@ pub struct Config {
     /// This is used to calculate the ipv4 address for each node. Change this only if you understand what you are doing.
     pub net_mask: Ipv4Addr,
 
-    /// The base ipv4 address for user-space smoltcp network
+    /// The base IPv4 address for the user-space TCP network.
     pub user_space_base_addr: Ipv4Addr,
 
     /// The base ipv4 address for external network

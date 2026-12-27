@@ -31,8 +31,6 @@ s2n-quic = "1.94.0"
 serde.workspace = true
 sha2 = { version = "0.11.3", optional = true }
 smallvec = "2.0.0"
-# smoltcp 0.14 stalls for one second when two TCP segments in one window are lost.
-smoltcp = "=0.13.1"
 socket2 = { version = "0.6.7", default-features = false, features = ["all"] }
 time.workspace = true
 tokio = { workspace = true, features = ["full"] }
