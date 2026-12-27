@@ -1,13 +1,15 @@
 /// Defines configuration structs and loading logic.
+use std::collections::HashSet;
 use std::fs;
 use std::net::Ipv4Addr;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::info;
 
 use nextmini_messages::{
-    FlowLen, FlowSpec, FlowTransport, NodeSpec, Protocol, SchedulingDiscipline, config_diagnostic,
+    FlowLen, FlowSpec, FlowTransport, NodeSpec, OperatingMode, Protocol, SchedulingDiscipline,
+    config_diagnostic,
 };
 
 use crate::route_ser::deserialize_route_edges;
@@ -151,7 +153,8 @@ pub struct Config {
     /// Netmask applied to multicast pool.
     pub multicast_pool_mask: Ipv4Addr,
 
-    /// The port for the connection-on-demand TCP server operating in both normal and max mode to listen on
+    /// The port on which every node accepts max-mode connections and SOCKS5 requests. Loading the
+    /// configuration sets it to 0 if the experiment uses neither, and then no node listens.
     pub max_server_port: u16,
 
     /// Transport used between nodes.
@@ -199,7 +202,7 @@ impl Default for DBConfig {
 pub fn get_config(filename: &str) -> Result<Config> {
     let content = fs::read_to_string(filename)
         .with_context(|| format!("Cannot read configuration file {filename}"))?;
-    let config: Config = toml::from_str(&content).map_err(|error: toml::de::Error| {
+    let mut config: Config = toml::from_str(&content).map_err(|error: toml::de::Error| {
         let detail = config_diagnostic(&content, error.span(), error.message());
         anyhow!("{filename}: {detail}")
     })?;
@@ -217,12 +220,44 @@ pub fn get_config(filename: &str) -> Result<Config> {
             anyhow!("{filename}: flows[{index}].flow_spec: {detail}")
         })?;
     }
+    let max_node = config
+        .nodes
+        .iter()
+        .find(|node| node.operating_mode == OperatingMode::Max);
+    if let Some(node) = max_node
+        && config.protocol != Protocol::Tcp
+    {
+        bail!(
+            "{filename}: nodes: node {} has operating_mode = \"max\", which needs protocol = \"tcp\"",
+            node.node_id
+        );
+    }
+    if max_node.is_none() && !config.uses_proxy() {
+        config.max_server_port = 0;
+    }
     info!(
         filename,
         routes = config.routes.len(),
         "Loaded controller configuration."
     );
     Ok(config)
+}
+
+impl Config {
+    /// A route through the SOCKS5 proxy starts and ends outside the topology, at the external
+    /// client and server.
+    fn uses_proxy(&self) -> bool {
+        let nodes: HashSet<u32> = self
+            .topology
+            .edges
+            .iter()
+            .flat_map(|&(a, b)| [a, b])
+            .collect();
+        self.routes
+            .iter()
+            .flat_map(|route| &route.route)
+            .any(|(a, b)| !nodes.contains(a) || !nodes.contains(b))
+    }
 }
 
 impl Default for Config {
@@ -304,6 +339,59 @@ mod tests {
             error.contains(filename) && error.contains("line 3") && error.contains("type"),
             "{error}"
         );
+    }
+
+    fn load(name: &str, content: &str) -> Result<Config> {
+        let path = std::env::temp_dir().join(format!("nextmini-{name}-{}", std::process::id()));
+        fs::write(&path, content).unwrap();
+        let config = get_config(path.to_str().unwrap());
+        fs::remove_file(&path).unwrap();
+        config
+    }
+
+    #[test]
+    fn refuses_max_mode_with_links_other_than_tcp() {
+        const NODES: &str = "[[nodes]]\nnode_id = 7\noperating_mode = 'max'";
+        for protocol in ["udp", "quic"] {
+            let error = load("protocol", &format!("protocol = '{protocol}'\n{NODES}"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("node 7") && error.contains("protocol = \"tcp\""),
+                "{error}"
+            );
+        }
+        load("protocol", NODES).unwrap();
+    }
+
+    #[test]
+    fn opens_the_max_port_only_for_max_mode_and_the_proxy() {
+        const MESH: &str = "[topology]\ntype = 'full_mesh'\nfull_mesh_config = { n_nodes = 3 }\n";
+        for (settings, port) in [
+            ("[[routes]]\nroute = [1, 2, 3]", 0),
+            ("[[nodes]]\nnode_id = 2\noperating_mode = 'normal'", 0),
+            ("[[nodes]]\nnode_id = 2\noperating_mode = 'max'", 8081),
+            ("[[routes]]\nroute = [1, 2, 3, 4, 5]", 8081),
+        ] {
+            let config = load("max-port", &format!("{MESH}{settings}")).unwrap();
+            assert_eq!(config.max_server_port, port, "{settings}");
+        }
+        for (example, port) in [
+            ("simple", 0),
+            ("simple-max", 8081),
+            ("splice-test", 8081),
+            ("curl", 8081),
+        ] {
+            let path = format!(
+                "{}/../examples/{example}/controller-config.toml",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            assert_eq!(
+                get_config(&path).unwrap().max_server_port,
+                port,
+                "{example}"
+            );
+        }
     }
 
     #[test]
