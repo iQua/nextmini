@@ -45,14 +45,13 @@ pub(super) async fn start(
 
 fn startup_reply(frame: &Message) -> Result<ControllerToDataplane, String> {
     let Message::Binary(bytes) = frame else {
-        return Err(format!(
-            "expected StartUp from the controller, got {frame:?}"
-        ));
+        return Err("expected a binary StartUp from the controller".into());
     };
     let reply = rmp_serde::from_slice(bytes).map_err(|e| format!("cannot parse StartUp: {e}"))?;
     if !matches!(reply, ControllerToDataplane::StartUp { .. }) {
         return Err(format!(
-            "expected StartUp from the controller, got {reply:?}"
+            "expected StartUp from the controller, got {}",
+            super::controller_msg_name(&reply)
         ));
     }
     Ok(reply)
@@ -155,36 +154,36 @@ async fn connect(
     original: Option<&ControllerToDataplane>,
 ) -> Result<(Socket, Message), String> {
     let node_id = config.node_id;
+    let mut previous_reason = None;
     loop {
-        match attempt(config).await {
-            Ok((_, Message::Close(Some(frame))))
-                if original.is_none() && frame.code == CloseCode::Policy =>
-            {
-                return Err(frame.reason.to_string());
+        let reason = match attempt(config).await {
+            Ok((_, Message::Close(Some(frame)))) => {
+                if original.is_none() && frame.code == CloseCode::Policy {
+                    return Err(frame.reason.to_string());
+                }
+                format!("controller closed registration: {frame}")
             }
-            Ok((_, Message::Close(_))) => {}
+            Ok((_, Message::Close(None))) => "controller closed registration".into(),
             Ok((mut socket, frame)) => {
                 let Some(original) = original else {
                     return Ok((socket, frame));
                 };
-                if let Ok(reply) = startup_reply(&frame) {
-                    if &reply == original {
-                        return Ok((socket, frame));
-                    }
-                    warn!(
-                        node_id,
-                        setting = changed_setting(config, &reply),
-                        ?original,
-                        ?reply,
-                        "Controller setting changed, restart the node to apply it"
-                    );
-                }
+                let reason = match startup_reply(&frame) {
+                    Ok(reply) if &reply == original => return Ok((socket, frame)),
+                    Ok(reply) => format!(
+                        "controller setting {} changed, restart the node to apply it",
+                        changed_setting(config, &reply),
+                    ),
+                    Err(reason) => reason,
+                };
                 let _ = timeout(FRAME_TIMEOUT, socket.close(None)).await;
+                reason
             }
-            Err(reason) if original.is_none() => {
-                warn!(node_id, %reason, "Cannot register with the controller, retrying")
-            }
-            Err(_) => {}
+            Err(reason) => reason,
+        };
+        if previous_reason.as_ref() != Some(&reason) {
+            warn!(node_id, %reason, "Cannot register with the controller, retrying");
+            previous_reason = Some(reason);
         }
         sleep(Duration::from_secs(2) + jitter()).await;
     }

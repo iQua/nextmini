@@ -375,3 +375,89 @@ async fn a_changed_startup_setting_is_identified_even_for_an_invalid_new_subnet(
     ));
     assert_eq!(node.config.local_netmask, Ipv4Addr::new(255, 255, 0, 0));
 }
+
+#[tokio::test]
+async fn a_stalled_node_write_still_times_out_and_reconnects() {
+    let (listener, socket, node) = start().await;
+    // More than a loopback socket can buffer on either supported platform.
+    node.send(Up::CreateGroup {
+        label: "x".repeat(8 * 1024 * 1024),
+    })
+    .await;
+    let mut byte = [0];
+    let seen = timeout(Duration::from_secs(3), socket.get_ref().peek(&mut byte))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen, 1);
+    // Leave the peer open without reading the rest of the write.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let mut next = accept(&listener).await;
+    reply(&mut next, 0).await;
+    install(&mut next).await;
+    drop(socket);
+}
+
+#[tokio::test]
+async fn reconnect_logs_once_each_time_the_failure_reason_changes() {
+    use tokio::sync::mpsc;
+
+    struct LineSender(mpsc::UnboundedSender<String>);
+    impl std::io::Write for LineSender {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(String::from_utf8_lossy(line).into_owned());
+            Ok(line.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (lines, mut logs) = mpsc::unbounded_channel();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || LineSender(lines.clone()))
+        .finish();
+    let _log = tracing::subscriber::set_default(subscriber);
+
+    let (listener, socket, _node) = start().await;
+    drop(socket);
+    for reason in [
+        "setting", "setting", "busy", "busy", "invalid", "invalid", "setting",
+    ] {
+        let mut attempt = accept(&listener).await;
+        match reason {
+            "setting" => reply(&mut attempt, 1234).await,
+            "busy" => refuse(&mut attempt).await,
+            _ => attempt.send(Message::binary(vec![0xc1])).await.unwrap(),
+        }
+        let closed = timeout(Duration::from_secs(2), attempt.next())
+            .await
+            .unwrap();
+        assert!(matches!(
+            closed,
+            None | Some(Ok(Message::Close(_)) | Err(_))
+        ));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+    }
+    let mut last = accept(&listener).await;
+    reply(&mut last, 0).await;
+    install(&mut last).await;
+    let mut log = String::new();
+    while let Ok(line) = logs.try_recv() {
+        log.push_str(&line);
+    }
+    assert_eq!(
+        log.matches("restart the node to apply it").count(),
+        2,
+        "{log}"
+    );
+    assert_eq!(log.matches("max_server_port").count(), 2, "{log}");
+    assert_eq!(log.matches("already in use").count(), 1, "{log}");
+    assert_eq!(log.matches("cannot parse StartUp").count(), 1, "{log}");
+}
