@@ -57,21 +57,19 @@ impl Wire {
 
     pub fn decode(self, mut bytes: &[u8]) -> Option<VerifiedTcpSegment<'_>> {
         let Self((dst, dp), (src, sp), mtu) = self;
-        if bytes.len() > usize::from(mtu) || bytes.len() < 40 || bytes[0] >> 4 != 4 {
+        if bytes.len() > usize::from(mtu) {
             return None;
         }
         let ip = Ipv4Packet::parse(&mut bytes, ()).ok()?;
-        if ip.src_ip() != src
-            || ip.dst_ip() != dst
-            || ip.proto() != TCP
-            || ip.mf_flag()
-            || ip.fragment_offset() != FragmentOffset::ZERO
-        {
+        if (ip.src_ip(), ip.dst_ip(), ip.proto()) != (src, dst, TCP) {
+            return None;
+        }
+        if ip.mf_flag() || ip.fragment_offset() != FragmentOffset::ZERO {
             return None;
         }
         // The IPv4 parser leaves just the payload in the slice, excluding padding.
         let tcp = TcpSegment::parse(&mut bytes, TcpParseArgs::new(src, dst)).ok()?;
-        if tcp.src_port() != sp || tcp.dst_port() != dp {
+        if (tcp.src_port(), tcp.dst_port()) != (sp, dp) {
             return None;
         }
         VerifiedTcpSegment::try_from(tcp).ok()

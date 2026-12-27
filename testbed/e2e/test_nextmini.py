@@ -77,7 +77,10 @@ def test_user_space_tcp(network):
         f"VALUES (1, {network.size}, 'bytes', 5000000) RETURNING id"
     ))
     receiver = network.nodes[-1]
-    receiver.wait_for(lambda: "received 5000000 bytes" in receiver.logs(), "user-space delivery")
+    receiver.wait_for(
+        lambda: "User-space TCP server received 5000000 bytes" in receiver.logs(),
+        "user-space delivery",
+    )
     network.controller.wait_for(
         lambda: query(f"SELECT is_finished FROM flows WHERE id = {flow_id}") == "t",
         "user-space completion",
