@@ -1,3 +1,4 @@
+use bytes::{Buf, Bytes};
 use tokio::sync::mpsc;
 
 use crate::node::packet::{Packet, PacketPath};
@@ -7,7 +8,18 @@ use crate::node::packet::{Packet, PacketPath};
 #[derive(Debug)]
 pub struct Run {
     pub path: PacketPath,
-    packets: Vec<Packet>,
+    packets: Packets,
+}
+
+#[derive(Debug)]
+enum Packets {
+    Loose(Vec<Packet>),
+    /// As a stream brought them, each behind its length of four bytes. The thread that writes them
+    /// takes them apart, not the one that received them.
+    Framed {
+        data: Bytes,
+        count: usize,
+    },
 }
 
 impl Run {
@@ -17,13 +29,21 @@ impl Run {
             let path = packets.first()?.path();
             let run = packets.iter().take_while(|packet| packet.path() == path);
             let rest = packets.split_off(run.count());
-            let packets = std::mem::replace(&mut packets, rest);
+            let packets = Packets::Loose(std::mem::replace(&mut packets, rest));
             Some(Self { path, packets })
         })
     }
 
+    pub fn framed(path: PacketPath, data: Bytes, count: usize) -> Self {
+        let packets = Packets::Framed { data, count };
+        Self { path, packets }
+    }
+
     pub fn count(&self) -> usize {
-        self.packets.len()
+        match &self.packets {
+            Packets::Loose(packets) => packets.len(),
+            Packets::Framed { count, .. } => *count,
+        }
     }
 
     /// Sends the run as one message without waiting for room. It takes a place for each packet, and
@@ -42,14 +62,23 @@ impl Run {
         let path = self.path;
         let single = |packet| Self {
             path,
-            packets: vec![packet],
+            packets: Packets::Loose(vec![packet]),
         };
         let packets = self.into_packets().into_iter().map(single);
         packets.map(|run| run.try_send(channel, message)).sum()
     }
 
     pub fn into_packets(self) -> Vec<Packet> {
-        self.packets
+        let (mut data, count) = match self.packets {
+            Packets::Loose(packets) => return packets,
+            Packets::Framed { data, count } => (data, count),
+        };
+        let mut packets = Vec::with_capacity(count);
+        while !data.is_empty() {
+            let len = data.get_u32() as usize;
+            packets.push(Packet::of_flow(self.path.flow_id, data.split_to(len)));
+        }
+        packets
     }
 }
 

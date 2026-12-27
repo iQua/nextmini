@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, Result};
+use futures_util::{Stream, StreamExt};
+use tokio::io::Result;
 
 use s2n_quic::provider::{congestion_controller, io};
 use s2n_quic::stream::BidirectionalStream;
@@ -16,7 +17,7 @@ use tracing::{debug, info, warn};
 use crate::node::config::CongestionControl;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::network::framing;
+use crate::node::network::framing::{self, RunFinder};
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::listener::{Handshakes, IncomingLinks, startup_failed};
 use crate::node::network::scope::TransportScope;
@@ -203,32 +204,37 @@ pub struct QuicReader<S = ReceiveStream> {
     processors: ProcessorHandle,
 }
 
-impl QuicReader<ReceiveStream> {
-    pub fn new(stream: ReceiveStream, processors: ProcessorHandle, scope: TransportScope) -> Self {
-        let _ = scope;
-        Self { processors, stream }
+impl<S, E> QuicReader<S>
+where
+    S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    pub fn new(stream: S, processors: ProcessorHandle) -> Self {
+        Self { stream, processors }
     }
-}
 
-impl<S: AsyncRead + Unpin> QuicReader<S> {
-    pub async fn run(&mut self) {
-        loop {
-            match self.read_packet().await {
-                Ok(packet) => self.processors.process_packet(packet).await,
+    pub async fn run(mut self) {
+        let (mut finder, mut runs) = (RunFinder::default(), Vec::new());
+        while let Some(chunk) = self.stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
                 Err(error) => {
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                        debug!(error = %error, "QUIC packet reader reached EOF");
-                    } else {
-                        warn!(error = %error, "QUIC packet reader stopped");
-                    }
-                    break;
+                    warn!(%error, "QUIC packet reader stopped");
+                    return;
                 }
+            };
+            let result = finder.add(chunk, &mut runs);
+            for run in runs.drain(..) {
+                self.processors.process_run(run).await;
             }
+            if let Err(error) = result {
+                warn!(%error, "QUIC packet reader stopped");
+                return;
+            }
+            // Data may arrive as fast as this loop takes it.
+            tokio::task::consume_budget().await;
         }
-    }
-
-    async fn read_packet(&mut self) -> Result<Packet> {
-        framing::read_packet(&mut self.stream).await
+        debug!("QUIC packet reader reached EOF");
     }
 }
 
@@ -250,7 +256,7 @@ impl QuicWriter {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncWriteExt, duplex};
+    use futures_util::stream;
     use tokio::time::timeout;
 
     use super::*;
@@ -265,28 +271,25 @@ mod tests {
         assert!(granted > default, "{granted} bytes, default {default}");
     }
 
-    async fn assert_reader_stops_after(input: &[u8]) {
-        let (mut writer, stream) = duplex(64);
-        writer.write_all(input).await.expect("write test input");
-        writer.shutdown().await.expect("close test writer");
-        let mut reader = QuicReader {
-            stream,
-            processors: ProcessorHandle::new(Default::default()),
-        };
-
+    async fn assert_reader_stops_after(input: impl Stream<Item = Result<Bytes>> + Send) {
+        let processors = ProcessorHandle::new(Default::default());
+        let reader = QuicReader::new(Box::pin(input), processors);
         timeout(Duration::from_secs(1), reader.run())
             .await
-            .expect("reader loop should stop after framing error");
+            .expect("reader loop should stop");
     }
 
     #[tokio::test]
     async fn quic_reader_stops_on_oversized_short_and_eof_frames() {
-        assert_reader_stops_after(&u32::MAX.to_be_bytes()).await;
+        let oversized = Bytes::from_static(&[0xFF; 4]);
+        assert_reader_stops_after(stream::iter([Ok(oversized)]).chain(stream::pending())).await;
 
-        let mut short_frame = (20u32).to_be_bytes().to_vec();
-        short_frame.extend_from_slice(&[0u8; 5]);
-        assert_reader_stops_after(&short_frame).await;
+        let short_frame = Bytes::from_static(&[0, 0, 0, 20, 0, 0, 0, 0, 0]);
+        assert_reader_stops_after(stream::iter([Ok(short_frame)])).await;
 
-        assert_reader_stops_after(&[]).await;
+        assert_reader_stops_after(stream::empty()).await;
+
+        let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_reader_stops_after(stream::iter([Err(lost)]).chain(stream::pending())).await;
     }
 }
