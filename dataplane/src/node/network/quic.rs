@@ -28,30 +28,33 @@ use crate::node::processor::ProcessorHandle;
 /// overflows whenever the socket task waits for a turn, and every overflow costs a retransmission.
 const RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
-fn bind_socket(addr: SocketAddr) -> Result<std::net::UdpSocket> {
+fn bind_socket(addr: SocketAddr, minimum: usize) -> Result<std::net::UdpSocket> {
     let socket = std::net::UdpSocket::bind(addr)?;
+    let options = SockRef::from(&socket);
+    if options.recv_buffer_size()? >= minimum {
+        return Ok(socket);
+    }
 
     // A node that may configure the network can exceed the limit for ordinary processes.
     #[cfg(target_os = "linux")]
     let forced = {
         use nix::sys::socket::{setsockopt, sockopt};
-        setsockopt(&socket, sockopt::RcvBufForce, &RECEIVE_BUFFER_BYTES).is_ok()
+        setsockopt(&socket, sockopt::RcvBufForce, &minimum).is_ok()
     };
     #[cfg(not(target_os = "linux"))]
     let forced = false;
 
-    let options = SockRef::from(&socket);
-    if !forced && let Err(error) = options.set_recv_buffer_size(RECEIVE_BUFFER_BYTES) {
+    if !forced && let Err(error) = options.set_recv_buffer_size(minimum) {
         warn!(%addr, %error, "Could not set the QUIC receive buffer");
     }
 
     // Linux caps a request without an error, so only the size in use tells.
     let granted = options.recv_buffer_size()?;
-    if granted < RECEIVE_BUFFER_BYTES {
+    if granted < minimum {
         warn!(
             %addr,
             granted,
-            requested = RECEIVE_BUFFER_BYTES,
+            requested = minimum,
             "The host limits the QUIC receive buffer. Bursts may be lost and sent again"
         );
     }
@@ -60,7 +63,7 @@ fn bind_socket(addr: SocketAddr) -> Result<std::net::UdpSocket> {
 
 fn socket_io(addr: SocketAddr) -> Result<io::Default> {
     io::Default::builder()
-        .with_rx_socket(bind_socket(addr)?)?
+        .with_rx_socket(bind_socket(addr, RECEIVE_BUFFER_BYTES)?)?
         .build()
 }
 
@@ -262,13 +265,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quic_sockets_get_a_larger_receive_buffer_than_the_host_default() {
+    fn quic_keeps_a_larger_host_receive_buffer() {
         let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
         let default = std::net::UdpSocket::bind(any_port).unwrap();
         let default = SockRef::from(&default).recv_buffer_size().unwrap();
-        let socket = bind_socket(any_port).unwrap();
+        let socket = bind_socket(any_port, default / 4).unwrap();
+        assert_eq!(SockRef::from(&socket).recv_buffer_size().unwrap(), default);
+    }
+
+    #[test]
+    fn quic_increases_a_small_default_receive_buffer() {
+        let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+        let default = std::net::UdpSocket::bind(any_port).unwrap();
+        let default = SockRef::from(&default).recv_buffer_size().unwrap();
+        let socket = bind_socket(any_port, RECEIVE_BUFFER_BYTES).unwrap();
         let granted = SockRef::from(&socket).recv_buffer_size().unwrap();
-        assert!(granted > default, "{granted} bytes, default {default}");
+        if default >= RECEIVE_BUFFER_BYTES {
+            assert_eq!(granted, default);
+        } else {
+            assert!(granted > default, "{granted} bytes, default {default}");
+        }
     }
 
     async fn assert_reader_stops_after(input: impl Stream<Item = Result<Bytes>> + Send) {
