@@ -126,6 +126,7 @@ struct Registry {
     expected: Option<usize>,
     first_registration: Option<Instant>,
     registration_logged: bool,
+    ready_logged: HashSet<usize>,
     rates: Vec<LinkRate>,
     topology_ready: bool,
 }
@@ -145,6 +146,7 @@ impl Registry {
             expected: config.topology.n_nodes,
             first_registration: None,
             registration_logged: false,
+            ready_logged: HashSet::new(),
             rates: config.link_rates.clone(),
             topology_ready: false,
         }
@@ -315,6 +317,16 @@ impl Registry {
             return Ok(());
         }
         peer.ready = true;
+        // The deployment guides grep for one line per node, even across reconnects.
+        // Bound the log history by the expected node count, independent of live readiness.
+        if self.ready_logged.len() < self.expected.unwrap_or(1024)
+            && self.ready_logged.insert(key.id)
+        {
+            info!(
+                "Dataplane node {} reports its local topology is ready.",
+                key.id
+            );
+        }
         let initial = !self.topology_ready;
         if initial && Some(self.active.values().filter(|peer| peer.ready).count()) != self.expected
         {
@@ -395,6 +407,10 @@ mod tests {
         tokio::time::advance(std::time::Duration::from_millis(1250)).await;
         let second = registry.register(node(2)).unwrap();
         registry.ready(&first.key).unwrap();
+        registry.ready(&first.key).unwrap();
+        registry.leave(&first.key);
+        let first = registry.register(node(1)).unwrap();
+        registry.ready(&first.key).unwrap();
         // A replacement between registration and readiness must not restart the timer.
         registry.leave(&second.key);
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -415,7 +431,12 @@ mod tests {
             "{log}"
         );
         assert_eq!(log.matches(ready).count(), 1, "{log}");
-        assert!(log.find(connected) < log.find(ready));
+        for id in [1, 2] {
+            let local = format!("Dataplane node {id} reports its local topology is ready.");
+            assert_eq!(log.matches(&local).count(), 1, "{log}");
+            assert!(log.find(connected) < log.find(&local));
+            assert!(log.find(&local) < log.find(ready));
+        }
     }
 
     #[tokio::test]
