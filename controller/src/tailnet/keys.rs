@@ -1,5 +1,11 @@
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::{fmt, str::FromStr};
 
+use anyhow::{Context, ensure};
+use blake2::digest::zeroize::Zeroizing;
 use chacha20poly1305::aead::common::getrandom;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -8,13 +14,46 @@ pub struct ServerKey(pub(super) StaticSecret);
 
 impl ServerKey {
     pub fn generate() -> Result<Self, getrandom::Error> {
-        let mut bytes = [0; 32];
-        getrandom::fill(&mut bytes)?;
-        Ok(Self(StaticSecret::from(bytes)))
+        let mut bytes = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *bytes)?;
+        Ok(Self(StaticSecret::from(*bytes)))
     }
 
     pub fn public(&self) -> MachineKey {
         MachineKey(PublicKey::from(&self.0).to_bytes())
+    }
+
+    /// Store the public half too, so a torn write cannot silently change the identity.
+    pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(mut file) => {
+                let key = Self::generate()?;
+                file.write_all(key.0.as_bytes())?;
+                file.write_all(&key.public().0)?;
+                file.sync_all()?;
+                Ok(key)
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let mut file = crate::tls::open_private(path)?;
+                let mut secret = Zeroizing::new([0; 32]);
+                let mut public = [0; 32];
+                let damaged = "Incomplete or damaged tailnet key_file. Restore it from backup";
+                ensure!(file.metadata()?.len() == 64, damaged);
+                file.read_exact(&mut *secret).context(damaged)?;
+                file.read_exact(&mut public).context(damaged)?;
+                let key = Self(StaticSecret::from(*secret));
+                ensure!(key.public().0 == public, damaged);
+                Ok(key)
+            }
+            Err(e) => {
+                Err(e).with_context(|| format!("Cannot create tailnet key_file {}", path.display()))
+            }
+        }
     }
 }
 
@@ -40,8 +79,14 @@ fn parse_hex(hex: &str) -> Option<[u8; 32]> {
 
 macro_rules! public_key {
     ($name:ident, $prefix:literal) => {
-        #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+        #[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
         pub struct $name(pub [u8; 32]);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(concat!(stringify!($name), "([redacted])"))
+            }
+        }
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -121,5 +166,38 @@ mod tests {
         let key = ServerKey::generate().unwrap();
         assert_ne!(key.public(), ServerKey::generate().unwrap().public());
         assert_eq!(format!("{key:?}"), "ServerKey([redacted])");
+    }
+
+    #[test]
+    fn debug_output_omits_all_wire_keys() {
+        assert_eq!(
+            format!("{:?}", MachineKey([7; 32])),
+            "MachineKey([redacted])"
+        );
+        assert_eq!(format!("{:?}", NodeKey([7; 32])), "NodeKey([redacted])");
+        assert_eq!(format!("{:?}", DiscoKey([7; 32])), "DiscoKey([redacted])");
+    }
+
+    #[test]
+    fn the_server_never_replaces_an_existing_identity() -> anyhow::Result<()> {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("nextmini-tailnet-{}.key", std::process::id()));
+        let first = ServerKey::load_or_create(&path)?.public();
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(ServerKey::load_or_create(&path)?.public(), first);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let error = ServerKey::load_or_create(&path).unwrap_err();
+        assert!(error.to_string().contains("chmod 600"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(ServerKey::load_or_create(&path)?.public(), first);
+        for len in [0, 16, 32, 64, 65] {
+            fs::write(&path, vec![0; len])?;
+            assert!(ServerKey::load_or_create(&path).is_err());
+            assert!(fs::read(&path)? == vec![0; len]);
+        }
+        fs::remove_file(&path)?;
+        Ok(())
     }
 }
