@@ -20,7 +20,7 @@ Invalid TOML, unknown keys, incorrect types and invalid presets stop startup bef
 |-------|------|---------|-------------|
 | `base_addr` | `Ipv4Addr` | `10.0.0.0` | Base IPv4 address for the TUN network. |
 | `net_mask` | `Ipv4Addr` | `255.255.0.0` | Network mask (accommodates up to 65,535 nodes). |
-| `user_space_base_addr` | `Ipv4Addr` | `192.168.0.0` | Base address for user-space smoltcp network. |
+| `user_space_base_addr` | `Ipv4Addr` | `192.168.0.0` | Base IPv4 address for user-space TCP flows. |
 | `external_base_addr` | `Ipv4Addr` | `172.16.8.3` | Base address for external network traffic. |
 
 ## Multicast Configuration
@@ -127,7 +127,9 @@ bucket_size = 312_000_000  # token bucket size in bytes
 
 ## Flow Configuration
 
-Set `flow_transport` at the top of the file for all configured flows. The controller assigns IDs and routes. It rejects `controller_id`, `route_id` and `flow_spec.transport` in `[[flows]]`. Run separate experiments to compare `tcp` and `lossless_unicast`.
+Set `flow_transport` at the top of the controller file for all configured flows. The default `tcp` uses Netstack3. The separate `protocol` setting selects the link transport between nodes. The controller assigns IDs and routes. It rejects `controller_id`, `route_id` and `flow_spec.transport` in `[[flows]]`. Run separate experiments to compare `tcp` and `lossless_unicast`.
+
+With `flow_transport = "tcp"`, each receiving node accepts up to 256 simultaneous user-space TCP flows. The node logs a warning when it reaches the limit and ignores new connection requests until a slot opens. A sender can connect on a retry if a slot opens before it times out.
 
 ```toml
 [[flows]]

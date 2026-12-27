@@ -13,6 +13,7 @@ COPY cert-gen ./cert-gen
 COPY controller ./controller
 COPY dataplane ./dataplane
 COPY messages ./messages
+COPY tcp ./tcp
 COPY python-api ./python-api
 RUN cargo build --locked --release -p controller
 

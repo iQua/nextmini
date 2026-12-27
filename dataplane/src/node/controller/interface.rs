@@ -23,8 +23,7 @@ use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::lossless_unicast::LosslessUnicastFlowManager;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::flow::client::UserSpaceClientHandle;
-use crate::node::flow::server::UserSpaceServerHandle;
+use crate::node::flow::UserSpaceFlows;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::network::scope::TransportScope;
 use crate::node::network::tcp_max::TcpMaxClient;
@@ -98,15 +97,11 @@ impl ControllerInterfaceHandle {
             .await;
 
         // adds flowstats reporter to report flow finish
-        let user_space_client = UserSpaceClientHandle::new(
+        let user_space_client = UserSpaceFlows::new(
             config.clone(),
             processors.clone(),
             flowstats_reporter.clone(),
         );
-
-        // creates the server handle for the processor to use
-        let user_space_server = UserSpaceServerHandle::new(config.clone(), processors.clone());
-        processors.connect_server(user_space_server.clone());
 
         // creates a TCP max client for the processor to use
         let tcp_max_client =
@@ -135,7 +130,6 @@ impl ControllerInterfaceHandle {
             processors: processors.clone(),
             reporter: reporter.clone(),
             user_space_client,
-            user_space_server,
             #[cfg(feature = "python-extension")]
             python_interface,
             lossless_runtime: lossless_runtime.clone(),
@@ -310,8 +304,7 @@ pub struct ControllerToDataplaneReceiver {
     reporter: ControllerReporterHandle,
 
     // handles for user-space TCP flows
-    user_space_client: UserSpaceClientHandle,
-    user_space_server: UserSpaceServerHandle,
+    user_space_client: UserSpaceFlows,
 
     #[cfg(feature = "python-extension")]
     python_interface: Arc<Mutex<Option<PythonInterfaceHandle>>>,
@@ -451,10 +444,6 @@ impl ControllerToDataplaneReceiver {
                 for flow in &flows {
                     match flow.flow_spec.transport {
                         FlowTransport::Tcp => {
-                            if flow.dst_node_id == self.config.node_id {
-                                // this node is the server for this flow
-                                self.user_space_server.store_flow_spec(flow.clone());
-                            }
                             if flow.src_node_id == self.config.node_id {
                                 // this node is the client for this flow
                                 tcp_flows.push(flow.clone());
@@ -1081,9 +1070,7 @@ mod tests {
         let reporter = ControllerReporterHandle::new(controller.clone(), 3600);
         let flowstats = FlowStatsReporterHandle::new(controller.clone(), config.clone());
         let user_space_client =
-            UserSpaceClientHandle::new(config.clone(), processors.clone(), flowstats.clone());
-        let user_space_server = UserSpaceServerHandle::new(config.clone(), processors.clone());
-        processors.connect_server(user_space_server.clone());
+            UserSpaceFlows::new(config.clone(), processors.clone(), flowstats.clone());
         processors.connect_lossless_handle(lossless_runtime.clone());
         let lossless_unicast = LosslessUnicastFlowManager::new(
             config.clone(),
@@ -1101,7 +1088,6 @@ mod tests {
                 processors,
                 reporter,
                 user_space_client,
-                user_space_server,
                 #[cfg(feature = "python-extension")]
                 python_interface: Arc::new(Mutex::new(None)),
                 lossless_runtime,

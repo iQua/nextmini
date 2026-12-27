@@ -27,8 +27,7 @@ use crate::node::config::{Feature, LocalConfig};
 use crate::node::connector::Connector;
 use crate::node::connector::ConnectorMessage;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
-use crate::node::flow::UserSpaceSender;
-use crate::node::flow::server::UserSpaceServerHandle;
+use crate::node::flow::{UserSpaceSender, UserSpaceServer};
 use crate::node::local::interface::LocalInterfaceHandle;
 use crate::node::network::scope::{ScopedNode, TransportScope};
 use crate::node::network::tcp_max::TcpMaxClient;
@@ -125,7 +124,7 @@ pub enum ProcessorMessage {
         dispatcher: FanoutDispatcher,
     },
     ConnectLocalInterface(LocalInterfaceHandle),
-    ConnectServerHandle(Box<UserSpaceServerHandle>),
+    ConnectServerHandle(Arc<UserSpaceServer>),
     ConnectUserSpaceSender {
         flow_id: FlowId,
         sender: UserSpaceSender,
@@ -420,7 +419,10 @@ impl ProcessorHandle {
         LosslessIngressSubmission { contract, outcome }
     }
 
-    /// For synchronous producers (Python bindings, smoltcp virtual NIC).
+    #[allow(
+        dead_code,
+        reason = "Used by Python bindings when this module is built as a library."
+    )]
     pub fn process_packet_blocking(&self, packet: Packet) {
         match self {
             ProcessorHandle::Sequential(handle) => handle.process_packet_blocking(packet),
@@ -428,10 +430,10 @@ impl ProcessorHandle {
         }
     }
 
-    pub fn connect_server(&self, server: UserSpaceServerHandle) {
+    pub fn connect_server(&self, server: Arc<UserSpaceServer>) {
         if let Err(e) = self
             .broadcast_sender()
-            .send(ProcessorMessage::ConnectServerHandle(Box::new(server)))
+            .send(ProcessorMessage::ConnectServerHandle(server))
         {
             error!(
                 "Error sending the ConnectServerHandle message to the processors: {}",
@@ -1278,7 +1280,7 @@ struct Processor {
     user_space_senders: AHashMap<FlowId, UserSpaceSender>,
 
     // the user-space TCP server handle
-    server: Option<UserSpaceServerHandle>,
+    server: Option<Arc<UserSpaceServer>>,
 
     // the routing table
     routing_table: RoutingTable,
@@ -1416,7 +1418,7 @@ impl Processor {
                 }
             }
             ProcessorMessage::ConnectServerHandle(user_space_server) => {
-                self.server = Some(*user_space_server);
+                self.server = Some(user_space_server);
             }
             ProcessorMessage::SetFlowWeight(flow_id, weight) => {
                 // updates the flow weight for all schedulers
@@ -1505,24 +1507,19 @@ impl Processor {
     }
 
     /// Locates a channel sender for delivering packets in user-space flows, based on the flow ID.
-    fn user_space_sender(&mut self, flow_id: FlowId) -> Option<UserSpaceSender> {
-        if let Some(sender) = self.user_space_senders.get(&flow_id) {
-            Some(sender.clone())
-        } else {
-            if flow_id.dst_port() != self.config.user_space_server_port {
-                return None;
-            }
-
-            let server_handle = self
-                .server
-                .clone()
-                .expect("The user-space server has not yet been connected.");
-
-            let sender = server_handle.add_server(flow_id);
-            self.user_space_senders.insert(flow_id, sender.clone());
-
-            Some(sender)
+    fn user_space_sender(&mut self, packet: &Packet) -> Option<UserSpaceSender> {
+        let id = packet.flow_id;
+        if let Some(sender) = self.user_space_senders.get(&id)
+            && !sender.is_closed()
+        {
+            return Some(sender.clone());
         }
+        if id.dst_port() != self.config.user_space_server_port {
+            return None;
+        }
+        let sender = self.server.as_ref()?.add_server(packet)?;
+        self.user_space_senders.insert(id, sender.clone());
+        Some(sender)
     }
 
     /// Sends a packet to its destined next hop, including local delivery to the TUN interface,
@@ -1558,9 +1555,7 @@ impl Processor {
                     }
                 }
 
-                let flow_id = packet.flow_id;
-
-                let dest = self.user_space_sender(flow_id);
+                let dest = self.user_space_sender(&packet);
                 if let Some(sender) = dest
                     && sender.try_send(packet).is_err()
                 {

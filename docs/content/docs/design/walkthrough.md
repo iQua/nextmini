@@ -24,19 +24,20 @@ Linear walkthrough plan:
 sed -n '1,80p' Cargo.toml
 ```
 
-```rust
+```toml
 [workspace]
-members = ["messages", "controller", "dataplane", "cert-gen", "python-api", "raptorq"]
+members = ["messages", "controller", "dataplane", "cert-gen", "python-api", "tcp"]
 resolver = "3"
 ```
 
-### Step 1: the workspace root declares the Rust crates that make up the runtime:
+### Step 1. Workspace crates
 
-- `messages`: shared control/data message schema.
-- `controller`: control plane, DB, topology, route/group orchestration.
-- `dataplane`: node runtime, packet processing, networking/scheduling.
-- `python-api`: PyO3 bindings embedding dataplane behavior in Python.
-- `cert-gen` and `raptorq`: support tools/components.
+- `messages` defines the control and data messages.
+- `controller` manages the database, topology, routes and groups.
+- `dataplane` runs nodes, processes packets and schedules traffic.
+- `python-api` embeds the dataplane in Python through PyO3.
+- `cert-gen` generates TLS certificates.
+- `tcp` adapts the Netstack3 state machine for user-space flows.
 
 ```bash
 sed -n '64,170p' messages/src/lib.rs
@@ -2276,8 +2277,7 @@ use nextmini_messages::{
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::flow::client::UserSpaceClientHandle;
-use crate::node::flow::server::UserSpaceServerHandle;
+use crate::node::flow::UserSpaceFlows;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::processor::ProcessorHandle;
@@ -2345,15 +2345,11 @@ impl ControllerInterfaceHandle {
             .await;
 
         // adds flowstats reporter to report flow finish
-        let user_space_client = UserSpaceClientHandle::new(
+        let user_space_client = UserSpaceFlows::new(
             config.clone(),
             processors.clone(),
             flowstats_reporter.clone(),
         );
-
-        // creates the server handle for the processor to use
-        let user_space_server = UserSpaceServerHandle::new(config.clone(), processors.clone());
-        processors.connect_server(user_space_server.clone());
 
         // creates a TCP max client for the processor to use
         let tcp_max_client =
@@ -2380,7 +2376,6 @@ impl ControllerInterfaceHandle {
             processors: processors.clone(),
             reporter: reporter.clone(),
             user_space_client,
-            user_space_server,
             #[cfg(feature = "python-extension")]
             python_interface,
             lossless_runtime: lossless_runtime.clone(),
@@ -2577,10 +2572,6 @@ sed -n '330,520p' dataplane/src/node/controller/interface.rs
                 for flow in &flows {
                     match flow.flow_spec.transport {
                         FlowTransport::Tcp => {
-                            if flow.dst_node_id == self.config.node_id {
-                                // this node is the server for this flow
-                                self.user_space_server.store_flow_spec(flow.clone());
-                            }
                             if flow.src_node_id == self.config.node_id {
                                 // this node is the client for this flow
                                 tcp_flows.push(flow.clone());
@@ -2958,7 +2949,7 @@ sed -n '900,1160p' dataplane/src/node/processor.rs
                 }
             }
             ProcessorMessage::ConnectServerHandle(user_space_server) => {
-                self.server = Some(*user_space_server);
+                self.server = Some(user_space_server);
             }
             ProcessorMessage::SetFlowWeight(flow_id, weight) => {
                 // updates the flow weight for all schedulers
@@ -3040,24 +3031,19 @@ sed -n '900,1160p' dataplane/src/node/processor.rs
     }
 
     /// Locates a channel sender for delivering packets in user-space flows, based on the flow ID.
-    fn user_space_sender(&mut self, flow_id: FlowId) -> Option<UserSpaceSender> {
-        if let Some(sender) = self.user_space_senders.get(&flow_id) {
-            Some(sender.clone())
-        } else {
-            if flow_id.dst_port() != self.config.user_space_server_port {
-                return None;
-            }
-
-            let server_handle = self
-                .server
-                .clone()
-                .expect("The user-space server has not yet been connected.");
-
-            let sender = server_handle.add_server(flow_id);
-            self.user_space_senders.insert(flow_id, sender.clone());
-
-            Some(sender)
+    fn user_space_sender(&mut self, packet: &Packet) -> Option<UserSpaceSender> {
+        let id = packet.flow_id;
+        if let Some(sender) = self.user_space_senders.get(&id)
+            && !sender.is_closed()
+        {
+            return Some(sender.clone());
         }
+        if id.dst_port() != self.config.user_space_server_port {
+            return None;
+        }
+        let sender = self.server.as_ref()?.add_server(packet)?;
+        self.user_space_senders.insert(id, sender.clone());
+        Some(sender)
     }
 
     /// Sends a packet to its destined next hop, including local delivery to the TUN interface,
@@ -3092,9 +3078,7 @@ sed -n '900,1160p' dataplane/src/node/processor.rs
                     }
                 }
 
-                let flow_id = packet.flow_id;
-
-                let dest = self.user_space_sender(flow_id);
+                let dest = self.user_space_sender(&packet);
                 if let Some(sender) = dest
                     && sender.try_send(packet).is_err()
                 {
@@ -3368,7 +3352,7 @@ impl Scheduler {
 ### Step 9: covers specialized paths.
 
 - Max mode connector (`connector.rs`) manages explicit node-address/routing updates and TCP-max stream handoff.
-- User-space flow client/server modules create SmolTcp-backed threads for controller-installed app flows.
+- Each endpoint of a controller-installed TCP flow runs in its own Tokio task.
 - Lossless runtime tracks session actors and reacts to topology readiness.
 
 ```bash
@@ -3598,459 +3582,47 @@ impl Connector {
 
 ```
 
-```bash
-sed -n '1,220p' dataplane/src/node/flow/client.rs
-```
-
-```rust
-// A TCP client for user-space flows, implemented using SmolTcp.
-use std::cmp;
-use std::thread;
-use std::time::{Duration, Instant as StdInstant};
-
-use smoltcp::iface::{Config, Interface, SocketSet};
-use smoltcp::socket::tcp;
-use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
-use tokio::sync::mpsc;
-use tracing::{error, info};
-
-use nextmini_messages::{Flow, FlowLen};
-
-use crate::node::config::LocalConfig;
-use crate::node::controller::flowstats::FlowStatsReporterHandle;
-use crate::node::flow::SOCKET_BUFFER_SIZE;
-use crate::node::flow::device::VirtualDevice;
-use crate::node::flow::state::ConnectionState;
-use crate::node::packet::Packet;
-use crate::node::processor::ProcessorHandle;
-use crate::node::{FlowId, FlowIdExt, NodeIdExt};
-
-#[derive(Debug, Clone)]
-pub struct UserSpaceClientHandle {
-    config: LocalConfig,
-    processors: ProcessorHandle,
-    flowstats_reporter: FlowStatsReporterHandle,
-    next_client_port: u16,
-}
-
-impl UserSpaceClientHandle {
-    pub fn new(
-        config: LocalConfig,
-        processors: ProcessorHandle,
-        flowstats_reporter: FlowStatsReporterHandle,
-    ) -> Self {
-        let next_client_port = config.user_space_client_port;
-
-        Self {
-            config,
-            processors,
-            flowstats_reporter,
-            next_client_port,
-        }
-    }
-
-    pub fn add_flows(&mut self, flows: Vec<Flow>) {
-        for flow in flows {
-            let config = self.config.clone();
-            let processors = self.processors.clone();
-            let flowstats_reporter = self.flowstats_reporter.clone();
-            self.next_client_port += 1;
-            let client_port = self.next_client_port;
-            let (packet_sender, packet_receiver) = mpsc::channel(config.channel_capacity);
-
-            // extracts the flow ID, where server is source, client is destination
-            let client_ip = config
-                .node_id
-                .ip_addr(config.user_space_base_addr, config.local_netmask);
-            let server_ip = flow
-                .dst_node_id
-                .ip_addr(config.user_space_base_addr, config.local_netmask);
-            let server_port = config.user_space_server_port;
-
-            // connects this client as a local destination for packets destined to this flow
-            let flow_id = ((u32::from(server_ip) as u128) << 96)
-                | ((u32::from(client_ip) as u128) << 64)
-                | ((server_port as u128) << 48)
-                | ((client_port as u128) << 32);
-
-            self.processors
-                .connect_user_space_sender(flow_id, packet_sender);
-
-            // sets flow weights for this flow, where the client is the source and the server is the destination
-            if let Some(weight) = flow.flow_spec.flow_weight {
-                let flow_id = flow_id.reverse();
-
-                info!(
-                    "Set flow weight {} for a user space TCP flow from node {} (port {}) to node {} (port {}).",
-                    weight, flow.src_node_id, client_port, flow.dst_node_id, server_port
-                );
-                self.processors.set_flow_weight(flow_id, weight);
-            }
-
-            // pins a specific route for this flow if route_id is specified
-            if let Some(route_id) = flow.route_id {
-                // use reverse flow_id: client -> server direction
-                let flow_id = flow_id.reverse();
-
-                info!(
-                    "Pinning route {} for user space TCP flow from node {} to node {}.",
-                    route_id, flow.src_node_id, flow.dst_node_id
-                );
-                self.processors.pin_route_for_flow(flow_id, route_id);
-            }
-
-            let client = UserSpaceClient::new(
-                config,
-                flow,
-                processors,
-                flowstats_reporter,
-                flow_id,
-                client_port,
-                packet_receiver,
-            );
-
-            // spawns a new thread as SmolTcp is not designed to use async Rust and Tokio
-            thread::spawn(move || {
-                client.run();
-            });
-        }
-    }
-}
-
-struct UserSpaceClient {
-    config: LocalConfig,
-    flow: Flow,
-    processors: ProcessorHandle,
-    flowstats_reporter: FlowStatsReporterHandle,
-    packet_receiver: Option<mpsc::Receiver<Packet>>,
-    state: ConnectionState,
-    client_port: u16,
-    flow_id: FlowId,
-    start_reported: bool,
-}
-
-impl UserSpaceClient {
-    fn new(
-        config: LocalConfig,
-        flow: Flow,
-        processors: ProcessorHandle,
-        flowstats_reporter: FlowStatsReporterHandle,
-        flow_id: FlowId,
-        client_port: u16,
-        packet_receiver: mpsc::Receiver<Packet>,
-    ) -> Self {
-        let state = ConnectionState {
-            start_time: StdInstant::now(),
-            time_last_updated: StdInstant::now(),
-            bytes_last_updated: 0,
-            bytes_total: 0,
-        };
-
-        Self {
-            config,
-            flow,
-            processors,
-            flowstats_reporter,
-            packet_receiver: Some(packet_receiver),
-            state,
-            client_port,
-            flow_id,
-            start_reported: false,
-        }
-    }
-
-    /// Runs a user-space TCP client by connecting and sending to a server.
-    fn run(mut self) {
-        let packet_receiver = self.packet_receiver.take().unwrap();
-
-        // creates a virtual device using the passed processor handle
-        let mut device = VirtualDevice {
-            config: self.config.clone(),
-            receiver: packet_receiver,
-            sender: self.processors.clone(),
-        };
-
-        // sets up Layer 3 using the provided IP address, without needing a hardware address
-        let config = Config::new(HardwareAddress::Ip);
-        let ip_addr = self
-            .config
-            .node_id
-            .ip_addr(self.config.user_space_base_addr, self.config.local_netmask);
-
-        let mut iface = Interface::new(config, &mut device, Instant::now());
-        iface.update_ip_addrs(|addrs| {
-            addrs
-                .push(IpCidr::new(IpAddress::from(ip_addr), 24))
-                .unwrap();
-        });
-
-        // creates a socket set for a new TCP client
-        let mut sockets = SocketSet::new(vec![]);
-
-        let rx_buffer = tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER_SIZE]);
-        let tx_buffer = tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER_SIZE]);
-
-        let socket = tcp::Socket::new(rx_buffer, tx_buffer);
-        let socket_handle = sockets.add(socket);
-
-        // handles client connection and sends out data
-        let socket = sockets.get_mut::<tcp::Socket>(socket_handle);
-        self.connect(socket, iface.context());
-
-        loop {
-            // gets the current time
-            let timestamp = Instant::now();
-
-            // polls the interface for packet transmission/reception
-            iface.poll(timestamp, &mut device, &mut sockets);
-
-            let socket = sockets.get_mut::<tcp::Socket>(socket_handle);
-
-            if socket.is_active() {
-                self.send(socket);
-            } else {
-                // removes the user-space packet sender from the processors
-                self.processors.disconnect_user_space_sender(self.flow_id);
-
-                // reports flow completion to the controller
-                self.flowstats_reporter
-                    .report_flow_finished(self.flow_id, self.flow.controller_id);
-
-                info!(
-                    "The user-space TCP flow from node {} to node {} has finished. The client is closing.",
-                    self.flow.src_node_id, self.flow.dst_node_id
-                );
-                break;
-            }
-```
-
-```bash
-sed -n '1,220p' dataplane/src/node/flow/server.rs
-```
-
-```rust
-// A TCP server for user-space flows, implemented using SmolTcp.
-use ahash::AHashMap;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::thread;
-use std::time::Duration;
-
-use smoltcp::iface::{Config, Interface, SocketSet};
-use smoltcp::socket::tcp;
-use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
-use tokio::sync::mpsc;
-use tracing::{error, info};
-
-use nextmini_messages::{Flow, FlowSpec};
-
-use crate::node::config::LocalConfig;
-use crate::node::flow::device::VirtualDevice;
-use crate::node::flow::{SOCKET_BUFFER_SIZE, UserSpaceSender};
-use crate::node::packet::Packet;
-use crate::node::processor::ProcessorHandle;
-use crate::node::{FlowId, FlowIdExt, NodeIdExt};
-
-#[derive(Debug, Clone)]
-pub struct UserSpaceServerHandle {
-    config: LocalConfig,
-
-    processors: ProcessorHandle,
-
-    // stores flow specifications keyed by source IP address to retrieve flow configuration
-    flow_specs: Arc<Mutex<AHashMap<IpAddress, FlowSpec>>>,
-
-    // a hashmap of flow IDs to packet channel senders needs to be maintained since multiple processors
-    // may request adding a new server for the same flow ID concurrently, but the new server thread should
-    // only be created once for each flow ID. Subsequent requests will be served by consulting this hashmap.
-    // This hashmap also needs to be shared across all processor tasks in a thread-safe way.
-    packet_senders: Arc<Mutex<AHashMap<FlowId, mpsc::Sender<Packet>>>>,
-}
-
-impl UserSpaceServerHandle {
-    pub fn new(config: LocalConfig, processors: ProcessorHandle) -> Self {
-        Self {
-            config,
-            processors,
-            flow_specs: Arc::new(Mutex::new(AHashMap::new())),
-            packet_senders: Arc::new(Mutex::new(AHashMap::new())),
-        }
-    }
-
-    // Stores flow specification for later retrieval by servers.
-    // This creates a mapping from source IP to flow configuration so that when
-    // a server is created for an incoming connection, it can consult the correct
-    // flow rate limits.
-    pub fn store_flow_spec(&self, flow: Flow) {
-        let src_ip = flow
-            .src_node_id
-            .ip_addr(self.config.user_space_base_addr, self.config.local_netmask);
-        let mut specs = self.flow_specs.lock().unwrap();
-
-        specs.insert(IpAddress::from(src_ip), flow.flow_spec);
-    }
-
-    // Starts a new server thread for a user-space TCP flow.
-    pub fn add_server(&self, flow_id: FlowId) -> UserSpaceSender {
-        // consults the shared hashmap for channels that may have just been created
-        let mut senders = self.packet_senders.lock().unwrap();
-        if let Some(existing_sender) = senders.get(&flow_id) {
-            return existing_sender.clone();
-        }
-
-        // creates a new channel for processors to send to the user-space TCP server
-        let (packet_sender, packet_receiver) = mpsc::channel(self.config.channel_capacity);
-
-        // inserts into the shared hashmap for later retrieval, if the same flow ID is requested
-        senders.insert(flow_id, packet_sender.clone());
-
-        let sender: UserSpaceSender = packet_sender.clone();
-        self.processors.connect_user_space_sender(flow_id, sender);
-
-        let config = self.config.clone();
-        let processors = self.processors.clone();
-
-        // consults the FlowSpec hashmap using the source IP of the incoming packet
-        let src_ip = flow_id.src_ip();
-        let specs = self.flow_specs.lock().unwrap();
-
-        let flow_rate = specs
-            .get(&IpAddress::from(src_ip))
-            .and_then(|spec| spec.flow_rate);
-
-        let server = UserSpaceServer::new(config, flow_id, flow_rate, processors, packet_receiver);
-
-        // spawns a new server thread for each user-space TCP flow
-        thread::spawn(move || {
-            server.run();
-        });
-
-        packet_sender
-    }
-}
-
-struct UserSpaceServer {
-    config: LocalConfig,
-    flow_id: FlowId,
-    flow_rate: Option<usize>,
-    processors: ProcessorHandle,
-    packet_receiver: Option<mpsc::Receiver<Packet>>,
-}
-
-impl UserSpaceServer {
-    fn new(
-        config: LocalConfig,
-        flow_id: FlowId,
-        flow_rate: Option<usize>,
-        processors: ProcessorHandle,
-        packet_receiver: mpsc::Receiver<Packet>,
-    ) -> Self {
-        info!("Creating a new user-space TCP server for a single flow.");
-
-        Self {
-            config,
-            flow_id,
-            flow_rate,
-            processors,
-            packet_receiver: Some(packet_receiver),
-        }
-    }
-
-    fn run(mut self) {
-        let packet_receiver = self.packet_receiver.take().unwrap();
-
-        let mut device = VirtualDevice {
-            config: self.config.clone(),
-            receiver: packet_receiver,
-            sender: self.processors.clone(),
-        };
-
-        // sets up Layer 3 using the provided IP address, without needing a hardware address
-        let config = Config::new(HardwareAddress::Ip);
-        let ip_addr = self
-            .config
-            .node_id
-            .ip_addr(self.config.user_space_base_addr, self.config.local_netmask);
-
-        let mut iface = Interface::new(config, &mut device, Instant::now());
-        iface.update_ip_addrs(|addrs| {
-            addrs
-                .push(IpCidr::new(IpAddress::from(ip_addr), 24))
-                .unwrap();
-        });
-
-        let mut sockets = SocketSet::new(vec![]);
-
-        let rx_buffer = tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER_SIZE]);
-        let tx_buffer = tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER_SIZE]);
-        let socket = tcp::Socket::new(rx_buffer, tx_buffer);
-        let socket_handle = sockets.add(socket);
-
-        let socket = sockets.get_mut::<tcp::Socket>(socket_handle);
-
-        // listens on the socket
-        if !socket.is_open()
-            && let Err(e) = socket.listen(self.flow_id.dst_port())
-        {
-            error!(
-                "Server failed to listen on port {}: {:?}",
-                self.flow_id.dst_port(),
-                e
-            );
-        }
-
-        loop {
-            let timestamp = Instant::now();
-
-            iface.poll(timestamp, &mut device, &mut sockets);
-
-            let socket = sockets.get_mut::<tcp::Socket>(socket_handle);
-
-            if socket.is_active() {
-                self.recv(socket);
-            } else {
-                // removes the packet sender from the processors
-                self.processors.disconnect_user_space_sender(self.flow_id);
-
-                info!(
-                    "The user-space TCP server on node {} has terminated. It has been receiving from node {}.",
-                    self.config.node_id,
-                    self.config.ip_to_node_id(self.flow_id.src_ip())
-                );
-                break;
-            }
-
-            match self.flow_rate {
-                Some(rate) if rate < 200_000_000 => {
-                    // for lower flow rates, sleep briefly to reduce CPU usage
-                    if device.receiver.is_empty() {
-                        thread::sleep(Duration::from_nanos(1));
-                    }
-                }
-                _ => {
-                    // for higher flow rates, CPU will run at 100% for maximum performance
-                }
-            }
-        }
-    }
-
-    fn recv(&mut self, socket: &mut tcp::Socket) {
-        if socket.can_recv()
-            && let Err(e) = socket.recv(|buf| (buf.len(), buf.len()))
-        {
-            error!("Error receiving from a user-space TCP client: {:?}", e);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::time::Duration;
-```
+#### User-space TCP
+
+The controller's `tcp` flow transport uses Fuchsia's Netstack3 TCP state machine.
+The controller sets `flow_transport` for the experiment and `protocol` for
+the links between nodes. The links can carry the resulting IPv4 packets over
+TCP, UDP or QUIC. Both keys belong in the controller configuration.
+
+Each TCP link reader uses a 32 KiB buffer for the length prefixes and
+packet bodies. It forwards each complete packet immediately, even if
+only part of the next packet has arrived. The same reader handles TUN traffic.
+
+Nextmini keeps the TCP core in `tcp/` so it can use Netstack3's loss recovery
+without bringing Fuchsia's socket services into the dataplane. The wrapper
+supplies a monotonic clock, packet parsing and buffers. The send and receive
+buffers grow as needed up to 1 MiB and 2 MiB respectively.
+
+The only remaining use of smoltcp is in
+`dataplane/src/node/local/writer_tso.rs`, where the Linux local interface
+uses it to read IPv4 and UDP packet headers.
+
+A node accepts up to 256 simultaneous server flows. It allocates a slot only
+for a valid SYN. The tasks in `dataplane/src/node/flow/` wait for packets,
+queue space or the next TCP or pacing deadline. A connection with no
+handshake, data or acknowledgement progress expires after 100 seconds.
+Active flows continue if the controller disconnects. The nodes do not
+reconnect to report completions that occur after the disconnect.
+
+The sender closes its write side after queuing the requested bytes or
+reaching the duration limit. TCP can still retransmit missing segments.
+The client reports success only after the peer acknowledges the data and
+completes the close handshake. The receiver logs the number of bytes it read.
+A reset or timeout during transfer ends the flow with an error.
+
+To update the core, review the upstream changes and the two line selections
+in `tcp/update.py`. Pass the full Fuchsia commit hash to the script, inspect
+the imported files and repeat with `--check`. Verify the supporting crates
+and their lockfile checksums against the same revision. Record the new
+revision in `tcp/README.md` and run the workspace tests, including the
+virtual-time recovery tests in `tcp/tests/`.
+
+#### Lossless runtime
 
 ```bash
 sed -n '1,280p' dataplane/src/node/session/runtime.rs
