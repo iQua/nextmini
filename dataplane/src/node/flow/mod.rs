@@ -1,134 +1,228 @@
-pub mod client;
-pub mod device;
-pub mod server;
-pub mod state;
+mod client;
+#[cfg(test)]
+mod tests;
 
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::socket::tcp;
-use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
+use std::io::{self, ErrorKind};
+use std::net::SocketAddrV4;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ahash::AHashMap;
+use nextmini_messages::Flow;
+use nextmini_tcp::{Endpoint, State};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until, timeout};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
 
-use self::device::VirtualDevice;
-use crate::node::NodeIdExt;
+use self::client::Client;
+use crate::node::config::LocalConfig;
+use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::packet::Packet;
+use crate::node::processor::ProcessorHandle;
+use crate::node::{FlowId, FlowIdExt, NodeIdExt};
 
-const SOCKET_BUFFER_SIZE: usize = 1048576;
 pub const INVALID_FLOW_ID: u128 = u128::MAX;
-
-/// Reserved flow ID for link probe packets.
-/// Corresponds to src=127.0.0.1, dst=127.0.0.2, ports=0.
+/// Reserved for link probes from 127.0.0.1 to 127.0.0.2 with ports zero.
 pub const PROBE_FLOW_ID: u128 = 0x7F00_0001_7F00_0002_0000_0000_0000_0000;
-
-/// A type for sending packets to destinations in user-space TCP flows.
 pub type UserSpaceSender = mpsc::Sender<Packet>;
 
-fn tcp_endpoint(
-    device: &mut VirtualDevice,
-    now: Instant,
-) -> (Interface, SocketSet<'static>, SocketHandle) {
-    let config = &device.config;
-    let ip = config
-        .node_id
-        .ip_addr(config.user_space_base_addr, config.local_netmask);
-    let mut iface = Interface::new(Config::new(HardwareAddress::Ip), device, now);
-    iface.update_ip_addrs(|addrs| {
-        addrs.push(IpCidr::new(IpAddress::from(ip), 24)).unwrap();
-    });
+const MAX_SERVERS: usize = 256;
 
-    let mut sockets = SocketSet::new(vec![]);
-    let rx = tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER_SIZE]);
-    let tx = tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER_SIZE]);
-    let handle = sockets.add(tcp::Socket::new(rx, tx));
-    (iface, sockets, handle)
+pub struct UserSpaceFlows {
+    server: Arc<UserSpaceServer>,
+    reporter: FlowStatsReporterHandle,
+    next_client_port: u16,
+    clients: AHashMap<u16, JoinHandle<()>>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::node::config::LocalConfig;
-    use crate::node::processor::{ProcessorHandle, ProcessorPacket};
+impl Drop for UserSpaceFlows {
+    fn drop(&mut self) {
+        self.server.stop.cancel();
+    }
+}
 
-    fn device(
-        node_id: usize,
-    ) -> (
-        VirtualDevice,
-        mpsc::Sender<Packet>,
-        mpsc::Receiver<ProcessorPacket>,
-    ) {
-        let config = LocalConfig {
-            node_id,
-            num_packet_processors: 1,
-            ..Default::default()
-        };
-        let (input, receiver) = mpsc::channel(config.channel_capacity);
-        let (sender, output) = ProcessorHandle::new_sequential_stub_for_test(config.clone());
-        (
-            VirtualDevice {
-                config,
-                receiver,
-                sender,
-            },
-            input,
-            output,
-        )
+impl UserSpaceFlows {
+    pub fn new(
+        config: LocalConfig,
+        processors: ProcessorHandle,
+        reporter: FlowStatsReporterHandle,
+    ) -> Self {
+        let next_client_port = config.user_space_client_port;
+        let server = Arc::new(UserSpaceServer {
+            config,
+            processors,
+            stop: CancellationToken::new(),
+            senders: Mutex::default(),
+        });
+        server.processors.connect_server(server.clone());
+        Self {
+            server,
+            reporter,
+            next_client_port,
+            clients: AHashMap::new(),
+        }
     }
 
-    #[test]
-    fn tcp_recovers_two_losses_in_one_window_before_retransmission_timeout() {
-        let (mut client, to_client, mut from_client) = device(1);
-        let (mut server, to_server, mut from_server) = device(2);
-        let (mut client_iface, mut client_sockets, tx) = tcp_endpoint(&mut client, Instant::ZERO);
-        let (mut server_iface, mut server_sockets, rx) = tcp_endpoint(&mut server, Instant::ZERO);
-
-        let port = server.config.user_space_server_port;
-        server_sockets
-            .get_mut::<tcp::Socket>(rx)
-            .listen(port)
-            .unwrap();
-        client_sockets
-            .get_mut::<tcp::Socket>(tx)
-            .connect(
-                client_iface.context(),
-                (server_iface.ipv4_addr().unwrap(), port),
-                client.config.user_space_client_port,
-            )
-            .unwrap();
-
-        // Leave enough data after the two holes to trigger duplicate ACKs.
-        let payload = [0xAA; 16 * 1024];
-        let mut sent = false;
-        let mut dropped = Vec::new();
-        // Use smoltcp's clock. The minimum retransmission timeout is one second.
-        for ms in 0..100 {
-            let now = Instant::from_millis(ms);
-            client_iface.poll(now, &mut client, &mut client_sockets);
-            let socket = client_sockets.get_mut::<tcp::Socket>(tx);
-            if !sent && socket.can_send() {
-                assert_eq!(socket.send_slice(&payload).unwrap(), payload.len());
-                sent = true;
-            }
-            while let Ok(ProcessorPacket::ProcessPacket(packet)) = from_client.try_recv() {
-                if packet.is_tcp_data() && dropped.len() < 2 {
-                    dropped.push((ms, packet.seq_num()));
-                    continue;
-                }
-                to_server.try_send(packet).unwrap();
-            }
-
-            server_iface.poll(now, &mut server, &mut server_sockets);
-            while let Ok(ProcessorPacket::ProcessPacket(packet)) = from_server.try_recv() {
-                to_client.try_send(packet).unwrap();
-            }
-            if server_sockets.get::<tcp::Socket>(rx).recv_queue() == payload.len() {
+    pub fn add_flows(&mut self, flows: Vec<Flow>) {
+        let cfg = &self.server.config;
+        self.clients.retain(|_, task| !task.is_finished());
+        for flow in flows {
+            let port = (0..u16::MAX).find_map(|_| {
+                self.next_client_port = self.next_client_port.wrapping_add(1).max(1);
+                let p = self.next_client_port;
+                (p != cfg.user_space_server_port && !self.clients.contains_key(&p)).then_some(p)
+            });
+            let Some(port) = port else {
+                warn!(node_id = cfg.node_id, "No free user-space TCP client ports");
                 break;
+            };
+            let ip = |node: usize| {
+                u32::from(node.ip_addr(cfg.user_space_base_addr, cfg.local_netmask)) as u128
+            };
+            // The processor indexes inbound packets. Route and weight apply to outbound data.
+            let id = (ip(flow.dst_node_id) << 96)
+                | (ip(cfg.node_id) << 64)
+                | (u128::from(cfg.user_space_server_port) << 48)
+                | (u128::from(port) << 32);
+            let (local, peer) = addresses(id);
+            let Some(tcp) = Endpoint::connect(local, peer, cfg.mtu.try_into().unwrap_or_default())
+            else {
+                warn!(
+                    node_id = cfg.node_id,
+                    flow_id = id,
+                    "Invalid TCP endpoint or MTU"
+                );
+                continue;
+            };
+            let client = Client::new(flow, self.reporter.clone());
+            let (_, task) = self.server.spawn(id, tcp, Some(client));
+            self.clients.insert(port, task);
+        }
+    }
+}
+
+fn addresses(id: FlowId) -> (SocketAddrV4, SocketAddrV4) {
+    (
+        SocketAddrV4::new(id.dst_ip(), id.dst_port()),
+        SocketAddrV4::new(id.src_ip(), id.src_port()),
+    )
+}
+
+#[derive(Debug)]
+pub struct UserSpaceServer {
+    config: LocalConfig,
+    processors: ProcessorHandle,
+    stop: CancellationToken,
+    // Only setup and teardown need to coordinate between processor workers.
+    senders: Mutex<AHashMap<FlowId, UserSpaceSender>>,
+}
+
+impl UserSpaceServer {
+    pub fn add_server(self: &Arc<Self>, packet: &Packet) -> Option<UserSpaceSender> {
+        let id = packet.flow_id;
+        if id.dst_ip() != self.config.user_space_address {
+            return None;
+        }
+        let mut senders = self.senders.lock().unwrap();
+        if let Some(sender) = senders.get(&id) {
+            return Some(sender.clone());
+        }
+        if !packet.is_tcp_syn() || senders.len() >= MAX_SERVERS || self.stop.is_cancelled() {
+            return None;
+        }
+        let (local, peer) = addresses(id);
+        let tcp = Endpoint::listen(local, peer, self.config.mtu.try_into().ok()?)?;
+        if !tcp.accepts_syn(packet.bytes()) {
+            return None;
+        }
+        let (sender, _) = self.spawn(id, tcp, None);
+        senders.insert(id, sender.clone());
+        if senders.len() == MAX_SERVERS {
+            warn!(
+                node_id = self.config.node_id,
+                limit = MAX_SERVERS,
+                "User-space TCP server limit reached"
+            );
+        }
+        Some(sender)
+    }
+
+    fn spawn(
+        self: &Arc<Self>,
+        id: FlowId,
+        mut tcp: Endpoint,
+        client: Option<Client>,
+    ) -> (UserSpaceSender, JoinHandle<()>) {
+        let (sender, mut input) = mpsc::channel(self.config.channel_capacity.max(1));
+        self.processors
+            .connect_user_space_sender(id, sender.clone());
+        if let Some(client) = &client {
+            client.configure(id, &self.processors);
+        }
+        let node = self.clone();
+        let task = tokio::spawn(async move {
+            let passive = client.is_none();
+            let node_id = node.config.node_id;
+            tokio::select! {
+                _ = node.stop.cancelled() => {}
+                result = node.drive(id, &mut tcp, &mut input, client) => match result {
+                    Ok(bytes) if passive => info!(node_id, flow_id=id, "User-space TCP server received {bytes} bytes"),
+                    Err(error) => warn!(node_id, flow_id=id, %error, "User-space TCP flow failed"),
+                    _ => {}
+                }
+            }
+            // Order the old disconnect before another worker can register a new incarnation.
+            let mut entries = passive.then(|| node.senders.lock().unwrap());
+            if let Some(map) = &mut entries {
+                map.remove(&id);
+            }
+            node.processors.disconnect_user_space_sender(id);
+            input.close();
+        });
+        (sender, task)
+    }
+
+    async fn drive(
+        &self,
+        id: FlowId,
+        tcp: &mut Endpoint,
+        input: &mut mpsc::Receiver<Packet>,
+        mut client: Option<Client>,
+    ) -> io::Result<u64> {
+        let start = Instant::now();
+        let mut received = 0;
+        loop {
+            let now = start.elapsed();
+            received += tcp.read(now, |_| {}) as u64;
+            let mut pace = None;
+            match (tcp.state(), &mut client) {
+                (State::Established, Some(c)) => pace = c.write(id, tcp, now)?,
+                (State::PeerClosed, Some(_)) => return Err(ErrorKind::UnexpectedEof.into()),
+                (State::PeerClosed, None) => tcp.close(now),
+                _ => {}
+            }
+            while let Some(bytes) = tcp.take_packet(now)? {
+                let send = self.processors.process_packet(Packet::from_vec(bytes));
+                timeout(Duration::from_secs(30), send).await?;
+            }
+            if tcp.state() == State::Finished
+                && let Some(c) = client.take()
+            {
+                c.finish(id);
+            }
+            let Some(deadline) = tcp.deadline() else {
+                return Ok(received);
+            };
+            let wake = start + pace.map_or(deadline, |p| p.min(deadline));
+            tokio::select! {
+                packet = input.recv() => {
+                    let packet = packet.ok_or(ErrorKind::BrokenPipe)?;
+                    tcp.receive(start.elapsed(), packet.bytes());
+                }
+                _ = sleep_until(wake) => {}
             }
         }
-
-        assert_eq!(dropped.len(), 2);
-        assert_eq!(dropped[0].0, dropped[1].0, "losses must precede any ACK");
-        assert_ne!(dropped[0].1, dropped[1].1, "must lose distinct segments");
-        let received = server_sockets.get::<tcp::Socket>(rx).recv_queue();
-        assert_eq!(received, payload.len(), "TCP did not recover within 100 ms");
     }
 }

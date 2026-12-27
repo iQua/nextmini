@@ -66,6 +66,24 @@ def test_tcp_checksum(network):
     transfer(network, Barrier(1))
 
 
+def test_user_space_tcp(network):
+    def query(sql):
+        return network.control.run(
+            "psql", "-h", "127.0.0.1", "-p", str(network.db_port), "-U", "postgres", "-qAtc", sql
+        )
+
+    flow_id = int(query(
+        "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes) "
+        f"VALUES (1, {network.size}, 'bytes', 5000000) RETURNING id"
+    ))
+    receiver = network.nodes[-1]
+    receiver.wait_for(lambda: "received 5000000 bytes" in receiver.logs(), "user-space delivery")
+    network.controller.wait_for(
+        lambda: query(f"SELECT is_finished FROM flows WHERE id = {flow_id}") == "t",
+        "user-space completion",
+    )
+
+
 def test_parallel_tcp_checksums(network):
     barrier = Barrier(4)
     with ThreadPoolExecutor(max_workers=4) as pool:

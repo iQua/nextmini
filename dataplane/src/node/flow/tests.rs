@@ -1,0 +1,374 @@
+use std::collections::HashSet;
+
+use nextmini_messages::{DataplaneToController, FlowLen, FlowSpec, FlowTransport};
+use tokio::sync::broadcast;
+use tokio::time::{advance, timeout};
+
+use super::*;
+use crate::node::controller::interface::ControllerInterfaceHandle;
+use crate::node::processor::{ProcessorMessage, ProcessorPacket};
+
+fn config(id: usize) -> LocalConfig {
+    LocalConfig {
+        node_id: id,
+        user_space_address: [192, 168, 0, id as u8].into(),
+        num_packet_processors: 1,
+        channel_capacity: 32,
+        user_space_client_port: 4000,
+        user_space_server_port: 5000,
+        ..Default::default()
+    }
+}
+
+fn flow() -> Flow {
+    Flow {
+        controller_id: Some(42),
+        src_node_id: 1,
+        dst_node_id: 2,
+        route_id: None,
+        flow_spec: FlowSpec {
+            flow_len: FlowLen::Bytes(1024),
+            flow_rate: Some(1_000_000),
+            flow_weight: None,
+            transport: FlowTransport::Tcp,
+        },
+    }
+}
+
+struct Client {
+    flows: UserSpaceFlows,
+    output: mpsc::Receiver<ProcessorPacket>,
+    events: broadcast::Receiver<ProcessorMessage>,
+    reports: mpsc::UnboundedReceiver<DataplaneToController>,
+}
+
+impl Client {
+    fn new(config: LocalConfig, flows: Vec<Flow>) -> Self {
+        let (processors, output) = ProcessorHandle::new_sequential_stub_for_test(config.clone());
+        let (controller, reports) = ControllerInterfaceHandle::test_handle();
+        let stats = FlowStatsReporterHandle::new(controller, config.clone());
+        let mut handle = UserSpaceFlows::new(config, processors.clone(), stats);
+        let events = processors.broadcast_sender().subscribe();
+        handle.add_flows(flows);
+        Self {
+            flows: handle,
+            output,
+            events,
+            reports,
+        }
+    }
+
+    async fn sender(&mut self) -> (FlowId, UserSpaceSender) {
+        let ProcessorMessage::ConnectUserSpaceSender { flow_id, sender } =
+            self.events.recv().await.unwrap()
+        else {
+            panic!()
+        };
+        (flow_id, sender)
+    }
+
+    async fn packet(&mut self) -> Packet {
+        let Some(ProcessorPacket::ProcessPacket(packet)) = self.output.recv().await else {
+            panic!()
+        };
+        packet
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn registers_the_reverse_sender_and_forward_weight_and_route() {
+    let mut f = flow();
+    f.flow_spec.flow_weight = Some(7);
+    f.route_id = Some(23);
+    let mut c = Client::new(config(1), vec![f, flow()]);
+    let (id, _) = c.sender().await;
+    assert_eq!((id.src_port(), id.dst_port()), (5000, 4001));
+    assert!(
+        matches!(c.events.recv().await, Ok(ProcessorMessage::SetFlowWeight(fid,7)) if fid==id.reverse())
+    );
+    assert!(
+        matches!(c.events.recv().await, Ok(ProcessorMessage::PinRouteForFlow(fid,23)) if fid==id.reverse())
+    );
+    assert_eq!(c.sender().await.0.dst_port(), 4002);
+    assert!(
+        c.events.is_empty(),
+        "the unweighted flow should not set a weight"
+    );
+    assert_eq!(c.packet().await.flow_id, id.reverse());
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_delivers_last_write_before_disconnect() {
+    let mut c = Client::new(config(1), vec![flow()]);
+    let (id, sender) = c.sender().await;
+    let (local, peer) = addresses(id.reverse());
+    let mut server = Endpoint::listen(local, peer, 1400).unwrap();
+    let mut received = 0;
+    while received < 1024 {
+        let p = c.packet().await;
+        assert!(server.receive(Duration::ZERO, p.bytes()));
+        received += server.read(Duration::ZERO, |s| assert!(s.iter().all(|&b| b == 0xaa)));
+        if received == 0 {
+            while let Some(syn_ack) = server.take_packet(Duration::ZERO).unwrap() {
+                sender.send(Packet::from_vec(syn_ack)).await.unwrap();
+            }
+        }
+    }
+    assert_eq!(received, 1024);
+    assert!(!sender.is_closed());
+    advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        c.reports.recv().await,
+        Some(DataplaneToController::UserFlowStart { .. })
+    ));
+    assert!(
+        c.reports.is_empty(),
+        "completion reported before acknowledgement"
+    );
+    server.close(Duration::from_secs(2));
+    while let Some(reply) = server.take_packet(Duration::from_secs(2)).unwrap() {
+        sender.send(Packet::from_vec(reply)).await.unwrap();
+    }
+    let Some(DataplaneToController::FlowFinished { flows }) =
+        timeout(Duration::from_secs(3), c.reports.recv())
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0].controller_id, Some(42));
+    assert_eq!(u128::from_be_bytes(flows[0].flow_id), id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_client_expires_on_the_runtime_clock() {
+    let mut c = Client::new(config(1), vec![flow()]);
+    let (_, sender) = c.sender().await;
+    assert!(c.packet().await.is_tcp_syn());
+    timeout(Duration::from_secs(60), sender.closed())
+        .await
+        .expect("unanswered SYN did not expire");
+    assert!(c.reports.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_interrupts_a_blocked_processor_send() {
+    let mut cfg = config(1);
+    cfg.channel_backpressure = true;
+    cfg.channel_capacity = 2;
+    let mut c = Client::new(cfg, vec![flow(), flow()]);
+    let (_, first) = c.sender().await;
+    let (_, second) = c.sender().await;
+    tokio::task::yield_now().await;
+    assert_eq!(c.output.len(), 2);
+    advance(Duration::from_secs(2)).await;
+    drop(c.flows);
+    timeout(Duration::from_millis(1), async {
+        first.closed().await;
+        second.closed().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn wraps_client_ports_and_skips_active_ports() {
+    let mut cfg = config(1);
+    cfg.user_space_client_port = u16::MAX;
+    let mut c = Client::new(cfg, vec![flow()]);
+    assert_eq!(c.sender().await.0.dst_port(), 1);
+    c.flows.next_client_port = u16::MAX;
+    c.flows.add_flows(vec![flow()]);
+    assert_eq!(c.sender().await.0.dst_port(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "measure process CPU during a fixed idle interval in an isolated test process"]
+async fn ten_idle_clients() {
+    let mut c = Client::new(config(1), vec![flow(); 10]);
+    let mut ports = HashSet::new();
+    while ports.len() < 10 {
+        let syn = c.packet().await;
+        assert!(syn.is_tcp_syn());
+        ports.insert(syn.flow_id.src_port());
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+}
+
+fn syn(port: u16) -> Packet {
+    let mut client = Endpoint::connect(
+        SocketAddrV4::new("192.168.0.1".parse().unwrap(), port),
+        "192.168.0.2:5000".parse().unwrap(),
+        1400,
+    )
+    .unwrap();
+    Packet::from_vec(client.take_packet(Duration::ZERO).unwrap().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_server_releases_its_port() {
+    let mut c = Client::new(config(2), vec![]);
+    let packet = syn(4001);
+    let handle = c.flows.server.clone();
+    let first = handle.add_server(&packet).unwrap();
+    advance(Duration::from_secs(1)).await;
+    assert!(
+        !first.is_closed(),
+        "listener exited before the SYN was queued"
+    );
+    let duplicate = handle.add_server(&packet).unwrap();
+    assert!(first.same_channel(&duplicate));
+    first.send(packet).await.unwrap();
+    assert!(c.packet().await.is_tcp_syn());
+    timeout(Duration::from_secs(60), first.closed())
+        .await
+        .unwrap();
+    assert!(handle.senders.lock().unwrap().is_empty());
+    let second = handle.add_server(&syn(4001)).unwrap();
+    assert!(
+        !first.same_channel(&second),
+        "dead server retained the port"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_server_teardown_allows_another_handshake_on_the_same_port() {
+    let mut server = Client::new(config(2), vec![]);
+    for _ in 0..2 {
+        let mut client = Client::new(config(1), vec![flow()]);
+        let (_, to_client) = client.sender().await;
+        let syn = client.packet().await;
+        let to_server = server.flows.server.add_server(&syn).unwrap();
+        to_server.send(syn).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    _ = to_server.closed() => break,
+                    p = client.packet() => to_server.send(p).await.unwrap(),
+                    p = server.packet() => to_client.send(p).await.unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(server.flows.server.senders.lock().unwrap().is_empty());
+        assert!(matches!(
+            client.reports.recv().await,
+            Some(DataplaneToController::UserFlowStart { .. })
+        ));
+        assert!(matches!(
+            client.reports.recv().await,
+            Some(DataplaneToController::FlowFinished { .. })
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_syns_do_not_claim_capacity_and_servers_are_bounded() {
+    let node = Client::new(config(2), vec![]);
+    let server = &node.flows.server;
+    let mut malformed = syn(4001).bytes().to_vec();
+    malformed[36] ^= 1;
+    assert!(server.add_server(&Packet::from_vec(malformed)).is_none());
+    for i in 0..MAX_SERVERS {
+        assert!(server.add_server(&syn(10000 + i as u16)).is_some());
+    }
+    assert!(server.add_server(&syn(4001)).is_none());
+    assert!(server.add_server(&syn(10000)).is_some());
+    assert_eq!(server.senders.lock().unwrap().len(), MAX_SERVERS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ignores_a_syn_addressed_to_another_node() {
+    let node = Client::new(config(3), vec![]);
+    assert!(node.flows.server.add_server(&syn(4000)).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reported_start_is_not_followed_by_success_when_peer_vanishes() {
+    let mut c = Client::new(config(1), vec![flow()]);
+    let (id, sender) = c.sender().await;
+    let (local, peer) = addresses(id.reverse());
+    let mut server = Endpoint::listen(local, peer, 1400).unwrap();
+    assert!(server.receive(Duration::ZERO, c.packet().await.bytes()));
+    sender
+        .send(Packet::from_vec(
+            server.take_packet(Duration::ZERO).unwrap().unwrap(),
+        ))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(60), sender.closed())
+        .await
+        .unwrap();
+    assert!(matches!(
+        c.reports.recv().await,
+        Some(DataplaneToController::UserFlowStart { .. })
+    ));
+    advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(c.reports.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn paced_duration_stops_writing_at_the_deadline_and_drains_tcp() {
+    let mut f = flow();
+    f.flow_spec.flow_len = FlowLen::Duration(0.125);
+    f.flow_spec.flow_rate = Some(64_000);
+    let mut c = Client::new(config(1), vec![f]);
+    let (id, sender) = c.sender().await;
+    let (local, peer) = addresses(id.reverse());
+    let mut server = Endpoint::listen(local, peer, 1400).unwrap();
+    let start = Instant::now();
+    let mut bytes = 0;
+    loop {
+        let wake = start + server.deadline().unwrap();
+        tokio::select! {
+            packet = c.packet() => assert!(server.receive(start.elapsed(),packet.bytes())),
+            _ = sleep_until(wake) => {}
+        }
+        bytes += server.read(start.elapsed(), |_| {});
+        assert!(bytes <= 64_000 * (start.elapsed().as_millis() as usize + 1) / 1000 + 1);
+        if server.state() == State::PeerClosed {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(1));
+        while let Some(reply) = server.take_packet(start.elapsed()).unwrap() {
+            sender.send(Packet::from_vec(reply)).await.unwrap();
+        }
+    }
+    assert!(start.elapsed() >= Duration::from_millis(125));
+    assert!((7800..=8064).contains(&bytes), "paced bytes {bytes}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "measure a fixed idle interval in an isolated test process"]
+async fn ten_established_idle_servers() {
+    let mut server = Client::new(config(2), vec![]);
+    let mut peers = Vec::new();
+    for port in 4001..=4010 {
+        let mut peer = Endpoint::connect(
+            SocketAddrV4::new("192.168.0.1".parse().unwrap(), port),
+            "192.168.0.2:5000".parse().unwrap(),
+            1400,
+        )
+        .unwrap();
+        let syn = Packet::from_vec(peer.take_packet(Duration::ZERO).unwrap().unwrap());
+        let input = server.flows.server.add_server(&syn).unwrap();
+        input.send(syn).await.unwrap();
+        assert!(peer.receive(Duration::ZERO, server.packet().await.bytes()));
+        assert_eq!(peer.write(b"ready"), 5);
+        while let Some(packet) = peer.take_packet(Duration::ZERO).unwrap() {
+            input.send(Packet::from_vec(packet)).await.unwrap();
+        }
+        while peer.queued() > 0 {
+            assert!(peer.receive(Duration::ZERO, server.packet().await.bytes()));
+        }
+        peers.push(peer);
+    }
+    assert_eq!(server.flows.server.senders.lock().unwrap().len(), 10);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(server.output.is_empty());
+    assert_eq!(server.flows.server.senders.lock().unwrap().len(), 10);
+}
