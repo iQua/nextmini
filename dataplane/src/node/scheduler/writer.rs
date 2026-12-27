@@ -39,6 +39,11 @@ impl SchedulerWriter {
         }
     }
 
+    /// Drops the queue and returns the link that it fed.
+    pub fn into_interface(self) -> NetworkInterfaceHandle {
+        self.net_interface
+    }
+
     pub async fn run(&mut self) {
         loop {
             let mut probe_packets = Vec::new();
@@ -79,7 +84,7 @@ impl SchedulerWriter {
                             Some(SchedulerWriterMessage::SetFlowWeight(flow_id, weight)) => {
                                 self.queue.set_flow_weight(flow_id, weight);
                             }
-                            None => {}
+                            None => return,
                         }
                     }
                 }

@@ -1,6 +1,8 @@
 use std::io::Error;
 
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDrop;
 
 use s2n_quic::stream::BidirectionalStream;
 
@@ -48,6 +50,8 @@ pub struct NetworkInterfaceHandle {
     remote_node_id: NodeId,
     reporter: ControllerReporterHandle,
     pub writer: ProtocolWriter,
+    reader: AbortOnDrop,
+    reader_task: Option<JoinHandle<()>>,
 }
 
 impl NetworkInterfaceHandle {
@@ -67,13 +71,15 @@ impl NetworkInterfaceHandle {
         let network_interface =
             NetworkInterface::new(config, processors).with_reporter(reporter.clone());
 
-        let writer = network_interface.init(stream, remote_node_id, scope);
+        let (writer, reader) = network_interface.init(stream, remote_node_id, scope);
 
         Self {
             local_id,
             remote_node_id,
             reporter,
             writer,
+            reader: AbortOnDrop::new(reader.abort_handle()),
+            reader_task: Some(reader),
         }
     }
 
@@ -93,7 +99,7 @@ impl NetworkInterfaceHandle {
 
         // there is no need to call tokio::spawn here, as the reader task will be
         // spawned in init() itself
-        let writer = network_interface
+        let (writer, reader) = network_interface
             .init_as_client(remote_node_id, remote_addr, scope)
             .await;
 
@@ -102,7 +108,16 @@ impl NetworkInterfaceHandle {
             remote_node_id,
             reporter,
             writer,
+            reader: AbortOnDrop::new(reader.abort_handle()),
+            reader_task: Some(reader),
         }
+    }
+
+    /// The scheduler waits for EOF while the writer retains the ability to stop a blocked read.
+    pub(crate) fn take_reader_task(&mut self) -> JoinHandle<()> {
+        self.reader_task
+            .take()
+            .expect("link already has a scheduler")
     }
 
     // Sends packets in batch through the network interface.
@@ -116,7 +131,14 @@ impl NetworkInterfaceHandle {
             *aggregates.entry(packet.flow_id).or_default() += packet.packet_size;
         }
 
-        self.writer.write_packets(packets).await?;
+        if let Err(error) = self.writer.write_packets(packets).await {
+            // A failed stream write may have sent part of a frame. UDP errors
+            // only affect the current datagram and do not close the socket.
+            if !matches!(self.writer, ProtocolWriter::Udp(_)) {
+                self.reader.abort();
+            }
+            return Err(error);
+        }
 
         if !aggregates.is_empty() {
             let mut flow_metrics = Vec::with_capacity(aggregates.len());
@@ -162,7 +184,7 @@ impl NetworkInterface {
         remote_node_id: NodeId,
         remote_addr: String,
         scope: TransportScope,
-    ) -> ProtocolWriter {
+    ) -> (ProtocolWriter, JoinHandle<()>) {
         // connects to the remote node
         match self.config.protocol {
             Protocol::Tcp => {
@@ -206,7 +228,7 @@ impl NetworkInterface {
         stream: NetworkStream,
         _remote_node_id: NodeId,
         scope: TransportScope,
-    ) -> ProtocolWriter {
+    ) -> (ProtocolWriter, JoinHandle<()>) {
         match stream {
             NetworkStream::Tcp(stream) => {
                 let (reader, writer) = tokio::io::split(stream);
@@ -219,11 +241,10 @@ impl NetworkInterface {
                 );
                 let tcp_writer = TcpWriter::new(writer);
 
-                tokio::spawn(async move {
-                    tcp_reader.run().await;
-                });
-
-                ProtocolWriter::Tcp(tcp_writer)
+                (
+                    ProtocolWriter::Tcp(tcp_writer),
+                    tokio::spawn(tcp_reader.run()),
+                )
             }
             NetworkStream::Quic(stream) => {
                 let (receive_stream, send_stream) = stream.split();
@@ -232,22 +253,23 @@ impl NetworkInterface {
                     QuicReader::new(receive_stream, self.processors.clone(), scope);
                 let quic_writer = QuicWriter::new(send_stream);
 
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     quic_reader.run().await;
                 });
 
-                ProtocolWriter::Quic(quic_writer)
+                (ProtocolWriter::Quic(quic_writer), task)
             }
             NetworkStream::Udp(udp_stream) => {
                 let mut udp_reader =
                     UdpReader::new(udp_stream.receiver, self.processors.clone(), scope);
                 let udp_writer = UdpWriter::new(udp_stream.socket, udp_stream.remote_addr);
 
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
+                    let _receive_task = udp_stream.receive_task;
                     udp_reader.run().await;
                 });
 
-                ProtocolWriter::Udp(udp_writer)
+                (ProtocolWriter::Udp(udp_writer), task)
             }
         }
     }

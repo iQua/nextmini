@@ -1,7 +1,9 @@
-//! A processor actor forwards packets from its upstream actors (LocalInterface and
-//! NetworkInterface) to its downstream actors (LocalInterface and Scheduler). It launches
-//! multiple processor tasks to handle incoming packets concurrently, allowing efficient
-//! processing and routing of network packets.
+//! Sequential workers keep a flow on one lane. Each configured FEC or Cloudcast
+//! tree uses lane `tree_id + 1` when available. Ordinary flows hash across the
+//! remaining lanes. Concurrent workers share a single queue.
+//!
+//! With backpressure enabled a full egress queue can stall a whole lane,
+//! including transit traffic, and two peers can end up waiting on each other.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -166,6 +168,7 @@ impl ProcessorHandle {
             config,
             broadcast_sender,
             packet_senders: vec![packet_sender],
+            ordinary_lanes: Arc::from([0]),
             connector_packet_sender,
             connector_message_sender,
             sync_tracker: Arc::new(SyncTracker::new()),
@@ -371,6 +374,8 @@ impl ProcessorHandle {
         }
     }
 
+    /// Each existing scope gets its own bucket. A new or replacement scheduler
+    /// needs a fresh rate update and does not share other scopes' budgets.
     pub fn limit_rate(&self, node_id: NodeId, spec: TokenBucketSpec) {
         if let Err(e) = self
             .broadcast_sender()
@@ -535,6 +540,7 @@ pub struct SequentialProcHandle {
     config: LocalConfig,
     broadcast_sender: broadcast::Sender<ProcessorMessage>,
     packet_senders: Vec<mpsc::Sender<ProcessorPacket>>,
+    ordinary_lanes: Arc<[usize]>,
     connector_packet_sender: mpsc::Sender<ProcessorPacket>,
     connector_message_sender: mpsc::Sender<ConnectorMessage>,
     sync_tracker: Arc<SyncTracker>,
@@ -542,6 +548,20 @@ pub struct SequentialProcHandle {
 }
 
 impl SequentialProcHandle {
+    // Reserve configured tree lanes once, outside the packet path. Lane zero
+    // always remains available, even when every other lane belongs to a tree.
+    fn ordinary_lanes(config: &LocalConfig, lane_count: usize) -> Arc<[usize]> {
+        let lossless = &config.lossless_runtime_config;
+        let trees = if lossless.fec_enabled || lossless.session_mode.is_cloudcast() {
+            lossless.fec_default_tree_ids.as_slice()
+        } else {
+            &[]
+        };
+        (0..lane_count)
+            .filter(|&lane| !trees.iter().any(|&tree| usize::from(tree) + 1 == lane))
+            .collect()
+    }
+
     pub fn new(config: LocalConfig) -> Self {
         let (broadcast_sender, _) = broadcast::channel(
             config
@@ -597,6 +617,7 @@ impl SequentialProcHandle {
         });
 
         Self {
+            ordinary_lanes: Self::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
             packet_senders,
@@ -693,12 +714,14 @@ impl SequentialProcHandle {
 
     fn select_processor_ingress_lane(&self, packet: &Packet) -> usize {
         let lane_count = self.packet_senders.len();
-        let scope = TransportScope::from_packet(packet);
-        match scope {
-            TransportScope::Default => 0,
-            TransportScope::Tree(tree_id)
-                if lane_count > 1 && usize::from(tree_id) + 1 < lane_count =>
-            {
+        if lane_count <= 1 {
+            return 0;
+        }
+        match TransportScope::from_packet(packet) {
+            TransportScope::Default => {
+                self.ordinary_lanes[packet.flow_id.hash(self.ordinary_lanes.len())]
+            }
+            TransportScope::Tree(tree_id) if usize::from(tree_id) + 1 < lane_count => {
                 usize::from(tree_id) + 1
             }
             TransportScope::Tree(tree_id) => {
@@ -1673,6 +1696,7 @@ mod tests {
         let (broadcast_sender, _) = broadcast::channel(1);
         let (connector_message_sender, _) = mpsc::channel(1);
         SequentialProcHandle {
+            ordinary_lanes: SequentialProcHandle::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
             packet_senders,
@@ -2109,25 +2133,74 @@ mod tests {
     }
 
     #[test]
-    fn sequential_non_fec_ingress_lane_uses_flow_hash() {
+    fn sequential_ingress_spreads_flows_and_keeps_each_on_its_hashed_lane() {
         let mut config = base_config(OperatingMode::Normal);
         config.num_packet_processors = 4;
         let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
 
-        let mut processor_senders = Vec::new();
-        for _ in 0..config.num_packet_processors {
-            let (sender, receiver) = mpsc::channel(1);
-            drop(receiver);
-            processor_senders.push(sender);
-        }
-        let (connector_sender, connector_receiver) = mpsc::channel(1);
-        drop(connector_receiver);
+        let (processor_senders, mut receivers): (Vec<_>, Vec<_>) = (0..config
+            .num_packet_processors)
+            .map(|_| mpsc::channel(1))
+            .unzip();
+        let (connector_sender, _connector_receiver) = mpsc::channel(1);
         let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
 
-        let packet = make_packet(remote_ip);
+        let mut used = [false; 4];
+        for port in 4000..4256 {
+            for payload in [b"first".as_slice(), b"second"] {
+                let packet = Packet::build_ipv4_tcp_packet(
+                    Ipv4Addr::new(10, 0, 0, 9),
+                    port,
+                    remote_ip,
+                    5000,
+                    payload,
+                );
+                let lane = packet.flow_id.hash(receivers.len());
+                assert_eq!(handle.try_process_packet(packet), SendOutcome::Queued);
+                assert!(
+                    matches!(
+                        receivers[lane].try_recv(),
+                        Ok(ProcessorPacket::ProcessPacket(_))
+                    ),
+                    "flow from port {port} did not reach lane {lane}"
+                );
+                used[lane] = true;
+            }
+        }
+        assert!(used.into_iter().all(|used| used));
+
+        for tree in 0..3 {
+            assert_eq!(
+                handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, tree)),
+                usize::from(tree) + 1
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_flows_avoid_configured_tree_lanes() {
+        let mut config = base_config(OperatingMode::Normal);
+        config.num_packet_processors = 5;
+        config.lossless_runtime_config.fec_enabled = true;
+        config.lossless_runtime_config.fec_default_tree_ids = vec![0, 2];
+        let senders = (0..5).map(|_| mpsc::channel(1).0).collect();
+        let handle = make_sequential_handle_with_lanes(config, senders, mpsc::channel(1).0);
+        let dst = Ipv4Addr::new(10, 0, 0, 2);
+        for port in 4000..4256 {
+            let packet =
+                Packet::build_ipv4_tcp_packet(Ipv4Addr::new(10, 0, 0, 9), port, dst, 5000, b"data");
+            assert_eq!(
+                handle.select_processor_ingress_lane(&packet),
+                [0, 2, 4][packet.flow_id.hash(3)]
+            );
+        }
         assert_eq!(
-            handle.select_processor_ingress_lane(&packet),
-            packet.flow_id.hash(handle.packet_senders.len())
+            handle.select_processor_ingress_lane(&make_fec_packet(dst, 0)),
+            1
+        );
+        assert_eq!(
+            handle.select_processor_ingress_lane(&make_fec_packet(dst, 2)),
+            3
         );
     }
 

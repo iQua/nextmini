@@ -2,6 +2,7 @@ import hashlib
 import os
 import socket
 from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
 from threading import Barrier
 
 import pytest
@@ -83,6 +84,23 @@ def test_killed_node_rejoins(protocol, size):
         transfer(net, Barrier(1))
 
 
+def check_every_pair(net):
+    def answers(pair):
+        src, dst = pair
+        return any(net.hosts[src].ping(net.address(dst)) for _ in range(3))
+
+    pairs = list(combinations(range(net.size), 2))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        dead = [(i + 1, j + 1) for (i, j), ok in zip(pairs, pool.map(answers, pairs)) if not ok]
+    assert not dead, f"{len(dead)} of {len(pairs)} node pairs lost their link: {dead}"
+
+
+def test_nodes_that_start_together_all_reach_each_other():
+    # Neighbours that register together both dial. The delay lets the dials cross.
+    with Nextmini("tcp", 10, mesh=True, delay_ms=10) as net:
+        check_every_pair(net)
+
+
 @pytest.mark.parametrize("protocol", ["tcp", "udp", "quic"])
 def test_second_run_with_new_node_ports_on_the_same_database(protocol):
     with Nextmini(protocol, 2) as net:
@@ -90,6 +108,13 @@ def test_second_run_with_new_node_ports_on_the_same_database(protocol):
         net.restart_with_new_node_ports()
         net.wait_ready()
         assert net.hosts[0].ping(net.address(-1))
+
+
+def test_second_run_where_nodes_start_together_on_the_same_database():
+    with Nextmini("tcp", 10, mesh=True, delay_ms=10) as net:
+        net.restart_with_new_node_ports()
+        net.wait_ready()
+        check_every_pair(net)
 
 
 class NoReconnections(AssertionError):

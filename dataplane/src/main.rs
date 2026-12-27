@@ -9,7 +9,7 @@ use std::error::Error;
 use tokio::runtime;
 use tokio::signal;
 use tokio_util::task::task_tracker::TaskTracker;
-use tracing::info;
+use tracing::{error, info};
 
 use node::conductor::Conductor;
 use node::config::LocalConfig;
@@ -69,8 +69,14 @@ async fn deploy(config: LocalConfig) {
 
     // spawns the Conductor task with the receiver
     tracker.spawn(async move {
-        let conductor = Conductor::new(config).await;
-        conductor.run().await;
+        match Conductor::new(config).await {
+            Ok(conductor) => conductor.run().await,
+            Err(e) => {
+                error!("Failed to start Nextmini: {e}");
+                // The tracker treats a task that returns as a normal finish.
+                std::process::exit(1);
+            }
+        }
     });
 
     tracker.close();

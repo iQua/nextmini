@@ -68,8 +68,8 @@ impl SchedulerQueue for WrrQueue {
         drop(flow_queues);
         drop(flow_weights);
 
-        // The weighted round-robin scheduling discipline simply schedules W packets in each round of processing,
-        // where W is the integer weight of a flow.
+        // Each batch restarts in map order. The batch limit can cut a round
+        // short, distorting the weights and starving flows later in the order.
         for _ in 0..min_rounds.unwrap() {
             for flow_id in &flow_ids {
                 if batch.len() >= max_packets {

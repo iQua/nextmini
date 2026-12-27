@@ -1,32 +1,29 @@
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::AsyncRead;
 use tokio::io::Result;
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 use s2n_quic::provider::congestion_controller;
 use s2n_quic::stream::BidirectionalStream;
 use s2n_quic::stream::{ReceiveStream, SendStream};
 use s2n_quic::{Client, Server, client};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::node::config::CongestionControl;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::network::framing;
-use crate::node::network::interface::{NetworkInterfaceHandle, NetworkStream};
+use crate::node::network::interface::NetworkStream;
+use crate::node::network::listener::{Handshakes, IncomingLinks, startup_failed};
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
-use crate::node::scheduler::sched::SchedulerHandle;
 
-pub struct QuicServer {
-    config: LocalConfig,
-    processors: ProcessorHandle,
-    reporter: ControllerReporterHandle,
-}
+pub struct QuicServer(Arc<IncomingLinks>);
 
 impl QuicServer {
     pub fn new(
@@ -34,99 +31,52 @@ impl QuicServer {
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
     ) -> Self {
-        Self {
-            config,
-            processors,
-            reporter,
-        }
+        Self(IncomingLinks::new(config, processors, reporter))
     }
 
     pub async fn start_listening(&mut self, addr: &str) {
-        let server_addr: SocketAddr = addr.parse().unwrap();
+        match self.bind(addr) {
+            Ok(server) => self.serve(server).await,
+            Err(error) => startup_failed("QUIC", addr, error),
+        }
+    }
 
-        let mut server = match self.config.quic_congestion_control {
-            CongestionControl::Cubic => Server::builder()
-                .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))
-                .expect("Failed to set TLS config")
-                .with_congestion_controller(congestion_controller::Cubic::default())
-                .expect("Failed to set congestion controller")
-                .with_io(server_addr)
-                .expect("Failed to bind to address")
-                .start()
-                .expect("Failed to start server"),
-            CongestionControl::Bbr => Server::builder()
-                .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))
-                .expect("Failed to set TLS config")
-                .with_congestion_controller(congestion_controller::Bbr::default())
-                .expect("Failed to set congestion controller")
-                .with_io(server_addr)
-                .expect("Failed to bind to address")
-                .start()
-                .expect("Failed to start server"),
-        };
+    fn bind(
+        &self,
+        addr: &str,
+    ) -> std::result::Result<Server, Box<dyn std::error::Error + Send + Sync>> {
+        let builder = Server::builder()
+            .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))?
+            .with_io(addr.parse::<SocketAddr>()?)?;
+        Ok(match self.0.config.quic_congestion_control {
+            CongestionControl::Cubic => builder
+                .with_congestion_controller(congestion_controller::Cubic::default())?
+                .start()?,
+            CongestionControl::Bbr => builder
+                .with_congestion_controller(congestion_controller::Bbr::default())?
+                .start()?,
+        })
+    }
 
+    pub(super) async fn serve(&self, mut server: Server) {
+        let mut pending = Handshakes::default();
         while let Some(mut connection) = server.accept().await {
-            let _ = connection.keep_alive(true);
-            let config = self.config.clone();
-            let processors = self.processors.clone();
-
-            let remote_addr_snapshot = connection.remote_addr();
-            info!("Connection accepted from {:?}.", remote_addr_snapshot);
-
-            if let Ok(Some(mut stream)) = connection.accept_bidirectional_stream().await {
-                let mut handshake_buf = [0u8; TransportScope::ENCODED_LEN];
-
-                if let Err(e) = stream.read_exact(&mut handshake_buf).await {
-                    info!("Failed to read scoped transport handshake: {}", e);
-                    connection.close(0u32.into());
-                    return;
-                }
-
-                let Some((remote_node_id, scope)) =
-                    TransportScope::decode_handshake(&handshake_buf)
-                else {
-                    info!("Failed to decode scoped transport handshake");
-                    connection.close(0u32.into());
-                    return;
-                };
-
-                info!(
-                    "Incoming {:?} connection from node {}...",
-                    scope, remote_node_id
-                );
-
-                // handles an inbound connection from a new client
-                let network_interface = NetworkInterfaceHandle::new(
-                    config.clone(),
-                    NetworkStream::Quic(stream),
-                    processors.clone(),
-                    self.reporter.clone(),
-                    remote_node_id,
-                    scope,
-                )
-                .await;
-
-                // creates the scheduler handle
-                let scheduler = SchedulerHandle::new(config.clone(), network_interface);
-
-                // adds the scheduler to send packets to the new node
-                if let Err(e) = processors.add_node(remote_node_id, scope, scheduler) {
-                    let remote_addr_for_log = remote_addr_snapshot
-                        .as_ref()
-                        .map(|addr| addr.to_string())
-                        .unwrap_or_else(|_| "unknown:0".to_string());
-                    error!(
-                        "Failed to add node {} with address {}: {}",
-                        remote_node_id, remote_addr_for_log, e
-                    );
-                    connection.close(0u32.into());
-                    continue;
-                }
-
-                info!("Connected to node {} with QUIC.", remote_node_id);
-            } else {
-                connection.close(0u32.into());
-            }
+            let Ok(peer) = connection.remote_addr() else {
+                continue;
+            };
+            let links = self.0.clone();
+            let handshake = async move {
+                let _ = connection.keep_alive(true);
+                let stream = connection
+                    .accept_bidirectional_stream()
+                    .await
+                    .map_err(std::io::Error::other)?
+                    .ok_or_else(|| {
+                        std::io::Error::other("connection closed before first stream")
+                    })?;
+                links.handshake(stream, NetworkStream::Quic).await
+            };
+            pending.spawn(peer, handshake).await;
         }
     }
 }

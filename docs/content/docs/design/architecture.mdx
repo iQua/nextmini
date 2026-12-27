@@ -48,7 +48,7 @@ Controller and dataplane communication is defined once in `messages/src/lib.rs` 
 From startup through operation, the end-to-end lifecycle is:
 
 - Controller starts and loads config.
-- Dataplane nodes connect, receive `StartUp`, and install initial topology/routes.
+- Dataplane nodes connect, receive `StartUp` before any other message, and install initial topology/routes. A node that gets another message first stops with an error.
 - Controller pushes flow/group updates as config or database state changes.
 - Nodes forward packets through local route tables using the selected transport stack.
 - Optional Python consumers consume those deliveries through `nextmini_py` receivers.

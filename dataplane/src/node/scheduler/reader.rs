@@ -53,21 +53,10 @@ impl SchedulerReader {
     }
 
     pub async fn run(&mut self) {
-        loop {
-            if let Some(message) = self.receiver.recv().await {
-                match message {
-                    SchedulerReaderMessage::InboundPacket(packet) => {
-                        self.enqueue(packet).await;
-                    }
-                }
-
-                while let Ok(message) = self.receiver.try_recv() {
-                    match message {
-                        SchedulerReaderMessage::InboundPacket(packet) => {
-                            self.enqueue(packet).await;
-                        }
-                    }
-                }
+        while let Some(SchedulerReaderMessage::InboundPacket(packet)) = self.receiver.recv().await {
+            self.enqueue(packet).await;
+            while let Ok(SchedulerReaderMessage::InboundPacket(packet)) = self.receiver.try_recv() {
+                self.enqueue(packet).await;
             }
         }
     }
@@ -310,6 +299,19 @@ mod tests {
             rx,
             SchedulingDiscipline::Fifo,
         )
+    }
+
+    #[tokio::test]
+    async fn reader_returns_when_the_input_channel_closes() {
+        let (dropper, _) = RecordingDrop::new(false);
+        let mut reader = build_reader(
+            Arc::new(MockQueue::new()),
+            Box::new(dropper),
+            Arc::new(Notify::new()),
+        );
+        timeout(Duration::from_secs(1), reader.run())
+            .await
+            .expect("closed input must stop the reader");
     }
 
     #[tokio::test]
