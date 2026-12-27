@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -302,11 +303,13 @@ struct Node {
     addr: SocketAddr,
     // Trusts this node's certificate, so it belongs to the peer that dials.
     quic_client: Option<Client>,
-    _server: AbortOnDropHandle<()>,
 }
 
+type ServerTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 impl Node {
-    async fn start(node_id: usize, protocol: Protocol) -> Self {
+    // Peers can dial the node at once, but it accepts them only when the task runs.
+    async fn bind(node_id: usize, protocol: Protocol) -> (Self, ServerTask) {
         let config = LocalConfig {
             node_id,
             protocol: protocol.clone(),
@@ -316,47 +319,38 @@ impl Node {
         let processors = ProcessorHandle::new(config.clone());
         let messages = processors.broadcast_sender().subscribe();
         let mut quic_client = None;
-        let (addr, server) = match protocol {
+        let (addr, server): (_, ServerTask) = match protocol {
             Protocol::Tcp => {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 let server = TcpServer::new(config.clone(), processors.clone(), reporter());
-                (
-                    addr,
-                    tokio::spawn(async move { server.serve(listener).await }),
-                )
+                (addr, Box::pin(async move { server.serve(listener).await }))
             }
             Protocol::Udp => {
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let addr = socket.local_addr().unwrap();
                 let server = UdpServer::new(config.clone(), processors.clone(), reporter());
-                (
-                    addr,
-                    tokio::spawn(async move { server.serve(socket).await }),
-                )
+                (addr, Box::pin(async move { server.serve(socket).await }))
             }
             Protocol::Quic => {
                 let (endpoint, client) = quic_endpoints();
                 quic_client = Some(client);
                 let addr = endpoint.local_addr().unwrap();
                 let server = QuicServer::new(config.clone(), processors.clone(), reporter());
-                (
-                    addr,
-                    tokio::spawn(async move { server.serve(endpoint).await }),
-                )
+                (addr, Box::pin(async move { server.serve(endpoint).await }))
             }
         };
-        Self {
+        let node = Self {
             config,
             processors,
             messages,
             addr,
             quic_client,
-            _server: AbortOnDropHandle::new(server),
-        }
+        };
+        (node, server)
     }
 
-    async fn dial(&self, peer: &Node) -> SchedulerHandle {
+    async fn dial(&self, peer: &Node) {
         let config = self.config.clone();
         let processors = self.processors.clone();
         let peer_id = peer.config.node_id;
@@ -386,10 +380,12 @@ impl Node {
             )
             .await
         };
-        SchedulerHandle::new(self.config.clone(), interface)
+        let scheduler = SchedulerHandle::new(self.config.clone(), interface);
+        self.processors.add_node(peer_id, scope, scheduler).unwrap();
     }
 
-    async fn accepted(&mut self) {
+    // An unread message holds a scheduler, which would keep a replaced link alive.
+    async fn link_added(&mut self) {
         assert!(matches!(
             timeout(WAIT, self.messages.recv()).await,
             Ok(Ok(ProcessorMessage::AddNode { .. }))
@@ -426,23 +422,18 @@ impl Node {
     }
 }
 
-// Each node accepts its peer's link before it registers its own dial, so each
-// one sends on the link that the other one has replaced.
+// Each node registers its own dial before its peer's link arrives. The second
+// link replaces the first at both ends, so each node sends on the link that the
+// other one has replaced.
 async fn simultaneous_dials_deliver_both_ways(protocol: Protocol) {
-    let mut a = Node::start(1, protocol.clone()).await;
-    let mut b = Node::start(2, protocol).await;
-    let (to_b, to_a) = tokio::join!(a.dial(&b), b.dial(&a));
-    a.accepted().await;
-    b.accepted().await;
-    a.processors
-        .add_node(2, TransportScope::Default, to_b)
-        .unwrap();
-    b.processors
-        .add_node(1, TransportScope::Default, to_a)
-        .unwrap();
-    // An unread message holds a handle, which would keep a replaced link alive.
-    a.accepted().await;
-    b.accepted().await;
+    let (mut a, a_server) = Node::bind(1, protocol.clone()).await;
+    let (mut b, b_server) = Node::bind(2, protocol).await;
+    tokio::join!(a.dial(&b), b.dial(&a));
+    a.link_added().await;
+    b.link_added().await;
+    let _servers = [a_server, b_server].map(|server| AbortOnDropHandle::new(tokio::spawn(server)));
+    a.link_added().await;
+    b.link_added().await;
     a.delivers_to(&b).await;
     b.delivers_to(&a).await;
 }
