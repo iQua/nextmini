@@ -103,7 +103,6 @@ async fn main() -> AnyResult<()> {
     )?;
     let mut config = get_config("config.toml")?;
     let expected_node_count = config.topology.n_nodes.unwrap_or(1024);
-    let db_pool = Arc::new(init_db(&config, reset).await?);
 
     let listen_backlog = expected_node_count.saturating_mul(2).clamp(1024, 131_072) as u32;
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.port));
@@ -115,6 +114,7 @@ async fn main() -> AnyResult<()> {
         Ok(listener) => listener,
         Err(e) => anyhow::bail!("Failed to bind controller port {}: {e}", config.port),
     };
+    let db_pool = Arc::new(init_db(&config, reset).await?);
     info!(
         "The controller is now listening on port {} (backlog requested: {}).",
         config.port, listen_backlog
