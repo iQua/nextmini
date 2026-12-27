@@ -475,6 +475,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn restarts_and_late_fins_reset_the_gap_without_losing_sequence_order() {
+        let gap = Duration::from_millis(10);
+        for (seq, flags, probe, wait) in [
+            (5, Packet::TCP_SYN, Some(8), gap), // Restart on the same ports, expecting 6.
+            (5, Packet::TCP_FIN, Some(11), Duration::ZERO), // A late FIN still expects 11.
+            (5, Packet::TCP_FIN, None, gap),    // Start a fresh deadline for 15.
+            (14, Packet::TCP_FIN, None, Duration::ZERO), // The FIN closes the gap.
+        ] {
+            let mut w = OrderedWriter::start(Some(gap), 0);
+            w.input.try_send(segment(10, Packet::TCP_SYN, b"")).unwrap();
+            w.input.try_send(segment(15, 0, b"x")).unwrap();
+            w.expect(10).await;
+            tokio::time::advance(gap / 2).await;
+            let start = Instant::now();
+            w.input.try_send(segment(seq, flags, b"")).unwrap();
+            w.expect(seq).await;
+            if let Some(n) = probe {
+                w.input.try_send(segment(n, 0, b"y")).unwrap();
+            }
+            w.expect(probe.unwrap_or(15)).await;
+            assert_eq!(start.elapsed(), wait, "seq {seq}, flags {flags}, {probe:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn delivers_ready_data_before_a_fin_in_the_same_batch() {
         let mut w = OrderedWriter::start(None, 0);
         w.input.try_send(segment(0, Packet::TCP_SYN, b"")).unwrap();
