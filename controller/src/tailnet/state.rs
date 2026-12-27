@@ -41,9 +41,15 @@ impl Tailnet {
             .into_iter()
             .map(|n| (n.id, n))
             .collect();
+        Ok(Self::spawn(pool, nodes).0)
+    }
+
+    pub(super) fn spawn(
+        pool: PgPool,
+        nodes: BTreeMap<i64, Device>,
+    ) -> (Self, tokio::task::JoinHandle<BTreeMap<i64, Device>>) {
         let (tx, rx) = mpsc::channel(128);
-        tokio::spawn(run(pool, rx, nodes));
-        Ok(Self(tx))
+        (Self(tx), tokio::spawn(run(pool, rx, nodes)))
     }
 
     pub async fn register(&self, machine: MachineKey, cap: u16, req: RegisterRequest) -> Answer {
@@ -208,82 +214,6 @@ mod tests {
         ));
         assert!(store::load_nodes(&pool).await?.is_empty());
         Ok(())
-    }
-    // Block either the INSERT or the COMMIT, and close the response channel while
-    // PostgreSQL is still processing it. No scheduler timing decides the outcome.
-    async fn cut(pool: PgPool, during_commit: bool) -> anyhow::Result<()> {
-        store::create_tables(&pool).await?;
-        let key = store::create_key(&pool, KeyOptions::new("alice"))
-            .await?
-            .into_string();
-        sqlx::raw_sql(
-            r#"
-            CREATE FUNCTION wait_for_cut() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN PERFORM pg_advisory_xact_lock(42); RETURN NEW; END $$;
-        "#,
-        )
-        .execute(&pool)
-        .await?;
-        let trigger = if during_commit {
-            "CREATE CONSTRAINT TRIGGER hold AFTER INSERT ON tailnet_nodes DEFERRABLE INITIALLY DEFERRED
-             FOR EACH ROW WHEN (NEW.name = 'host') EXECUTE FUNCTION wait_for_cut()"
-        } else {
-            "CREATE TRIGGER hold AFTER INSERT ON tailnet_nodes
-             FOR EACH ROW WHEN (NEW.name = 'host') EXECUTE FUNCTION wait_for_cut()"
-        };
-        sqlx::raw_sql(trigger).execute(&pool).await?;
-        let mut tx = pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(42)")
-            .execute(&mut *tx)
-            .await?;
-        let (send, rx) = mpsc::channel(4);
-        let task = tokio::spawn(run(pool.clone(), rx, Default::default()));
-        let actor = Tailnet(send);
-        let call = tokio::spawn({
-            let client = actor.clone();
-            let req = request(1, &key, None);
-            async move { client.register(MachineKey([1; 32]), 148, req).await }
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objid=42
-                 AND database = (SELECT oid FROM pg_database WHERE datname=current_database()))"
-            ).fetch_one(&pool).await? {}
-            Ok::<_, sqlx::Error>(())
-        }).await??;
-        let other = request(9, "wrong", None);
-        assert!(matches!(
-            actor.register(MachineKey([9; 32]), 148, other).await,
-            Answer::Refused
-        ));
-        call.abort();
-        assert!(call.await.is_err());
-        drop(actor);
-        tx.commit().await?;
-        let nodes = task.await?;
-        assert_eq!(nodes.len(), usize::from(during_commit));
-        assert_eq!(store::load_nodes(&pool).await?.len(), nodes.len());
-        let actor = Tailnet::start(pool).await?;
-        let answer = actor
-            .register(MachineKey([1; 32]), 148, request(2, &key, None))
-            .await;
-        assert!(matches!(
-            (during_commit, answer),
-            (true, Answer::Refused) | (false, Answer::Registered(_))
-        ));
-        Ok(())
-    }
-
-    #[sqlx::test]
-    async fn disconnect_before_commit_preserves_the_grant(pool: PgPool) -> anyhow::Result<()> {
-        cut(pool, false).await
-    }
-
-    #[sqlx::test]
-    async fn disconnect_during_commit_preserves_the_node_and_spends_the_grant(
-        pool: PgPool,
-    ) -> anyhow::Result<()> {
-        cut(pool, true).await
     }
 
     #[sqlx::test]

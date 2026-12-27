@@ -211,6 +211,101 @@ async fn one_grant_wins_and_all_bad_keys_get_the_same_delayed_error(
     Ok(())
 }
 
+// Block either the INSERT or the COMMIT, and close the TCP connection while
+// PostgreSQL is still processing it. No scheduler timing decides the outcome.
+async fn cut(pool: PgPool, during_commit: bool) -> anyhow::Result<()> {
+    store::create_tables(&pool).await?;
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    sqlx::raw_sql(
+        r#"
+        CREATE FUNCTION wait_for_cut() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(42); RETURN NEW; END $$;
+    "#,
+    )
+    .execute(&pool)
+    .await?;
+    let trigger = if during_commit {
+        "CREATE CONSTRAINT TRIGGER hold AFTER INSERT ON tailnet_nodes DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION wait_for_cut()"
+    } else {
+        "CREATE TRIGGER hold AFTER INSERT ON tailnet_nodes
+         FOR EACH ROW EXECUTE FUNCTION wait_for_cut()"
+    };
+    sqlx::raw_sql(trigger).execute(&pool).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(42)")
+        .execute(&mut *tx)
+        .await?;
+    let (actor, task) = Tailnet::spawn(pool.clone(), Default::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server = ServerKey::generate()?;
+    let endpoint = (listener.local_addr()?, server.public());
+    let state = actor.clone();
+    let connection = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.unwrap();
+        let session = accept(io, None, &server, false).await.unwrap().unwrap();
+        serve(session, state, mpsc::channel(1).0).await;
+    });
+    let (io, records) = upgrade_client(endpoint.0, endpoint.1, 1).await;
+    let (mut client_tx, driver) = h2::client::handshake(NoiseStream::new(io, records)).await?;
+    let driver = tokio::spawn(driver);
+    let req = Request::post("https://local/machine/register").body(())?;
+    let (_pending, mut body) = client_tx.send_request(req, false)?;
+    body.send_data(serde_json::to_vec(&request(1, &key))?.into(), true)?;
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks
+             WHERE locktype='advisory' AND NOT granted AND objid=42
+               AND database = (SELECT oid FROM pg_database WHERE datname=current_database()))",
+        )
+        .fetch_one(&pool)
+        .await?
+        {}
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+    let other = serde_json::from_value(request(9, "wrong"))?;
+    assert!(matches!(
+        actor.register(MachineKey([9; 32]), 148, other).await,
+        Answer::Refused
+    ));
+    driver.abort();
+    assert!(driver.await.is_err());
+    timeout(Duration::from_secs(5), connection).await??;
+    drop(actor);
+    tx.commit().await?;
+    let nodes = task.await?;
+    assert_eq!(nodes.len(), usize::from(during_commit));
+    let rows = store::load_nodes(&pool).await?;
+    assert_eq!(rows.len(), nodes.len());
+    for row in rows {
+        assert_eq!(nodes[&row.id].node_key, row.node_key);
+        assert_eq!(nodes[&row.id].machine_key, row.machine_key);
+    }
+    let client = client(listen(&pool).await, 1).await;
+    let retry = register(&client, request(2, &key), StatusCode::OK).await;
+    if during_commit {
+        assert_eq!(retry["Error"], "Invalid or expired auth key");
+    } else {
+        assert_eq!(retry["MachineAuthorized"], true);
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+async fn disconnect_before_commit_preserves_the_grant(pool: PgPool) -> anyhow::Result<()> {
+    cut(pool, false).await
+}
+
+#[sqlx::test]
+async fn disconnect_during_commit_preserves_the_node_and_spends_the_grant(
+    pool: PgPool,
+) -> anyhow::Result<()> {
+    cut(pool, true).await
+}
+
 #[sqlx::test]
 async fn discovery_rejects_oversized_http1_bodies(pool: PgPool) {
     let (addr, _) = listen(&pool).await;
