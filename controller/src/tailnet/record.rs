@@ -29,10 +29,10 @@ fn next_nonce(counter: &mut u64) -> Result<Nonce, RecordError> {
 }
 
 impl Records {
-    pub(super) fn new(read: [u8; 32], write: [u8; 32]) -> Self {
+    pub(super) fn new(read: &[u8; 32], write: &[u8; 32]) -> Self {
         Self {
-            read: ChaCha20Poly1305::new(&read.into()),
-            write: ChaCha20Poly1305::new(&write.into()),
+            read: ChaCha20Poly1305::new(read.into()),
+            write: ChaCha20Poly1305::new(write.into()),
             read_counter: 0,
             write_counter: 0,
         }
@@ -100,8 +100,8 @@ mod tests {
 
     fn pair() -> (Records, Records) {
         (
-            Records::new([1; 32], [2; 32]),
-            Records::new([2; 32], [1; 32]),
+            Records::new(&[1; 32], &[2; 32]),
+            Records::new(&[2; 32], &[1; 32]),
         )
     }
 

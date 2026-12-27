@@ -1,3 +1,4 @@
+use blake2::digest::zeroize::Zeroizing;
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce};
 use hkdf::SimpleHkdf;
@@ -74,19 +75,22 @@ fn respond(
         .encrypt_inout_detached(&Nonce::default(), &s.hash, (&mut [][..]).into())
         .map_err(|_| Invalid)?;
     response[35..].copy_from_slice(&tag);
-    let [read, write] = s.derive(&[])?;
+    let [read, write] = &*s.derive(&[])?;
     Ok((machine, response, Records::new(read, write)))
 }
 
 struct State {
     hash: [u8; 32],
-    chain: [u8; 32],
+    chain: Zeroizing<[u8; 32]>,
 }
 
 impl State {
     fn new(prologue: &[u8], server: MachineKey) -> Self {
         let hash = Blake2s256::digest(b"Noise_IK_25519_ChaChaPoly_BLAKE2s").into();
-        let mut state = Self { hash, chain: hash };
+        let mut state = Self {
+            hash,
+            chain: hash.into(),
+        };
         state.mix_hash(prologue);
         state.mix_hash(&server.0);
         state
@@ -100,9 +104,9 @@ impl State {
             .into();
     }
 
-    fn derive(&self, input: &[u8]) -> Result<[[u8; 32]; 2], HandshakeError> {
-        let mut keys = [[0; 32]; 2];
-        SimpleHkdf::<Blake2s256>::new(Some(&self.chain), input)
+    fn derive(&self, input: &[u8]) -> Result<Zeroizing<[[u8; 32]; 2]>, HandshakeError> {
+        let mut keys = Zeroizing::new([[0; 32]; 2]);
+        SimpleHkdf::<Blake2s256>::new(Some(self.chain.as_ref()), input)
             .expand(&[], keys.as_flattened_mut())
             .map_err(|_| Invalid)?;
         Ok(keys)
@@ -117,9 +121,9 @@ impl State {
         if !shared.was_contributory() {
             return Err(HandshakeError::LowOrder);
         }
-        let [chain, key] = self.derive(shared.as_bytes())?;
-        self.chain = chain;
-        Ok(ChaCha20Poly1305::new(&key.into()))
+        let [chain, key] = &*self.derive(shared.as_bytes())?;
+        self.chain.copy_from_slice(chain);
+        Ok(ChaCha20Poly1305::new(key.into()))
     }
 
     fn open<const N: usize>(
@@ -155,6 +159,14 @@ mod tests {
     fn hex<const N: usize>(text: &str) -> [u8; N] {
         assert_eq!(text.len(), 2 * N);
         std::array::from_fn(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    #[test]
+    fn chaining_and_derived_keys_are_wiped_on_drop() {
+        fn wipes<T: blake2::digest::zeroize::ZeroizeOnDrop>(_: &T) {}
+        let state = State::new(b"test", key(0).public());
+        wipes(&state.chain);
+        wipes(&state.derive(&[]).unwrap());
     }
 
     #[test]
@@ -223,7 +235,7 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            let [write, read] = client.derive(&[]).unwrap();
+            let [write, read] = &*client.derive(&[]).unwrap();
             let mut records = Records::new(read, write);
             exchange(&mut records, &mut server.records, b"request");
             exchange(&mut server.records, &mut records, b"response");

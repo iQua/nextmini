@@ -8,7 +8,7 @@ license = "AGPL-3.0-only"
 rust-version = "1.100"
 
 [workspace.dependencies]
-blake2 = "0.11.0"
+blake2 = { version = "0.11.0", features = ["zeroize"] }
 bytes = "1.12.2"
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 clap = { version = "4.6.10", features = ["derive"] }
