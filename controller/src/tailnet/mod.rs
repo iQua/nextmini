@@ -16,4 +16,7 @@ pub mod keys;
 pub mod messages;
 pub mod noise;
 pub mod record;
+mod settings;
 pub mod store;
+
+pub use settings::TailnetConfig;

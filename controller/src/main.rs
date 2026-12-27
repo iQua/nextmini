@@ -27,6 +27,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use tracing::{error, info, warn};
 
 use anyhow::Result as AnyResult;
+use controller::tailnet;
 use nextmini_messages::{
     ControllerToDataplane, DataplaneToController, GroupDirectoryEntry, GroupRouteTree,
 };

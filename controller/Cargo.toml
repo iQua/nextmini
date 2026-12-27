@@ -11,9 +11,15 @@ postgres-tests = ["sqlx/macros", "sqlx/migrate"]
 [dependencies]
 anyhow = "1.0.105"
 blake2.workspace = true
+bytes.workspace = true
 chacha20poly1305.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
 futures-util.workspace = true
 hkdf.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 nextmini-messages.workspace = true
 petgraph = "0.8.3"
 rmp-serde.workspace = true
@@ -24,7 +30,9 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "runtime-tokio", "tls-rustls", "postgres", "derive", "json", "time",
 ] }
 thiserror = "2.0.24"
+time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true, features = ["full"] }
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -32,4 +40,7 @@ tracing-subscriber.workspace = true
 x25519-dalek.workspace = true
 
 [dev-dependencies]
+# Use Hyper's HTTP/2 dependency to exercise a real client over Noise.
+h2 = "0.4.21"
+rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
