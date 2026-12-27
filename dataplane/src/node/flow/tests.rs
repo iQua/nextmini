@@ -148,30 +148,45 @@ async fn unanswered_client_expires_on_the_runtime_clock() {
     let mut c = Client::new(config(1), vec![flow()]);
     let (_, sender) = c.sender().await;
     assert!(c.packet().await.is_tcp_syn());
-    timeout(Duration::from_secs(60), sender.closed())
+    timeout(Duration::from_secs(101), sender.closed())
         .await
         .expect("unanswered SYN did not expire");
     assert!(c.reports.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
-async fn shutdown_interrupts_a_blocked_processor_send() {
-    let mut cfg = config(1);
-    cfg.channel_backpressure = true;
-    cfg.channel_capacity = 2;
-    let mut c = Client::new(cfg, vec![flow(), flow()]);
-    let (_, first) = c.sender().await;
-    let (_, second) = c.sender().await;
-    tokio::task::yield_now().await;
-    assert_eq!(c.output.len(), 2);
-    advance(Duration::from_secs(2)).await;
-    drop(c.flows);
-    timeout(Duration::from_millis(1), async {
-        first.closed().await;
-        second.closed().await;
+async fn running_flow_survives_controller_disconnect() {
+    let mut f = flow();
+    f.flow_spec.flow_len = FlowLen::Bytes(128_000);
+    let mut client = Client::new(config(1), vec![f]);
+    let mut server = Client::new(config(2), vec![]);
+    let (_, to_client) = client.sender().await;
+    let syn = client.packet().await;
+    let to_server = server.flows.server.add_server(&syn).unwrap();
+    to_server.send(syn).await.unwrap();
+    to_client.send(server.packet().await).await.unwrap();
+    assert!(matches!(
+        client.reports.recv().await,
+        Some(DataplaneToController::UserFlowStart { .. })
+    ));
+
+    // The controller receive loops drop both handles. The processors keep forwarding.
+    drop(client.flows);
+    drop(server.flows);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                Some(ProcessorPacket::ProcessPacket(p)) = client.output.recv() => to_server.send(p).await.unwrap(),
+                Some(ProcessorPacket::ProcessPacket(p)) = server.output.recv() => to_client.send(p).await.unwrap(),
+                report = client.reports.recv() => {
+                    assert!(matches!(report, Some(DataplaneToController::FlowFinished { .. })));
+                    break;
+                }
+            }
+        }
     })
     .await
-    .unwrap();
+    .expect("flow did not finish after the controller disconnected");
 }
 
 #[tokio::test(start_paused = true)]
@@ -223,7 +238,7 @@ async fn expired_server_releases_its_port() {
     assert!(first.same_channel(&duplicate));
     first.send(packet).await.unwrap();
     assert!(c.packet().await.is_tcp_syn());
-    timeout(Duration::from_secs(60), first.closed())
+    timeout(Duration::from_secs(101), first.closed())
         .await
         .unwrap();
     assert!(handle.senders.lock().unwrap().is_empty());
@@ -300,7 +315,7 @@ async fn reported_start_is_not_followed_by_success_when_peer_vanishes() {
         ))
         .await
         .unwrap();
-    timeout(Duration::from_secs(60), sender.closed())
+    timeout(Duration::from_secs(101), sender.closed())
         .await
         .unwrap();
     assert!(matches!(
@@ -401,13 +416,13 @@ async fn a_trickling_processor_cannot_keep_a_vanished_peer_alive() {
     sender.send(Packet::from_vec(syn_ack)).await.unwrap();
     let _ = c.packet().await;
     tokio::task::yield_now().await;
-    for _ in 0..2 {
-        advance(Duration::from_secs(12)).await;
+    for _ in 0..4 {
+        advance(Duration::from_secs(24)).await;
         assert!(!sender.is_closed());
         let _ = c.packet().await;
         tokio::task::yield_now().await;
     }
-    timeout(Duration::from_secs(7), sender.closed())
+    timeout(Duration::from_secs(5), sender.closed())
         .await
         .expect("waiting for queue space reset the peer timeout");
 }

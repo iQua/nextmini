@@ -216,7 +216,7 @@ fn times_out(mut endpoint: Endpoint) {
             Ok(None) => {
                 let next = endpoint.deadline().unwrap();
                 assert!(
-                    next > now && next <= Duration::from_secs(60),
+                    next > now && next <= Duration::from_secs(100),
                     "{now:?} -> {next:?}"
                 );
                 now = next;
@@ -241,10 +241,15 @@ fn unanswered_syn_and_half_open_server_expire() {
 
 #[test]
 fn vanished_peer_expires_with_or_without_outstanding_data() {
-    let (mut a, b) = connected();
+    let (mut a, mut b) = connected();
     a.write(&[0xaa; 10]);
     times_out(a);
-    times_out(b);
+    assert_eq!(b.deadline(), Some(Duration::from_secs(100)));
+    assert!(b.take_packet(Duration::from_secs(99)).is_ok());
+    assert_eq!(
+        b.take_packet(Duration::from_secs(100)).unwrap_err().kind(),
+        ErrorKind::TimedOut
+    );
 }
 
 #[test]

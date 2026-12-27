@@ -129,6 +129,8 @@ bucket_size = 312_000_000  # token bucket size in bytes
 
 Set `flow_transport` at the top of the controller file for all configured flows. The default `tcp` uses Netstack3. The separate `protocol` setting selects the link transport between nodes. The controller assigns IDs and routes. It rejects `controller_id`, `route_id` and `flow_spec.transport` in `[[flows]]`. Run separate experiments to compare `tcp` and `lossless_unicast`.
 
+With `flow_transport = "tcp"`, each receiving node accepts up to 256 simultaneous user-space TCP flows. The node logs a warning when it reaches the limit and ignores new connection requests until a slot opens. A sender can connect on a retry if a slot opens before it times out.
+
 ```toml
 [[flows]]
 src_node_id = 1

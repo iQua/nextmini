@@ -20,7 +20,7 @@ const SIZES: BufferSizes = BufferSizes {
     send: 1 << 20,
     receive: 2 << 20,
 };
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(100);
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Clone, Copy)]
 struct Time(Duration);

@@ -3600,8 +3600,10 @@ uses it to read IPv4 and UDP packet headers.
 
 A node accepts up to 256 simultaneous server flows. It allocates a slot only
 for a valid SYN. The tasks in `dataplane/src/node/flow/` wait for packets,
-queue space, cancellation or the next TCP or pacing deadline. A connection
-with no handshake, data or acknowledgement progress expires after 30 seconds.
+queue space or the next TCP or pacing deadline. A connection with no
+handshake, data or acknowledgement progress expires after 100 seconds.
+Active flows continue if the controller disconnects. The nodes do not
+reconnect to report completions that occur after the disconnect.
 
 The sender closes its write side after queuing the requested bytes or
 reaching the duration limit. TCP can still retransmit missing segments.

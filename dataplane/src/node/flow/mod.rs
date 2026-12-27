@@ -11,7 +11,6 @@ use nextmini_messages::{Flow, FlowLen};
 use nextmini_tcp::{Endpoint, State};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
-use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{info, warn};
 
 use crate::node::config::LocalConfig;
@@ -31,7 +30,6 @@ pub struct UserSpaceFlows {
     server: Arc<UserSpaceServer>,
     next_client_port: u16,
     clients: AHashMap<u16, UserSpaceSender>,
-    _stop_on_drop: DropGuard,
 }
 
 impl UserSpaceFlows {
@@ -44,13 +42,11 @@ impl UserSpaceFlows {
             config,
             processors,
             reporter,
-            stop: CancellationToken::new(),
             senders: Mutex::default(),
         });
         server.processors.connect_server(server.clone());
         Self {
             next_client_port: server.config.user_space_client_port,
-            _stop_on_drop: server.stop.clone().drop_guard(),
             clients: AHashMap::new(),
             server,
         }
@@ -107,7 +103,6 @@ pub struct UserSpaceServer {
     config: LocalConfig,
     processors: ProcessorHandle,
     reporter: FlowStatsReporterHandle,
-    stop: CancellationToken,
     // Only setup and teardown need to coordinate between processor workers.
     senders: Mutex<AHashMap<FlowId, UserSpaceSender>>,
 }
@@ -122,7 +117,7 @@ impl UserSpaceServer {
         if let Some(sender) = senders.get(&id) {
             return Some(sender.clone());
         }
-        if !packet.is_tcp_syn() || senders.len() >= MAX_SERVERS || self.stop.is_cancelled() {
+        if !packet.is_tcp_syn() || senders.len() >= MAX_SERVERS {
             return None;
         }
         let (local, peer) = addresses(id);
@@ -155,13 +150,16 @@ impl UserSpaceServer {
         tokio::spawn(async move {
             let passive = flow.is_none();
             let node_id = node.config.node_id;
-            tokio::select! {
-                _ = node.stop.cancelled() => {}
-                result = node.drive(id, tcp, &mut input, flow) => match result {
-                    Ok(bytes) if passive => info!(node_id, flow_id=id, "User-space TCP server received {bytes} bytes"),
-                    Err(error) => warn!(node_id, flow_id=id, %error, "User-space TCP flow failed"),
-                    _ => {}
+            match node.drive(id, tcp, &mut input, flow).await {
+                Ok(bytes) if passive => {
+                    info!(
+                        node_id,
+                        flow_id = id,
+                        "User-space TCP server received {bytes} bytes"
+                    )
                 }
+                Err(error) => warn!(node_id, flow_id = id, %error, "User-space TCP flow failed"),
+                _ => {}
             }
             // Order the old disconnect before another worker can register a new incarnation.
             let mut entries = passive.then(|| node.senders.lock().unwrap());
