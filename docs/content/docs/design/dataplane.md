@@ -13,22 +13,27 @@ A packet never jumps directly into forwarding logic. It is first accepted by a `
 
 If the destination is the local node, routing stays inside the processor path. If the destination is remote and `OperatingMode::Max` is enabled, routing moves to the connector path. In all other cases, including normal mode, remote packets stay on the processor path.
 
-How packets are queued depends on `Feature::Sequential` versus `Feature::Concurrent`:
+In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
 
-In sequential mode, packets are hashed into one bounded channel per lane and handled by one task per lane. FEC lossless traffic is also lane-hashed by `(flow_id, tree_id)` so different trees do not contend on one lane by default. This is the only current processor mode that exposes a tree-visible ingress surface for multi-tree lossless backpressure.  
-In concurrent mode, all packets share one bounded `flume` channel and are processed by multiple workers, with a warning that collaborative FEC trees are not isolated per-worker lane. A full shared queue in this mode only indicates global ingress pressure, not pressure on any specific tree.
+### Packet runs and queue limits
 
-In both modes, `channel_backpressure` decides behavior when queues are full: blocking send for backpressure, immediate drop when not. In the current multi-tree FEC sender, that queue pressure is observed asynchronously: a tree worker blocks in `process_packet(...).await`, its sender-local tree lane stops draining, and the sender eventually treats that lane as blocked. That is why collaborative multi-tree lossless currently depends on sequential ingress with a tree-visible queueing surface.
+A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. Each packet on the stream still has its own four-byte length and payload.
 
-In sequential mode without `channel_backpressure`, packets of one flow that arrive together form a run. A run crosses a queue as one message, so its receiver wakes up once. It still takes a place in the queue for each of its packets. If too few places are free, the packets at its end are dropped. With `channel_backpressure`, each packet crosses the queues alone and waits for a place of its own.
+The QUIC reader checks lengths before passing on complete packets. It joins a packet split across reads and discards an incomplete packet at the end of the stream. Runs of seven or more complete packets can share the receive buffer. The reader copies shorter runs so a small packet does not keep an entire 64 KiB buffer alive.
 
-The processor actors all subscribe to the same broadcast channel, so controller-sourced updates to routes, group directory, and other runtime state are observed consistently across lanes.
+A run of *n* packets reserves *n* slots in the channel. The first message holds the packets and the remaining messages hold the other slots. A stopped receiver therefore leaves at most `channel_capacity` packets in the channel, 1,000 by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest.
 
-Both processor and connector tasks consume in short batches: they handle one item and then drain as many already-queued packets as possible before returning to the `select` loop. This reduces scheduling overhead and preserves cache locality.
+With `channel_backpressure` enabled, each packet waits for a place in the processor and scheduler channels. Each remote hop also has a pending queue of `fanout_pending_capacity` packets per transport scope. Other hops can continue while that queue has space. Once it fills, the processor lane waits too. Lossless tree senders observe this delay as their own queue stops draining. With backpressure off, the processor sends directly to the scheduler.
 
-The connector is a separate actor with its own queue and its own `RoutingTable`. In max mode, once routing chooses connector egress, it hands the packet to the task that owns the TCP connection of the flow, or starts one. See [Max mode](#max-mode). A route miss in the connector is still treated as a hard miss: the packet is dropped, and the dataplane logs the reason rather than inventing a fallback.
+The scheduler separates runs before applying the drop policy and FIFO or weighted round-robin scheduling. A rate-limited writer takes up to 32 packets per turn. An unlimited writer takes up to 256. These packets are in flight after the writer removes them from the queue.
 
-Local packet delivery follows a short chain: route resolution produces next hops, the processor clones packets for local multicast fan-out, then each copy is sent. If the next hop is local, the flow may continue through lossless delivery, local interface write for `local_address`, or user-space TCP send. If the next hop is remote, the packet goes to that hop’s scheduler. With `channel_backpressure`, it first waits in a queue for that hop alone, so a full scheduler does not hold up packets for other hops. `fanout_pending_capacity` sets the length of that queue.
+### Local delivery and max mode
+
+Each TUN queue has separate Tokio tasks for reading and writing packets. A local processor first checks for lossless delivery, then sends ordinary traffic for `local_address` to the TUN writer. Other local traffic can go to the Python interface or user-space TCP.
+
+IPv4 fragments share a flow for each address pair. The node forwards them without interpreting their payload as TCP flags, data or lossless options. The destination kernel reassembles the datagram.
+
+Processor lanes receive route and group updates over a broadcast channel. The [max-mode connector](#max-mode) has its own routing table. It receives individual packets in order and hands them to the task that owns each flow's TCP connection. If there is no route, it logs the failure and drops the packet.
 
 ## Processor Route Resolution
 
