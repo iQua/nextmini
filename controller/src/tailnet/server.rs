@@ -347,5 +347,83 @@ fn unavailable() -> Reply {
     reply
 }
 
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use crate::tailnet::noise::tests::client_handshake;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::Instant;
+
+    pub(super) fn upgrade_request(init: &[u8]) -> String {
+        format!(
+            "POST /ts2021 HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: {}\r\n\r\n",
+            BASE64.encode(init)
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_during_upgrade_and_noise_shares_one_deadline() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let key = ServerKey::generate()?;
+        for initiate in [false, true] {
+            let mut client = TcpStream::connect(listener.local_addr()?).await?;
+            let (socket, _) = listener.accept().await?;
+            let start = Instant::now();
+            let session = accept(socket, None, &key, false);
+            tokio::pin!(session);
+            assert!(futures_util::poll!(&mut session).is_pending());
+            if initiate {
+                // Time spent waiting for the upgrade must count against the first record.
+                tokio::time::advance(Duration::from_secs(7)).await;
+                let (init, _) = client_handshake(key.public(), 1);
+                client.write_all(upgrade_request(&init).as_bytes()).await?;
+            }
+            assert!(session.await.is_err());
+            assert_eq!(start.elapsed(), Duration::from_secs(10));
+            let mut data = vec![];
+            client.read_to_end(&mut data).await?;
+            assert_eq!(data.starts_with(b"HTTP/1.1 101"), initiate);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_during_tls_and_a_cut_client_hello_are_bounded() -> anyhow::Result<()> {
+        use tokio_rustls::rustls::{
+            ServerConfig, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer,
+        };
+
+        let pair = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+        let tls = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![pair.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()).into(),
+            )?;
+        let tls = TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let key = ServerKey::generate()?;
+        let _silent = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        let start = Instant::now();
+        assert!(
+            accept(socket, Some(tls.clone()), &key, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+
+        tokio::time::resume();
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        client.write_all(&[22, 3, 1, 0]).await?;
+        client.shutdown().await?;
+        let cut = accept(socket, Some(tls), &key, false);
+        assert!(timeout(Duration::from_secs(2), cut).await?.is_err());
+        Ok(())
+    }
+}
+
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests;

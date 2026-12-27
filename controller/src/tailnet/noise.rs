@@ -235,7 +235,6 @@ pub(super) mod tests {
         }
     }
 
-    #[cfg(feature = "postgres-tests")]
     pub(in crate::tailnet) fn client_handshake(
         server: MachineKey,
         n: u8,

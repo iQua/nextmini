@@ -1,7 +1,8 @@
+use super::handshake_tests::upgrade_request;
 use super::*;
+use crate::tailnet::noise::tests::client_handshake;
 use crate::tailnet::{
     keys::NodeKey,
-    noise::tests::client_handshake,
     store::{self, KeyOptions},
 };
 use h2::client::SendRequest;
@@ -50,13 +51,6 @@ async fn client((addr, server): (SocketAddr, MachineKey), n: u8) -> SendRequest<
         .unwrap();
     tokio::spawn(conn);
     client
-}
-
-fn upgrade_request(init: &[u8]) -> String {
-    format!(
-        "POST /ts2021 HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: {}\r\n\r\n",
-        BASE64.encode(init)
-    )
 }
 
 async fn upgrade_client(
@@ -433,29 +427,4 @@ async fn only_unregistered_connections_count_against_the_address(
     assert!(outer(endpoint.0, GET_KEY).await.starts_with("HTTP/1.1 503"));
     assert!(!full(999, 99) && full(1000, 0) && full(0, 100));
     Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn silence_during_upgrade_or_first_record_has_a_single_ten_second_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let key = ServerKey::generate().unwrap();
-    let addr = listener.local_addr().unwrap();
-    for initiate in [false, true] {
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        let (socket, _) = listener.accept().await.unwrap();
-        if initiate {
-            let (init, _) = client_handshake(key.public(), 1);
-            client
-                .write_all(upgrade_request(&init).as_bytes())
-                .await
-                .unwrap();
-            socket.readable().await.unwrap();
-        }
-        let start = Instant::now();
-        assert!(accept(socket, None, &key, false).await.is_err());
-        assert_eq!(start.elapsed(), Duration::from_secs(10));
-        let mut data = vec![];
-        client.read_to_end(&mut data).await.unwrap();
-        assert_eq!(data.starts_with(b"HTTP/1.1 101"), initiate);
-    }
 }
