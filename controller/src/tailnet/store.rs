@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
 use sqlx::types::{Json, time::OffsetDateTime};
-use sqlx::{PgExecutor, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 
 use super::address::addresses;
 use super::keys::{DiscoKey, MachineKey, NodeKey};
-use super::messages::Hostinfo;
+use super::messages::{Hostinfo, RegisterRequest};
 
 pub async fn create_tables(db: impl PgExecutor<'_>) -> Result<()> {
     sqlx::raw_sql(
@@ -131,6 +131,42 @@ impl Reported {
     }
 }
 
+fn check_host(host: &Hostinfo) -> Result<()> {
+    let valid = |s: &str, max| s.len() <= max && !s.contains(char::is_control);
+    ensure!(
+        valid(&host.hostname, 255)
+            && valid(&host.os, 64)
+            && valid(&host.ipn_version, 128)
+            && host
+                .net_info
+                .as_ref()
+                .is_none_or(|net| (0..1 << 53).contains(&net.preferred_derp)),
+        "invalid tailnet host information"
+    );
+    Ok(())
+}
+
+fn node_name(host: &str, number: u32) -> String {
+    let suffix = if number == 0 {
+        String::new()
+    } else {
+        format!("-{number}")
+    };
+    let label: String = host
+        .bytes()
+        .filter_map(|b| match b {
+            b'.' | b' ' | b'_' | b'@' | b'-' => Some('-'),
+            b if b.is_ascii_alphanumeric() => Some(b.to_ascii_lowercase() as char),
+            _ => None,
+        })
+        .skip_while(|&c| c == '-')
+        .take(63 - suffix.len())
+        .collect();
+    let base = label.trim_end_matches('-');
+    let base = if base.is_empty() { "node" } else { base };
+    format!("{base}{suffix}")
+}
+
 #[derive(Clone)]
 pub struct Device {
     pub id: i64,
@@ -168,10 +204,254 @@ pub async fn load_nodes(db: impl PgExecutor<'_>) -> Result<Vec<Device>> {
         .collect()
 }
 
-#[cfg(all(test, feature = "postgres-tests"))]
+async fn find(db: &mut PgConnection, key: NodeKey) -> Result<Option<Device>> {
+    sqlx::query("SELECT * FROM tailnet_nodes WHERE node_key = $1")
+        .bind(key.0)
+        .fetch_optional(db)
+        .await?
+        .map(device)
+        .transpose()
+}
+
+// Check the unique index before inserting so occupied names don't burn row IDs.
+async fn free_name(db: &mut PgConnection, host: &str, own_id: i64) -> Result<String> {
+    for number in 0..u32::MAX {
+        let name = node_name(host, number);
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM tailnet_nodes WHERE name = $1 AND id <> $2)",
+        )
+        .bind(&name)
+        .bind(own_id)
+        .fetch_one(&mut *db)
+        .await?;
+        if !taken {
+            return Ok(name);
+        }
+    }
+    anyhow::bail!("tailnet names exhausted")
+}
+
+pub enum Registration {
+    Known(Device),
+    Created(Device),
+    Refused,
+    WrongMachine,
+}
+
+/// Handle logout separately. A reconnect may still carry a spent key.
+pub async fn register(
+    pool: &PgPool,
+    machine: MachineKey,
+    req: &RegisterRequest,
+) -> Result<Registration> {
+    use Registration::*;
+    if req.node_key == NodeKey::default() {
+        return Ok(Refused);
+    }
+    loop {
+        let mut tx = pool.begin().await?;
+        if let Some(node) = find(&mut tx, req.node_key).await? {
+            return Ok(if node.machine_key == machine {
+                Known(node)
+            } else {
+                WrongMachine
+            });
+        }
+        let Some(auth) = &req.auth else {
+            return Ok(Refused);
+        };
+        if auth.auth_key.len() != KEY_PREFIX.len() + 64 {
+            return Ok(Refused);
+        }
+        let grant: Option<(String, bool)> = sqlx::query_as(
+            "UPDATE tailnet_auth_keys SET used_at = now()
+             WHERE hash = $1 AND (reusable OR used_at IS NULL) AND expires_at > now()
+             RETURNING user_name, ephemeral",
+        )
+        .bind(Sha256::digest(&auth.auth_key).as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((user, ephemeral)) = grant else {
+            return Ok(Refused);
+        };
+        let mut reported = Reported {
+            cap: req.version,
+            ..Reported::default()
+        };
+        if let Some(host) = &req.hostinfo {
+            check_host(host)?;
+            reported.hostinfo = host.clone();
+        }
+        let name = free_name(&mut tx, &reported.hostinfo.hostname, 0).await?;
+        let row = sqlx::query(
+            "INSERT INTO tailnet_nodes (machine_key, node_key, user_name, name, ephemeral, reported)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING *",
+        )
+        .bind(machine.0)
+        .bind(req.node_key.0)
+        .bind(user)
+        .bind(name)
+        .bind(ephemeral || req.ephemeral)
+        .bind(Json(reported))
+        .fetch_optional(&mut *tx)
+        .await?;
+        // A concurrent insert won the name or node key. Roll back the grant and recheck both.
+        if let Some(row) = row {
+            let node = device(row)?;
+            tx.commit().await?;
+            return Ok(Created(node));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::PgPool;
+    use crate::tailnet::messages::NetInfo;
+
+    #[test]
+    fn names_are_short_ascii_labels_even_after_numbering() {
+        assert_eq!(node_name(" REX.Box 3- ", 0), "rex-box-3");
+        assert_eq!(node_name("Büro_2", 0), "bro-2");
+        assert_eq!(node_name("ä-. Ö!", 0), "node");
+        assert_eq!(node_name("", 1), "node-1");
+        assert_eq!(node_name("rex", 2), "rex-2");
+        let long = "X".repeat(255);
+        assert_eq!(node_name(&long, 0), "x".repeat(63));
+        assert_eq!(node_name(&long, 12), format!("{}-12", "x".repeat(60)));
+    }
+
+    #[test]
+    fn checks_report_limits_before_storage() {
+        let mut host = Hostinfo {
+            hostname: "é".repeat(128),
+            ..Hostinfo::default()
+        };
+        assert!(check_host(&host).is_err());
+        host.hostname = "a".repeat(255);
+        host.os = "bad\0os".into();
+        assert!(check_host(&host).is_err());
+        host.os = "a".repeat(65);
+        assert!(check_host(&host).is_err());
+        host.os = "linux".into();
+        host.ipn_version = "a".repeat(129);
+        assert!(check_host(&host).is_err());
+        host.ipn_version.clear();
+        for relay in [-1, 0, 999, 1 << 53] {
+            host.net_info = Some(NetInfo {
+                preferred_derp: relay,
+            });
+            assert_eq!(check_host(&host).is_ok(), matches!(relay, 0 | 999));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "postgres-tests"))]
+mod postgres_tests {
+    use super::Registration::*;
+    use super::*;
+    use crate::tailnet::messages::RegisterAuth;
+
+    async fn issue(pool: &PgPool, user: &str) -> Result<String> {
+        Ok(create_key(pool, KeyOptions::new(user)).await?.into_string())
+    }
+
+    fn request(n: u8, key: &str) -> RegisterRequest {
+        RegisterRequest {
+            version: 148,
+            node_key: NodeKey([n; 32]),
+            old_node_key: NodeKey::default(),
+            auth: Some(RegisterAuth {
+                auth_key: key.into(),
+            }),
+            expiry: None,
+            ephemeral: false,
+            hostinfo: Some(Hostinfo {
+                hostname: "Rex".into(),
+                ..Hostinfo::default()
+            }),
+        }
+    }
+
+    async fn join(pool: &PgPool, n: u8, req: &RegisterRequest) -> Result<Registration> {
+        register(pool, MachineKey([n; 32]), req).await
+    }
+
+    #[sqlx::test]
+    async fn races_obey_single_use_expiry_and_reuse(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        for (n, reusable, seconds, expected) in
+            [(1, false, 3600, 1), (3, true, 0, 0), (5, true, 3600, 2)]
+        {
+            let key = create_key(
+                &pool,
+                KeyOptions {
+                    user_name: "alice",
+                    ephemeral: true,
+                    reusable,
+                    lifetime: Duration::from_secs(seconds),
+                },
+            )
+            .await?
+            .into_string();
+            let (a, b) = (request(n, &key), request(n + 1, &key));
+            let (x, y) = tokio::try_join!(join(&pool, n, &a), join(&pool, n + 1, &b))?;
+            let mut wins = 0;
+            for result in [x, y] {
+                match result {
+                    Created(node) => {
+                        wins += 1;
+                        assert!(node.ephemeral && node.user_name == "alice");
+                    }
+                    Refused => {}
+                    _ => panic!("unexpected registration result"),
+                }
+            }
+            assert_eq!(wins, expected);
+        }
+        let names: Vec<String> = sqlx::query_scalar("SELECT name FROM tailnet_nodes ORDER BY name")
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(names, ["rex", "rex-1", "rex-2"]);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn independent_keys_racing_for_one_name_both_register(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        let a = request(1, &issue(&pool, "a").await?);
+        let b = request(2, &issue(&pool, "b").await?);
+        let (Created(first), Created(second)) =
+            tokio::try_join!(join(&pool, 1, &a), join(&pool, 2, &b))?
+        else {
+            panic!()
+        };
+        let mut names = [first.name, second.name];
+        names.sort();
+        assert_eq!(names, ["rex", "rex-1"]);
+        assert_ne!(first.addresses, second.addresses);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn failed_creation_leaves_the_join_key_usable_and_private(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        let key = issue(&pool, "alice").await?;
+        let req = request(1, &key);
+        sqlx::query("ALTER SEQUENCE tailnet_nodes_id_seq RESTART WITH 4193791")
+            .execute(&pool)
+            .await?;
+        let Err(error) = join(&pool, 1, &req).await else {
+            panic!()
+        };
+        assert!(!format!("{error:?} {error}").contains(&key));
+        assert!(load_nodes(&pool).await?.is_empty());
+        sqlx::query("ALTER SEQUENCE tailnet_nodes_id_seq RESTART WITH 1")
+            .execute(&pool)
+            .await?;
+        assert!(matches!(join(&pool, 1, &req).await?, Created(_)));
+        Ok(())
+    }
 
     #[sqlx::test]
     async fn join_keys_are_fresh_redacted_and_stored_only_as_hashes(pool: PgPool) -> Result<()> {
@@ -227,17 +507,10 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn bootstrap_is_repeatable_and_reset_drops_both_tables(
-        pool: PgPool,
-    ) -> anyhow::Result<()> {
+    async fn bootstrap_is_repeatable_and_reset_drops_both_tables(pool: PgPool) -> Result<()> {
         let mut tx = pool.begin().await?;
         create_tables(&mut *tx).await?;
-        sqlx::query(
-            "INSERT INTO tailnet_auth_keys (hash,user_name,ephemeral,reusable,expires_at)
-             VALUES ('sample', 'alice', false, false, now())",
-        )
-        .execute(&mut *tx)
-        .await?;
+        create_key(&mut *tx, KeyOptions::new("alice")).await?;
         create_tables(&mut *tx).await?;
         assert!(load_nodes(&mut *tx).await?.is_empty());
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tailnet_auth_keys")
