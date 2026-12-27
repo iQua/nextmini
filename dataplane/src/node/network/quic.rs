@@ -61,7 +61,7 @@ fn bind_socket(addr: SocketAddr, minimum: usize) -> Result<std::net::UdpSocket> 
     Ok(socket)
 }
 
-fn socket_io(addr: SocketAddr) -> Result<io::Default> {
+pub fn socket_io(addr: SocketAddr) -> Result<io::Default> {
     io::Default::builder()
         .with_rx_socket(bind_socket(addr, RECEIVE_BUFFER_BYTES)?)?
         .build()

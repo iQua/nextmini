@@ -55,3 +55,7 @@ tokio = { workspace = true, features = ["test-util"] }
 [features]
 default = []
 python-extension = ["dep:hex", "dep:sha2"]
+
+[[example]]
+name = "split-t1"
+test = true
