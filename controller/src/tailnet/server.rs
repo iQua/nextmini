@@ -62,7 +62,7 @@ pub struct Server {
 
 struct Client {
     network: IpAddr,
-    registered: bool,
+    machine: Option<MachineKey>,
     task: AbortHandle,
 }
 
@@ -89,7 +89,10 @@ impl Clients {
     }
 
     fn unregistered(&self) -> impl Iterator<Item = (usize, &Client)> {
-        self.open.iter().enumerate().filter(|(_, c)| !c.registered)
+        self.open
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.machine.is_none())
     }
 
     fn displace(&mut self) -> bool {
@@ -116,14 +119,22 @@ impl Clients {
         }
         self.open.push(Client {
             network: network(ip),
-            registered: false,
+            machine: None,
             task: self.tasks.spawn(connection),
         });
     }
 
-    fn set_registered(&mut self, id: Id, registered: bool) {
+    fn set_registered(&mut self, id: Id, machine: MachineKey, registered: bool) {
         if let Some(client) = self.open.iter_mut().find(|c| c.task.id() == id) {
-            client.registered = registered;
+            client.machine = registered.then_some(machine);
+            // Replacing a stream alone leaves buffered frames on the old connection.
+            self.open.retain(|c| {
+                if c.task.id() != id && c.machine == Some(machine) {
+                    c.task.abort();
+                    return false;
+                }
+                true
+            });
             // Logout can fill the unregistered list without a new accept.
             if !registered && self.unregistered().count() > MAX_UNREGISTERED {
                 self.displace();
@@ -161,7 +172,7 @@ impl Server {
         loop {
             tokio::select! {
                 biased;
-                Some((id, registered)) = updates.recv() => clients.set_registered(id, registered),
+                Some((id, machine, registered)) = updates.recv() => clients.set_registered(id, machine, registered),
                 Some(done) = clients.tasks.join_next_with_id() => {
                     let id = match done { Ok((id, ())) => id, Err(e) => e.id() };
                     clients.open.retain(|c| c.task.id() != id);
@@ -294,10 +305,15 @@ async fn outer(
     reply
 }
 
-async fn serve((stream, machine, cap): Session, state: Tailnet, changes: mpsc::Sender<(Id, bool)>) {
+async fn serve(
+    (stream, machine, cap): Session,
+    state: Tailnet,
+    changes: mpsc::Sender<(Id, MachineKey, bool)>,
+) {
     let (tx, mut calls) = mpsc::channel::<Call>(1);
     // Keep driving HTTP/2 while serializing registration attempts on this connection.
     let requests = async {
+        let id = tokio::task::id();
         let mut registered = false;
         while let Some((req, mut reply)) = calls.recv().await {
             // Returning clients can skip registration. Protect them immediately,
@@ -308,7 +324,7 @@ async fn serve((stream, machine, cap): Session, state: Tailnet, changes: mpsc::S
                     continue;
                 }
                 registered = true;
-                let _ = changes.send((tokio::task::id(), true)).await;
+                let _ = changes.send((id, machine, true)).await;
             }
             let answer = tokio::select! {
                 _ = reply.closed() => {
@@ -325,7 +341,7 @@ async fn serve((stream, machine, cap): Session, state: Tailnet, changes: mpsc::S
             };
             if matches!(answer, Answer::Registered(_) | Answer::LoggedOut) {
                 registered = matches!(answer, Answer::Registered(_));
-                let _ = changes.send((tokio::task::id(), registered)).await;
+                let _ = changes.send((id, machine, registered)).await;
             }
             let _ = reply.send(answer_for(answer, &state).await);
         }
@@ -576,11 +592,13 @@ mod handshake_tests {
         for i in 0..600 {
             clients.admit(ip, std::future::pending());
             let id = clients.open[i].task.id();
-            clients.set_registered(id, true);
+            let mut machine = MachineKey::default();
+            machine.0[..2].copy_from_slice(&(i as u16).to_le_bytes());
+            clients.set_registered(id, machine, true);
         }
         clients.admit(ip, std::future::pending());
         assert_eq!(clients.open.len(), 600);
-        assert!(clients.open.iter().all(|c| c.registered));
+        assert!(clients.open.iter().all(|c| c.machine.is_some()));
     }
 
     #[tokio::test]

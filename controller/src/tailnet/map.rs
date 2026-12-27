@@ -1,5 +1,5 @@
-//! The registry keeps a bounded history of IDs. Streams fetch current values only
-//! when HTTP/2 is ready to send, so a stalled receiver never queues snapshots.
+//! The registry keeps a bounded history of changed IDs. Hyper can fetch one
+//! answer ahead, so a stalled reader may receive an older map before the latest.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;

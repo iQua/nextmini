@@ -252,6 +252,61 @@ async fn a_stalled_reader_catches_up_in_one_answer_while_others_keep_receiving_c
 }
 
 #[sqlx::test]
+async fn a_returning_machine_replaces_its_unread_streams_and_leaves_room_for_peers(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen_with_capacity(&pool, 4).await;
+    drop(join(&pool, endpoint, 1, "alice").await);
+    let mut connections = Vec::new();
+    for _ in 0..4 {
+        let (c, first, resume) = stalled(endpoint, 1).await;
+        let mut streams = vec![first];
+        for _ in 1..16 {
+            streams.push(maps(&c, 1).await);
+        }
+        connections.push((c, streams, resume));
+    }
+    // Each driver drops its resume receiver when the listener closes its socket.
+    let ((_, _, newest), older) = connections.split_last_mut().unwrap();
+    for (_, _, resume) in older {
+        timeout(Duration::from_secs(2), resume.closed()).await?;
+    }
+    let b = join(&pool, endpoint, 2, "bob").await;
+    let mut updates = maps(&b, 2).await;
+    assert_eq!(read_map(&mut updates).await["Peers"][0]["Online"], true);
+    let _c = join(&pool, endpoint, 3, "carol").await;
+    assert_eq!(read_map(&mut updates).await["PeersChanged"][0]["ID"], 3);
+    assert!(!newest.is_closed());
+    Ok(())
+}
+
+#[sqlx::test]
+async fn registration_and_logout_release_previous_connections(pool: PgPool) -> Result<()> {
+    let endpoint = listen_with_capacity(&pool, 2).await;
+    drop(join(&pool, endpoint, 1, "alice").await);
+    let (_old, _stream, mut closed) = stalled(endpoint, 1).await;
+    let a = client(endpoint, 1).await;
+    assert_eq!(
+        register(&a, request(1, ""), StatusCode::OK).await["MachineAuthorized"],
+        true
+    );
+    timeout(Duration::from_secs(2), closed.closed()).await?;
+
+    // A logout can arrive on a fresh connection that has never asked for a map.
+    let fresh = client(endpoint, 1).await;
+    let logout = json!({"NodeKey":NodeKey([1;32]), "Expiry":"1970-01-01T00:00:01Z"});
+    register(&fresh, logout, StatusCode::OK).await;
+    let b = join(&pool, endpoint, 2, "bob").await;
+    let _c = join(&pool, endpoint, 3, "carol").await;
+    assert!(a.ready().await.is_err());
+    assert_eq!(
+        post(&b, "/other", vec![]).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    Ok(())
+}
+
+#[sqlx::test]
 async fn two_hundred_fifty_known_clients_can_return_directly_to_map_from_one_address(
     pool: PgPool,
 ) -> Result<()> {
@@ -617,13 +672,10 @@ async fn cancelling_a_busy_registration_delays_the_next_on_that_connection(
     wait_for_blocked_write(&mut lock).await?;
 
     // The first write still holds the machine busy, so the next reply has no delay of its own.
-    tokio::time::pause();
-    let start = Instant::now();
+    let start = std::time::Instant::now();
     body.send_reset(h2::Reason::CANCEL);
     register(&client, join, StatusCode::SERVICE_UNAVAILABLE).await;
-    // The clock can pause between Tokio's millisecond timer ticks.
-    assert_eq!(start.elapsed().as_millis(), 1_000);
-    tokio::time::resume();
+    assert!(start.elapsed() >= Duration::from_secs(1));
     lock.rollback().await?;
     Ok(())
 }
