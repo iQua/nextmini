@@ -1,11 +1,13 @@
 //! Persistent identities only. Online status and expiry timers belong to the caller.
 
+use std::collections::HashSet;
 use std::fmt::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use chacha20poly1305::aead::common::getrandom;
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
@@ -115,6 +117,7 @@ pub async fn create_key(db: impl PgExecutor<'_>, options: KeyOptions<'_>) -> Res
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Reported {
     pub cap: u16,
     pub disco_key: Option<DiscoKey>,
@@ -131,19 +134,30 @@ impl Reported {
     }
 }
 
-fn check_host(host: &Hostinfo) -> Result<()> {
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("invalid tailnet host information")]
+    InvalidHost,
+    #[error("tailnet database operation failed")]
+    Database(#[from] sqlx::Error),
+    #[error("invalid stored tailnet node")]
+    Data(#[from] anyhow::Error),
+}
+
+fn check_host(host: &Hostinfo) -> Result<(), StoreError> {
     let valid = |s: &str, max| s.len() <= max && !s.contains(char::is_control);
-    ensure!(
-        valid(&host.hostname, 255)
-            && valid(&host.os, 64)
-            && valid(&host.ipn_version, 128)
-            && host
-                .net_info
-                .as_ref()
-                .is_none_or(|net| (0..1 << 53).contains(&net.preferred_derp)),
-        "invalid tailnet host information"
-    );
-    Ok(())
+    if valid(&host.hostname, 255)
+        && valid(&host.os, 64)
+        && valid(&host.ipn_version, 128)
+        && host
+            .net_info
+            .as_ref()
+            .is_none_or(|net| (0..1 << 53).contains(&net.preferred_derp))
+    {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidHost)
+    }
 }
 
 fn node_name(host: &str, number: u32) -> String {
@@ -180,7 +194,7 @@ pub struct Device {
     pub reported: Reported,
 }
 
-fn device(row: PgRow) -> Result<Device> {
+fn device(row: PgRow) -> Result<Device, StoreError> {
     let id = row.try_get("id")?;
     Ok(Device {
         id,
@@ -195,7 +209,7 @@ fn device(row: PgRow) -> Result<Device> {
     })
 }
 
-pub async fn load_nodes(db: impl PgExecutor<'_>) -> Result<Vec<Device>> {
+pub async fn load_nodes(db: impl PgExecutor<'_>) -> Result<Vec<Device>, StoreError> {
     sqlx::query("SELECT * FROM tailnet_nodes ORDER BY id")
         .fetch_all(db)
         .await?
@@ -204,8 +218,8 @@ pub async fn load_nodes(db: impl PgExecutor<'_>) -> Result<Vec<Device>> {
         .collect()
 }
 
-async fn find(db: &mut PgConnection, key: NodeKey) -> Result<Option<Device>> {
-    sqlx::query("SELECT * FROM tailnet_nodes WHERE node_key = $1")
+async fn find(db: &mut PgConnection, key: NodeKey) -> Result<Option<Device>, StoreError> {
+    sqlx::query("SELECT * FROM tailnet_nodes WHERE node_key = $1 FOR UPDATE")
         .bind(key.0)
         .fetch_optional(db)
         .await?
@@ -213,22 +227,23 @@ async fn find(db: &mut PgConnection, key: NodeKey) -> Result<Option<Device>> {
         .transpose()
 }
 
-// Check the unique index before inserting so occupied names don't burn row IDs.
-async fn free_name(db: &mut PgConnection, host: &str, own_id: i64) -> Result<String> {
-    for number in 0..u32::MAX {
-        let name = node_name(host, number);
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM tailnet_nodes WHERE name = $1 AND id <> $2)",
-        )
-        .bind(&name)
-        .bind(own_id)
-        .fetch_one(&mut *db)
-        .await?;
-        if !taken {
-            return Ok(name);
-        }
+// A numbered label can lose up to 11 bytes (hyphen and ten digits), then trailing hyphens.
+async fn free_name(db: &mut PgConnection, host: &str, own_id: i64) -> sqlx::Result<String> {
+    let mut name = node_name(host, 0);
+    let prefix = name[..name.len().min(63 - 11)].trim_end_matches('-');
+    let taken: HashSet<String> =
+        sqlx::query_scalar("SELECT name FROM tailnet_nodes WHERE id <> $1 AND name LIKE $2")
+            .bind(own_id)
+            .bind(format!("{prefix}%"))
+            .fetch(db)
+            .try_collect()
+            .await?;
+    let mut number = 0;
+    while taken.contains(&name) {
+        number += 1;
+        name = node_name(host, number);
     }
-    anyhow::bail!("tailnet names exhausted")
+    Ok(name)
 }
 
 // Retry only when another transaction claimed the name or node key.
@@ -237,7 +252,7 @@ fn raced<T>(result: &sqlx::Result<T>) -> bool {
         && matches!(e.constraint(), Some("tailnet_nodes_name_key" | "tailnet_nodes_node_key_key")))
 }
 
-async fn save_report(db: &mut PgConnection, node: &Device) -> Result<bool> {
+async fn save_report(db: &mut PgConnection, node: &Device) -> sqlx::Result<bool> {
     let updated = sqlx::query(
         "UPDATE tailnet_nodes SET name = $1, reported = $2
          WHERE id = $3 AND node_key = $4 AND machine_key = $5",
@@ -267,8 +282,11 @@ pub async fn register(
     machine: MachineKey,
     cap: u16,
     req: &RegisterRequest,
-) -> Result<Registration> {
+) -> Result<Registration, StoreError> {
     use Registration::*;
+    if let Some(host) = &req.hostinfo {
+        check_host(host)?;
+    }
     if req.node_key == NodeKey::default() {
         return Ok(Refused);
     }
@@ -281,7 +299,6 @@ pub async fn register(
             if let Some(host) = &req.hostinfo
                 && host.hostname != node.reported.hostinfo.hostname
             {
-                check_host(host)?;
                 node.name = free_name(&mut tx, &host.hostname, node.id).await?;
                 node.reported.hostinfo.hostname.clone_from(&host.hostname);
                 if !save_report(&mut tx, &node).await? {
@@ -332,7 +349,6 @@ pub async fn register(
             ..Reported::default()
         };
         if let Some(host) = &req.hostinfo {
-            check_host(host)?;
             reported.hostinfo = host.clone();
         }
         let name = free_name(&mut tx, &reported.hostinfo.hostname, 0).await?;
@@ -363,7 +379,7 @@ pub async fn update_reported(
     machine: MachineKey,
     cap: u16,
     req: &MapRequest,
-) -> Result<Option<Device>> {
+) -> Result<Option<Device>, StoreError> {
     loop {
         let mut tx = pool.begin().await?;
         let Some(mut node) = find(&mut tx, req.node_key).await? else {
@@ -382,7 +398,10 @@ pub async fn update_reported(
             if host.hostname != report.hostinfo.hostname {
                 node.name = free_name(&mut tx, &host.hostname, node.id).await?;
             }
+            // A new control client can report its host before its first network check.
+            let relay = report.hostinfo.net_info.take();
             report.hostinfo.clone_from(host);
+            report.hostinfo.net_info = report.hostinfo.net_info.take().or(relay);
         }
         if req.disco_key != DiscoKey::default() {
             report.disco_key = Some(req.disco_key);
@@ -432,6 +451,14 @@ mod tests {
         let long = "X".repeat(255);
         assert_eq!(node_name(&long, 0), "x".repeat(63));
         assert_eq!(node_name(&long, 12), format!("{}-12", "x".repeat(60)));
+    }
+
+    #[test]
+    fn older_reports_default_missing_fields() {
+        let report: Reported = serde_json::from_str(r#"{"cap":148}"#).unwrap();
+        assert_eq!(report.cap, 148);
+        assert!(report.endpoints.is_empty());
+        assert_eq!(report.home_derp(), 0);
     }
 
     #[test]
@@ -485,7 +512,7 @@ mod postgres_tests {
         }
     }
 
-    async fn join(pool: &PgPool, n: u8, req: &RegisterRequest) -> Result<Registration> {
+    async fn join(pool: &PgPool, n: u8, req: &RegisterRequest) -> Result<Registration, StoreError> {
         register(pool, MachineKey([n; 32]), 148, req).await
     }
 
@@ -688,6 +715,92 @@ mod postgres_tests {
         let current = load_nodes(&pool).await?;
         assert_eq!(current[1].name, stream.name);
         assert_eq!(current[1].reported.endpoints, stream.reported.endpoints);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn a_reconnecting_node_cannot_skip_host_validation(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        let mut req = request(1, &issue(&pool, "alice").await?);
+        join(&pool, 1, &req).await?;
+        req.hostinfo.as_mut().unwrap().os = "x".repeat(65);
+        let machine = MachineKey([1; 32]);
+        assert!(matches!(
+            register(&pool, machine, 148, &req).await,
+            Err(StoreError::InvalidHost)
+        ));
+        drop_tables(&pool).await?;
+        req.hostinfo = None;
+        assert!(matches!(
+            register(&pool, machine, 148, &req).await,
+            Err(StoreError::Database(_))
+        ));
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn short_host_report_keeps_the_relay_until_the_next_network_check(
+        pool: PgPool,
+    ) -> Result<()> {
+        create_tables(&pool).await?;
+        let req = request(1, &issue(&pool, "alice").await?);
+        let Created(node) = join(&pool, 1, &req).await? else {
+            panic!()
+        };
+        for (host, relay) in [
+            (serde_json::json!({"NetInfo":{"PreferredDERP":7}}), 7),
+            (serde_json::json!({"Hostname":"new"}), 7),
+            (serde_json::json!({"NetInfo":{}}), 0),
+        ] {
+            let req = serde_json::from_value(serde_json::json!({
+                "NodeKey":node.node_key, "Hostinfo":host, "OmitPeers":true
+            }))?;
+            update_reported(&pool, node.machine_key, 148, &req).await?;
+            assert_eq!(load_nodes(&pool).await?[0].reported.home_derp(), relay);
+        }
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn numbered_names_need_one_scan_even_when_the_base_is_truncated(
+        pool: PgPool,
+    ) -> Result<()> {
+        create_tables(&pool).await?;
+        let host = "x".repeat(80);
+        let mut options = KeyOptions::new("alice");
+        options.reusable = true;
+        let key = create_key(&pool, options).await?.into_string();
+        for n in 1..=11 {
+            let mut req = request(n, &key);
+            req.hostinfo.as_mut().unwrap().hostname.clone_from(&host);
+            join(&pool, n, &req).await?;
+        }
+        let mut tx = pool.begin().await?;
+        let scans = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT seq_scan + idx_scan FROM pg_stat_xact_user_tables WHERE relname = 'tailnet_nodes'",
+            )
+        };
+        let before = scans().fetch_one(&mut *tx).await?;
+        assert_eq!(free_name(&mut tx, &host, 0).await?, node_name(&host, 11));
+        assert_eq!(scans().fetch_one(&mut *tx).await? - before, 1);
+        assert_eq!(free_name(&mut tx, &host, 3).await?, node_name(&host, 2));
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn reading_a_report_locks_its_row_until_the_write(pool: PgPool) -> Result<()> {
+        create_tables(&pool).await?;
+        let req = request(1, &issue(&pool, "alice").await?);
+        join(&pool, 1, &req).await?;
+        let mut tx = pool.begin().await?;
+        assert!(find(&mut tx, req.node_key).await?.is_some());
+        let result = sqlx::query("SELECT id FROM tailnet_nodes FOR UPDATE NOWAIT")
+            .execute(&pool)
+            .await;
+        assert!(
+            matches!(result, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03"))
+        );
         Ok(())
     }
 
