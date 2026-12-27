@@ -400,6 +400,7 @@ impl ProcessorHandle {
     }
 
     /// Processes packets that arrived together, in their order.
+    #[cfg(any(target_os = "linux", test))]
     pub async fn process_packets(&self, packets: Vec<Packet>) {
         for run in Run::split(packets) {
             self.process_run(run).await;
@@ -2017,6 +2018,63 @@ mod tests {
             panic!("expected a single packet");
         };
         assert_eq!(packet.flow_id.src_port(), 4000);
+    }
+
+    #[tokio::test]
+    async fn max_mode_delivers_runs_as_ordered_individual_packets_to_the_connector() {
+        let mut config = base_config(OperatingMode::Max);
+        config.channel_backpressure = false;
+        let (processor, mut local) = mpsc::channel(4);
+        let (connector, mut remote) = mpsc::channel(4);
+        let handle =
+            ProcessorHandle::Sequential(make_sequential_handle(config, processor, connector));
+        let packet = |id| {
+            Packet::build_ipv4_tcp_packet(
+                [10, 0, 0, 1].into(),
+                4000,
+                [10, 0, 0, 2].into(),
+                5000,
+                &[id],
+            )
+        };
+        handle.process_packets(vec![packet(1), packet(2)]).await;
+        handle.process_packet(packet(3)).await;
+        handle.process_packets(vec![packet(4)]).await;
+        assert!(local.try_recv().is_err());
+        for id in 1..=4 {
+            let ProcessorPacket::ProcessPacket(packet) = remote.try_recv().unwrap() else {
+                panic!("max mode must queue ordinary packets");
+            };
+            assert_eq!(packet_sequence(&packet), id);
+        }
+        assert!(remote.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn lossless_run_waits_for_each_place_on_its_tree_lane() {
+        let config = base_config(OperatingMode::Normal);
+        let (ordinary, mut other) = mpsc::channel(1);
+        let (tree, mut lane) = mpsc::channel(1);
+        let handle = ProcessorHandle::Sequential(make_sequential_handle_with_lanes(
+            config,
+            vec![ordinary, tree],
+            mpsc::channel(1).0,
+        ));
+        let packets = (0..3)
+            .map(|n| make_multicast_fec_packet([10, 0, 0, 200].into(), 0, n))
+            .collect();
+        let mut sending = std::pin::pin!(handle.process_packets(packets));
+        for id in 0..3 {
+            let polled = futures_util::poll!(&mut sending);
+            assert_eq!(polled.is_ready(), id == 2);
+            let ProcessorPacket::ProcessPacket(packet) = lane.try_recv().unwrap() else {
+                panic!("backpressure must admit one packet at a time");
+            };
+            assert_eq!(packet_sequence(&packet), id);
+            assert_eq!(packet.lossless_session_id(), Some(17));
+        }
+        assert!(other.try_recv().is_err());
+        assert!(lane.try_recv().is_err());
     }
 
     #[tokio::test]

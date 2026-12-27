@@ -202,6 +202,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::node::FlowIdExt;
     use crate::node::controller::interface::ControllerInterfaceHandle;
     use crate::node::controller::reporter::ControllerReporterHandle;
     use crate::node::network::framing;
@@ -358,6 +359,53 @@ mod tests {
         let mut context = Context::from_waker(Waker::noop());
         assert!(pin!(writer.run()).poll(&mut context).is_pending());
         assert!(queue.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shared_link_holds_a_thousand_packets_and_keeps_each_senders_order() {
+        let (tx, mut rx) = mpsc::channel(1000);
+        let scheduler = SchedulerHandle::new_for_test(tx.clone(), false);
+        let mut senders = tokio::task::JoinSet::new();
+        for port in 0..4 {
+            let link = scheduler.clone();
+            senders.spawn(async move {
+                let packet = |id| {
+                    Packet::build_ipv4_tcp_packet(
+                        [10, 0, 0, 1].into(),
+                        port,
+                        [10, 0, 0, 2].into(),
+                        5000,
+                        &[id],
+                    )
+                };
+                for first in (0..250).step_by(25) {
+                    link.send(packet(first)).await;
+                    let packets = (first + 1..first + 25).map(packet).collect();
+                    link.send_run(Run::split(packets).next().unwrap());
+                }
+            });
+        }
+        senders.join_all().await;
+        assert_eq!(tx.capacity(), 0);
+        assert_eq!(rx.len(), 1000);
+        scheduler.send(Packet::from_vec(vec![0xff])).await;
+        let mut ids = [const { Vec::new() }; 4];
+        let mut record = |p: Packet| {
+            ids[usize::from(p.flow_id.src_port())].push(p.tcp_payload().unwrap()[0]);
+        };
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                SchedulerReaderMessage::InboundPacket(packet) => record(packet),
+                SchedulerReaderMessage::InboundRun(Some(run)) => {
+                    run.into_packets().into_iter().for_each(&mut record)
+                }
+                SchedulerReaderMessage::InboundRun(None) => {}
+            }
+        }
+        for received in ids {
+            assert!(received.into_iter().eq(0..250));
+        }
+        assert_eq!(tx.capacity(), 1000);
     }
 
     #[tokio::test]

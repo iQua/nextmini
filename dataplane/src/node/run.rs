@@ -24,6 +24,7 @@ enum Packets {
 
 impl Run {
     /// Splits packets into runs.
+    #[cfg(any(target_os = "linux", test))]
     pub fn split(mut packets: Vec<Packet>) -> impl Iterator<Item = Self> {
         std::iter::from_fn(move || {
             let path = packets.first()?.path();
