@@ -10,6 +10,7 @@ use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
+use crate::node::run::Run;
 
 #[cfg(target_os = "linux")]
 use crate::node::local::reader_tso::LocalReader;
@@ -27,8 +28,11 @@ pub enum ShutdownMessage {
     Shutdown, // shuts down LocalInterface gracefully, stopping all LocalReader and LocalWriter actors
 }
 
+#[derive(Debug)]
 pub enum LocalInterfaceMessage {
     WritePacket(Packet), // the processor sends a packet to the application via the local interface
+    /// Empty in the places of the further packets of a run.
+    WriteRun(Option<Run>),
 }
 
 /// Handle for Processors to interact with LocalInterface.
@@ -95,6 +99,23 @@ impl LocalInterfaceHandle {
         Self {
             shutdown_sender,
             write_senders,
+        }
+    }
+
+    pub fn write_run(&self, run: Run) {
+        if self.write_senders.is_empty() {
+            return;
+        }
+        let flow_id = run.path.flow_id;
+        let queue = flow_id.hash(self.write_senders.len());
+        let packets = run.count();
+        let dropped = run.try_send(
+            &self.write_senders[queue],
+            LocalInterfaceMessage::WriteRun,
+            LocalInterfaceMessage::WritePacket,
+        );
+        if dropped > 0 {
+            error!(%flow_id, queue, packets, dropped, "TUN writer channel full or closed");
         }
     }
 
@@ -262,10 +283,14 @@ mod tests {
             .try_recv()
             .expect("flow mapped to bucket 1 should reach second sender");
 
-        let LocalInterfaceMessage::WritePacket(packet_a) = msg_a;
+        let LocalInterfaceMessage::WritePacket(packet_a) = msg_a else {
+            panic!("expected a single packet");
+        };
         assert_eq!(packet_a.flow_id, flow_id_a);
 
-        let LocalInterfaceMessage::WritePacket(packet_b) = msg_b;
+        let LocalInterfaceMessage::WritePacket(packet_b) = msg_b else {
+            panic!("expected a single packet");
+        };
         assert_eq!(packet_b.flow_id, flow_id_b);
 
         assert!(

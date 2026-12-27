@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import socket
 from concurrent.futures import ThreadPoolExecutor
@@ -94,6 +95,39 @@ def test_parallel_tcp_checksums(network):
         futures = [pool.submit(transfer, network, barrier) for _ in range(4)]
         for future in futures:
             future.result()
+
+
+def test_quic_relay_mixes_tcp_ping_and_fragmented_udp():
+    with (
+        Nextmini("quic", 3) as net,
+        net.hosts[0].bind(net.address(0), socket.SOCK_DGRAM) as src,
+        net.hosts[1].bind(net.address(1), socket.SOCK_DGRAM) as relay,
+        net.hosts[2].bind(net.address(2), socket.SOCK_DGRAM) as dst,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        def reassembled():
+            stats = net.hosts[2].run("nstat", "-aszj", "IpReasmOKs")
+            return json.loads(stats)["kernel"]["IpReasmOKs"]
+
+        for sock in (src, relay, dst):
+            sock.settimeout(3)
+        src.setsockopt(socket.IPPROTO_IP, 10, 0)  # Linux IP_MTU_DISCOVER = IP_PMTUDISC_DONT
+        large, small = os.urandom(4096), os.urandom(1200)
+        before = reassembled()
+        start = Barrier(2)
+        tcp = pool.submit(transfer, net, start)
+        start.wait(timeout=10)
+
+        # The relay forwards the fragments and sends its own datagram on the same link.
+        src.sendto(large, dst.getsockname())
+        relay.sendto(small, dst.getsockname())
+        assert net.hosts[0].ping(net.address(2)), net.logs()
+        assert {dst.recvfrom(65535) for _ in range(2)} == {
+            (large, src.getsockname()),
+            (small, relay.getsockname()),
+        }
+        assert reassembled() > before
+        tcp.result()
 
 
 @pytest.mark.parametrize(("protocol", "size"), CASES)

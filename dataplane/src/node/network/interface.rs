@@ -249,15 +249,13 @@ impl NetworkInterface {
             NetworkStream::Quic(stream) => {
                 let (receive_stream, send_stream) = stream.split();
 
-                let mut quic_reader =
-                    QuicReader::new(receive_stream, self.processors.clone(), scope);
+                let quic_reader = QuicReader::new(receive_stream, self.processors.clone());
                 let quic_writer = QuicWriter::new(send_stream);
 
-                let task = tokio::spawn(async move {
-                    quic_reader.run().await;
-                });
-
-                (ProtocolWriter::Quic(quic_writer), task)
+                (
+                    ProtocolWriter::Quic(quic_writer),
+                    tokio::spawn(quic_reader.run()),
+                )
             }
             NetworkStream::Udp(udp_stream) => {
                 let mut udp_reader =

@@ -93,13 +93,18 @@ impl FlowStatsReporterHandle {
     }
 
     /// Report packet-related flow stats: app flow start and flow finish (if FIN/RST).
-    pub fn report_packet(&self, packet: &Packet) {
+    ///
+    /// `reported` is the flow that the last data report was for. Pass the same variable for all
+    /// packets of one TUN read, so that a run of data packets is reported once.
+    pub fn report_packet(&self, packet: &Packet, reported: &mut Option<FlowId>) {
         // checks and reports if a flow has finished (FIN/RST)
         if packet.is_tcp_fin_or_rst() {
             self.report_flow_finished(packet.flow_id, None);
-        } else if packet.is_tcp_data() {
+            *reported = None;
+        } else if packet.is_tcp_data() && *reported != Some(packet.flow_id) {
             // only reports app flow start for packets with payload; ignores zero-payload ACKs
             self.report_app_flow(packet.flow_id);
+            *reported = Some(packet.flow_id);
         }
     }
 
@@ -743,11 +748,65 @@ impl FlowStatsReporter {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
     use tokio::sync::Mutex;
     use tokio::sync::mpsc::unbounded_channel;
 
     static TEST_TIME_LOCK: Mutex<()> = Mutex::const_new(());
+
+    #[test]
+    fn reports_a_run_of_data_packets_once_and_every_finish() {
+        let (sender, mut receiver) = unbounded_channel();
+        let reporter = FlowStatsReporterHandle {
+            sender,
+            config: LocalConfig::default(),
+        };
+        let packet = |port, payload: &[u8], flags| {
+            let (src, dst) = (Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3));
+            let packet = Packet::build_ipv4_tcp_packet(src, port, dst, 5000, payload);
+            let mut bytes = packet.bytes().to_vec();
+            bytes[33] = flags;
+            Packet::from_vec(bytes)
+        };
+        const ACK: u8 = 0x10;
+        const FIN: u8 = 0x11;
+
+        let mut reported = None;
+        for packet in [
+            packet(1, b"", ACK),
+            packet(1, b"start", ACK),
+            packet(1, b"more", ACK),
+            packet(1, b"", ACK),
+            packet(1, b"more", ACK),
+            packet(2, b"other flow", ACK),
+            packet(1, b"back", ACK),
+            packet(1, b"end", FIN),
+            packet(1, b"port used again", ACK),
+        ] {
+            reporter.report_packet(&packet, &mut reported);
+        }
+
+        let mut reports = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            reports.push(match message {
+                FlowStatsMessage::AppFlowStart(flow) => (flow.flow_id.src_port(), "start"),
+                FlowStatsMessage::FlowFinished(flow) => (flow.flow_id.src_port(), "finish"),
+                _ => unreachable!(),
+            });
+        }
+        assert_eq!(
+            reports,
+            [
+                (1, "start"),
+                (2, "start"),
+                (1, "start"),
+                (1, "finish"),
+                (1, "start")
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn pending_route_survives_long_gap_before_start() {

@@ -40,11 +40,10 @@ impl LocalReader {
             let recv_slice = packet_buf.prepare_uninit(RECEIVE_BUF_SIZE);
 
             tokio::select! {
-                msg = self.shutdown_receiver.recv() => {
-                    if let Ok(ShutdownMessage::Shutdown) = msg {
-                            info!("LocalReader received shutdown signal, stopping...");
-                            break;
-                    }
+                // also stops when the handle is gone
+                _ = self.shutdown_receiver.recv() => {
+                    info!("LocalReader received shutdown signal, stopping...");
+                    break;
                 }
                 // reads from the local TUN device
                 result = self.device.recv(recv_slice) => {
@@ -73,7 +72,7 @@ impl LocalReader {
                     }
 
                     // reports packet flow stats (app flow start and flow finish if FIN/RST)
-                    self.flowstats_reporter.report_packet(&packet);
+                    self.flowstats_reporter.report_packet(&packet, &mut None);
 
                     // sends to the processor for routing and forwarding
                     self.processor.process_packet(packet).await;

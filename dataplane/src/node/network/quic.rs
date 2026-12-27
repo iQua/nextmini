@@ -4,24 +4,68 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncRead;
+use futures_util::{Stream, StreamExt};
 use tokio::io::Result;
 
-use s2n_quic::provider::congestion_controller;
+use s2n_quic::provider::{congestion_controller, io};
 use s2n_quic::stream::BidirectionalStream;
 use s2n_quic::stream::{ReceiveStream, SendStream};
 use s2n_quic::{Client, Server, client};
+use socket2::SockRef;
 use tracing::{debug, info, warn};
 
 use crate::node::config::CongestionControl;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::network::framing;
+use crate::node::network::framing::{self, RunFinder};
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::listener::{Handshakes, IncomingLinks, startup_failed};
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
+
+/// The receive buffer to ask for on each QUIC socket. The default of about 208 KiB on Linux
+/// overflows whenever the socket task waits for a turn, and every overflow costs a retransmission.
+const RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+fn bind_socket(addr: SocketAddr, minimum: usize) -> Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(addr)?;
+    let options = SockRef::from(&socket);
+    if options.recv_buffer_size()? >= minimum {
+        return Ok(socket);
+    }
+
+    // A node that may configure the network can exceed the limit for ordinary processes.
+    #[cfg(target_os = "linux")]
+    let forced = {
+        use nix::sys::socket::{setsockopt, sockopt};
+        setsockopt(&socket, sockopt::RcvBufForce, &minimum).is_ok()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let forced = false;
+
+    if !forced && let Err(error) = options.set_recv_buffer_size(minimum) {
+        warn!(%addr, %error, "Could not set the QUIC receive buffer");
+    }
+
+    // Linux caps a request without an error, so only the size in use tells.
+    let granted = options.recv_buffer_size()?;
+    if granted < minimum {
+        warn!(
+            %addr,
+            granted,
+            requested = minimum,
+            "The host limits the QUIC receive buffer. Bursts may be lost and sent again"
+        );
+    }
+    Ok(socket)
+}
+
+fn socket_io(addr: SocketAddr) -> Result<io::Default> {
+    io::Default::builder()
+        .with_rx_socket(bind_socket(addr, RECEIVE_BUFFER_BYTES)?)?
+        .build()
+}
 
 pub struct QuicServer(Arc<IncomingLinks>);
 
@@ -47,7 +91,7 @@ impl QuicServer {
     ) -> std::result::Result<Server, Box<dyn std::error::Error + Send + Sync>> {
         let builder = Server::builder()
             .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))?
-            .with_io(addr.parse::<SocketAddr>()?)?;
+            .with_io(socket_io(addr.parse()?)?)?;
         Ok(match self.0.config.quic_congestion_control {
             CongestionControl::Cubic => builder
                 .with_congestion_controller(congestion_controller::Cubic::default())?
@@ -95,8 +139,10 @@ impl QuicClient {
         let client = Client::builder()
             .with_tls(Path::new("server_cert.pem"))
             .expect("Failed to set TLS configuration")
-            .with_io("0.0.0.0:0")
-            .expect("Failed to bind the client")
+            .with_io(
+                socket_io(SocketAddr::from(([0, 0, 0, 0], 0))).expect("Failed to bind the client"),
+            )
+            .expect("Failed to set the client socket")
             .start()
             .expect("Failed to start client");
 
@@ -161,32 +207,37 @@ pub struct QuicReader<S = ReceiveStream> {
     processors: ProcessorHandle,
 }
 
-impl QuicReader<ReceiveStream> {
-    pub fn new(stream: ReceiveStream, processors: ProcessorHandle, scope: TransportScope) -> Self {
-        let _ = scope;
-        Self { processors, stream }
+impl<S, E> QuicReader<S>
+where
+    S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    pub fn new(stream: S, processors: ProcessorHandle) -> Self {
+        Self { stream, processors }
     }
-}
 
-impl<S: AsyncRead + Unpin> QuicReader<S> {
-    pub async fn run(&mut self) {
-        loop {
-            match self.read_packet().await {
-                Ok(packet) => self.processors.process_packet(packet).await,
+    pub async fn run(mut self) {
+        let (mut finder, mut runs) = (RunFinder::default(), Vec::new());
+        while let Some(chunk) = self.stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
                 Err(error) => {
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                        debug!(error = %error, "QUIC packet reader reached EOF");
-                    } else {
-                        warn!(error = %error, "QUIC packet reader stopped");
-                    }
-                    break;
+                    warn!(%error, "QUIC packet reader stopped");
+                    return;
                 }
+            };
+            let result = finder.add(chunk, &mut runs);
+            for run in runs.drain(..) {
+                self.processors.process_run(run).await;
             }
+            if let Err(error) = result {
+                warn!(%error, "QUIC packet reader stopped");
+                return;
+            }
+            // Data may arrive as fast as this loop takes it.
+            tokio::task::consume_budget().await;
         }
-    }
-
-    async fn read_packet(&mut self) -> Result<Packet> {
-        framing::read_packet(&mut self.stream).await
+        debug!("QUIC packet reader reached EOF");
     }
 }
 
@@ -208,33 +259,53 @@ impl QuicWriter {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncWriteExt, duplex};
+    use futures_util::stream;
     use tokio::time::timeout;
 
     use super::*;
 
-    async fn assert_reader_stops_after(input: &[u8]) {
-        let (mut writer, stream) = duplex(64);
-        writer.write_all(input).await.expect("write test input");
-        writer.shutdown().await.expect("close test writer");
-        let mut reader = QuicReader {
-            stream,
-            processors: ProcessorHandle::new(Default::default()),
-        };
+    #[test]
+    fn quic_keeps_a_larger_host_receive_buffer() {
+        let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+        let default = std::net::UdpSocket::bind(any_port).unwrap();
+        let default = SockRef::from(&default).recv_buffer_size().unwrap();
+        let socket = bind_socket(any_port, default / 4).unwrap();
+        assert_eq!(SockRef::from(&socket).recv_buffer_size().unwrap(), default);
+    }
 
+    #[test]
+    fn quic_increases_a_small_default_receive_buffer() {
+        let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+        let default = std::net::UdpSocket::bind(any_port).unwrap();
+        let default = SockRef::from(&default).recv_buffer_size().unwrap();
+        let socket = bind_socket(any_port, RECEIVE_BUFFER_BYTES).unwrap();
+        let granted = SockRef::from(&socket).recv_buffer_size().unwrap();
+        if default >= RECEIVE_BUFFER_BYTES {
+            assert_eq!(granted, default);
+        } else {
+            assert!(granted > default, "{granted} bytes, default {default}");
+        }
+    }
+
+    async fn assert_reader_stops_after(input: impl Stream<Item = Result<Bytes>> + Send) {
+        let processors = ProcessorHandle::new(Default::default());
+        let reader = QuicReader::new(Box::pin(input), processors);
         timeout(Duration::from_secs(1), reader.run())
             .await
-            .expect("reader loop should stop after framing error");
+            .expect("reader loop should stop");
     }
 
     #[tokio::test]
     async fn quic_reader_stops_on_oversized_short_and_eof_frames() {
-        assert_reader_stops_after(&u32::MAX.to_be_bytes()).await;
+        let oversized = Bytes::from_static(&[0xFF; 4]);
+        assert_reader_stops_after(stream::iter([Ok(oversized)]).chain(stream::pending())).await;
 
-        let mut short_frame = (20u32).to_be_bytes().to_vec();
-        short_frame.extend_from_slice(&[0u8; 5]);
-        assert_reader_stops_after(&short_frame).await;
+        let short_frame = Bytes::from_static(&[0, 0, 0, 20, 0, 0, 0, 0, 0]);
+        assert_reader_stops_after(stream::iter([Ok(short_frame)])).await;
 
-        assert_reader_stops_after(&[]).await;
+        assert_reader_stops_after(stream::empty()).await;
+
+        let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_reader_stops_after(stream::iter([Err(lost)]).chain(stream::pending())).await;
     }
 }

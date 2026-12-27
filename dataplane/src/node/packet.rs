@@ -151,11 +151,43 @@ impl Drop for PacketBuf {
     }
 }
 
+/// What decides the lane, the route and the link of a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketPath {
+    pub flow_id: FlowId,
+    pub lossless: bool,
+    pub tree_id: Option<u16>,
+}
+
+impl PacketPath {
+    /// Reads the path from the headers of a packet.
+    pub fn of(packet: &[u8]) -> Self {
+        Self::new(Packet::get_flow_id_from_buf(packet), packet)
+    }
+
+    fn new(flow_id: FlowId, packet: &[u8]) -> Self {
+        let meta = Packet::lossless_transport_meta(packet);
+        Self {
+            flow_id,
+            lossless: meta.is_some(),
+            tree_id: meta.and_then(|meta| meta.tree_id),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Packet {
     pub flow_id: FlowId,
     pub packet_size: usize,
-    buffer: PacketBuf,
+    buffer: PacketData,
+}
+
+/// QUIC provides immutable slices that can outlive the stream read. The other
+/// readers still fill a writable buffer and keep its original pool lifetime.
+#[derive(Debug)]
+enum PacketData {
+    Buffer(PacketBuf),
+    Shared(Bytes),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +219,16 @@ impl Packet {
         Self {
             flow_id,
             packet_size: actual_size,
-            buffer,
+            buffer: PacketData::Buffer(buffer),
+        }
+    }
+
+    /// Wraps the bytes of a packet whose flow is known.
+    pub(crate) fn of_flow(flow_id: FlowId, bytes: Bytes) -> Self {
+        Self {
+            flow_id,
+            packet_size: bytes.len(),
+            buffer: PacketData::Shared(bytes),
         }
     }
 
@@ -199,7 +240,11 @@ impl Packet {
 
     /// Returns a read-only view over the packet payload.
     pub fn bytes(&self) -> &[u8] {
-        &self.buffer[..self.packet_size]
+        let bytes = match &self.buffer {
+            PacketData::Buffer(buf) => buf.as_slice(),
+            PacketData::Shared(bytes) => bytes.as_ref(),
+        };
+        &bytes[..self.packet_size]
     }
 
     #[cfg(feature = "python-extension")]
@@ -207,40 +252,31 @@ impl Packet {
         self.tcp_payload_bounds().map(|(start, end)| start..end)
     }
 
+    /// Payload bytes in an IPv4 fragment can look like TCP flags or options.
+    /// Only complete datagrams participate in TCP reordering and flow reporting.
+    fn tcp_offset(buf: &[u8]) -> Option<usize> {
+        if buf.len() < Self::IP_HLEN || buf[0] >> 4 != 4 || buf[9] != 6 || Self::is_fragment(buf) {
+            return None;
+        }
+        let offset = usize::from(buf[0] & 0x0F) * 4;
+        (offset >= Self::IP_HLEN && buf.len() >= offset + Self::TCP_BASE_HLEN).then_some(offset)
+    }
+
     pub fn seq_num(&self) -> u32 {
         let buf = self.bytes();
-        if self.packet_size < 20 || (buf[0] >> 4) != 4 {
-            return 0;
-        }
-        let ihl = (buf[0] & 0x0F) as usize;
-        let ip_header_len = ihl * 4;
-        if self.packet_size < ip_header_len + 8 {
-            return 0;
-        }
-        BigEndian::read_u32(&buf[ip_header_len + 4..ip_header_len + 8])
+        Self::tcp_offset(buf).map_or(0, |offset| {
+            BigEndian::read_u32(&buf[offset + 4..offset + 8])
+        })
     }
 
     pub fn is_tcp_data(&self) -> bool {
-        let buf = self.bytes();
-        if self.packet_size < 20 || (buf[0] >> 4) != 4 {
-            return false;
-        }
-        if buf[9] != 6 {
-            return false;
-        }
-
         self.has_tcp_payload()
     }
 
     /// The TCP flags. A packet of another protocol has none.
     pub fn tcp_flags(&self) -> Option<u8> {
         let buf = self.bytes();
-        if self.packet_size < 20 || buf[9] != 6 {
-            return None;
-        }
-
-        let tcp_offset = usize::from(buf[0] & 0x0F) * 4;
-        buf.get(tcp_offset + 13).copied()
+        Some(buf[Self::tcp_offset(buf)? + 13])
     }
 
     pub fn is_tcp_syn(&self) -> bool {
@@ -274,22 +310,33 @@ impl Packet {
         let Some((start, end)) = self.tcp_payload_bounds() else {
             return Err(self);
         };
-        Ok(self.buffer.into_bytes().slice(start..end))
+        let bytes = match self.buffer {
+            PacketData::Buffer(buf) => buf.into_bytes(),
+            PacketData::Shared(bytes) => bytes,
+        };
+        Ok(bytes.slice(start..end))
+    }
+
+    pub fn path(&self) -> PacketPath {
+        PacketPath::new(self.flow_id, self.bytes())
     }
 
     /// Returns the FEC tree id when this packet carries a lossless-session FEC data frame.
     pub fn lossless_fec_tree_id(&self) -> Option<u16> {
-        self.lossless_transport_meta()?.tree_id
+        Self::lossless_transport_meta(self.bytes())?.tree_id
     }
 
     pub fn lossless_session_id(&self) -> Option<u64> {
-        Some(self.lossless_transport_meta()?.session_id)
+        Some(Self::lossless_transport_meta(self.bytes())?.session_id)
     }
 
     #[cfg(feature = "python-extension")]
     pub fn into_bytes(self) -> Bytes {
         let packet_size = self.packet_size;
-        let bytes = Bytes::from_owner(self.buffer);
+        let bytes = match self.buffer {
+            PacketData::Buffer(buf) => Bytes::from_owner(buf),
+            PacketData::Shared(bytes) => bytes,
+        };
         if bytes.len() > packet_size {
             bytes.slice(..packet_size)
         } else {
@@ -299,41 +346,11 @@ impl Packet {
 
     fn tcp_payload_bounds(&self) -> Option<(usize, usize)> {
         let buf = self.bytes();
-        if self.packet_size < 20 || (buf[0] >> 4) != 4 {
-            return None;
-        }
-        if buf[9] != 6 {
-            return None;
-        }
-
-        let ihl = (buf[0] & 0x0F) as usize;
-        let ip_header_len = ihl * 4;
-        if self.packet_size < ip_header_len + 20 {
-            return None;
-        }
-
-        let mut total_length = BigEndian::read_u16(&buf[2..4]) as usize;
-        if total_length > self.packet_size {
-            total_length = self.packet_size;
-        }
-
-        let tcp_offset = ip_header_len;
-        if self.packet_size <= tcp_offset + 12 {
-            return None;
-        }
-        let tcp_data_offset = ((buf[tcp_offset + 12] >> 4) & 0x0F) as usize;
-        let tcp_header_len = tcp_data_offset * 4;
-
-        if tcp_header_len < 20 || ip_header_len + tcp_header_len > total_length {
-            return None;
-        }
-
-        let start = ip_header_len + tcp_header_len;
-        if start > total_length {
-            return None;
-        }
-
-        Some((start, total_length))
+        let offset = Self::tcp_offset(buf)?;
+        let end = usize::from(BigEndian::read_u16(&buf[2..4])).min(buf.len());
+        let header_len = usize::from(buf[offset + 12] >> 4) * 4;
+        let start = offset + header_len;
+        (header_len >= Self::TCP_BASE_HLEN && start <= end).then_some((start, end))
     }
 
     /// Compute the flow identifier directly from the IPv4+TCP tuple.
@@ -450,6 +467,10 @@ impl Packet {
         Packet::from_vec(buf)
     }
 
+    fn is_fragment(buf: &[u8]) -> bool {
+        BigEndian::read_u16(&buf[6..8]) & 0x3fff != 0
+    }
+
     fn get_flow_id_from_buf(buf: &[u8]) -> FlowId {
         if buf.len() < 20 || buf[0] >> 4 != 4 {
             return flow::INVALID_FLOW_ID;
@@ -459,8 +480,7 @@ impl Packet {
 
         // Only a whole TCP or UDP packet has ports. The same bytes of a ping or of a later
         // fragment differ from packet to packet, and each would look like a flow of its own.
-        let is_fragment = BigEndian::read_u16(&buf[6..8]) & 0x3FFF != 0;
-        let src_dst_port = if matches!(buf[9], 6 | 17) && !is_fragment {
+        let src_dst_port = if matches!(buf[9], 6 | 17) && !Self::is_fragment(buf) {
             let ihl = (buf[0] & 0x0F) as usize;
             let ip_header_len = ihl * 4;
             if ip_header_len < 20 || buf.len() < ip_header_len + 4 {
@@ -474,20 +494,10 @@ impl Packet {
         (src_dst_ip as u128) << 64 | (src_dst_port as u128) << 32
     }
 
-    fn lossless_transport_meta(&self) -> Option<LosslessTransportMeta> {
-        let buf = self.bytes();
-        if self.packet_size < Self::IP_HLEN || (buf[0] >> 4) != 4 || buf[9] != 6 {
-            return None;
-        }
-
-        let ip_header_len = usize::from(buf[0] & 0x0F) * 4;
-        if self.packet_size < ip_header_len + Self::TCP_BASE_HLEN {
-            return None;
-        }
-
-        let tcp_off = ip_header_len;
+    fn lossless_transport_meta(buf: &[u8]) -> Option<LosslessTransportMeta> {
+        let tcp_off = Self::tcp_offset(buf)?;
         let tcp_header_len = usize::from((buf[tcp_off + 12] >> 4) & 0x0F) * 4;
-        if tcp_header_len < Self::TCP_BASE_HLEN || self.packet_size < tcp_off + tcp_header_len {
+        if tcp_header_len < Self::TCP_BASE_HLEN || buf.len() < tcp_off + tcp_header_len {
             return None;
         }
 
@@ -547,6 +557,67 @@ impl Clone for Packet {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn existing_packet_buffers_remain_writable() {
+        for mut buf in [
+            PacketBuf::from_vec(vec![1, 2]),
+            PacketBuf::from_bytes_mut(BytesMut::from(&[3, 4][..])),
+        ] {
+            buf.prepare_uninit(4).copy_from_slice(b"data");
+            buf.as_mut_slice()[0] = b'D';
+            assert_eq!(buf.as_slice(), b"Data");
+        }
+    }
+
+    #[test]
+    fn fragments_do_not_enter_tcp_reordering_or_signal_a_finished_flow() {
+        let packet = Packet::build_ipv4_tcp_packet(
+            [10, 0, 0, 1].into(),
+            1000,
+            [10, 0, 0, 2].into(),
+            2000,
+            b"data",
+        );
+        let mut bytes = packet.bytes().to_vec();
+        bytes[33] = Packet::TCP_FIN;
+        let whole = Packet::from_vec(bytes.clone());
+        assert!(whole.is_tcp_data());
+        assert!(whole.is_tcp_fin_or_rst());
+        for fragment in [0x2000_u16, 1] {
+            bytes[6..8].copy_from_slice(&fragment.to_be_bytes());
+            let packet = Packet::from_vec(bytes.clone());
+            assert!(!packet.is_tcp_data());
+            assert_eq!(packet.tcp_flags(), None);
+            assert_eq!(packet.tcp_payload(), None);
+        }
+    }
+
+    #[test]
+    fn fragments_do_not_get_a_lossless_path_from_payload_bytes() {
+        let packet = Packet::build_ipv4_tcp_packet_with_lossless_meta(
+            [10, 0, 0, 1].into(),
+            1000,
+            [10, 0, 0, 2].into(),
+            2000,
+            Some(LosslessTransportMeta {
+                session_id: 17,
+                tree_id: Some(2),
+            }),
+            b"data",
+        );
+        let mut bytes = packet.bytes().to_vec();
+        let expected = PacketPath {
+            flow_id: Packet::flow_id_from_parts([10, 0, 0, 1].into(), 0, [10, 0, 0, 2].into(), 0),
+            lossless: false,
+            tree_id: None,
+        };
+        for fragment in [0x2000_u16, 1] {
+            bytes[6..8].copy_from_slice(&fragment.to_be_bytes());
+            assert_eq!(PacketPath::of(&bytes), expected);
+            assert_eq!(Packet::from_vec(bytes.clone()).path(), expected);
+        }
+    }
 
     #[test]
     fn into_tcp_payload_bytes_returns_payload_of_unpooled_packet() {

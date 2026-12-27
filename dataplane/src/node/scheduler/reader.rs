@@ -7,9 +7,12 @@ use tracing::warn;
 use nextmini_messages::SchedulingDiscipline;
 
 use crate::node::packet::Packet;
+use crate::node::run::Run;
 use crate::node::scheduler::drop::PacketDrop;
 use crate::node::scheduler::queue::SchedulerQueue;
 use crate::node::scheduler::sched::SchedulerReaderMessage;
+
+const MAX_MESSAGES: usize = 128;
 
 /// Producer side of scheduler
 pub struct SchedulerReader {
@@ -53,10 +56,23 @@ impl SchedulerReader {
     }
 
     pub async fn run(&mut self) {
-        while let Some(SchedulerReaderMessage::InboundPacket(packet)) = self.receiver.recv().await {
-            self.enqueue(packet).await;
-            while let Ok(SchedulerReaderMessage::InboundPacket(packet)) = self.receiver.try_recv() {
-                self.enqueue(packet).await;
+        // When enqueue can wait, keep the remaining packets in the bounded channel.
+        let limit = if self.capacity_semaphore.is_some() {
+            1
+        } else {
+            MAX_MESSAGES
+        };
+        let mut messages = Vec::with_capacity(limit);
+        while self.receiver.recv_many(&mut messages, limit).await > 0 {
+            for message in messages.drain(..) {
+                match message {
+                    SchedulerReaderMessage::InboundPacket(packet) => self.enqueue(packet).await,
+                    SchedulerReaderMessage::InboundRun(run) => {
+                        for packet in run.into_iter().flat_map(Run::into_packets) {
+                            self.enqueue(packet).await;
+                        }
+                    }
+                }
             }
         }
     }
@@ -299,6 +315,97 @@ mod tests {
             rx,
             SchedulingDiscipline::Fifo,
         )
+    }
+
+    #[tokio::test]
+    async fn backpressure_leaves_later_packets_in_the_channel_while_the_queue_is_full() {
+        use crate::node::scheduler::fifo::FifoQueue;
+        let (tx, rx) = mpsc::channel(3);
+        let queue = Arc::new(FifoQueue::new(1));
+        let capacity = Arc::new(Semaphore::new(1));
+        let (dropper, _) = RecordingDrop::new(true);
+        let mut reader = SchedulerReader::new(
+            queue.clone(),
+            Box::new(dropper),
+            Arc::new(Notify::new()),
+            1,
+            Some(capacity.clone()),
+            rx,
+            SchedulingDiscipline::Fifo,
+        );
+        for id in 1..=3 {
+            tx.try_send(SchedulerReaderMessage::InboundPacket(make_tcp_packet(
+                id, 0,
+            )))
+            .unwrap();
+        }
+        let mut drain = std::pin::pin!(reader.run());
+        let mut received = Vec::new();
+        for id in 1..=3 {
+            assert!(futures_util::poll!(&mut drain).is_pending());
+            if id == 1 {
+                // One packet in the queue, one waiting for space, and the third still in the channel.
+                assert_eq!(tx.capacity(), 2);
+            }
+            queue.collect_packets(&mut received, 1);
+            assert_eq!(received.pop().unwrap().flow_id, id);
+            capacity.add_permits(1);
+        }
+        drop(tx);
+        assert!(futures_util::poll!(&mut drain).is_ready());
+    }
+
+    #[tokio::test]
+    async fn red_and_weighted_round_robin_count_packets_within_runs() {
+        use crate::node::scheduler::drop::{CapacityUnit, Red};
+        use crate::node::scheduler::sched::SchedulerHandle;
+        use crate::node::scheduler::wrr::WrrQueue;
+
+        let (tx, rx) = mpsc::channel(16);
+        let sender = SchedulerHandle::new_for_test(tx, false);
+        let queue = Arc::new(WrrQueue::new(8));
+        // Both thresholds round down to four. Every packet after the fourth must drop.
+        let red = Red::new(8, CapacityUnit::Packets, 0.5, 0.55, 1.0);
+        let mut reader = SchedulerReader::new(
+            queue.clone(),
+            Box::new(red),
+            Arc::new(Notify::new()),
+            8,
+            None,
+            rx,
+            SchedulingDiscipline::Wrr,
+        );
+        for (flow, weight) in [(1, 2), (2, 1)] {
+            queue.set_flow_weight(flow, weight);
+            let packets = (0..7)
+                .map(|id| {
+                    let mut packet = Packet::from_vec(vec![id]);
+                    packet.flow_id = flow;
+                    packet
+                })
+                .collect();
+            sender.send_run(Run::split(packets).next().unwrap());
+        }
+        drop(sender);
+        reader.run().await;
+        assert_eq!(reader.packets_dropped, 6);
+        let mut batch = Vec::new();
+        queue.collect_packets(&mut batch, 6);
+        assert_eq!(batch.len(), 6);
+        for round in batch.chunks(3) {
+            assert_eq!(round.iter().filter(|p| p.flow_id == 1).count(), 2);
+            assert_eq!(round.iter().filter(|p| p.flow_id == 2).count(), 1);
+        }
+        queue.collect_packets(&mut batch, 8);
+        for flow in [1, 2] {
+            let ids: Vec<_> = batch
+                .iter()
+                .filter(|p| p.flow_id == flow)
+                .map(|p| p.bytes()[0])
+                .collect();
+            assert_eq!(ids, [0, 1, 2, 3]);
+        }
+        assert!(queue.is_empty());
     }
 
     #[tokio::test]

@@ -13,20 +13,27 @@ A packet never jumps directly into forwarding logic. It is first accepted by a `
 
 If the destination is the local node, routing stays inside the processor path. If the destination is remote and `OperatingMode::Max` is enabled, routing moves to the connector path. In all other cases, including normal mode, remote packets stay on the processor path.
 
-How packets are queued depends on `Feature::Sequential` versus `Feature::Concurrent`:
+In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
 
-In sequential mode, packets are hashed into one bounded channel per lane and handled by one task per lane. FEC lossless traffic is also lane-hashed by `(flow_id, tree_id)` so different trees do not contend on one lane by default. This is the only current processor mode that exposes a tree-visible ingress surface for multi-tree lossless backpressure.  
-In concurrent mode, all packets share one bounded `flume` channel and are processed by multiple workers, with a warning that collaborative FEC trees are not isolated per-worker lane. A full shared queue in this mode only indicates global ingress pressure, not pressure on any specific tree.
+### Packet runs and queue limits
 
-In both modes, `channel_backpressure` decides behavior when queues are full: blocking send for backpressure, immediate drop when not. In the current multi-tree FEC sender, that queue pressure is observed asynchronously: a tree worker blocks in `process_packet(...).await`, its sender-local tree lane stops draining, and the sender eventually treats that lane as blocked. That is why collaborative multi-tree lossless currently depends on sequential ingress with a tree-visible queueing surface.
+A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. Each packet on the stream still has its own four-byte length and payload.
 
-The processor actors all subscribe to the same broadcast channel, so controller-sourced updates to routes, group directory, and other runtime state are observed consistently across lanes.
+The QUIC reader checks lengths before passing on complete packets. It joins a packet split across reads and discards an incomplete packet at the end of the stream. Runs of seven or more complete packets can share the receive buffer. The reader copies runs that arrive with fewer than seven packets, but one packet can still keep the entire 64 KiB buffer alive if the rest of a longer run is dropped.
 
-Both processor and connector tasks consume in short batches: they handle one item and then drain as many already-queued packets as possible before returning to the `select` loop. This reduces scheduling overhead and preserves cache locality.
+A run of *n* packets reserves *n* slots in the channel. The first message holds the packets and the remaining messages hold the other slots. A stopped receiver therefore leaves at most `channel_capacity` packets in the channel, 1,000 by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest.
 
-The connector is a separate actor with its own queue and its own `RoutingTable`. In max mode, once routing chooses connector egress, it hands the packet to the task that owns the TCP connection of the flow, or starts one. See [Max mode](#max-mode). A route miss in the connector is still treated as a hard miss: the packet is dropped, and the dataplane logs the reason rather than inventing a fallback.
+With `channel_backpressure` enabled, each packet waits for a place in the processor and scheduler channels. Each remote hop also has a pending queue of `fanout_pending_capacity` packets per transport scope. Other hops can continue while that queue has space. Once it fills, the processor lane waits too. Lossless tree senders observe this delay as their own queue stops draining. With backpressure off, the processor sends directly to the scheduler.
 
-Local packet delivery follows a short chain: route resolution produces next hops, the processor clones packets for local multicast fan-out, then each copy is sent. If the next hop is local, the flow may continue through lossless delivery, local interface write for `local_address`, or user-space TCP send. If the next hop is remote, that hop’s scheduler is invoked.
+The scheduler separates runs before applying the drop policy and FIFO or weighted round-robin scheduling. Each link writer takes up to 32 packets per turn. These packets are in flight after the writer removes them from the queue.
+
+### Local delivery and max mode
+
+Each TUN queue has separate Tokio tasks for reading and writing packets. A local processor first checks for lossless delivery, then sends ordinary traffic for `local_address` to the TUN writer. Other local traffic can go to the Python interface or user-space TCP.
+
+IPv4 fragments share a flow for each address pair. The node forwards them without interpreting their payload as TCP flags, data or lossless options. The destination kernel reassembles the datagram.
+
+Processor lanes receive route and group updates over a broadcast channel. The [max-mode connector](#max-mode) has its own routing table. It receives individual packets in order and hands them to the task that owns each flow's TCP connection. If there is no route, it logs the failure and drops the packet.
 
 ## Processor Route Resolution
 
@@ -47,9 +54,9 @@ If resolution fails, the packet is intentionally dropped with a clear error path
 
 In normal mode, every node on a path reads each packet and schedules it on a shared link to the next hop. In max mode, the source opens a TCP connection of its own for each flow. Each relay accepts it, opens a connection to its next hop and joins the two. The relay then moves bytes and never looks at packets. On Linux it uses `splice(2)`, so the data stays in the kernel. Other systems copy the data through the process.
 
-A flow is one set of source and destination addresses and ports. Packets without ports, such as pings and later IP fragments, share one flow for each pair of addresses. The replies return on the same connection if the destination node is also in max mode. A destination in normal mode sends them over the shared links.
+A flow is one set of source and destination addresses and ports. Pings and all IPv4 fragments, including the first fragment, share one flow for each pair of addresses. The replies return on the same connection if the destination node is also in max mode. A destination in normal mode sends them over the shared links.
 
-Each flow has its own task and queue of `queue_capacity` packets. A node that cannot be reached therefore delays only its own flows. When the queue is full, the packet is dropped, or the connector waits if `channel_backpressure` is on. In that case a slow flow also delays the other flows of its source. A connection attempt may take 10 seconds. After that, the waiting packets are dropped and the next packet of the flow tries again.
+Each flow has its own task and queue of `queue_capacity` packets. A node that cannot be reached therefore delays only its own flows. The source bypasses the scheduler, so `Red` has no effect. A full queue drops the newest packet. With `channel_backpressure` on, the connector waits for space instead, so a slow flow also delays the other flows of its source. A connection attempt may take 10 seconds. After that, the waiting packets are dropped and the next packet of the flow tries again.
 
 The source and the destination close the connection of a flow when it has been silent for a while:
 
@@ -59,7 +66,9 @@ The source and the destination close the connection of a flow when it has been s
 | Open TCP that uses the connection in both directions | 2 hours and 4 minutes |
 | Everything else, including UDP, ping and TCP without a reply on this connection | 60 seconds |
 
-If the connection breaks, both ends forget it at once. The next packet of the flow opens a new one, so a TCP transfer continues after a relay has restarted. A relay closes both of its connections as soon as either breaks.
+If the peer's machine disappears while data is in flight, an open flow can stall for up to about 15 minutes while TCP retries. Keepalive probes run only when the connection is idle.
+
+Once TCP reports a broken connection, both ends forget it. The next packet of the flow opens a new one, so a TCP transfer continues after a relay has restarted. A relay closes both of its connections as soon as either breaks.
 
 Max mode has these limits:
 

@@ -1329,7 +1329,9 @@ mod tests {
             .await
             .expect("sender should emit after the complete route barrier")
             .expect("default scheduler should remain open");
-        let SchedulerReaderMessage::InboundPacket(manifest) = manifest;
+        let SchedulerReaderMessage::InboundPacket(manifest) = manifest else {
+            panic!("expected a single packet");
+        };
         assert!(matches!(
             manifest
                 .tcp_payload()

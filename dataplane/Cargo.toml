@@ -45,7 +45,7 @@ tun-rs = { version = "2.8.21", features = ["async"] }
 url = "2.5.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.32.0", features = ["sched", "hostname", "fs", "mman", "signal"] }
+nix = { version = "0.32.0", features = ["sched", "hostname", "fs", "mman", "signal", "socket"] }
 rtnetlink = "0.24.0"
 tokio-splice = "0.2.1"
 

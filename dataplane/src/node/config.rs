@@ -217,7 +217,8 @@ pub struct LocalConfig {
     #[arg(long)]
     pub channel_capacity: usize,
 
-    /// Per-child pending packet capacity in child-scoped fan-out mode.
+    /// Per-child pending packet capacity in child-scoped fan-out mode. It has an effect only with
+    /// `channel_backpressure`, as nothing waits for a full scheduler otherwise.
     /// When omitted, this inherits `channel_capacity`.
     ///
     /// This capacity applies once per scoped node. Increasing it adds buffering on top of the

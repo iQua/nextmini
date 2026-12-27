@@ -50,11 +50,10 @@ impl LocalReader {
     pub async fn run(&mut self) {
         loop {
             tokio::select! {
-                msg = self.shutdown_receiver.recv() => {
-                    if let Ok(ShutdownMessage::Shutdown) = msg {
-                            info!("LocalReader received shutdown signal, stopping...");
-                            break;
-                    }
+                // also stops when the handle is gone
+                _ = self.shutdown_receiver.recv() => {
+                    info!("LocalReader received shutdown signal, stopping...");
+                    break;
                 }
                 // receives packets with TSO support
                 result = self.device.recv_multiple(
@@ -72,6 +71,8 @@ impl LocalReader {
                     };
 
                     // processes each packet
+                    let mut reported = None;
+                    let mut packets = Vec::with_capacity(num_packets);
                     for i in 0..num_packets {
                         let packet_size = self.packet_sizes[i];
                         // skips empty packets
@@ -89,11 +90,12 @@ impl LocalReader {
                         }
 
                         // reports packet flow stats (app flow start and flow finish if FIN/RST)
-                        self.flowstats_reporter.report_packet(&packet);
+                        self.flowstats_reporter.report_packet(&packet, &mut reported);
 
-                        // sends to the processor for routing and forwarding
-                        self.processor.process_packet(packet).await;
+                        packets.push(packet);
                     }
+                    // sends to the processor for routing and forwarding
+                    self.processor.process_packets(packets).await;
                 }
             }
         }

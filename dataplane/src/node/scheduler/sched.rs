@@ -10,6 +10,7 @@ use crate::node::FlowId;
 use crate::node::config::LocalConfig;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::packet::Packet;
+use crate::node::run::Run;
 use crate::node::scheduler::drop::{CapacityUnit, DropStrategy, PacketDrop, Red, TailDrop};
 use crate::node::scheduler::fifo::FifoQueue;
 use crate::node::scheduler::queue::SchedulerQueue;
@@ -18,8 +19,11 @@ use crate::node::scheduler::writer::SchedulerWriter;
 use crate::node::scheduler::wrr::WrrQueue;
 
 /// The types of messages sent to the scheduler.
+#[derive(Debug)]
 pub enum SchedulerReaderMessage {
     InboundPacket(Packet),
+    /// Empty in the places of the further packets of a run.
+    InboundRun(Option<Run>),
 }
 
 /// The rate limit is to be sent by the processor, and in the unit of bytes per second.
@@ -142,6 +146,20 @@ impl SchedulerHandle {
         }
     }
 
+    /// Sends a run without waiting for room.
+    pub fn send_run(&self, run: Run) {
+        let flow_id = run.path.flow_id;
+        let packets = run.count();
+        let dropped = run.try_send(
+            &self.reader_sender,
+            SchedulerReaderMessage::InboundRun,
+            SchedulerReaderMessage::InboundPacket,
+        );
+        if dropped > 0 {
+            error!(%flow_id, packets, dropped, "Scheduler channel full or closed");
+        }
+    }
+
     /// Limits the rate of sending packets the outbound network connection, in bytes/second.
     pub fn limit_rate(&self, spec: TokenBucketSpec) {
         if let Err(e) = self
@@ -179,6 +197,8 @@ impl SchedulerHandle {
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
     use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
@@ -187,6 +207,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::node::FlowIdExt;
     use crate::node::controller::interface::ControllerInterfaceHandle;
     use crate::node::controller::reporter::ControllerReporterHandle;
     use crate::node::network::framing;
@@ -313,6 +334,98 @@ mod tests {
             .expect("the replaced socket outlived its peer")
             .unwrap();
         assert_eq!(read, 0);
+    }
+
+    #[tokio::test]
+    async fn writer_leaves_the_33rd_packet_for_the_next_turn() {
+        let processors = ProcessorHandle::new(LocalConfig::default());
+        let (interface, _peer) = connected_interface(&processors).await;
+        let queue = Arc::new(FifoQueue::new(33));
+        let packet = Packet::build_ipv4_tcp_packet(
+            Ipv4Addr::new(10, 0, 0, 1),
+            4000,
+            Ipv4Addr::new(10, 0, 0, 2),
+            5000,
+            b"waiting",
+        );
+        for _ in 0..33 {
+            assert!(queue.enqueue(packet.clone()).is_ok());
+        }
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let mut writer = SchedulerWriter::new(
+            queue.clone(),
+            interface,
+            Arc::new(Notify::new()),
+            None,
+            receiver,
+        );
+
+        // The writer takes one batch before yielding.
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(pin!(writer.run()).poll(&mut context).is_pending());
+        assert_eq!(queue.queue_len(packet.flow_id), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shared_link_holds_a_thousand_packets_and_keeps_each_senders_order() {
+        let (tx, mut rx) = mpsc::channel(1000);
+        let scheduler = SchedulerHandle::new_for_test(tx.clone(), false);
+        let mut senders = tokio::task::JoinSet::new();
+        for port in 0..4 {
+            let link = scheduler.clone();
+            senders.spawn(async move {
+                let packet = |id| {
+                    Packet::build_ipv4_tcp_packet(
+                        [10, 0, 0, 1].into(),
+                        port,
+                        [10, 0, 0, 2].into(),
+                        5000,
+                        &[id],
+                    )
+                };
+                for first in (0..250).step_by(25) {
+                    link.send(packet(first)).await;
+                    let packets = (first + 1..first + 25).map(packet).collect();
+                    link.send_run(Run::split(packets).next().unwrap());
+                }
+            });
+        }
+        senders.join_all().await;
+        assert_eq!(tx.capacity(), 0);
+        assert_eq!(rx.len(), 1000);
+        scheduler.send(Packet::from_vec(vec![0xff])).await;
+        let mut ids = [const { Vec::new() }; 4];
+        let mut record = |p: Packet| {
+            ids[usize::from(p.flow_id.src_port())].push(p.tcp_payload().unwrap()[0]);
+        };
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                SchedulerReaderMessage::InboundPacket(packet) => record(packet),
+                SchedulerReaderMessage::InboundRun(Some(run)) => {
+                    run.into_packets().for_each(&mut record)
+                }
+                SchedulerReaderMessage::InboundRun(None) => {}
+            }
+        }
+        for received in ids {
+            assert!(received.into_iter().eq(0..250));
+        }
+        assert_eq!(tx.capacity(), 1000);
+    }
+
+    #[tokio::test]
+    async fn a_partially_admitted_run_uses_ordinary_packets_for_the_prefix() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let link = SchedulerHandle::new_for_test(tx, false);
+        let packets = (0..4).map(|id| Packet::from_vec(vec![id])).collect();
+        link.send_run(Run::split(packets).next().unwrap());
+        for id in 0..2 {
+            let SchedulerReaderMessage::InboundPacket(packet) = rx.try_recv().unwrap() else {
+                panic!("a partial send should not allocate one run per packet");
+            };
+            assert_eq!(packet.bytes(), &[id]);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
