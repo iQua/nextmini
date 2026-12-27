@@ -1,7 +1,6 @@
 use std::io;
 
 use nix::libc;
-use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 use tracing::warn;
 use tun_rs::{AsyncDevice, GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN, VirtioNetHdr};
 
@@ -82,23 +81,7 @@ fn can_follow(a: &Packet, b: &Packet) -> bool {
     if payload > 0 {
         return b.is_tcp_data() && a.seq_num().wrapping_add(payload as u32) == b.seq_num();
     }
-    udp_data(a) && udp_data(b)
-}
-
-// A datagram skipped by GRO, including an empty datagram, must end the run.
-fn udp_data(packet: &Packet) -> bool {
-    let Ok(ip) = Ipv4Packet::new_checked(packet.bytes()) else {
-        return false;
-    };
-    ip.version() == 4
-        && ip.header_len() == 20
-        && ip.next_header() == IpProtocol::Udp
-        && !ip.more_frags()
-        && ip.frag_offset() == 0
-        && usize::from(ip.total_len()) == packet.packet_size
-        && UdpPacket::new_checked(ip.payload()).is_ok_and(|udp| {
-            !udp.payload().is_empty() && usize::from(udp.len()) == ip.payload().len()
-        })
+    a.is_udp_data() && b.is_udp_data()
 }
 
 fn prepare_buffers<'a>(buffers: &'a mut Vec<Vec<u8>>, packets: &[Packet]) -> &'a mut [Vec<u8>] {

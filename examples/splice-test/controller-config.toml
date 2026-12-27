@@ -23,7 +23,7 @@ route = [1, 2, 3, 4, 5]
 # node_id = 4
 # operating_mode = "max"
 
-# if you wish to test the smoltcp as well, you can uncomment the following lines
+# Uncomment the following lines to test a user-space TCP flow.
 # [[flows]]
 # src_node_id = 2
 # dst_node_id = 4

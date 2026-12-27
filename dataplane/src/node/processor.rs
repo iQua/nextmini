@@ -1648,7 +1648,7 @@ impl Processor {
     /// Hand a lossless-session packet to the session runtime, or give it back when it is not one.
     ///
     /// Delivery consumes the packet so its TCP payload can move to the session runtime as a
-    /// zero-copy view; pooled receive buffers are detached from the pool in the process.
+    /// zero-copy view.
     async fn try_deliver_lossless(&mut self, packet: Packet) -> Result<(), Packet> {
         let Some(handle) = self.lossless_handle.clone() else {
             return Err(packet);
