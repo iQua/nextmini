@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use nextmini_messages::ControllerToDataplane;
+use nextmini_messages::{ControllerToDataplane, TokenBucketSpec};
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use crate::addr::shares_private_network;
-use crate::config::Config;
+use crate::config::{Config, LinkRate};
 use crate::models::Node;
 
 const NODE_QUEUE_CAPACITY: usize = 1024;
@@ -31,7 +31,7 @@ pub struct Session {
     pub key: Key,
     pub queue: mpsc::Receiver<Message>,
     pub peers: Vec<ControllerToDataplane>,
-    pub dispatch: bool,
+    pub topology_ready: bool,
 }
 
 struct Join {
@@ -43,7 +43,6 @@ enum Command {
     Join(Join),
     Leave(Key),
     Ready(Key),
-    Configured,
     Send(usize, Message),
     Broadcast(Message),
     Ids(oneshot::Sender<Vec<usize>>),
@@ -51,6 +50,16 @@ enum Command {
 
 pub fn encode(message: &ControllerToDataplane) -> Result<Message> {
     Ok(Message::binary(rmp_serde::to_vec(message)?))
+}
+
+pub fn link_rate(link: &LinkRate) -> ControllerToDataplane {
+    ControllerToDataplane::SetLinkRate {
+        node_id: link.dst_node_id,
+        spec: TokenBucketSpec {
+            rate: link.rate,
+            bucket_size: link.bucket_size,
+        },
+    }
 }
 
 impl Nodes {
@@ -76,11 +85,6 @@ impl Nodes {
         Ok(())
     }
 
-    pub async fn configured(&self) -> Result<()> {
-        self.0.send(Command::Configured).await?;
-        Ok(())
-    }
-
     pub async fn send(&self, id: usize, message: Message) -> Result<()> {
         self.0.send(Command::Send(id, message)).await?;
         Ok(())
@@ -100,6 +104,7 @@ impl Nodes {
 
 struct Peer {
     node: Node,
+    ready: bool,
     queue: mpsc::Sender<Message>,
 }
 
@@ -118,9 +123,7 @@ struct Registry {
     neighbors: HashSet<(usize, usize)>,
     all_peers: bool,
     expected: Option<usize>,
-    seen: HashSet<usize>,
-    ready: HashSet<usize>,
-    config_dispatched: bool,
+    rates: Vec<LinkRate>,
     topology_ready: bool,
 }
 
@@ -137,9 +140,7 @@ impl Registry {
             neighbors,
             all_peers: config.max_server_port != 0,
             expected: config.topology.n_nodes,
-            seen: HashSet::new(),
-            ready: HashSet::new(),
-            config_dispatched: false,
+            rates: config.link_rates.clone(),
             topology_ready: false,
         }
     }
@@ -182,13 +183,9 @@ impl Registry {
                     }
                     Some(Command::Leave(key)) => self.leave(&key),
                     Some(Command::Ready(key)) => {
-                        if self.current(&key) && self.ready.insert(key.id) {
-                            self.maybe_ready();
+                        if let Err(error) = self.ready(&key) {
+                            warn!(node_id = key.id, %error, "Failed to encode topology update");
                         }
-                    }
-                    Some(Command::Configured) => {
-                        self.config_dispatched = true;
-                        self.maybe_ready();
                     }
                 }
             }
@@ -248,10 +245,10 @@ impl Registry {
             id,
             Peer {
                 node,
+                ready: false,
                 queue: sender,
             },
         );
-        let dispatch = self.seen.insert(id) && Some(self.seen.len()) == self.expected;
         info!(
             node_id = id,
             connected = self.active.len(),
@@ -261,20 +258,19 @@ impl Registry {
             key,
             queue,
             peers,
-            dispatch,
+            topology_ready: self.topology_ready,
         })
     }
 
-    fn current(&self, key: &Key) -> bool {
-        self.active.get(&key.id).is_some_and(|peer| {
-            key.queue
-                .upgrade()
-                .is_some_and(|queue| queue.same_channel(&peer.queue))
-        })
+    fn current(&mut self, key: &Key) -> Option<&mut Peer> {
+        let queue = key.queue.upgrade()?;
+        self.active
+            .get_mut(&key.id)
+            .filter(|peer| queue.same_channel(&peer.queue))
     }
 
     fn leave(&mut self, key: &Key) {
-        if self.current(key) {
+        if self.current(key).is_some() {
             self.active.remove(&key.id);
         }
     }
@@ -293,14 +289,35 @@ impl Registry {
         self.active.retain(|_, peer| peer.send(message.clone()));
     }
 
-    fn maybe_ready(&mut self) {
-        if !self.topology_ready && self.config_dispatched && Some(self.ready.len()) == self.expected
+    fn ready(&mut self, key: &Key) -> Result<()> {
+        let Some(peer) = self.current(key) else {
+            return Ok(());
+        };
+        if peer.ready {
+            return Ok(());
+        }
+        peer.ready = true;
+        let initial = !self.topology_ready;
+        if initial && Some(self.active.values().filter(|peer| peer.ready).count()) != self.expected
         {
-            self.topology_ready = true;
-            if let Ok(frame) = encode(&ControllerToDataplane::TopologyReady) {
-                self.broadcast(frame);
+            return Ok(());
+        }
+        // Rates apply to existing links. Repeat them after the last dial, and
+        // again in the reverse direction when a new session finishes dialing.
+        for link in &self.rates {
+            if (initial || link.dst_node_id == key.id)
+                && let Some(peer) = self.active.get(&link.src_node_id)
+                && !peer.send(encode(&link_rate(link))?)
+            {
+                self.active.remove(&link.src_node_id);
             }
         }
+        if initial {
+            self.topology_ready = true;
+            info!("All expected nodes reported ready, sending TopologyReady");
+            self.broadcast(encode(&ControllerToDataplane::TopologyReady)?);
+        }
+        Ok(())
     }
 }
 
@@ -357,5 +374,28 @@ mod tests {
         nodes.send(1, msg.clone());
         assert_eq!(new.queue.recv().await.unwrap(), msg);
         assert_eq!(nodes.active.len(), 2);
+    }
+    #[test]
+    fn only_current_sessions_count_towards_readiness() {
+        let mut config = Config::default();
+        config.topology.n_nodes = Some(2);
+        config.max_server_port = 0;
+        let mut registry = Registry::new(&config);
+        let old = registry.register(node(1)).unwrap();
+        registry.ready(&old.key).unwrap();
+        registry.leave(&old.key);
+        let mut second = registry.register(node(2)).unwrap();
+        registry.ready(&second.key).unwrap();
+        let mut first = registry.register(node(1)).unwrap();
+        registry.ready(&old.key).unwrap();
+        assert!(!registry.topology_ready);
+        registry.ready(&first.key).unwrap();
+        assert!(registry.topology_ready);
+        let ready = encode(&ControllerToDataplane::TopologyReady).unwrap();
+        assert_eq!(first.queue.try_recv().unwrap(), ready);
+        assert_eq!(second.queue.try_recv().unwrap(), ready);
+        registry.ready(&first.key).unwrap();
+        assert!(first.queue.try_recv().is_err());
+        assert!(second.queue.try_recv().is_err());
     }
 }

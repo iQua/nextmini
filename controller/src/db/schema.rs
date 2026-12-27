@@ -227,16 +227,16 @@ RETURNS TRIGGER AS $$
 BEGIN
     PERFORM pg_notify(
         'auto_sync_routes',
-        '{"op":"' || TG_OP || '","route_id":"' || NEW.route_id || '"}'
+        '{"op":"' || TG_OP || '","route_id":"' || COALESCE(NEW.route_id, OLD.route_id) || '"}'
     );
-    RETURN NEW;
+    RETURN COALESCE(NEW, OLD);
 END;
 $$ LANGUAGE plpgsql
 "#,
     "DROP TRIGGER IF EXISTS new_flow_trigger ON routes",
     r#"
 CREATE TRIGGER new_flow_trigger
-AFTER INSERT OR UPDATE ON routes
+AFTER INSERT OR UPDATE OR DELETE ON routes
 FOR EACH ROW
 EXECUTE FUNCTION notify_trigger_function()
 "#,

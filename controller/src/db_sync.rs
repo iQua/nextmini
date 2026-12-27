@@ -62,10 +62,11 @@ pub fn spawn_db_sync(
 }
 
 pub async fn load_routes(db_pool: &Pool<Postgres>) -> anyhow::Result<Vec<Route>> {
-    let rows: Vec<DbRoute> =
-        sqlx::query_as("SELECT route_id, src_node_id, dst_node_id, edges FROM routes")
-            .fetch_all(db_pool)
-            .await?;
+    let rows: Vec<DbRoute> = sqlx::query_as(
+        "SELECT route_id, src_node_id, dst_node_id, edges FROM routes ORDER BY route_id",
+    )
+    .fetch_all(db_pool)
+    .await?;
     Ok(rows
         .into_iter()
         .map(|row| Route {
@@ -77,13 +78,17 @@ pub async fn load_routes(db_pool: &Pool<Postgres>) -> anyhow::Result<Vec<Route>>
         .collect())
 }
 
+pub fn routes_for_node(routes: Vec<Route>, id: usize) -> ControllerToDataplane {
+    build_routes_for_node(routes, id as u32)
+        .unwrap_or(ControllerToDataplane::InstallRoutes { routes: Vec::new() })
+}
+
 async fn sync_routes(db_pool: &Pool<Postgres>, nodes: &Nodes) -> anyhow::Result<()> {
     let ids = nodes.ids().await?;
     let routes = load_routes(db_pool).await?;
     for id in ids {
-        if let Some(msg) = build_routes_for_node(routes.clone(), id as u32) {
-            nodes.send(id, encode(&msg)?).await?;
-        }
+        let msg = routes_for_node(routes.clone(), id);
+        nodes.send(id, encode(&msg)?).await?;
     }
     Ok(())
 }
@@ -100,11 +105,12 @@ async fn sync_flow(
         .await?;
 
     // Query for any route pinning for this flow
-    let flow_routes: Vec<DbFlowRoute> =
-        sqlx::query_as::<_, DbFlowRoute>("SELECT * FROM flow_routes WHERE flow_id = $1")
-            .bind(flow_id)
-            .fetch_all(db_pool)
-            .await?;
+    let flow_routes: Vec<DbFlowRoute> = sqlx::query_as::<_, DbFlowRoute>(
+        "SELECT * FROM flow_routes WHERE flow_id = $1 ORDER BY route_id",
+    )
+    .bind(flow_id)
+    .fetch_all(db_pool)
+    .await?;
 
     let msg = build_flows_for_node(vec![flow.clone()], &flow_routes, flow_transport);
     let frame = encode(&msg)?;

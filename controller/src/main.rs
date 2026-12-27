@@ -3,7 +3,6 @@ mod config;
 mod db;
 mod db_sync;
 mod models;
-mod new_node;
 mod nodes;
 mod route_ser;
 mod routing;
@@ -38,10 +37,10 @@ use crate::db::{
     setup_probe_notification, setup_route_notification,
 };
 use crate::db_sync::spawn_db_sync;
-use crate::models::{DbGroupRoute, Node};
+use crate::models::{DbFlow, DbFlowRoute, DbGroupRoute, Group, Node};
 use crate::nodes::{Nodes, Session, encode};
 use crate::utils::{
-    StartupResponseParams, build_group_routes_for_node_multitree, build_routes_for_node,
+    StartupResponseParams, build_flows_for_node, build_group_routes_for_node_multitree,
     build_startup_response, canonicalize_group_route_trees,
 };
 
@@ -52,17 +51,15 @@ struct ConnectionContext {
     db_pool: Arc<Pool<Postgres>>,
     config: Arc<Config>,
     nodes: Nodes,
-    multicast_snapshot_needed: bool,
 }
 
 impl ConnectionContext {
-    fn new(db_pool: Arc<Pool<Postgres>>, config: Config, multicast_snapshot_needed: bool) -> Self {
+    fn new(db_pool: Arc<Pool<Postgres>>, config: Config) -> Self {
         let nodes = Nodes::start(db_pool.clone(), &config);
         Self {
             db_pool,
             config: Arc::new(config),
             nodes,
-            multicast_snapshot_needed,
         }
     }
 }
@@ -101,23 +98,7 @@ async fn main() -> AnyResult<()> {
         config.port, listen_backlog
     );
 
-    let multicast_snapshot_needed = match sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM groups) OR EXISTS (SELECT 1 FROM group_routes)",
-    )
-    .fetch_one(&*db_pool)
-    .await
-    {
-        Ok(enabled) => enabled,
-        Err(e) => {
-            warn!(
-                "Failed to determine multicast snapshot state ({}); sending snapshots by default.",
-                e
-            );
-            true
-        }
-    };
-
-    let context = ConnectionContext::new(db_pool.clone(), config, multicast_snapshot_needed);
+    let context = ConnectionContext::new(db_pool.clone(), config);
     let (db_event_sender, db_event_receiver) = mpsc::channel(256);
     spawn_db_sync(
         db_pool.clone(),
@@ -204,15 +185,6 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         return Ok(());
     };
 
-    if session.dispatch {
-        let ctx = context.clone();
-        tokio::spawn(async move {
-            if let Err(error) = new_node::dispatch(ctx.config, ctx.db_pool, ctx.nodes).await {
-                error!(%error, "Failed to send initial configuration");
-            }
-        });
-    }
-
     let result = serve(&mut socket, &context, &mut session).await;
     context.nodes.leave(session.key).await;
     info!("Connection closed for node {node_id}.");
@@ -247,25 +219,12 @@ async fn serve(
     // Registration precedes these writes. Concurrent updates stay queued until
     // the node has received StartUp and its initial state, in that order.
     socket.send(encode(&response)?).await?;
-    for peer in session.peers.drain(..) {
-        socket.send(encode(&peer)?).await?;
-    }
-    let routes = db_sync::load_routes(db_pool).await?;
-    let msg = build_routes_for_node(routes, node_id as u32)
-        .unwrap_or(ControllerToDataplane::InstallRoutes { routes: Vec::new() });
-    socket.send(encode(&msg)?).await?;
-    let groups = if context.multicast_snapshot_needed {
-        load_group_directory_entries(db_pool).await?
-    } else {
-        Vec::new()
-    };
-    socket
-        .send(encode(&ControllerToDataplane::InstallGroupDirectory {
-            groups,
-        })?)
-        .await?;
-    if context.multicast_snapshot_needed {
-        send_group_routes_snapshot_to_node(db_pool, node_id, socket).await?;
+    let peers = std::mem::take(&mut session.peers);
+    for message in node_state(context, node_id, peers, session.topology_ready).await? {
+        if session.queue.is_closed() {
+            return Ok(());
+        }
+        socket.send(encode(&message)?).await?;
     }
 
     // A pong confirms every preceding report. Handle each frame completely
@@ -670,7 +629,7 @@ async fn serve(
 }
 
 async fn broadcast_group_directory(db_pool: &Pool<Postgres>, nodes: &Nodes) -> AnyResult<()> {
-    let groups = load_group_directory_entries(db_pool).await?;
+    let groups = group_directory_entries(&load_group_directory(db_pool).await?);
     nodes
         .broadcast(encode(&ControllerToDataplane::InstallGroupDirectory {
             groups,
@@ -678,10 +637,7 @@ async fn broadcast_group_directory(db_pool: &Pool<Postgres>, nodes: &Nodes) -> A
         .await
 }
 
-async fn load_group_directory_entries(
-    db_pool: &Pool<Postgres>,
-) -> AnyResult<Vec<GroupDirectoryEntry>> {
-    let groups = load_group_directory(db_pool).await?;
+fn group_directory_entries(groups: &[Group]) -> Vec<GroupDirectoryEntry> {
     let mut entries = Vec::with_capacity(groups.len());
 
     for group in groups {
@@ -697,7 +653,7 @@ async fn load_group_directory_entries(
         }
     }
 
-    Ok(entries)
+    entries
 }
 
 async fn handle_set_group_routes_update(
@@ -871,16 +827,63 @@ fn encode_tree_edges(edges: &[(u32, u32)]) -> AnyResult<serde_json::Value> {
     )?)
 }
 
-async fn send_group_routes_snapshot_to_node(
-    db_pool: &Pool<Postgres>,
+/// Joining reserves a place in the update stream before we read the database.
+/// Later changes arrive on the session queue after this ordered snapshot.
+async fn node_state(
+    context: &ConnectionContext,
     node_id: usize,
-    socket: &mut Socket,
-) -> AnyResult<()> {
+    mut messages: Vec<ControllerToDataplane>,
+    topology_ready: bool,
+) -> AnyResult<Vec<ControllerToDataplane>> {
+    let db_pool = context.db_pool.as_ref();
+    let config = &context.config;
+    messages.extend(
+        config
+            .link_rates
+            .iter()
+            .filter(|link| link.src_node_id == node_id)
+            .map(nodes::link_rate),
+    );
+    let routes = db_sync::load_routes(db_pool).await?;
+    messages.push(db_sync::routes_for_node(routes, node_id));
     let groups = load_group_directory(db_pool).await?;
-    if groups.is_empty() {
-        return Ok(());
+    messages.push(ControllerToDataplane::InstallGroupDirectory {
+        groups: group_directory_entries(&groups),
+    });
+    if !groups.is_empty() {
+        append_group_routes(db_pool, node_id, groups, &mut messages).await?;
     }
 
+    let flows: Vec<DbFlow> = sqlx::query_as(
+        "SELECT * FROM flows WHERE NOT is_finished
+         AND (src_node_id = $1 OR dst_node_id = $1) ORDER BY id",
+    )
+    .bind(node_id as i32)
+    .fetch_all(db_pool)
+    .await?;
+    if !flows.is_empty() {
+        let ids: Vec<_> = flows.iter().map(|flow| flow.id).collect();
+        let pins: Vec<DbFlowRoute> = sqlx::query_as(
+            "SELECT flow_id, route_id FROM flow_routes
+             WHERE flow_id = ANY($1) ORDER BY flow_id, route_id",
+        )
+        .bind(ids)
+        .fetch_all(db_pool)
+        .await?;
+        messages.push(build_flows_for_node(flows, &pins, config.flow_transport));
+    }
+    if topology_ready {
+        messages.push(ControllerToDataplane::TopologyReady);
+    }
+    Ok(messages)
+}
+
+async fn append_group_routes(
+    db_pool: &Pool<Postgres>,
+    node_id: usize,
+    groups: Vec<Group>,
+    messages: &mut Vec<ControllerToDataplane>,
+) -> AnyResult<()> {
     let stored_routes = sqlx::query_as::<_, DbGroupRoute>(
         r#"
         SELECT group_id, tree_id, src_node_id, weight, edges
@@ -896,24 +899,13 @@ async fn send_group_routes_snapshot_to_node(
     for (group_id, (src_node_id, trees)) in by_group {
         let members = load_group_members(db_pool, group_id).await?;
         let member_set: HashSet<u32> = members.iter().map(|m| m.node_id as u32).collect();
-        let payload = match encode_group_routes_snapshot_payload(
+        messages.push(group_routes_snapshot(
             group_id,
             src_node_id,
             &trees,
             node_id,
             &member_set,
-        ) {
-            Ok(payload) => payload,
-            Err(e) => {
-                warn!(
-                    "Skipping invalid group_routes snapshot for group {} on node {}: {}",
-                    group_id, node_id, e
-                );
-                continue;
-            }
-        };
-
-        socket.send(Message::binary(payload)).await?;
+        )?);
     }
     Ok(())
 }
@@ -964,13 +956,13 @@ fn build_group_routes_snapshot_trees(
     Ok(by_group)
 }
 
-fn encode_group_routes_snapshot_payload(
+fn group_routes_snapshot(
     group_id: i32,
     src_node_id: i32,
     trees: &[GroupRouteTree],
     node_id: usize,
     member_set: &HashSet<u32>,
-) -> AnyResult<Vec<u8>> {
+) -> AnyResult<ControllerToDataplane> {
     let group_id_usize = usize::try_from(group_id).map_err(|_| {
         anyhow::anyhow!("group_routes.group_id must be non-negative (group_id={group_id})")
     })?;
@@ -995,7 +987,7 @@ fn encode_group_routes_snapshot_payload(
         src_node_id: src_node_id_u32 as usize,
         routes,
     };
-    Ok(rmp_serde::to_vec(&message)?)
+    Ok(message)
 }
 
 #[cfg(test)]
@@ -1012,7 +1004,7 @@ mod tests {
     use super::*;
 
     fn context(db_pool: Pool<Postgres>) -> ConnectionContext {
-        ConnectionContext::new(Arc::new(db_pool), Config::default(), false)
+        ConnectionContext::new(Arc::new(db_pool), Config::default())
     }
 
     /// Connects a node and sends its StartUp message.
@@ -1129,7 +1121,7 @@ mod tests {
             .await?;
         let mut config = Config::default();
         config.topology.edges = vec![(1, 2)];
-        let context = ConnectionContext::new(Arc::new(db_pool), config, false);
+        let context = ConnectionContext::new(Arc::new(db_pool), config);
         let (mut first, mut second) = tokio::join!(
             join(&context, 1, "192.0.2.1:1"),
             join(&context, 2, "192.0.2.2:2"),
@@ -1218,7 +1210,7 @@ mod tests {
         let mut config = Config::default();
         // Nodes 1 and 3 are not neighbors.
         config.topology.edges = vec![(1, 2), (2, 3)];
-        let context = ConnectionContext::new(Arc::new(db_pool), config, false);
+        let context = ConnectionContext::new(Arc::new(db_pool), config);
         assert_ne!(context.config.max_server_port, 0);
 
         let mut first = join(&context, 1, "192.0.2.1:8080").await;
@@ -1267,6 +1259,223 @@ mod tests {
         .expect("no new peer address arrived")
     }
 
+    #[cfg(feature = "postgres-tests")]
+    async fn read_control(
+        socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ) -> ControllerToDataplane {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("controller did not send the next part of the snapshot")
+            .unwrap()
+            .unwrap();
+        rmp_serde::from_slice(&frame.into_data()).unwrap()
+    }
+
+    #[cfg(feature = "postgres-tests")]
+    #[sqlx::test]
+    async fn rejoining_gets_current_rates_routes_groups_unfinished_flows_and_readiness(
+        pool: Pool<Postgres>,
+    ) -> AnyResult<()> {
+        use nextmini_messages::ControllerToDataplane::*;
+        crate::db::apply_schema(&mut *pool.acquire().await?).await?;
+        let mut config = Config::default();
+        config.topology.n_nodes = Some(2);
+        config.topology.edges = vec![(1, 2)];
+        for (src_node_id, dst_node_id) in [(1, 2), (2, 1)] {
+            config.link_rates.push(crate::config::LinkRate {
+                src_node_id,
+                dst_node_id,
+                rate: 5000,
+                bucket_size: 500,
+            });
+        }
+        let context = ConnectionContext::new(Arc::new(pool.clone()), config);
+        let mut one = join(&context, 1, "192.0.2.1:1").await;
+        let mut two = join(&context, 2, "192.0.2.2:2").await;
+        for (node_id, socket) in [(1, &mut one), (2, &mut two)] {
+            let ready = DataplaneToController::NodeTopologyReady { node_id };
+            socket
+                .send(Message::binary(rmp_serde::to_vec(&ready)?))
+                .await?;
+        }
+        for socket in [&mut one, &mut two] {
+            let mut prior = None;
+            loop {
+                let msg = read_control(socket).await;
+                if matches!(msg, TopologyReady) {
+                    assert!(matches!(prior, Some(SetLinkRate { .. })));
+                    break;
+                }
+                prior = Some(msg);
+            }
+        }
+        one.close(None).await?;
+        wait_for_leave(&context, 1).await;
+
+        sqlx::query(
+            "INSERT INTO routes (route_id, src_node_id, dst_node_id, edges)
+            VALUES (9,1,2,'[[1,2]]'),(5,1,2,'[[1,2]]')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes, is_finished)
+            VALUES (1,2,'bytes',200,false),(1,2,'bytes',100,true),(2,3,'bytes',500,false)")
+            .execute(&pool).await?;
+        sqlx::query("INSERT INTO flow_routes (flow_id, route_id) VALUES (1,9)")
+            .execute(&pool)
+            .await?;
+        let group = create_group(
+            &pool,
+            "later",
+            1,
+            context.config.multicast_pool_base,
+            context.config.multicast_pool_mask,
+        )
+        .await?;
+        add_group_member(&pool, group.id, 2).await?;
+        replace_group_route_trees(
+            &pool,
+            group.id,
+            1,
+            &[GroupRouteTree {
+                tree_id: 0,
+                weight: None,
+                edges: vec![(1, 2)],
+            }],
+        )
+        .await?;
+
+        let snapshot = || {
+            node_state(
+                &context,
+                1,
+                vec![AddNode {
+                    remote_node_id: 2,
+                    remote_addr: "192.0.2.2:2".into(),
+                }],
+                true,
+            )
+        };
+        let first = snapshot().await?;
+        assert_eq!(first, snapshot().await?);
+        assert_eq!(first.len(), 7);
+
+        let mut one = join(&context, 1, "192.0.2.1:3").await;
+        assert!(matches!(
+            read_control(&mut one).await,
+            StartUp { node_id: 1, .. }
+        ));
+        assert!(matches!(
+            read_control(&mut one).await,
+            AddNode {
+                remote_node_id: 2,
+                ..
+            }
+        ));
+        assert!(
+            matches!(read_control(&mut one).await, SetLinkRate {node_id:2,spec} if spec.rate==5000 && spec.bucket_size==500)
+        );
+        let InstallRoutes { routes } = read_control(&mut one).await else {
+            panic!("missing routes")
+        };
+        assert_eq!(
+            routes.iter().map(|r| r.route_id).collect::<Vec<_>>(),
+            [5, 9]
+        );
+        assert!(
+            matches!(read_control(&mut one).await, InstallGroupDirectory {groups} if groups.len()==1 && groups[0].group_id==1)
+        );
+        assert!(
+            matches!(read_control(&mut one).await, InstallGroupRoutes{group_id:1, routes,..} if routes.len()==1 && routes[0].next_hops==[2])
+        );
+        assert!(
+            matches!(read_control(&mut one).await, AddFlows{flows} if flows.len()==1 && flows[0].controller_id==Some(1) && flows[0].route_id==Some(9))
+        );
+        assert_eq!(read_control(&mut one).await, TopologyReady);
+        let ready = DataplaneToController::NodeTopologyReady { node_id: 1 };
+        one.send(Message::binary(rmp_serde::to_vec(&ready)?))
+            .await?;
+        assert!(matches!(
+            read_control(&mut two).await,
+            AddNodeAddress {
+                remote_node_id: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            read_control(&mut two).await,
+            SetLinkRate { node_id: 1, .. }
+        ));
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres-tests")]
+    #[sqlx::test]
+    async fn deleting_the_last_route_installs_an_empty_table(
+        pool: Pool<Postgres>,
+    ) -> AnyResult<()> {
+        use nextmini_messages::ControllerToDataplane::*;
+        crate::db::apply_schema(&mut *pool.acquire().await?).await?;
+        sqlx::query("INSERT INTO routes(src_node_id,dst_node_id,edges) VALUES(1,2,'[[1,2]]')")
+            .execute(&pool)
+            .await?;
+        let context = context(pool.clone());
+        let (tx, rx) = mpsc::channel(16);
+        setup_route_notification(context.db_pool.clone(), tx).await;
+        spawn_db_sync(
+            context.db_pool.clone(),
+            context.nodes.clone(),
+            rx,
+            context.config.flow_transport,
+        );
+        let mut first = join(&context, 1, "192.0.2.1:1").await;
+        assert!(matches!(read_control(&mut first).await, StartUp { .. }));
+        assert!(matches!(read_control(&mut first).await, InstallRoutes{routes} if routes.len()==1));
+        assert!(matches!(
+            read_control(&mut first).await,
+            InstallGroupDirectory { .. }
+        ));
+        sqlx::query("DELETE FROM routes").execute(&pool).await?;
+        assert_eq!(
+            read_control(&mut first).await,
+            InstallRoutes { routes: vec![] }
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "postgres-tests")]
+    #[sqlx::test]
+    async fn updates_during_join_follow_the_snapshot(pool: Pool<Postgres>) -> AnyResult<()> {
+        use nextmini_messages::ControllerToDataplane::*;
+        crate::db::apply_schema(&mut *pool.acquire().await?).await?;
+        let mut transaction = pool.begin().await?;
+        sqlx::query("LOCK TABLE routes IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *transaction)
+            .await?;
+        let context = context(pool);
+        let mut node = join(&context, 1, "192.0.2.1:1").await;
+        assert!(matches!(read_control(&mut node).await, StartUp { .. }));
+        let probe = ProbeLink {
+            remote_node_id: 2,
+            probe_id: 42,
+            probe_bytes: 1000,
+        };
+        context.nodes.send(1, encode(&probe)?).await?;
+        sqlx::query("INSERT INTO routes (src_node_id,dst_node_id,edges) VALUES(1,2,'[[1,2]]')")
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        assert!(
+            matches!(read_control(&mut node).await, InstallRoutes {routes} if routes.len() == 1)
+        );
+        assert_eq!(
+            read_control(&mut node).await,
+            InstallGroupDirectory { groups: vec![] }
+        );
+        assert_eq!(read_control(&mut node).await, probe);
+        Ok(())
+    }
+
     #[test]
     fn resets_database_only_on_explicit_request() {
         for env in [None, Some("0"), Some("no"), Some("false"), Some("typo")] {
@@ -1288,7 +1497,8 @@ mod tests {
         }];
         let members = HashSet::from([3u32]);
 
-        let payload = encode_group_routes_snapshot_payload(42, 1, &trees, 99, &members)
+        let message = group_routes_snapshot(42, 1, &trees, 99, &members).unwrap();
+        let payload = rmp_serde::to_vec(&message)
             .expect("snapshot payload should encode even when routes are empty");
         let decoded: ControllerToDataplane =
             rmp_serde::from_slice(&payload).expect("snapshot payload should decode");
