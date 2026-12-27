@@ -1,0 +1,37 @@
+[package]
+name = "nextmini-tcp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The upstream unit tests require Fuchsia's platform. Exercise the adapter
+# and the imported state machine together through tests/endpoint.rs.
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+arrayvec = "0.7.6"
+assert_matches = "1.5.0"
+derivative = { version = "2.2.0", features = ["use_core"] }
+log = { version = "0.4.29", features = ["kv", "std"] }
+rand.workspace = true
+thiserror = "2.0.18"
+
+# Keep the whole Fuchsia support set, including transitive crates, at the
+# versions checked against the revision in README.md.
+diagnostics-traits = "=0.1.0"
+explicit = "=0.1.0"
+fuchxia-internet-checksum = "=0.2.0"
+fuchxia-lock-order = "=0.1.0"
+net-types = "=0.1.0"
+net-types-macros = "=0.1.0"
+netstack3-base = "=0.1.0"
+netstack3-hashmap = "=0.1.0"
+netstack3-sync = "=0.1.0"
+netstack3-trace = "=0.1.0"
+packet = { package = "fuchxia-packet", version = "=0.1.0" }
+packet-formats = "=0.1.0"
+replace-with = { package = "fuchxia-replace-with", version = "=0.1.0" }

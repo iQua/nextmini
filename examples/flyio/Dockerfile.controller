@@ -9,6 +9,7 @@ WORKDIR /app
 FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
 COPY messages ./messages
+COPY tcp ./tcp
 COPY controller ./controller
 COPY dataplane ./dataplane
 COPY cert-gen ./cert-gen
@@ -28,6 +29,7 @@ RUN cargo chef cook --locked --release -p controller -p cert-gen --recipe-path r
 # Build application
 COPY Cargo.toml Cargo.lock ./
 COPY messages ./messages
+COPY tcp ./tcp
 COPY controller ./controller
 COPY dataplane ./dataplane
 COPY cert-gen ./cert-gen

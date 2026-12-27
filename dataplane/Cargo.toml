@@ -23,7 +23,8 @@ hex = { version = "0.4.3", optional = true }
 jumphash = "0.1.10"
 network-interface = "2.0.5"
 nextmini-messages.workspace = true
-rand = "0.10.5"
+nextmini-tcp.workspace = true
+rand.workspace = true
 raptorq = "2.0.2"
 rmp-serde.workspace = true
 s2n-quic = "1.94.0"
