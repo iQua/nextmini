@@ -142,11 +142,7 @@ password = ""
         if self.protocol == "quic":
             run("cert-gen", cwd=self.lab.path)
         self._controller()
-        if self.mesh:
-            with ThreadPoolExecutor(self.size) as pool:
-                self.nodes = list(pool.map(self._node, range(self.size)))
-        else:
-            self.nodes = [self._node(i) for i in range(self.size)]
+        self._start_nodes([None] * self.size)
 
     def _postgres(self):
         # Only this namespace can reach the temporary trust-authenticated cluster.
@@ -179,6 +175,13 @@ password = ""
         self.controller.wait_for(
             lambda: f"listening on port {self.port}" in self.controller.logs(), "controller"
         )
+
+    def _start_nodes(self, ports):
+        if self.mesh:
+            with ThreadPoolExecutor(self.size) as pool:
+                self.nodes = list(pool.map(self._node, range(self.size), ports))
+        else:
+            self.nodes = [self._node(i, port) for i, port in enumerate(ports)]
 
     def _node(self, i, port=None):
         host = self.hosts[i]
@@ -252,7 +255,7 @@ tun_interface_name = "nm0"
         for node in self.nodes:
             node.stop(kill=True)
         self.restart_controller()
-        self.nodes = [self._node(i, port) for i, port in enumerate(ports)]
+        self._start_nodes(ports)
 
 
 def adapter(name):

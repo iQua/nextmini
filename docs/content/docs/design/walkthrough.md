@@ -583,8 +583,7 @@ async fn handle_connection(
 
 Inside the connection handler, `DataplaneToController::StartUp` drives node onboarding:
 
-- reserve node id in `node_ws`
-- upsert node metadata into DB
+- upsert node metadata into DB, then list the node in `node_ws`; other nodes read its address only after that
 - build/send `ControllerToDataplane::StartUp`, while messages from other tasks to this node wait
 - send `AddNode` for neighbors
 - send `InstallRoutes`

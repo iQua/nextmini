@@ -278,6 +278,13 @@ async fn handle_connection(
                             node_id, private_network_addr, public_network_addr
                         );
 
+                        let new_node = Node {
+                            id: node_id as i32,
+                            private_network_name: private_network_name.clone(),
+                            private_network_addr,
+                            public_network_addr,
+                        };
+
                         // checks if the node ID is already used and registers immediately
                         let (connected_node_count, mut startup_writer) = {
                             let mut node_ws_guard = node_ws.write().await;
@@ -289,6 +296,32 @@ async fn handle_connection(
                                 );
 
                                 continue;
+                            }
+
+                            // Saves the address before the node counts as connected. Its neighbours would
+                            // otherwise read the address of its last run.
+                            if let Err(e) = sqlx::query(
+                                r#"
+                                INSERT INTO nodes (id, private_network_name, private_network_addr, public_network_addr)
+                                VALUES ($1, $2, $3, $4)
+                                ON CONFLICT (id) DO UPDATE SET
+                                    private_network_name = EXCLUDED.private_network_name,
+                                    private_network_addr = EXCLUDED.private_network_addr,
+                                    public_network_addr = EXCLUDED.public_network_addr
+                                "#,
+                            )
+                            .bind(new_node.id)
+                            .bind(&new_node.private_network_name)
+                            .bind(&new_node.private_network_addr)
+                            .bind(&new_node.public_network_addr)
+                            .execute(&*db_pool)
+                            .await
+                            {
+                                error!(
+                                    "Failed to save the address of node {}: {}. Closing its connection.",
+                                    node_id, e
+                                );
+                                break;
                             }
 
                             // Holds back other tasks' messages, which must not overtake the StartUp
@@ -307,45 +340,13 @@ async fn handle_connection(
                             (count_after_insert, startup_writer)
                         };
 
-                        // note: We keep nodes in node_ws even if setup fails. The websocket connection is established, so the
-                        // node is considered connected even if configuration failed.
+                        // note: We keep nodes in node_ws even if a later step fails. The websocket connection is established, so
+                        // the node is considered connected.
 
-                        // checks if the node ID is correct
                         info!(
                             "Registered new node {} with private address {} and public address {}.",
-                            node_id, private_network_addr, public_network_addr,
+                            node_id, new_node.private_network_addr, new_node.public_network_addr,
                         );
-
-                        let new_node = Node {
-                            id: node_id as i32,
-                            private_network_name: private_network_name.clone(),
-                            private_network_addr,
-                            public_network_addr,
-                        };
-
-                        // inserts the new node into the database
-                        match sqlx::query(
-                            r#"
-                            INSERT INTO nodes (id, private_network_name, private_network_addr, public_network_addr)
-                            VALUES ($1, $2, $3, $4)
-                            ON CONFLICT (id) DO UPDATE SET
-                                private_network_name = EXCLUDED.private_network_name,
-                                private_network_addr = EXCLUDED.private_network_addr,
-                                public_network_addr = EXCLUDED.public_network_addr
-                            "#,
-                        )
-                        .bind(new_node.id)
-                        .bind(&new_node.private_network_name)
-                        .bind(&new_node.private_network_addr)
-                        .bind(&new_node.public_network_addr)
-                        .execute(&*db_pool)
-                        .await {
-                            Ok(_) => info!("Node {} added to database", node_id),
-                            Err(e) => {
-                                error!("Failed to insert node {} into database: {}. Continuing with partial setup.", node_id, e);
-                                // Don't remove from node_ws - the websocket is connected
-                            }
-                        }
 
                         // finds the node specification for the current node
                         let node_spec = config
@@ -1597,8 +1598,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn sends_the_startup_reply_before_messages_from_other_tasks() {
-        // This socket stands in for the database. A registration waits for it once the node is listed.
+    async fn a_node_is_not_connected_before_its_address_is_saved() {
+        // This socket stands in for the database.
         let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
@@ -1631,26 +1632,20 @@ mod tests {
         };
         let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
 
-        let first = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             node.send(request).await.unwrap();
-            let (registration, _) = database.accept().await.unwrap();
-            let other = rmp_serde::to_vec(&ControllerToDataplane::TopologyReady).unwrap();
-            // Another task sends as soon as it can. Only then does the registration go on.
-            let (sent, ()) = tokio::join!(
-                biased;
-                async { node_ws.read().await[&1].lock().await.send(Message::binary(other)).await },
-                async { drop(registration) },
-            );
-            sent.unwrap();
-            node.next().await.unwrap().unwrap().into_data()
+            let (query, _) = database.accept().await.unwrap();
+            let connected = node_ws.try_read().is_ok_and(|nodes| nodes.contains_key(&1));
+            assert!(!connected, "others can read the address of its last run");
+
+            // A node whose address cannot be saved is turned away.
+            drop(query);
+            let reply = node.next().await;
+            assert!(!matches!(reply, Some(Ok(_))), "{reply:?}");
+            assert!(node_ws.read().await.is_empty());
         })
         .await
-        .expect("the registration and the other task finish");
-        let first: ControllerToDataplane = rmp_serde::from_slice(&first).unwrap();
-        assert!(
-            matches!(first, ControllerToDataplane::StartUp { node_id: 1, .. }),
-            "the node received {first:?} first"
-        );
+        .expect("the registration ends when the database fails");
     }
 
     #[test]
