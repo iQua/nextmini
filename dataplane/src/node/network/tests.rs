@@ -208,6 +208,18 @@ async fn max_accepts_a_socks_request_past_partial_max_and_socks_handshakes() {
     idle_socks.write_all(&[5, 1]).await.unwrap();
     let mut invalid = TcpStream::connect(addr).await.unwrap();
     invalid.write_all(&[0xff]).await.unwrap();
+    let mut peer = socks(addr, addr.port()).await;
+    expect_reply(&mut peer, 4).await;
+    assert_eq!(
+        timeout(WAIT, invalid.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+async fn socks(addr: SocketAddr, port: u16) -> TcpStream {
     let mut peer = TcpStream::connect(addr).await.unwrap();
     peer.write_all(&[5, 1, 0]).await.unwrap();
     let mut response = [0; 2];
@@ -216,23 +228,146 @@ async fn max_accepts_a_socks_request_past_partial_max_and_socks_handshakes() {
         .expect("max listener blocked")
         .unwrap();
     assert_eq!(response, [5, 0]);
-    let [high, low] = addr.port().to_be_bytes();
+    let [high, low] = port.to_be_bytes();
     peer.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, high, low])
         .await
         .unwrap();
+    peer
+}
+
+async fn expect_reply(peer: &mut TcpStream, code: u8) {
     let mut reply = [0; 10];
     timeout(WAIT, peer.read_exact(&mut reply))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reply, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(
-        timeout(WAIT, invalid.read(&mut [0]))
+    assert_eq!(reply, [5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
+}
+
+// The outside client and server both use loopback (ID 1). Only the forward path exists.
+async fn max_node(node_id: usize, next: usize, peer: Option<SocketAddr>) -> SocketAddr {
+    let processors = ProcessorHandle::new(LocalConfig {
+        node_id,
+        external_base_addr: [127, 0, 0, 0].into(),
+        num_packet_processors: 1,
+        ..Default::default()
+    });
+    if let Some(addr) = peer {
+        processors.add_node_address(next, addr.to_string()).await;
+    }
+    processors
+        .update_routing_table(vec![RoutingTableEntry {
+            route_id: 7,
+            src_node_id: 1,
+            dst_node_id: 1,
+            next_hops: vec![next],
+            forward_mode: RouteForwardingMode::Unicast,
+        }])
+        .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { TcpMaxServer::new(processors).serve(listener).await });
+    addr
+}
+
+#[tokio::test]
+async fn max_socks_reports_the_outside_connection_directly_and_over_two_and_three_nodes() {
+    let mut entry = max_node(4, 1, None).await;
+    for node in (2..=4).rev() {
+        if node != 4 {
+            entry = max_node(node, node + 1, Some(entry)).await;
+        }
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut client = socks(entry, port).await;
+        let (mut socket, _) = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+        socket.write_u8(42).await.unwrap();
+        expect_reply(&mut client, 0).await;
+        assert_eq!(client.read_u8().await.unwrap(), 42);
+        client.write_u8(99).await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), 99);
+        drop(server);
+        expect_reply(&mut socks(entry, port).await, 5).await;
+    }
+}
+
+#[tokio::test]
+async fn max_socks_keeps_listening_while_seventy_flows_wait_for_the_last_node() {
+    let last = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = max_node(3, 4, Some(last.local_addr().unwrap())).await;
+    let entry = max_node(2, 3, Some(relay)).await;
+    let mut pending = Vec::new();
+    timeout(WAIT, async {
+        for _ in 0..=70 {
+            let client = socks(entry, last.local_addr().unwrap().port()).await;
+            let (mut peer, _) = last.accept().await.unwrap();
+            assert_eq!(
+                client.try_read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let mut bytes = [0; 42];
+            peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!((bytes[7], bytes[13], bytes[29]), (7, 63, 2));
+            pending.push((client, peer));
+        }
+    })
+    .await
+    .unwrap();
+    let (mut client, mut peer) = pending.pop().unwrap();
+    peer.write_all(&[0, 42]).await.unwrap();
+    expect_reply(&mut client, 0).await;
+    assert_eq!(client.read_u8().await.unwrap(), 42);
+    for (code, expected) in [(1, 1), (2, 2), (4, 4), (5, 5), (255, 1)] {
+        let (mut client, mut peer) = pending.pop().unwrap();
+        peer.write_u8(code).await.unwrap();
+        expect_reply(&mut client, expected).await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    expect_reply(&mut pending[0].0, 1).await;
+}
+
+#[tokio::test]
+async fn max_rejects_wrong_endpoints_and_forms_before_dialing() {
+    use crate::node::header::{CONTROL, Header, TEST_HEADER};
+    let local = max_node(1, 1, None).await;
+    let exit = max_node(2, 1, None).await;
+    let relay = max_node(3, 2, Some(exit)).await;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let [hi, lo] = server.local_addr().unwrap().port().to_be_bytes();
+    let header = Header {
+        kind: CONTROL,
+        path: 7,
+        destination: 1,
+        ..TEST_HEADER
+    };
+    let wrong_source = Header {
+        source: 9,
+        ..header
+    };
+    for (addr, form, dst, h, expected) in [
+        (local, 2, 1, header, Some(2)),
+        (exit, 2, 9, header, Some(4)),
+        (exit, 3, 1, header, None),
+        (relay, 2, 1, Header { hops: 1, ..header }, Some(4)),
+        (relay, 2, 1, Header { path: 8, ..header }, Some(4)),
+        (relay, 3, 1, Header { path: 8, ..header }, None),
+        (relay, 2, 1, wrong_source, Some(4)),
+    ] {
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_u8(6).await.unwrap();
+        peer.write_all(&h.to_bytes()).await.unwrap();
+        peer.write_all(&[form, 127, 0, 0, 1, 127, 0, 0, dst, 1, 2, hi, lo])
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        timeout(WAIT, peer.read_to_end(&mut reply))
             .await
             .unwrap()
-            .unwrap(),
-        0
-    );
+            .unwrap();
+        assert_eq!(reply, expected.as_slice());
+    }
 }
 
 // Use fresh credentials for real loopback QUIC connections, without relying on

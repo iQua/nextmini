@@ -54,6 +54,15 @@ Kind `0x88B5` carries one encoded lossless frame of up to 65,479 bytes. The labe
 
 Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first byte after the header. The other control forms and unsupported kinds are counted and skipped. A bad length, a wrong constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
 
+### Flow openings
+
+Max-mode TCP connections and split TCP streams start with 42 bytes in network byte order. Byte 0 is `06`. Bytes 1–28 hold the header above with kind `0x88B6` and a nonzero path. Byte 29 is the form. Bytes 30–37 hold the source and destination IPv4 addresses, followed by the two 16-bit ports in the same order. Upgrade all nodes together. The old 17-byte opening is rejected.
+
+The source chooses the path and writes 64 hops. A relay checks the path number and endpoints, subtracts one hop and copies the form, addresses and ports unchanged. It needs at least two hops left to forward. The last node checks the addresses against the path. Replies use the same connection even without a reverse route.
+
+- Form 2 carries one TCP byte stream. The far end sends one byte before any payload, with `00` for connected, `01` for failure, `02` for denied, `04` for unreachable or `05` for refused. Each direction then carries plain bytes.
+- Form 3 carries IPv4 packets from a max-mode source to another node. Each packet has a four-byte length followed by the packet itself. There is no answer byte. A relay closes the connection if the next hop is an outside server or the path fails.
+
 ### QUIC threads on Linux
 
 A standalone Linux node uses one thread per QUIC socket. Each link the node dials runs its socket, reader, writer and scheduler together. Dialing 64 neighbors takes 64 threads, plus one thread per listening socket. All links accepted on one socket share its thread. The controller, sessions and connector stay on the ordinary Tokio workers.
@@ -141,11 +150,13 @@ Max mode has these limits:
 
 With TCP links, nodes accept max-mode connections on `max_server_port`. The same port serves the SOCKS5 proxy, which carries traffic between a client and a server outside the topology. The port does not authenticate anyone, so a node listens on it only if the experiment has a node in max mode or a configured route whose ends lie outside the topology. Use such experiments on networks where you trust every host.
 
+The proxy allows ten seconds to connect and receive the form 2 answer before replying to the client. A relay passes the answer through the splice. The last node connects directly to the outside server and sends it only application bytes. This also applies when the proxy itself is the last node. A path ending at a dataplane node returns `02` for form 2.
+
 ## Split TCP
 
 With QUIC links, an application can use its node's [SOCKS5 proxy](/docs/config/controller#node-specifications) to reach a server at a node's virtual IPv4 address. The proxy accepts unauthenticated `CONNECT` requests on loopback. Other traffic stays on the ordinary links.
 
-The first node terminates the application's TCP connection. At each hop, the connector selects one neighbor. Flows to that neighbor share a separate QUIC connection. Each gets its own bidirectional stream. Replies follow the same streams in reverse. The last node connects only to its own virtual address. **The server sees the last node's address.** Firewall rules on the TUN interface do not see this local connection.
+The first node terminates the application's TCP connection and selects the path. Each relay follows the path and label in the form 2 opening. Flows to the same neighbor share a separate QUIC connection. Each gets its own bidirectional stream. Replies follow the same streams in reverse. The last node connects only to its own virtual address. **The server sees the last node's address.** Firewall rules on the TUN interface do not see this local connection.
 
 The proxy waits for the result of the last node's TCP connection attempt before replying. The last node has 5 seconds to connect. Each upstream node allows 10 seconds in total to obtain a connection and stream and receive the reply. SOCKS5 reports success as `00`, a refusal as `05`, an unreachable next hop or missing route as `04`, a disallowed destination as `02` and a timeout or other failure as `01`.
 

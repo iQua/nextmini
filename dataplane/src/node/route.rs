@@ -12,7 +12,7 @@ use nextmini_messages::{
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::flow;
-use crate::node::header::{Header, IPV4, LOSSLESS};
+use crate::node::header::{CONTROL, Header, IPV4, LOSSLESS};
 use crate::node::packet::Packet;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
@@ -246,7 +246,8 @@ impl RoutingTable {
     }
 
     /// Returns the next hops for a flow, supporting multicast fan-out.
-    pub fn get_next_hops_by_flow(
+    #[cfg(test)]
+    fn get_next_hops_by_flow(
         &mut self,
         flow_id: FlowId,
         flowstats_reporter: Option<&FlowStatsReporterHandle>,
@@ -255,7 +256,8 @@ impl RoutingTable {
     }
 
     /// Returns the next hops for a flow, optionally forcing a multicast tree id.
-    pub fn get_next_hops_by_flow_and_tree(
+    #[cfg(test)]
+    fn get_next_hops_by_flow_and_tree(
         &mut self,
         flow_id: FlowId,
         tree_id: Option<u16>,
@@ -356,6 +358,15 @@ impl RoutingTable {
         if header.path == 0 || !matches!(header.kind, IPV4 | LOSSLESS) {
             return Err("invalid packet path");
         }
+        let path = self.lookup(header)?;
+        if header.kind == LOSSLESS {
+            *flow_id = self.lossless_flow_id(path.key, header.label)?;
+        }
+        path.for_label(header.path as usize, header.label)
+            .map_err(|_| "invalid next hop")
+    }
+
+    fn lookup(&self, header: Header) -> Result<&RouteHops, &'static str> {
         let number = header.path as usize;
         let path = self.paths.get(&number).ok_or("unknown path")?;
         if path.key.endpoints() != (header.source as usize, header.destination as usize) {
@@ -364,11 +375,14 @@ impl RoutingTable {
         if path.nodes.is_empty() {
             return Err("empty path");
         }
-        if header.kind == LOSSLESS {
-            *flow_id = self.lossless_flow_id(path.key, header.label)?;
-        }
-        path.for_label(number, header.label)
-            .map_err(|_| "invalid next hop")
+        Ok(path)
+    }
+
+    pub(crate) fn external_server(&self, header: Header, id: FlowId, next: NodeId) -> bool {
+        let base = self.config.external_base_addr.to_bits();
+        next == header.destination as usize
+            && base.checked_add(header.destination) == Some(id.dst_ip().to_bits())
+            && self.matches_inner(header, id)
     }
 
     pub(crate) fn matches_inner(&self, header: Header, flow_id: FlowId) -> bool {
@@ -475,23 +489,30 @@ impl RoutingTable {
     }
 
     /// A connection has one next hop even on a route with several sinks.
+    pub(crate) fn opening(
+        &mut self,
+        flow_id: FlowId,
+        incoming: Option<Header>,
+        flowstats_reporter: Option<&FlowStatsReporterHandle>,
+    ) -> Result<(Header, NodeId), String> {
+        let (mut header, hops) = if let Some(h) = incoming {
+            (h, self.lookup(h)?.for_label(h.path as usize, h.label)?)
+        } else {
+            self.choose_path(flow_id, None, flowstats_reporter)?
+        };
+        if hops.is_empty() {
+            return Err("No next hop(s) available.".into());
+        }
+        header.kind = CONTROL;
+        Ok((header, hops[(header.label % hops.len() as u64) as usize]))
+    }
+
     pub fn get_next_hop_by_flow(
         &mut self,
         flow_id: FlowId,
-        flowstats_reporter: Option<&FlowStatsReporterHandle>,
+        reporter: Option<&FlowStatsReporterHandle>,
     ) -> Result<NodeId, String> {
-        let hops = self.get_next_hops_by_flow(flow_id, flowstats_reporter)?;
-        match hops.as_slice() {
-            [] => Err("No next hop(s) available.".into()),
-            [hop] => Ok(*hop),
-            _ => {
-                let label = self
-                    .cache
-                    .get(&flow_id)
-                    .map_or_else(|| flow_label(flow_id), |s| s.label);
-                Ok(hops[(label % hops.len() as u64) as usize])
-            }
-        }
+        self.opening(flow_id, None, reporter).map(|(_, node)| node)
     }
 }
 
@@ -864,6 +885,11 @@ mod tests {
             if source.get_next_hop_by_flow(flow, None).unwrap() == 6 {
                 let hop = transit.get_next_hop_by_flow(flow, None).unwrap();
                 assert_eq!(source.cache[&flow].number, hop + 10);
+                let (header, _) = source.opening(flow, None, None).unwrap();
+                let other = if hop == 3 { 14 } else { 13 };
+                transit.pin_route_for_flow(flow, other).unwrap();
+                let relayed = transit.opening(flow, Some(header), None).unwrap();
+                assert_eq!(relayed, (header, hop));
                 used[hop - 3] = true;
             }
         }

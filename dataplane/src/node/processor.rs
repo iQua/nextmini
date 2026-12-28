@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ahash::AHashMap;
 use jumphash::JumpHasher;
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::SendError;
@@ -28,6 +27,7 @@ use crate::node::connector::Connector;
 use crate::node::connector::ConnectorMessage;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::flow::{UserSpaceSender, UserSpaceServer};
+use crate::node::header::Header;
 use crate::node::home::{self, Changes, Homes};
 use crate::node::local::interface::LocalInterfaceHandle;
 use crate::node::network::framing::Drops;
@@ -621,28 +621,16 @@ impl ProcessorHandle {
     pub(super) async fn route_flow(
         &self,
         flow_id: FlowId,
+        header: Option<Header>,
     ) -> (super::connector::FlowRoute, Option<NodeId>) {
         let (reply, route) = tokio::sync::oneshot::channel();
         let _ = self
             .connector_message_sender()
-            .send(ConnectorMessage::RouteFlow { flow_id, reply })
+            .send(ConnectorMessage::RouteFlow(flow_id, header, reply))
             .await;
         route
             .await
             .unwrap_or((super::connector::FlowRoute::None, None))
-    }
-
-    pub async fn inbound_max_request(&self, flow_id: FlowId, stream: TcpStream) {
-        if let Err(e) = self
-            .connector_message_sender()
-            .send(ConnectorMessage::InboundMaxRequest(flow_id, stream))
-            .await
-        {
-            error!(
-                "Error sending the InboundMaxRequest message to the connector: {}",
-                e
-            );
-        }
     }
 }
 

@@ -23,11 +23,13 @@ use tracing::{debug, warn};
 
 use super::listener::{serve_tcp, startup_failed};
 use super::quic::{self, StartResult};
+use super::tcp_max::STREAM;
 use super::{socks5, tcp_max};
 use crate::node::config::LocalConfig;
 use crate::node::connector::FlowRoute;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
+use crate::node::header::Header;
 use crate::node::home::Home;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
@@ -41,10 +43,10 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const FIN_GRACE: Duration = Duration::from_secs(3);
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
-const FAILED: u8 = 1;
-const DENIED: u8 = 2;
-const UNREACHABLE: u8 = 4;
-const REFUSED: u8 = 5;
+pub(crate) const FAILED: u8 = 1;
+pub(crate) const DENIED: u8 = 2;
+pub(crate) const UNREACHABLE: u8 = 4;
+pub(crate) const REFUSED: u8 = 5;
 
 fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits> {
     // s2n batches MAX_STREAMS and MAX_DATA updates in tenths. Without spare
@@ -191,7 +193,7 @@ impl Flows {
                 );
                 let client = Side::tcp(tcp)?;
                 // Release the five-second handshake slot before waiting for a dial or stream.
-                tokio::spawn(entry.route(id, client));
+                tokio::spawn(entry.route(id, None, client));
                 Ok(())
             }
         })
@@ -202,13 +204,12 @@ impl Flows {
         let Some(Socket::Quic(stream)) = &mut incoming.0 else {
             return;
         };
-        let Ok(Ok(id)) = timeout(HANDSHAKE, tcp_max::read_opening(&mut stream.read)).await else {
+        let Ok(Ok((header, STREAM, id))) =
+            timeout(HANDSHAKE, tcp_max::read_opening(&mut stream.read)).await
+        else {
             return;
         };
-        if id as u32 != 0 {
-            return;
-        }
-        self.route(id, incoming).await;
+        self.route(id, Some(header), incoming).await;
     }
 
     fn virtual_ip(&self, ip: Ipv4Addr) -> bool {
@@ -216,13 +217,13 @@ impl Flows {
         ip.to_bits() > base && (ip.to_bits() ^ base) & self.config.local_netmask.to_bits() == 0
     }
 
-    async fn route(self: Arc<Self>, id: FlowId, incoming: Side) {
+    async fn route(self: Arc<Self>, id: FlowId, header: Option<Header>, incoming: Side) {
         let deadline = Instant::now() + OPEN_TIMEOUT;
         if !self.virtual_ip(id.dst_ip()) || !self.virtual_ip(id.src_ip()) || id.dst_port() == 0 {
             self.run(id, incoming, Err(DENIED), None, deadline).await;
             return;
         }
-        match timeout_at(deadline, self.processors.route_flow(id)).await {
+        match timeout_at(deadline, self.processors.route_flow(id, header)).await {
             Ok((route, previous)) => self.dispatch(id, incoming, route, previous, deadline).await,
             Err(_) => self.run(id, incoming, Err(FAILED), None, deadline).await,
         }
@@ -239,9 +240,9 @@ impl Flows {
         let next = match &mut route {
             FlowRoute::None => Err(UNREACHABLE),
             FlowRoute::Here => Ok(None),
-            FlowRoute::Next(peer, link) => {
+            FlowRoute::Next(peer, header, link) => {
                 match timeout_at(deadline, link.wait_for(Option::is_some)).await {
-                    Ok(Ok(value)) => Ok(value.clone().map(|link| (*peer, link))),
+                    Ok(Ok(value)) => Ok(value.clone().map(|link| (*peer, *header, link))),
                     Ok(Err(_)) => Err(UNREACHABLE),
                     Err(_) => Err(FAILED),
                 }
@@ -249,7 +250,7 @@ impl Flows {
         };
         // Relays stay on the incoming socket. Move only the proxy's TCP client.
         let home = match &next {
-            Ok(Some((_, link))) if incoming.is_tcp() => Some(link.home.clone()),
+            Ok(Some((_, _, link))) if incoming.is_tcp() => Some(link.home.clone()),
             _ => None,
         };
         let flow = async move {
@@ -268,18 +269,18 @@ impl Flows {
         self: Arc<Self>,
         id: FlowId,
         mut a: Side,
-        mut next: Result<Option<(NodeId, FlowLink)>, u8>,
+        mut next: Result<Option<(NodeId, Header, FlowLink)>, u8>,
         previous: Option<NodeId>,
         deadline: Instant,
     ) {
         let mut report = Report::new(&self, id);
         let outgoing = match &mut next {
-            Ok(Some((node, link))) => {
+            Ok(Some((node, header, link))) => {
                 report.up.peer = Some(*node);
                 if a.rebind_client().is_err() {
                     return;
                 }
-                link.open(id, deadline).await
+                link.open(*header, id, deadline).await
             }
             Ok(None) if id.dst_ip() == self.config.local_address => connect_server(id).await,
             Ok(None) => Err(DENIED),
@@ -319,7 +320,7 @@ impl Flows {
 }
 
 impl FlowLink {
-    async fn open(&mut self, id: FlowId, deadline: Instant) -> Result<Side, u8> {
+    async fn open(&mut self, header: Header, id: FlowId, deadline: Instant) -> Result<Side, u8> {
         let request = async {
             // A cancelled s2n opener keeps its place in the wake queue. Re-poll
             // this same handle if a timed-out flow took the only wakeup.
@@ -333,7 +334,7 @@ impl FlowLink {
             let Some(Socket::Quic(stream)) = &mut side.0 else {
                 unreachable!()
             };
-            tcp_max::write_opening(&mut stream.write, id)
+            tcp_max::write_opening(&mut stream.write, header, STREAM, id)
                 .await
                 .map_err(|_| UNREACHABLE)?;
             let code = stream.read.read_u8().await.map_err(|_| UNREACHABLE)?;
@@ -817,6 +818,19 @@ mod tests {
         assert!(end.unwrap_err().is_cancelled());
     }
 
+    const PATH: Header = Header {
+        kind: crate::node::header::CONTROL,
+        path: 21,
+        source: 2,
+        destination: 1,
+        ..crate::node::header::TEST_HEADER
+    };
+
+    async fn expect_opening(stream: &mut BidirectionalStream, flow: FlowId) {
+        let opening = tcp_max::read_opening(stream).await.unwrap();
+        assert_eq!(opening, (PATH, STREAM, flow));
+    }
+
     fn id(port: u16) -> FlowId {
         Packet::flow_id_from_parts([127, 0, 0, 2].into(), 1234, Ipv4Addr::LOCALHOST, port)
     }
@@ -916,7 +930,7 @@ mod tests {
         for code in [0, 1, 2, 4, 5] {
             let (mut client, proxy) = tcp().await;
             let start = Side::tcp(proxy).unwrap();
-            let route = FlowRoute::Next(1, link.clone());
+            let route = FlowRoute::Next(1, PATH, link.clone());
             entry
                 .clone()
                 .dispatch(id(443), start, route, None, Instant::now() + OPEN_TIMEOUT)
@@ -926,11 +940,14 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            let mut header = [0; 17];
+            let mut header = [0; 42];
             request.read_exact(&mut header).await.unwrap();
             assert_eq!(
                 header,
-                [6, 127, 0, 0, 2, 127, 0, 0, 1, 4, 210, 1, 187, 0, 0, 0, 0]
+                [
+                    6, 5, 64, 0x88, 0xb6, 0, 0, 21, 0, 255, 78, 129, 4, 64, 0, 0, 2, 0, 0, 0, 1, 0,
+                    0, 0, 0, 0, 0, 0, 42, 2, 127, 0, 0, 2, 127, 0, 0, 1, 4, 210, 1, 187
+                ]
             );
             assert!(client.read_u8().now_or_never().is_none(), "early success");
             request.write_u8(code).await.unwrap();
@@ -955,7 +972,7 @@ mod tests {
             .add_node_address(1, "bad address".into())
             .await;
         let (mut client, proxy) = tcp().await;
-        entry.route(id(443), Side::tcp(proxy).unwrap()).await;
+        entry.route(id(443), None, Side::tcp(proxy).unwrap()).await;
         reply(&mut client, 4).await;
     }
 
@@ -1014,14 +1031,11 @@ mod tests {
         }
         // This route has a local sink, but the requested address belongs to a different node.
         let mut sender = stream(&link).await;
-        tcp_max::write_opening(&mut sender, id(443).reverse())
+        tcp_max::write_opening(&mut sender, PATH, STREAM, id(443).reverse())
             .await
             .unwrap();
         let mut incoming = peer.accept_bidirectional_stream().await.unwrap().unwrap();
-        assert_eq!(
-            tcp_max::read_opening(&mut incoming).await.unwrap(),
-            id(443).reverse()
-        );
+        expect_opening(&mut incoming, id(443).reverse()).await;
         let task = tokio::spawn(exit.dispatch(
             id(443).reverse(),
             Side::quic(incoming),
@@ -1041,13 +1055,16 @@ mod tests {
         let mut dialer = link.borrow().clone().unwrap();
         let reject = async {
             let mut stream = peer.accept_bidirectional_stream().await.unwrap().unwrap();
-            assert_eq!(tcp_max::read_opening(&mut stream).await.unwrap(), id(80));
+            expect_opening(&mut stream, id(80)).await;
             stream.stop_sending(0u8.into()).unwrap();
             stream.write_u8(REFUSED).await.unwrap();
             stream.close().await.unwrap();
         };
         let (answer, ()) = timeout(WAIT, async {
-            tokio::join!(dialer.open(id(80), Instant::now() + OPEN_TIMEOUT), reject)
+            tokio::join!(
+                dialer.open(PATH, id(80), Instant::now() + OPEN_TIMEOUT),
+                reject
+            )
         })
         .await
         .unwrap();
@@ -1073,12 +1090,12 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let flow_id = id(listener.local_addr().unwrap().port());
         // Select the installed route, then use the connection with the test certificate.
-        let _ = entry.processors.route_flow(flow_id).await;
+        let _ = entry.processors.route_flow(flow_id, None).await;
         entry
             .dispatch(
                 flow_id,
                 Side::tcp(proxy).unwrap(),
-                FlowRoute::Next(1, link.clone()),
+                FlowRoute::Next(1, PATH, link.clone()),
                 None,
                 Instant::now() + OPEN_TIMEOUT,
             )
@@ -1245,13 +1262,13 @@ mod tests {
                 .dispatch(
                     id(80),
                     Side::tcp(proxy).unwrap(),
-                    FlowRoute::Next(1, link.clone()),
+                    FlowRoute::Next(1, PATH, link.clone()),
                     None,
                     Instant::now() + OPEN_TIMEOUT,
                 )
                 .await;
             let mut blocked = peer.accept_bidirectional_stream().await.unwrap().unwrap();
-            assert_eq!(tcp_max::read_opening(&mut blocked).await.unwrap(), id(80));
+            expect_opening(&mut blocked, id(80)).await;
             blocked.write_u8(0).await.unwrap();
             reply(&mut app, 0).await;
             if forgotten {
@@ -1415,7 +1432,7 @@ mod tests {
         let mut excess = link.borrow().clone().unwrap();
         tokio::time::pause();
         {
-            let mut late = std::pin::pin!(excess.open(id(81), Instant::now() + OPEN_TIMEOUT));
+            let mut late = std::pin::pin!(excess.open(PATH, id(81), Instant::now() + OPEN_TIMEOUT));
             assert!((&mut late).now_or_never().is_none());
             tokio::time::advance(Duration::from_secs(9)).await;
             assert!((&mut late).now_or_never().is_none());
@@ -1428,7 +1445,8 @@ mod tests {
         let mut another = link.borrow().clone().unwrap();
         let (polled, pending) = tokio::sync::oneshot::channel();
         let waiting = tokio::spawn(async move {
-            let mut open = std::pin::pin!(another.open(id(80), Instant::now() + OPEN_TIMEOUT));
+            let mut open =
+                std::pin::pin!(another.open(PATH, id(80), Instant::now() + OPEN_TIMEOUT));
             assert!(futures_util::poll!(&mut open).is_pending());
             polled.send(()).unwrap();
             open.await
@@ -1446,7 +1464,7 @@ mod tests {
         let serve = async {
             let mut accepted = peer.accept_bidirectional_stream().await.unwrap().unwrap();
 
-            assert_eq!(tcp_max::read_opening(&mut accepted).await.unwrap(), id(80));
+            expect_opening(&mut accepted, id(80)).await;
 
             accepted.write_u8(0).await.unwrap();
             accepted.close().await.unwrap();
@@ -1469,7 +1487,9 @@ mod tests {
             .port();
         for _ in 0..2 {
             let mut sender = stream(&link).await;
-            tcp_max::write_opening(&mut sender, id(port)).await.unwrap();
+            tcp_max::write_opening(&mut sender, PATH, STREAM, id(port))
+                .await
+                .unwrap();
             let incoming = peer.accept_bidirectional_stream().await.unwrap().unwrap();
             let task = tokio::spawn(exit.clone().hop(Side::quic(incoming)));
             assert_eq!(timeout(WAIT, sender.read_u8()).await.unwrap().unwrap(), 5);
@@ -1652,7 +1672,7 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             listener.local_addr().unwrap().port(),
         );
-        let task = tokio::spawn(local.route(flow, Side::tcp(client).unwrap()));
+        let task = tokio::spawn(local.route(flow, None, Side::tcp(client).unwrap()));
         reply(&mut app, 0).await;
         let (mut server, _) = listener.accept().await.unwrap();
         app.write_all(b"local").await.unwrap();
@@ -1674,13 +1694,15 @@ mod tests {
         let (link2, mut conn2) = pair(FLOW_WINDOW, 2).await;
         let flow = id(443);
         let mut sender = stream(&link1).await;
-        tcp_max::write_opening(&mut sender, flow).await.unwrap();
+        tcp_max::write_opening(&mut sender, PATH, STREAM, flow)
+            .await
+            .unwrap();
         let mut inbound = conn1.accept_bidirectional_stream().await.unwrap().unwrap();
-        assert_eq!(tcp_max::read_opening(&mut inbound).await.unwrap(), flow);
+        expect_opening(&mut inbound, flow).await;
         let task = tokio::spawn(relay.dispatch(
             flow,
             Side::quic(inbound),
-            FlowRoute::Next(1, link2),
+            FlowRoute::Next(1, PATH, link2),
             Some(2),
             Instant::now() + OPEN_TIMEOUT,
         ));
@@ -1689,7 +1711,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(tcp_max::read_opening(&mut sink).await.unwrap(), flow);
+        expect_opening(&mut sink, flow).await;
         assert!(sender.read_u8().now_or_never().is_none());
         sink.write_u8(0).await.unwrap();
         assert_eq!(sender.read_u8().await.unwrap(), 0);
