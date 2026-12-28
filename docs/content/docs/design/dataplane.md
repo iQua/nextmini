@@ -19,6 +19,8 @@ In sequential mode, a flow hash selects a bounded processor queue. Each queue ha
 
 A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. Each packet on the stream still has its own four-byte length and payload.
 
+When a Linux TUN read yields several packets, they share one buffer. Its size is the sum of the packet lengths, including the headers repeated on each segment. A single queued packet can keep that whole buffer alive. A read that yields just one packet allocates only that packet's bytes.
+
 The QUIC reader checks lengths before passing on complete packets. It joins a packet split across reads and discards an incomplete packet at the end of the stream. Runs of seven or more complete packets can share the receive buffer. The reader copies runs that arrive with fewer than seven packets, but one packet can still keep the entire 64 KiB buffer alive if the rest of a longer run is dropped.
 
 A run of *n* packets reserves *n* slots in the channel. The first message holds the packets and the remaining messages hold the other slots. A stopped receiver therefore leaves at most `channel_capacity` packets in the channel, 1,000 by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest.
