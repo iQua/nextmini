@@ -337,10 +337,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_leaves_the_33rd_packet_for_the_next_turn() {
+    async fn writer_takes_256_packets_per_turn_without_a_rate_limit() {
+        assert_writer_round(256, None).await;
+    }
+
+    #[tokio::test]
+    async fn writer_takes_32_packets_per_turn_with_a_rate_limit() {
+        let limit = TokenBucketSpec {
+            rate: 100_000,
+            bucket_size: 100_000,
+        };
+        assert_writer_round(32, Some(limit)).await;
+    }
+
+    async fn assert_writer_round(packets: usize, limit: Option<TokenBucketSpec>) {
         let processors = ProcessorHandle::new(LocalConfig::default());
         let (interface, _peer) = connected_interface(&processors).await;
-        let queue = Arc::new(FifoQueue::new(33));
+        let queue = Arc::new(FifoQueue::new(packets + 1));
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
@@ -348,10 +361,15 @@ mod tests {
             5000,
             b"waiting",
         );
-        for _ in 0..33 {
+        for _ in 0..=packets {
             assert!(queue.enqueue(packet.clone()).is_ok());
         }
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        if let Some(spec) = limit {
+            sender
+                .send(SchedulerWriterMessage::RateLimit(spec))
+                .unwrap();
+        }
         let mut writer = SchedulerWriter::new(
             queue.clone(),
             interface,

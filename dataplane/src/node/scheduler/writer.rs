@@ -9,7 +9,11 @@ use crate::node::scheduler::queue::SchedulerQueue;
 use crate::node::scheduler::sched::SchedulerWriterMessage;
 use crate::node::scheduler::token_bucket::TokenBucket;
 
-const MAX_PAYLOAD_BATCH_PACKETS: usize = 32;
+// Each round ends with a yield. Send more packets per yield on a busy link.
+const MAX_ROUND_PACKETS: usize = 256;
+
+// Keep paced rounds short because rate changes take effect between rounds.
+const MAX_LIMITED_ROUND_PACKETS: usize = 32;
 
 /// The consumer in the scheduler.
 pub struct SchedulerWriter {
@@ -91,9 +95,13 @@ impl SchedulerWriter {
             }
 
             // Collect and send packets from scheduler queues
+            let limit = if self.token_bucket.is_some() {
+                MAX_LIMITED_ROUND_PACKETS
+            } else {
+                MAX_ROUND_PACKETS
+            };
             let mut batch = Vec::new();
-            self.queue
-                .collect_packets(&mut batch, MAX_PAYLOAD_BATCH_PACKETS);
+            self.queue.collect_packets(&mut batch, limit);
             let drained = batch.len();
             self.send_packets(&mut batch).await;
             if drained > 0
