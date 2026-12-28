@@ -31,6 +31,8 @@ The scheduler separates runs before applying the drop policy and FIFO or weighte
 
 Each TUN queue has separate Tokio tasks for reading and writing packets. A local processor first checks for lossless delivery, then sends ordinary traffic for `local_address` to the TUN writer. Other local traffic can go to the Python interface or user-space TCP.
 
+Each TUN reader reports a TCP flow to the statistics task when it first sees data. It reports the flow again on the first data packet at least one second after the previous report. The reader keeps 32 entries. Two flows that hash to the same entry can cause extra reports. The reader reports every FIN and RST immediately and forgets that flow, so a new connection using the same ports can be reported at once. Pure ACKs do not start a flow.
+
 IPv4 fragments share a flow for each address pair. The node forwards them without interpreting their payload as TCP flags, data or lossless options. The destination kernel reassembles the datagram.
 
 Processor lanes receive route and group updates over a broadcast channel. The [max-mode connector](#max-mode) has its own routing table. It receives individual packets in order and hands them to the task that owns each flow's TCP connection. If there is no route, it logs the failure and drops the packet.

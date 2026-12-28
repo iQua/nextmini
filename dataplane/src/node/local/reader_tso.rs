@@ -1,11 +1,12 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 use tun_rs::{AsyncDevice, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
 use crate::node::MAX_MTU;
-use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::controller::flowstats::{FlowStatsReporterHandle, TunReports};
 use crate::node::flow;
 use crate::node::local::interface::ShutdownMessage;
 use crate::node::packet::{MAX_FRAMED_PACKET_SIZE, Packet};
@@ -48,6 +49,7 @@ impl LocalReader {
     }
 
     pub async fn run(&mut self) {
+        let mut reports = TunReports::default();
         loop {
             tokio::select! {
                 // also stops when the handle is gone
@@ -71,7 +73,7 @@ impl LocalReader {
                     };
 
                     // processes each packet
-                    let mut reported = None;
+                    let read_at = Instant::now();
                     let mut packets = Vec::with_capacity(num_packets);
                     for i in 0..num_packets {
                         let packet_size = self.packet_sizes[i];
@@ -90,7 +92,7 @@ impl LocalReader {
                         }
 
                         // reports packet flow stats (app flow start and flow finish if FIN/RST)
-                        self.flowstats_reporter.report_packet(&packet, &mut reported);
+                        reports.report(&self.flowstats_reporter, &packet, read_at);
 
                         packets.push(packet);
                     }

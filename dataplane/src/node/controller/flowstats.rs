@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 #[cfg(test)]
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Instant;
 
 use ahash::AHashMap;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -73,6 +74,50 @@ pub enum FlowStatsMessage {
     FlowFinished(FlowFinished),
 }
 
+// Bound each reader's memory. Collisions cause extra reports, never a missed start.
+const TUN_REPORT_SLOTS: usize = 32;
+// Retry periodically in case another reader saw the previous connection end.
+const TUN_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Each TUN reader remembers its own starts. The reporter still owns flow lifetime.
+#[derive(Default)]
+pub(crate) struct TunReports {
+    slots: [Option<(FlowId, Instant)>; TUN_REPORT_SLOTS],
+    last: usize,
+}
+
+impl TunReports {
+    pub(crate) fn report(
+        &mut self,
+        reporter: &FlowStatsReporterHandle,
+        packet: &Packet,
+        now: Instant,
+    ) {
+        let id = packet.flow_id;
+        let finished = packet.is_tcp_fin_or_rst();
+        // Consecutive packets of the same flow need no hash.
+        if self.slots[self.last].is_none_or(|(flow, _)| flow != id) {
+            if !finished && !packet.is_tcp_data() {
+                return;
+            }
+            self.last = id.hash(self.slots.len());
+        }
+        let slot = &mut self.slots[self.last];
+        if finished {
+            if slot.is_some_and(|(flow, _)| flow == id) {
+                *slot = None;
+            }
+            reporter.report_flow_finished(id, None);
+        } else if slot.is_none_or(|(flow, since)| {
+            flow != id || now.duration_since(since) >= TUN_REPORT_INTERVAL
+        }) && packet.is_tcp_data()
+        {
+            reporter.report_app_flow(id);
+            *slot = Some((id, now));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FlowStatsReporterHandle {
     sender: UnboundedSender<FlowStatsMessage>,
@@ -90,22 +135,6 @@ impl FlowStatsReporterHandle {
         });
 
         Self { sender, config }
-    }
-
-    /// Report packet-related flow stats: app flow start and flow finish (if FIN/RST).
-    ///
-    /// `reported` is the flow that the last data report was for. Pass the same variable for all
-    /// packets of one TUN read, so that a run of data packets is reported once.
-    pub fn report_packet(&self, packet: &Packet, reported: &mut Option<FlowId>) {
-        // checks and reports if a flow has finished (FIN/RST)
-        if packet.is_tcp_fin_or_rst() {
-            self.report_flow_finished(packet.flow_id, None);
-            *reported = None;
-        } else if packet.is_tcp_data() && *reported != Some(packet.flow_id) {
-            // only reports app flow start for packets with payload; ignores zero-payload ACKs
-            self.report_app_flow(packet.flow_id);
-            *reported = Some(packet.flow_id);
-        }
     }
 
     /// Report route assigned for a flow.
@@ -756,56 +785,107 @@ mod tests {
 
     static TEST_TIME_LOCK: Mutex<()> = Mutex::const_new(());
 
+    fn tun_packet(port: u16, payload: &[u8], flags: u8) -> Packet {
+        let (src, dst) = (Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3));
+        let packet = Packet::build_ipv4_tcp_packet(src, port, dst, 5000, payload);
+        let mut bytes = packet.bytes().to_vec();
+        bytes[33] = flags;
+        Packet::from_vec(bytes)
+    }
+
     #[test]
-    fn reports_a_run_of_data_packets_once_and_every_finish() {
-        let (sender, mut receiver) = unbounded_channel();
+    fn tun_reader_reports_data_once_per_second_across_reads() {
+        let (sender, mut rx) = unbounded_channel();
         let reporter = FlowStatsReporterHandle {
             sender,
             config: LocalConfig::default(),
         };
-        let packet = |port, payload: &[u8], flags| {
-            let (src, dst) = (Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3));
-            let packet = Packet::build_ipv4_tcp_packet(src, port, dst, 5000, payload);
-            let mut bytes = packet.bytes().to_vec();
-            bytes[33] = flags;
-            Packet::from_vec(bytes)
-        };
-        const ACK: u8 = 0x10;
-        const FIN: u8 = 0x11;
-
-        let mut reported = None;
-        for packet in [
-            packet(1, b"", ACK),
-            packet(1, b"start", ACK),
-            packet(1, b"more", ACK),
-            packet(1, b"", ACK),
-            packet(1, b"more", ACK),
-            packet(2, b"other flow", ACK),
-            packet(1, b"back", ACK),
-            packet(1, b"end", FIN),
-            packet(1, b"port used again", ACK),
-        ] {
-            reporter.report_packet(&packet, &mut reported);
+        let mut reports = TunReports::default();
+        let first = tun_packet(1, b"data", 0x10);
+        let now = Instant::now();
+        for ms in 0..1000 {
+            reports.report(&reporter, &first, now + Duration::from_millis(ms));
         }
-
-        let mut reports = Vec::new();
-        while let Ok(message) = receiver.try_recv() {
-            reports.push(match message {
-                FlowStatsMessage::AppFlowStart(flow) => (flow.flow_id.src_port(), "start"),
-                FlowStatsMessage::FlowFinished(flow) => (flow.flow_id.src_port(), "finish"),
-                _ => unreachable!(),
-            });
-        }
-        assert_eq!(
-            reports,
-            [
-                (1, "start"),
-                (2, "start"),
-                (1, "start"),
-                (1, "finish"),
-                (1, "start")
-            ]
+        assert!(
+            matches!(rx.try_recv(), Ok(FlowStatsMessage::AppFlowStart(f)) if f.flow_id == first.flow_id)
         );
+        assert!(rx.is_empty());
+        let later = now + Duration::from_secs(1);
+        reports.report(&reporter, &tun_packet(1, b"", 0x10), later);
+        assert!(rx.is_empty());
+        reports.report(&reporter, &first, later);
+        assert!(
+            matches!(rx.try_recv(), Ok(FlowStatsMessage::AppFlowStart(f)) if f.flow_id == first.flow_id)
+        );
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn tun_reader_reports_new_flows_and_reuse_after_fin_or_reset_immediately() {
+        let (sender, mut rx) = unbounded_channel();
+        let reporter = FlowStatsReporterHandle {
+            sender,
+            config: LocalConfig::default(),
+        };
+        let now = Instant::now();
+        let packet = tun_packet(1, b"data", 0x10);
+        let other = tun_packet(2, b"data", 0x10);
+        for finish in [
+            tun_packet(1, b"", Packet::TCP_FIN),
+            tun_packet(1, b"", Packet::TCP_RST),
+            tun_packet(1, b"end", 0x11),
+            tun_packet(1, b"end", 0x14),
+        ] {
+            let mut reports = TunReports::default();
+            reports.report(&reporter, &tun_packet(1, b"", 0x10), now);
+            for p in [&packet, &other] {
+                reports.report(&reporter, p, now);
+                assert!(
+                    matches!(rx.try_recv(), Ok(FlowStatsMessage::AppFlowStart(f)) if f.flow_id == p.flow_id)
+                );
+            }
+            reports.report(&reporter, &finish, now);
+            assert!(
+                matches!(rx.try_recv(), Ok(FlowStatsMessage::FlowFinished(f)) if f.flow_id == packet.flow_id)
+            );
+            reports.report(&reporter, &packet, now);
+            assert!(
+                matches!(rx.try_recv(), Ok(FlowStatsMessage::AppFlowStart(f)) if f.flow_id == packet.flow_id)
+            );
+            reports.report(&reporter, &packet, now);
+            assert!(rx.is_empty());
+        }
+    }
+
+    #[test]
+    fn tun_reader_never_suppresses_a_different_flow_on_a_collision() {
+        let (sender, mut rx) = unbounded_channel();
+        let reporter = FlowStatsReporterHandle {
+            sender,
+            config: LocalConfig::default(),
+        };
+        let mut reports = TunReports::default();
+        let now = Instant::now();
+        let first = tun_packet(1, b"data", 0x10);
+        let slots = reports.slots.len();
+        let key = first.flow_id.hash(slots);
+        let find = |collides| {
+            (2..=u16::MAX)
+                .map(|port| tun_packet(port, b"data", 0x10))
+                .find(|p| (p.flow_id.hash(slots) == key) == collides)
+                .unwrap()
+        };
+        let other = find(false);
+        let collision = find(true);
+        for p in [&first, &other, &first, &collision, &first] {
+            reports.report(&reporter, p, now);
+        }
+        for p in [&first, &other, &collision, &first] {
+            assert!(
+                matches!(rx.try_recv(), Ok(FlowStatsMessage::AppFlowStart(f)) if f.flow_id == p.flow_id)
+            );
+        }
+        assert!(rx.is_empty());
     }
 
     #[tokio::test]

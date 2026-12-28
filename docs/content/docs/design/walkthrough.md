@@ -1330,7 +1330,7 @@ switch because IDs may repeat.
 
 Start in `dataplane/src/node/`. The files below trace a QUIC link in normal mode.
 
-1. **Read from the application.** In `local/interface.rs`, `LocalInterfaceHandle` starts a reader and a writer for each TUN queue. On Linux, `local/reader_tso.rs` can receive several packets in one read. It reports the start of a run of TCP data once and reports each FIN or RST.
+1. **Read from the application.** In `local/interface.rs`, `LocalInterfaceHandle` starts a reader and a writer for each TUN queue. On Linux, `local/reader_tso.rs` can receive several packets in one read. Each reader [remembers recent TCP flow starts](/docs/design/dataplane#local-delivery-and-max-mode) across reads and reports every FIN or RST immediately.
 2. **Select a processor.** In `processor.rs`, `ProcessorHandle` sends consecutive packets on the same path to the same sequential lane. With backpressure off, `run.rs` lets them travel together. Every packet still occupies one channel slot. In [max mode](/docs/design/dataplane#max-mode), the connector receives individual packets.
 3. **Forward to the next hop.** The processor looks up the route in `route.rs`. A run with one remote next hop can travel intact to its scheduler. For multicast with several next hops, the processor handles each packet separately and sends one copy to each hop.
 4. **Schedule the packets.** In `scheduler/reader.rs`, the reader takes a run apart before applying the drop policy and inserting packets into the FIFO or weighted round-robin queue. In `scheduler/writer.rs`, the writer sends at most 32 packets per turn.
