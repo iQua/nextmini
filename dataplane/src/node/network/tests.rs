@@ -349,6 +349,8 @@ async fn max_rejects_wrong_endpoints_and_forms_before_dialing() {
     };
     for (addr, form, dst, h, expected) in [
         (local, 2, 1, header, Some(2)),
+        (exit, 1, 1, header, None),
+        (exit, 4, 1, header, None),
         (exit, 2, 9, header, Some(4)),
         (exit, 3, 1, header, None),
         (relay, 2, 1, Header { hops: 1, ..header }, Some(4)),

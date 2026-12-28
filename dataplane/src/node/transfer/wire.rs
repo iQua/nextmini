@@ -96,15 +96,9 @@ impl Opening {
 
     pub async fn read(r: &mut (impl AsyncRead + Unpin), limit: Duration) -> io::Result<Self> {
         timeout(limit, async {
-            let mut prefix = [0; 42];
-            r.read_exact(&mut prefix).await?;
-            // The max listener must still reject form 4. Check it here, then
-            // let the existing flow parser validate the common prefix.
-            if prefix[29] != FORM {
+            let (header, FORM, endpoints) = tcp_max::read_opening(r).await? else {
                 return Err(InvalidData.into());
-            }
-            prefix[29] = tcp_max::STREAM;
-            let (header, _, endpoints) = tcp_max::read_opening(&mut &prefix[..]).await?;
+            };
             let mut tail = [0; 24];
             r.read_exact(&mut tail).await?;
             let mut fields = &tail[..];

@@ -60,6 +60,12 @@ impl TcpMaxServer {
                     (socks5::request(&mut stream).await?, None)
                 } else {
                     let (header, form, id) = read_opening(&mut stream).await?;
+                    if !matches!(form, STREAM | PACKETS) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "invalid max opening form",
+                        ));
+                    }
                     (id, Some((header, form)))
                 };
                 // Release the handshake slot. The flow task waits for the far end.
@@ -79,6 +85,7 @@ const OPENING_VERSION: u8 = 6;
 pub(crate) const STREAM: u8 = 2;
 pub(crate) const PACKETS: u8 = 3;
 
+/// Each listener checks the returned form before reading its own payload.
 pub(crate) async fn read_opening(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<(Header, u8, FlowId)> {
@@ -92,14 +99,14 @@ pub(crate) async fn read_opening(
     stream.read_exact(&mut bytes).await?;
     let form = bytes[28];
     let header = Header::parse(&bytes)
-        .filter(|h| h.kind == CONTROL && h.path != 0 && matches!(form, STREAM | PACKETS))
+        .filter(|h| h.kind == CONTROL && h.path != 0)
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid flow opening"))?;
     let mut id = [0; 16];
     id[..12].copy_from_slice(&bytes[29..]);
     Ok((header, form, FlowId::from_be_bytes(id)))
 }
 
-pub(super) async fn write_opening(
+pub(crate) async fn write_opening(
     stream: &mut (impl AsyncWrite + Unpin),
     header: Header,
     form: u8,
@@ -394,10 +401,18 @@ mod tests {
         legacy[1..17].copy_from_slice(&id.to_be_bytes());
         assert!(read_opening(&mut &legacy[..]).await.is_err());
         assert!(read_opening(&mut &legacy[..17]).await.is_err());
-        for (index, bad) in [(3, 8), (7, 0), (29, 1), (29, 4)] {
+        for (index, bad) in [(3, 8), (7, 0)] {
             let mut malformed = expected;
             malformed[index] = bad;
             assert!(read_opening(&mut &malformed[..]).await.is_err());
+        }
+        for form in 0..=u8::MAX {
+            let mut opening = expected;
+            opening[29] = form;
+            assert_eq!(
+                read_opening(&mut &opening[..]).await.unwrap(),
+                (header, form, id)
+            );
         }
         server.write_all(&expected).await.unwrap();
         server.write_u8(42).await.unwrap();
