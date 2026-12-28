@@ -435,7 +435,7 @@ mod tests {
             peer.send_to(&handshake, addr).await.unwrap();
             let ProcessorMessage::AddNode {
                 scoped_node,
-                scheduler,
+                mut scheduler,
                 ..
             } = timeout(WAIT, joins.recv()).await.unwrap().unwrap()
             else {

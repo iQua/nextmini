@@ -8,6 +8,7 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 use crate::node::FlowIdExt;
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::network::framing::Drops;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 use crate::node::run::Run;
@@ -40,9 +41,12 @@ pub enum LocalInterfaceMessage {
 pub struct LocalInterfaceHandle {
     shutdown_sender: broadcast::Sender<ShutdownMessage>,
     write_senders: Vec<mpsc::Sender<LocalInterfaceMessage>>,
+    drops: Drops,
 }
 
 impl LocalInterfaceHandle {
+    const DROP_REASON: &str = "TUN writer channel full or closed";
+
     #[cfg(test)]
     pub(crate) fn test_writer() -> (Self, mpsc::Receiver<LocalInterfaceMessage>) {
         let (sender, receiver) = mpsc::channel(8);
@@ -50,6 +54,7 @@ impl LocalInterfaceHandle {
             Self {
                 shutdown_sender: broadcast::channel(1).0,
                 write_senders: vec![sender],
+                drops: Drops::default(),
             },
             receiver,
         )
@@ -71,6 +76,7 @@ impl LocalInterfaceHandle {
             return Self {
                 shutdown_sender,
                 write_senders: Vec::new(),
+                drops: Drops::default(),
             };
         }
 
@@ -88,6 +94,7 @@ impl LocalInterfaceHandle {
             return Self {
                 shutdown_sender,
                 write_senders,
+                drops: Drops::default(),
             };
         }
 
@@ -128,27 +135,28 @@ impl LocalInterfaceHandle {
         Self {
             shutdown_sender,
             write_senders,
+            drops: Drops::default(),
         }
     }
 
-    pub fn write_run(&self, run: Run) {
+    pub fn write_run(&mut self, run: Run) {
         if self.write_senders.is_empty() {
             return;
         }
         let flow_id = run.flow_id;
         let queue = flow_id.hash(self.write_senders.len());
-        let packets = run.count();
         let dropped = run.try_send(
             &self.write_senders[queue],
             LocalInterfaceMessage::WriteRun,
             LocalInterfaceMessage::WritePacket,
         );
         if dropped > 0 {
-            error!(%flow_id, queue, packets, dropped, "TUN writer channel full or closed");
+            self.drops
+                .add(dropped, Self::DROP_REASON, None, Some(flow_id));
         }
     }
 
-    pub fn write_packet(&self, packet: Packet) {
+    pub fn write_packet(&mut self, packet: Packet) {
         if self.write_senders.is_empty() {
             debug!(
                 "Local interface disabled; dropping packet with flow {}.",
@@ -157,14 +165,13 @@ impl LocalInterfaceHandle {
             return;
         }
 
-        let idx = packet.flow_id.hash(self.write_senders.len());
+        let flow_id = packet.flow_id;
+        let idx = flow_id.hash(self.write_senders.len());
         let sender = &self.write_senders[idx];
 
-        if let Err(e) = sender.try_send(LocalInterfaceMessage::WritePacket(packet)) {
-            error!(
-                "Error sending a packet to the local interface writer: {}. Dropped.",
-                e
-            );
+        let message = LocalInterfaceMessage::WritePacket(packet);
+        if sender.try_send(message).is_err() {
+            self.drops.add(1, Self::DROP_REASON, None, Some(flow_id));
         }
     }
 
@@ -297,9 +304,10 @@ mod tests {
         let (sender_a, mut receiver_a) = mpsc::channel(4);
         let (sender_b, mut receiver_b) = mpsc::channel(4);
 
-        let handle = LocalInterfaceHandle {
+        let mut handle = LocalInterfaceHandle {
             shutdown_sender,
             write_senders: vec![sender_a, sender_b],
+            drops: Drops::default(),
         };
 
         let flow_id_a = flow_id_for_bucket(0, 2);
@@ -337,6 +345,7 @@ mod tests {
         let handle = LocalInterfaceHandle {
             shutdown_sender: shutdown_sender.clone(),
             write_senders: Vec::new(),
+            drops: Drops::default(),
         };
         let mut receiver = shutdown_sender.subscribe();
 

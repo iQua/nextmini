@@ -13,6 +13,8 @@ case $mode in
     e2e)
         # The two-tree lossless case uses the dataplane's integration harness.
         build+=(--features nextmini/python-extension)
+        mounts+=(-v "$PWD/examples/ns-lossless/generate.py:/src/examples/ns-lossless/generate.py:ro"
+                 -v "$PWD/utils/test-namespace.py:/src/utils/test-namespace.py:ro")
         args=(-m pytest -p no:cacheprovider -ra testbed)
         ;;
     bench)

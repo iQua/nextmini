@@ -128,10 +128,10 @@ The node rejects the following fields in its configuration file. It also rejects
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
 | `auto_enable_ip_forward` | `bool` | `false` | `--auto-enable-ip-forward true` | Automatically enable IPv4 forwarding. |
-| `auto_add_forward_rules` | `bool` | `false` | `--auto-add-forward-rules true` | Add FORWARD rules for namespace traffic, including bridge-internal peer traffic and bridge-to-outbound traffic. |
-| `auto_add_nat` | `bool` | `false` | `--auto-add-nat true` | Add a MASQUERADE rule for the namespace subnet. |
+| `auto_add_forward_rules` | `bool` | `false` | `--auto-add-forward-rules true` | Allow forwarding within each bridge and, when available, through the default IPv4 interface. |
+| `auto_add_nat` | `bool` | `false` | `--auto-add-nat true` | Add a MASQUERADE rule for the namespace subnet. Requires an IPv4 default route. |
 
-These options change the host network namespace for the duration of the run. They are off by default. Use a dedicated Linux test host. The manager removes the rules it inserted and restores forwarding if it enabled it. Only one run at a time can reserve the forwarding setting. The rule options require `ip`, `iptables` and an IPv4 default route.
+These options change the host network namespace for the duration of the run. They are off by default. Use a dedicated Linux test host. The manager removes the rules it inserted and restores forwarding if it enabled it. Only one run at a time can reserve the forwarding setting. Both rule options require `ip` and `iptables`. Without an IPv4 default route, `auto_add_forward_rules` logs a warning and installs only the rule for traffic within each bridge. If `auto_add_nat` is enabled, startup fails instead.
 
 ## Namespace Mode Configuration
 

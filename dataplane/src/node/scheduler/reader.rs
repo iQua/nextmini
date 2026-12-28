@@ -502,7 +502,7 @@ mod tests {
         use crate::node::scheduler::wrr::WrrQueue;
 
         let (tx, rx) = mpsc::channel(16);
-        let sender = SchedulerHandle::new_for_test(tx, false);
+        let mut sender = SchedulerHandle::new_for_test(tx, false);
         let queue = Arc::new(WrrQueue::new(8));
         // Both thresholds round down to four. Every packet after the fourth must drop.
         let red = Red::new(8, CapacityUnit::Packets, 0.5, 0.55, 1.0);
