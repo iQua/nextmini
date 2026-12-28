@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use controller::tailnet::store::{self, KeyOptions};
 use sqlx::{Connection, PgConnection};
@@ -43,6 +43,10 @@ fn lifetime(text: &str) -> Result<Duration, &'static str> {
 pub async fn issue(args: &[std::ffi::OsString]) -> Result<()> {
     let cmd = KeyCommand::parse_from(args);
     let config = get_config("config.toml")?;
+    ensure!(
+        config.tailnet.is_some(),
+        "Configure [tailnet] in config.toml before issuing a join key"
+    );
     // Do not bind the control ports, reset tables or seed an experiment.
     let mut db = PgConnection::connect_with(&db::connect_options(&config))
         .await

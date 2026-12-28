@@ -1,6 +1,6 @@
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::{fmt, str::FromStr};
 
@@ -9,6 +9,11 @@ use blake2::digest::zeroize::Zeroizing;
 use chacha20poly1305::aead::common::getrandom;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use x25519_dalek::{PublicKey, StaticSecret};
+
+// POSIX geteuid takes no arguments and cannot fail. uid_t is u32 on Linux and macOS.
+unsafe extern "C" {
+    safe fn geteuid() -> u32;
+}
 
 pub struct ServerKey(pub(super) StaticSecret);
 
@@ -36,6 +41,13 @@ impl ServerKey {
                 file.write_all(key.0.as_bytes())?;
                 file.write_all(&key.public().0)?;
                 file.sync_all()?;
+                let dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                File::open(dir)
+                    .and_then(|dir| dir.sync_all())
+                    .context("Cannot sync the tailnet key_file directory")?;
                 Ok(key)
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -43,7 +55,12 @@ impl ServerKey {
                 let mut secret = Zeroizing::new([0; 32]);
                 let mut public = [0; 32];
                 let damaged = "Incomplete or damaged tailnet key_file. Restore it from backup";
-                let len = file.metadata()?.len();
+                let metadata = file.metadata()?;
+                ensure!(
+                    metadata.uid() == geteuid(),
+                    "The tailnet key_file owner must be the controller account"
+                );
+                let len = metadata.len();
                 ensure!(
                     len != 0,
                     "Empty tailnet key_file. Restore it from backup or delete it if no client has joined yet"
@@ -181,6 +198,30 @@ mod tests {
         );
         assert_eq!(format!("{:?}", NodeKey([7; 32])), "NodeKey([redacted])");
         assert_eq!(format!("{:?}", DiscoKey([7; 32])), "DiscoKey([redacted])");
+    }
+
+    #[test]
+    fn checks_the_key_owner_and_access_to_the_directory() -> anyhow::Result<()> {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, chown};
+        let dir = std::env::temp_dir().join(format!("tailnet-key-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("identity");
+        let (result, reason) = if geteuid() == 0 {
+            // The Linux test container can read a file owned by another user.
+            ServerKey::load_or_create(&path)?;
+            chown(&path, Some(1), None)?;
+            (ServerKey::load_or_create(&path), "owner")
+        } else {
+            // Creation is allowed but opening the directory for fsync is not.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o300))?;
+            let result = ServerKey::load_or_create(&path);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            (result, "directory")
+        };
+        fs::remove_dir_all(dir)?;
+        assert!(result.unwrap_err().to_string().contains(reason));
+        Ok(())
     }
 
     #[test]

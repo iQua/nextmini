@@ -290,3 +290,12 @@ def test_nextmini_keeps_the_same_row_until_logout():
         assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
         client.cli("logout")
         assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "0"
+
+
+def test_nextmini_requires_tailnet_before_issuing_keys():
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
+        (lab.path / "config.toml").write_text(net.control.db.config)
+        with pytest.raises(RuntimeError, match=r"\[tailnet\]"):
+            net.control.join_key(net.user)
+        assert net.control.query("SELECT count(*) FROM tailnet_auth_keys") == "0"
