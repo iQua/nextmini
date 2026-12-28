@@ -15,7 +15,7 @@ use crate::node::connector::ConnectorMessage;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::{CONTROL, Header};
 use crate::node::network::framing;
-use crate::node::network::listener::{serve_tcp, startup_failed};
+use crate::node::network::listener::{handoff, serve_tcp, startup_failed};
 use crate::node::network::socks5;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
@@ -68,20 +68,15 @@ impl TcpMaxServer {
                     }
                     (id, Some((header, form)))
                 };
-                // Release the handshake slot. The flow task waits for the far end.
                 let msg = ConnectorMessage::InboundMaxRequest(id, opening, stream);
-                processors
-                    .connector_message_sender()
-                    .send(msg)
-                    .await
-                    .map_err(|_| Error::new(ErrorKind::BrokenPipe, "max connector stopped"))
+                handoff(&processors, msg).await
             }
         })
         .await;
     }
 }
 
-const OPENING_VERSION: u8 = 6;
+pub(super) const OPENING_VERSION: u8 = 6;
 pub(crate) const STREAM: u8 = 2;
 pub(crate) const PACKETS: u8 = 3;
 

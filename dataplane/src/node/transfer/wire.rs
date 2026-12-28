@@ -19,7 +19,7 @@ const END_ROUND: u32 = u32::MAX;
 const MAX_MISSING: u32 = 1 << 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Opening {
+pub struct Opening {
     pub header: Header,
     pub endpoints: FlowId,
     pub key: u64,

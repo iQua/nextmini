@@ -5,16 +5,20 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::OwnedPermit;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 use tracing::{error, info, warn};
 
 use super::interface::{LinkPeer, NetworkInterfaceHandle, NetworkStream};
 use super::scope::TransportScope;
+use super::tcp_max::OPENING_VERSION;
 use crate::node::config::LocalConfig;
+use crate::node::connector::ConnectorMessage;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
+use crate::node::transfer::Opening;
 
 pub(super) const MAX_PENDING_HANDSHAKES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,48 +34,66 @@ pub(super) fn startup_failed(protocol: &str, addr: &str, error: impl std::fmt::D
     }
 }
 
+type Handoff = Option<(OwnedPermit<ConnectorMessage>, ConnectorMessage)>;
+
+pub(super) async fn handoff(
+    processors: &ProcessorHandle,
+    msg: ConnectorMessage,
+) -> io::Result<Handoff> {
+    let permit = processors
+        .connector_message_sender()
+        .clone()
+        .reserve_owned()
+        .await
+        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+    Ok(Some((permit, msg)))
+}
+
 /// Each listening socket has its own budget. Further peers wait for a free slot,
 /// because they do not dial again. The deadline frees the slots of silent peers.
 #[derive(Default)]
-pub(super) struct Handshakes(JoinSet<()>);
+pub(super) struct Handshakes(JoinSet<Handoff>);
 
 impl Handshakes {
-    pub(super) async fn spawn(
-        &mut self,
-        peer: SocketAddr,
-        handshake: impl Future<Output = io::Result<()>> + Send + 'static,
-    ) {
+    pub(super) async fn accept<T>(&mut self, next: impl Future<Output = T>) -> T {
+        tokio::pin!(next);
         loop {
-            let finished = if self.0.len() < MAX_PENDING_HANDSHAKES {
-                self.0.try_join_next()
-            } else {
-                self.0.join_next().await
-            };
-            match finished {
-                Some(Ok(())) => {}
-                Some(Err(error)) => error!(%error, "Handshake task failed"),
-                None => break,
+            tokio::select! {
+                // Only after join_next has freed the slot may the relay start dialing.
+                Some(done) = self.0.join_next() => match done {
+                    Ok(Some((permit, message))) => { permit.send(message); }
+                    Ok(None) => {}
+                    Err(error) => error!(%error, "Handshake task failed"),
+                },
+                peer = &mut next, if self.0.len() < MAX_PENDING_HANDSHAKES => return peer,
             }
         }
+    }
 
+    pub(super) fn spawn(
+        &mut self,
+        peer: SocketAddr,
+        handshake: impl Future<Output = io::Result<Handoff>> + Send + 'static,
+    ) {
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         self.0.spawn(async move {
             match timeout_at(deadline, handshake).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(result)) => return result,
                 Ok(Err(error)) => warn!(%peer, %error, "Incoming handshake failed"),
                 Err(_) => warn!(%peer, "Incoming handshake timed out"),
             }
+            None
         });
     }
 }
 
 pub(super) async fn serve_tcp<F>(listener: TcpListener, handshake: impl Fn(TcpStream) -> F)
 where
-    F: Future<Output = io::Result<()>> + Send + 'static,
+    F: Future<Output = io::Result<Handoff>> + Send + 'static,
 {
     let mut pending = Handshakes::default();
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let (stream, peer) = match pending.accept(listener.accept()).await {
             Ok(connection) => connection,
             Err(error) => {
                 error!(%error, "Failed to accept TCP connection");
@@ -82,7 +104,7 @@ where
         if let Err(error) = stream.set_nodelay(true) {
             warn!(%peer, %error, "Failed to set TCP_NODELAY on accepted stream");
         }
-        pending.spawn(peer, handshake(stream)).await;
+        pending.spawn(peer, handshake(stream));
     }
 }
 
@@ -110,9 +132,18 @@ impl IncomingLinks {
         mut stream: S,
         wrap: fn(S) -> NetworkStream,
         certified_node: Option<usize>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Handoff> {
         let mut buf = [0; TransportScope::ENCODED_LEN];
         stream.read_exact(&mut buf).await?;
+        if buf[0] == OPENING_VERSION {
+            let mut input = buf.as_slice().chain(&mut stream);
+            let open = Opening::read(&mut input, HANDSHAKE_TIMEOUT).await?;
+            return handoff(
+                &self.processors,
+                ConnectorMessage::InboundTransfer(open, wrap(stream)),
+            )
+            .await;
+        }
         // Even an incompatible dialer should learn our version before the link closes.
         let scope = TransportScope::hello_scope(&buf).unwrap_or(TransportScope::Default);
         stream
@@ -136,6 +167,6 @@ impl IncomingLinks {
             .add_node(remote_node_id, scope, scheduler)
             .map_err(|_| io::Error::other(format!("failed to add node {remote_node_id}")))?;
         info!(remote_node_id, ?scope, "Accepted incoming link");
-        Ok(())
+        Ok(None)
     }
 }

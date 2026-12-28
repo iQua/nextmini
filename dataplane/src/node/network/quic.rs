@@ -231,7 +231,7 @@ impl QuicServer {
 
     pub(super) async fn serve(&self, mut server: Server) {
         let mut pending = Handshakes::default();
-        while let Some((mut connection, id)) = accept(&mut server).await {
+        while let Some((mut connection, id)) = pending.accept(accept(&mut server)).await {
             let Ok(peer) = connection.remote_addr() else {
                 continue;
             };
@@ -246,16 +246,18 @@ impl QuicServer {
                     .ok_or_else(|| {
                         std::io::Error::other("connection closed before first stream")
                     })?;
-                links
+                let transfer = links
                     .clone()
                     .handshake(stream, NetworkStream::Quic, Some(id))
                     .await?;
-                if let Some(socket) = socket {
+                if transfer.is_none()
+                    && let Some(socket) = socket
+                {
                     socket.established(links.processors.homes().unwrap());
                 }
-                Ok(())
+                Ok(transfer)
             };
-            pending.spawn(peer, handshake).await;
+            pending.spawn(peer, handshake);
         }
     }
 }

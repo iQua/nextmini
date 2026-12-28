@@ -1,5 +1,4 @@
 //! A transfer owns its streams for the lifetime of one path.
-//! The node will dispatch openings here in stage B.
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod actor;

@@ -19,11 +19,13 @@ use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::header::Header;
 use crate::node::network::flow_stream::{self, DENIED, FAILED, FlowLink, REFUSED, UNREACHABLE};
 use crate::node::network::framing::Drops;
+use crate::node::network::interface::NetworkStream;
 use crate::node::network::socks5;
 use crate::node::network::tcp_max::{CONNECT_TIMEOUT, PACKETS, STREAM, TcpMaxClient};
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorPacket;
 use crate::node::route::RoutingTable;
+use crate::node::transfer::{Opening, Options, actor::Actor};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 /// How many packets the connector handles before it looks at its messages again.
@@ -40,6 +42,7 @@ pub enum ConnectorMessage {
     UpdateRoutingTable(Vec<RoutingTableEntry>),
     ConnectTcpMaxClient(Box<TcpMaxClient>),
     InboundMaxRequest(FlowId, Option<(Header, u8)>, TcpStream),
+    InboundTransfer(Opening, NetworkStream),
     RouteFlow(
         FlowId,
         Option<Header>,
@@ -63,6 +66,7 @@ pub struct Connector {
 
     /// the routing table
     routing_table: RoutingTable,
+    transfers: Actor,
 
     /// the remote node addresses
     node_addresses: AHashMap<NodeId, String>,
@@ -97,6 +101,7 @@ impl Connector {
             tcp_max_client: None,
             backpressure: config.channel_backpressure,
             quic: config.quic.clone(),
+            transfers: Actor::new(config.node_id as u32),
             routing_table: RoutingTable::new(config),
             node_addresses: AHashMap::new(),
             flow_links: AHashMap::new(),
@@ -152,6 +157,30 @@ impl Connector {
             }
             ConnectorMessage::InboundMaxRequest(flow_id, opening, stream) => {
                 self.handle_inbound_request(flow_id, opening, stream);
+            }
+            ConnectorMessage::InboundTransfer(open, stream) => {
+                let id = self.routing_table.local_id;
+                if open.header.destination as usize != id
+                    || !open
+                        .follow(&self.routing_table)
+                        .is_ok_and(|hops| hops.as_slice() == [id])
+                {
+                    return;
+                }
+                let actor = self.transfers.clone();
+                let opts = Options::default();
+                tokio::spawn(async move {
+                    let result = match stream {
+                        NetworkStream::Tcp(tcp) => {
+                            actor.receive(open, tcp.into_split(), opts).await
+                        }
+                        NetworkStream::Quic(quic) => actor.receive(open, quic.split(), opts).await,
+                        NetworkStream::Udp(_) => return,
+                    };
+                    if let Err(error) = result {
+                        debug!(node_id = id, transfer = open.header.label, %error, "Transfer ended");
+                    }
+                });
             }
             ConnectorMessage::RouteFlow(flow_id, header, reply) => {
                 let _ = reply.send(self.route_flow(flow_id, header));
@@ -640,8 +669,8 @@ mod tests {
         assert!(matches!(ask(1, 7), FlowRoute::None));
     }
 
-    #[test]
-    fn the_last_node_rejects_openings_with_inner_addresses_outside_the_path() {
+    #[tokio::test]
+    async fn the_last_node_rejects_openings_with_inner_addresses_outside_the_path() {
         let mut connector = flow_connector();
         let id = packet(2, 1, ACK, b"").flow_id;
         let (header, _) = connector.next_hop(id, None).unwrap();

@@ -435,6 +435,73 @@ async fn quic_keeps_listening_after_an_invalid_scope() {
     quic_join_after(Some(&[0xff; TransportScope::ENCODED_LEN])).await;
 }
 
+async fn opening_burst(protocol: Protocol) {
+    use crate::node::header::{Header, TEST_HEADER};
+    use crate::node::transfer::Opening;
+
+    async fn burst(from: &Node, to: &Node) {
+        let (src, dst) = (from.config.node_id, to.config.node_id);
+        to.processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 1,
+                src_node_id: src,
+                dst_node_id: dst,
+                next_hops: vec![dst],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        let client = to.signer.as_ref().map(|ca| {
+            quic::client(None, Default::default(), Some(&test_identity(ca, src))).unwrap()
+        });
+        let id = Packet::lossless_flow_id(from.address(), to.address(), 42);
+        let header = Header {
+            source: src as u32,
+            destination: dst as u32,
+            ..TEST_HEADER
+        };
+        // Keep every opening pending at the receiver, including one past the limit.
+        let mut held = Vec::<Box<dyn tokio::io::AsyncRead + Unpin>>::new();
+        for key in 0..=MAX_PENDING_HANDSHAKES {
+            let open = Opening::plain(header, id, key as u64, 1, 1);
+            if let Some(client) = &client {
+                let mut conn = quic::dial(client, to.addr, dst).await.unwrap();
+                let mut stream = conn.open_bidirectional_stream().await.unwrap();
+                open.write(&mut stream, WAIT).await.unwrap();
+                held.push(Box::new(stream));
+            } else {
+                let mut stream = TcpStream::connect(to.addr).await.unwrap();
+                open.write(&mut stream, WAIT).await.unwrap();
+                held.push(Box::new(stream));
+            }
+        }
+        for stream in &mut held {
+            assert_eq!(stream.read_u8().await.unwrap(), 1); // Here
+            assert_eq!(stream.read_u32().await.unwrap(), dst as u32);
+            assert_eq!(stream.read_u64().await.unwrap(), 0);
+        }
+    }
+
+    let (a, first) = Node::bind(1, protocol.clone()).await;
+    let (b, second) = Node::bind(2, protocol).await;
+    let _a = AbortOnDropHandle::new(tokio::spawn(first));
+    let _b = AbortOnDropHandle::new(tokio::spawn(second));
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(burst(&a, &b), burst(&b, &a));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tcp_transfer_openings_free_slots_in_both_directions_without_a_hello() {
+    opening_burst(Protocol::Tcp).await;
+}
+
+#[tokio::test]
+async fn quic_transfer_openings_free_slots_in_both_directions_without_a_hello() {
+    opening_burst(Protocol::Quic).await;
+}
+
 struct Node {
     config: LocalConfig,
     processors: ProcessorHandle,

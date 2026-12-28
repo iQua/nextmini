@@ -197,7 +197,7 @@ impl Flows {
                 let client = Side::tcp(tcp)?;
                 // Release the five-second handshake slot before waiting for a dial or stream.
                 tokio::spawn(entry.route(id, None, client));
-                Ok(())
+                Ok(None)
             }
         })
         .await;
