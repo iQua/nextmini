@@ -10,6 +10,7 @@ use nextmini_messages::{
     ControllerToDataplane, Flow, FlowLen, FlowSpec, FlowTransport, GroupId, GroupRouteTree,
     GroupRoutingTableEntry, INVALID, MULTICAST_ROUTE_FLAG, MULTITREE_STRIDE, NodeSpec,
     OperatingMode, Protocol, RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline,
+    SplitTcp,
 };
 
 use crate::config;
@@ -56,6 +57,7 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
     let node_spec = node_spec.unwrap_or(NodeSpec {
         node_id,
         operating_mode: OperatingMode::Normal,
+        split_tcp: SplitTcp::Off,
     });
 
     // Building the startup message.
@@ -605,6 +607,7 @@ mod tests {
                     NodeSpec {
                         node_id: 3,
                         operating_mode: OperatingMode::Normal,
+                        split_tcp: SplitTcp::Off,
                     }
                 );
             }
@@ -626,6 +629,7 @@ mod tests {
             node_spec: Some(NodeSpec {
                 node_id: 5,
                 operating_mode: OperatingMode::Max,
+                split_tcp: SplitTcp::Off,
             }),
         };
 
@@ -637,6 +641,7 @@ mod tests {
                     NodeSpec {
                         node_id: 5,
                         operating_mode: OperatingMode::Max,
+                        split_tcp: SplitTcp::Off,
                     }
                 );
             }

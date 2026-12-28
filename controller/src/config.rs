@@ -9,7 +9,7 @@ use tracing::info;
 
 use nextmini_messages::{
     FlowLen, FlowSpec, FlowTransport, NodeSpec, OperatingMode, Protocol, SchedulingDiscipline,
-    config_diagnostic,
+    SplitTcp, config_diagnostic,
 };
 
 use crate::route_ser::deserialize_route_edges;
@@ -155,8 +155,8 @@ pub struct Config {
     /// Netmask applied to multicast pool.
     pub multicast_pool_mask: Ipv4Addr,
 
-    /// The port on which every node accepts max-mode connections and SOCKS5 requests. Loading the
-    /// configuration sets it to 0 if the experiment uses neither, and then no node listens.
+    /// Port for max mode or QUIC flow streams. SOCKS5 uses the same port number over TCP.
+    /// Zero disables the listeners on every node.
     pub max_server_port: u16,
 
     /// Transport used between nodes.
@@ -185,7 +185,7 @@ pub struct Config {
     /// The database configuration.
     pub db: DBConfig,
 
-    /// The operating mode.
+    /// Per-node operating mode and split TCP settings.
     pub nodes: Vec<NodeSpec>,
 }
 
@@ -234,12 +234,25 @@ pub fn get_config(filename: &str) -> Result<Config> {
             node.node_id
         );
     }
-    if max_node.is_none() && !config.uses_proxy() {
-        config.max_server_port = 0;
-        info!(
-            filename,
-            "Disabled the max and SOCKS5 port because no node uses max mode and no route reaches outside the topology."
+    let split_node = config
+        .nodes
+        .iter()
+        .find(|node| node.split_tcp == SplitTcp::Proxy);
+    if let Some(node) = split_node
+        && config.protocol != Protocol::Quic
+    {
+        bail!(
+            "{filename}: nodes: node {} has split_tcp = \"proxy\", which needs protocol = \"quic\"",
+            node.node_id
         );
+    }
+    let keep_port = match config.protocol {
+        Protocol::Quic => split_node.is_some(),
+        Protocol::Tcp | Protocol::Udp => max_node.is_some() || config.uses_proxy(),
+    };
+    if !keep_port {
+        config.max_server_port = 0;
+        info!(filename, "Disabled the unused max_server_port.");
     }
     info!(
         filename,
@@ -369,6 +382,44 @@ mod tests {
             );
         }
         load("protocol", NODES).unwrap();
+    }
+
+    #[test]
+    fn refuses_split_tcp_with_links_other_than_quic() {
+        for protocol in ["tcp", "udp"] {
+            let settings =
+                format!("protocol = '{protocol}'\n[[nodes]]\nnode_id = 7\nsplit_tcp = 'proxy'");
+            let error = load("split-protocol", &settings).unwrap_err().to_string();
+            assert!(
+                error.contains("node 7") && error.contains("protocol = \"quic\""),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_tcp_keeps_the_quic_port_only_if_a_node_requests_the_proxy() {
+        const QUIC: &str = "protocol = 'quic'\nmax_server_port = 8181\n[[nodes]]\nnode_id = 1\n";
+        for (settings, port) in [
+            ("", 0),
+            ("split_tcp = 'off'", 0),
+            ("[[nodes]]\nnode_id = 2\nsplit_tcp = 'proxy'", 8181),
+        ] {
+            let config = load("split-port", &format!("{QUIC}{settings}")).unwrap();
+            assert_eq!(config.nodes[0].split_tcp, SplitTcp::Off);
+            assert_eq!(config.max_server_port, port, "{settings}");
+        }
+        for value in ["all", "Proxy", "unknown"] {
+            let settings = format!("{QUIC}split_tcp = '{value}'");
+            assert!(load("split-port", &settings).is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn split_tcp_does_not_open_the_quic_port_for_outside_routes() {
+        let settings =
+            "protocol = 'quic'\n[topology]\nedges = [[1, 2]]\n[[routes]]\nroute = [1, 2, 3]";
+        assert_eq!(load("split-outside", settings).unwrap().max_server_port, 0);
     }
 
     #[test]
