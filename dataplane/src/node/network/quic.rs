@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::node::config::CongestionControl;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
+use crate::node::header::Header;
 use crate::node::home::{self, Home};
 use crate::node::network::framing::{self, RunFinder};
 use crate::node::network::interface::NetworkStream;
@@ -305,16 +306,17 @@ where
 /// An actor that writes packets to a QUIC stream.
 pub struct QuicWriter {
     stream: SendStream,
+    last: Option<Header>,
 }
 
 impl QuicWriter {
     pub fn new(stream: SendStream) -> Self {
-        Self { stream }
+        Self { stream, last: None }
     }
 
     /// Writes multiple packets to the QUIC network stream.
     pub async fn write_packets(&mut self, packets: Vec<Packet>) -> Result<()> {
-        framing::write_records(&mut self.stream, &packets).await
+        framing::write_records(&mut self.stream, &packets, &mut self.last).await
     }
 }
 
@@ -358,6 +360,9 @@ mod tests {
 
     #[tokio::test]
     async fn quic_reader_stops_on_oversized_short_and_eof_frames() {
+        let no_header = Bytes::from_static(&[0x80, 0, 0, 20]);
+        assert_reader_stops_after(stream::iter([Ok(no_header)]).chain(stream::pending())).await;
+
         let oversized = Bytes::from_static(&[0xFF; 4]);
         assert_reader_stops_after(stream::iter([Ok(oversized)]).chain(stream::pending())).await;
 

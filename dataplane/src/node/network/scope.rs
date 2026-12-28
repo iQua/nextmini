@@ -37,7 +37,7 @@ impl From<Option<u16>> for TransportScope {
 impl TransportScope {
     pub const ENCODED_LEN: usize = 8;
     const HELLO: u8 = 7;
-    const VERSION: u8 = 1;
+    const VERSION: u8 = 2;
 
     pub fn tree_id(self) -> Option<u16> {
         match self {

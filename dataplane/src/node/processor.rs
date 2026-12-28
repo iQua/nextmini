@@ -1517,11 +1517,20 @@ impl Processor {
             if next_hop_id == self.routing_table.local_id {
                 if !run.envelope.lossless
                     && run.flow_id.dst_ip() == self.config.local_address
-                    && run.envelope.header.is_none_or(|h| {
-                        self.routing_table.matches_inner(h, run.flow_id) && run.addresses_match()
-                    })
                     && let Some(local_interface) = &self.local_interface
                 {
+                    if let Some(header) = run.envelope.header
+                        && (!self.routing_table.matches_inner(header, run.flow_id)
+                            || !run.addresses_match())
+                    {
+                        self.drops.add(
+                            count,
+                            "inner addresses outside path",
+                            Some(header),
+                            Some(run.flow_id),
+                        );
+                        return;
+                    }
                     return local_interface.write_run(run);
                 }
             } else if let Some(scheduler) = self
@@ -2972,6 +2981,8 @@ mod tests {
 
     #[tokio::test]
     async fn relay_follows_the_wire_label_and_decrements_a_run_once() {
+        use crate::node::network::framing::{RunFinder, write_records};
+
         let mut relay = worker(3, vec![path(1, &[4, 5])]);
         let mut even = link(&mut relay, 4);
         let mut odd = link(&mut relay, 5);
@@ -2981,14 +2992,40 @@ mod tests {
                 hops: 2,
                 ..TEST_HEADER
             };
-            let run = Run::split(vec![arriving(header); 9]).next().unwrap();
-            relay.process_run(run).await;
-            let SchedulerReaderMessage::InboundRun(Some(run)) = output.try_recv().unwrap() else {
-                panic!("missing run")
-            };
-            assert_eq!(run.count(), 9);
-            for packet in run.into_packets() {
-                assert_eq!(packet.envelope.header, Some(Header { hops: 1, ..header }));
+            let packets = vec![arriving(header); 9];
+            let mut input = Vec::new();
+            write_records(&mut input, &packets, &mut None)
+                .await
+                .unwrap();
+            let mut runs = Vec::new();
+            RunFinder::new(TransportScope::Default)
+                .add(input.into(), &mut runs)
+                .unwrap();
+            assert_eq!(runs.len(), 1);
+            let loose = Run::split(packets).next().unwrap();
+            for run in [loose, runs.pop().unwrap()] {
+                relay.process_run(run).await;
+                let SchedulerReaderMessage::InboundRun(Some(run)) = output.try_recv().unwrap()
+                else {
+                    panic!("missing run")
+                };
+                assert_eq!(run.count(), 9);
+                let packets: Vec<_> = run.into_packets().collect();
+                for packet in &packets {
+                    assert_eq!(packet.envelope.header, Some(Header { hops: 1, ..header }));
+                }
+                let mut wire = Vec::new();
+                write_records(&mut wire, &packets, &mut None).await.unwrap();
+                assert_eq!(wire.len(), Header::LEN + 9 * (4 + packets[0].packet_size));
+                assert_eq!(
+                    Header::parse(&wire[4..]),
+                    Some(Header { hops: 1, ..header })
+                );
+                // The nine packets reserved two slots in the queue.
+                assert!(matches!(
+                    output.try_recv(),
+                    Ok(SchedulerReaderMessage::InboundRun(None))
+                ));
             }
         }
     }
@@ -3123,7 +3160,9 @@ mod tests {
         last.process_packet(packets[1].clone()).await;
         assert!(bad.is_empty());
         let mut bytes = Vec::new();
-        write_records(&mut bytes, &packets).await.unwrap();
+        write_records(&mut bytes, &packets, &mut None)
+            .await
+            .unwrap();
         let mut runs = Vec::new();
         RunFinder::new(TransportScope::Default)
             .add(bytes.into(), &mut runs)
@@ -3336,14 +3375,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tun_delivery_checks_the_middle_of_a_framed_run() {
+    async fn tun_drops_a_run_with_a_wrong_inner_address_even_after_a_chunk_boundary() {
         use crate::node::local::interface::LocalInterfaceMessage;
         use crate::node::network::framing::{RunFinder, write_records};
         let (tun, mut output) = LocalInterfaceHandle::test_writer();
         let mut last = worker(2, vec![path(1, &[2])]);
         last.local_interface = Some(Arc::new(tun));
-        let mut bytes = Vec::new();
-        for src in [1, 9, 1] {
+        let packets = [1, 1, 9, 1].map(|src| {
             let mut packet = Packet::build_ipv4_tcp_packet(
                 [10, 0, 0, src].into(),
                 22,
@@ -3352,22 +3390,44 @@ mod tests {
                 b"x",
             );
             packet.envelope.header = Some(TEST_HEADER);
-            write_records(&mut bytes, &[packet]).await.unwrap();
-        }
-        let mut runs = Vec::new();
-        RunFinder::new(TransportScope::Default)
-            .add(bytes.into(), &mut runs)
-            .unwrap();
-        last.process_run(runs.pop().unwrap()).await;
-        let mut received = Vec::new();
-        while let Ok(msg) = output.try_recv() {
-            match msg {
-                LocalInterfaceMessage::WritePacket(p) => received.push(p),
-                LocalInterfaceMessage::WriteRun(Some(run)) => received.extend(run.into_packets()),
-                LocalInterfaceMessage::WriteRun(None) => {}
+            packet
+        });
+        for start in [1, 0] {
+            let mut bytes = Vec::new();
+            let mut header = None;
+            write_records(&mut bytes, &packets[start..], &mut header)
+                .await
+                .unwrap();
+            let mut chunk = bytes::Bytes::from(bytes);
+            let mut finder = RunFinder::new(TransportScope::Default);
+            let mut runs = Vec::new();
+            if start == 0 {
+                finder
+                    .add(chunk.split_to(32 + packets[0].packet_size), &mut runs)
+                    .unwrap();
+                assert!(runs.pop().unwrap().addresses_match());
+                assert_ne!(chunk[0] & 0x80, 0);
             }
+            finder.add(chunk, &mut runs).unwrap();
+            assert_eq!(runs.len(), 1);
+            let run = runs.pop().unwrap();
+            assert_eq!(run.count(), 3);
+            let before = last.drops.count;
+            last.process_run(run).await;
+            assert!(output.is_empty());
+            assert_eq!(last.drops.count - before, 3);
+
+            let mut next = Vec::new();
+            write_records(&mut next, &packets[..2], &mut header)
+                .await
+                .unwrap();
+            finder.add(next.into(), &mut runs).unwrap();
+            last.process_run(runs.pop().unwrap()).await;
+            let LocalInterfaceMessage::WriteRun(Some(good)) = output.try_recv().unwrap() else {
+                panic!("missing valid run")
+            };
+            assert_eq!(good.count(), 2);
+            assert!(good.into_packets().all(|p| p.bytes() == packets[0].bytes()));
         }
-        assert_eq!(received.len(), 2);
-        assert!(received.iter().all(|p| p.bytes()[15] == 1));
     }
 }

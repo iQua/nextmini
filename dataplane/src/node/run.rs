@@ -3,6 +3,7 @@ use tokio::sync::mpsc;
 
 use crate::node::FlowId;
 use crate::node::header::Header;
+use crate::node::network::framing::read_payload_len;
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::{Envelope, Packet};
 
@@ -48,8 +49,8 @@ impl Run {
 
     pub(crate) fn framed(header: Header, scope: TransportScope, data: Bytes, count: usize) -> Self {
         let mut first = data.as_ref();
-        let len = first.get_u32() as usize;
-        let (flow_id, envelope) = Packet::link_metadata(header, scope, &first[Header::LEN..len]);
+        let len = read_payload_len(&mut first);
+        let (flow_id, envelope) = Packet::link_metadata(header, scope, &first[..len]);
         let packets = Packets::Framed { data, count };
         Self {
             flow_id,
@@ -66,8 +67,8 @@ impl Run {
             Packets::Framed { data, .. } => {
                 let mut bytes = data.as_ref();
                 while !bytes.is_empty() {
-                    let len = bytes.get_u32() as usize;
-                    if !Packet::addresses_match(&bytes[Header::LEN..len], self.flow_id) {
+                    let len = read_payload_len(&mut bytes);
+                    if !Packet::addresses_match(&bytes[..len], self.flow_id) {
                         return false;
                     }
                     bytes.advance(len);
@@ -125,12 +126,11 @@ impl Run {
                 if data.is_empty() {
                     return None;
                 }
-                let len = data.get_u32() as usize;
-                data.advance(Header::LEN);
+                let len = read_payload_len(data);
                 Some(Packet::of_flow(
                     self.flow_id,
                     self.envelope,
-                    data.split_to(len - Header::LEN),
+                    data.split_to(len),
                 ))
             }
         })

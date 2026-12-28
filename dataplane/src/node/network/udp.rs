@@ -293,14 +293,13 @@ impl UdpReader {
     pub async fn run(&mut self) {
         let mut drops = Drops::default();
         while let Some(buf) = self.receiver.recv().await {
-            let header = match framing::accept(&buf, false, &mut drops) {
-                Ok(Some(header)) => header,
-                Ok(None) => continue,
-                Err(_) => {
-                    drops.record("invalid UDP header", None);
-                    continue;
-                }
+            let Some(header) = Header::parse(&buf) else {
+                drops.record("invalid UDP header", None);
+                continue;
             };
+            if !framing::accept_payload(header, &buf[Header::LEN..], false, &mut drops) {
+                continue;
+            }
             let packet =
                 Packet::from_link(header, self.scope, buf.into_bytes().slice(Header::LEN..));
             self.processors.process_input(packet).await;
@@ -509,7 +508,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(&handshake[..n], &[7, 1, 0, 2, 0, 0, 0, 0]);
+        assert_eq!(&handshake[..n], &[7, 2, 0, 2, 0, 0, 0, 0]);
 
         for (round, size) in SIZES.repeat(8).into_iter().enumerate() {
             let sent = payload(round, size);

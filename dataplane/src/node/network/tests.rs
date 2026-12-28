@@ -83,7 +83,7 @@ async fn tcp_accepts_a_valid_peer_past_silent_and_invalid_handshakes() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(answer, [7, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(answer, [7, 2, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         timeout(WAIT, invalid.read(&mut [0]))
             .await
@@ -799,13 +799,13 @@ fn link_hello_encodes_node_and_tree_in_eight_bytes() {
         let hello = scope.encode_handshake(0x123456);
         assert_eq!(
             hello.as_slice(),
-            &[7, 1, value[0], value[1], 0, 0x12, 0x34, 0x56]
+            &[7, 2, value[0], value[1], 0, 0x12, 0x34, 0x56]
         );
         assert_eq!(
             TransportScope::decode_handshake(&hello),
             Some((0x123456, scope))
         );
-        for (index, byte) in [(0, 6), (1, 2), (2, 2), (4, 1)] {
+        for (index, byte) in [(0, 6), (1, 1), (1, 3), (2, 2), (4, 1)] {
             let mut invalid = hello;
             invalid[index] = byte;
             assert!(TransportScope::decode_handshake(&invalid).is_none());
@@ -814,7 +814,7 @@ fn link_hello_encodes_node_and_tree_in_eight_bytes() {
 }
 
 const OLD_HELLO: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0];
-const VERSION_TWO: &[u8] = &[7, 2, 0, 0, 0, 0, 0, 3];
+const VERSION_ONE: &[u8] = &[7, 1, 0, 0, 0, 0, 0, 3];
 
 #[tokio::test]
 async fn bad_udp_hellos_share_one_warning_before_a_valid_hello() {
@@ -823,7 +823,7 @@ async fn bad_udp_hellos_share_one_warning_before_a_valid_hello() {
     let _server = AbortOnDropHandle::new(tokio::spawn(serve));
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     for _ in 0..10 {
-        peer.send_to(VERSION_TWO, node.addr).await.unwrap();
+        peer.send_to(VERSION_ONE, node.addr).await.unwrap();
     }
     let hello = TransportScope::Tree(1).encode_handshake(3);
     peer.send_to(&hello, node.addr).await.unwrap();
@@ -881,7 +881,7 @@ async fn check_incompatible_peer(protocol: Protocol, hello: &[u8]) {
         stream.write_all(data).await.unwrap();
         let mut answer = [0; 8];
         stream.read_exact(&mut answer).await.unwrap();
-        assert_eq!(answer, [7, 1, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(answer, [7, 2, 0, 0, 0, 0, 0, 1]);
         assert!(!matches!(stream.read(&mut [0]).await, Ok(1)));
     }
     if let Some(client) = &node.quic_client {
@@ -897,7 +897,7 @@ async fn check_incompatible_peer(protocol: Protocol, hello: &[u8]) {
     assert!(delivered.try_recv().is_err());
     let log = read_log(&mut lines);
     assert!(
-        log.contains("local_version=1")
+        log.contains("local_version=2")
             && log.contains(&format!("peer_version={}", hello[1]))
             && log.contains("peer_node=3"),
         "{log}"
@@ -906,7 +906,7 @@ async fn check_incompatible_peer(protocol: Protocol, hello: &[u8]) {
 
 #[tokio::test]
 async fn incompatible_tcp_hello_is_answered_and_closed_without_delivery() {
-    for hello in [VERSION_TWO, OLD_HELLO] {
+    for hello in [VERSION_ONE, OLD_HELLO] {
         timeout(WAIT, check_incompatible_peer(Protocol::Tcp, hello))
             .await
             .unwrap();
@@ -915,7 +915,7 @@ async fn incompatible_tcp_hello_is_answered_and_closed_without_delivery() {
 
 #[tokio::test]
 async fn incompatible_quic_hello_is_answered_and_closed_without_delivery() {
-    for hello in [VERSION_TWO, OLD_HELLO] {
+    for hello in [VERSION_ONE, OLD_HELLO] {
         timeout(WAIT, check_incompatible_peer(Protocol::Quic, hello))
             .await
             .unwrap();
@@ -946,8 +946,63 @@ async fn dial_tcp() -> (
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut hello = [0; 8];
     stream.read_exact(&mut hello).await.unwrap();
-    assert_eq!(hello, [7, 1, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(hello, [7, 2, 0, 0, 0, 0, 0, 1]);
     (stream, link, packets)
+}
+
+#[tokio::test]
+async fn tcp_probes_and_data_share_one_header_history_across_writes() {
+    use crate::node::header::{CONTROL, Header, PROBE, TEST_HEADER};
+    use crate::node::processor::ProcessorPacket;
+
+    let (mut peer, mut link, mut received) = dial_tcp().await;
+    peer.write_all(&TransportScope::Default.encode_handshake(3))
+        .await
+        .unwrap();
+    let mut data =
+        Packet::build_ipv4_tcp_packet([10, 0, 0, 1].into(), 1, [10, 0, 0, 3].into(), 2, b"a");
+    data.envelope.header = Some(TEST_HEADER);
+    let mut payload = vec![0; 18];
+    payload[0] = PROBE;
+    let control = Header {
+        kind: CONTROL,
+        path: 0,
+        ..TEST_HEADER
+    };
+    let probe = Packet::from_link(control, TransportScope::Default, payload.into());
+    let mut expected = Vec::new();
+    for (packet, repeated) in [
+        (&data, false),
+        (&data, true),
+        (&probe, false),
+        (&probe, true),
+        (&data, false),
+    ] {
+        link.send(vec![packet.clone()]).await.unwrap();
+        if repeated {
+            expected.extend((0x8000_0000 | packet.packet_size as u32).to_be_bytes());
+        } else {
+            expected.extend(((Header::LEN + packet.packet_size) as u32).to_be_bytes());
+            expected.extend(packet.envelope.header.unwrap().to_bytes());
+        }
+        expected.extend(packet.bytes());
+    }
+    let mut bytes = vec![0; expected.len()];
+    timeout(WAIT, peer.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, expected);
+    peer.write_all(&bytes).await.unwrap();
+    for _ in 0..3 {
+        let Some(ProcessorPacket::ProcessPacket(packet)) =
+            timeout(WAIT, received.recv()).await.unwrap()
+        else {
+            panic!("missing packet")
+        };
+        assert_eq!(packet.envelope, data.envelope);
+        assert_eq!(packet.bytes(), data.bytes());
+    }
 }
 
 #[tokio::test]
@@ -985,8 +1040,8 @@ async fn a_max_relay_forwards_on_the_packet_link_with_one_less_hop() {
         Packet::build_ipv4_tcp_packet([10, 0, 0, 2].into(), 1, [10, 0, 0, 3].into(), 2, b"data");
     ip.envelope.header = Some(header);
     relay.process_packet(ip.clone()).await;
-    let mut drops = Default::default();
-    let read = super::framing::read_record(&mut peer, scope, &mut drops);
+    let mut reader = Default::default();
+    let read = super::framing::read_record(&mut peer, scope, &mut reader);
     let got = timeout(WAIT, read).await.unwrap().unwrap();
     assert_eq!(got.bytes(), ip.bytes());
     assert_eq!(got.envelope.header, Some(Header { hops: 63, ..header }));
@@ -1007,10 +1062,10 @@ async fn a_peer_closing_before_its_hello_answer_warns_once() {
 async fn dialer_logs_wrong_hello_and_closes_the_link() {
     let (_log, mut lines) = capture_logs();
     for reply in [
-        VERSION_TWO,
+        VERSION_ONE,
         OLD_HELLO,
-        &[7, 1, 0, 0, 0, 0, 0, 4],
-        &[7, 1, 0, 1, 0, 0, 0, 3],
+        &[7, 2, 0, 0, 0, 0, 0, 4],
+        &[7, 2, 0, 1, 0, 0, 0, 3],
     ] {
         let (mut peer, link, mut packets) = dial_tcp().await;
         let _scheduler = SchedulerHandle::new(LocalConfig::default(), link);
@@ -1022,7 +1077,7 @@ async fn dialer_logs_wrong_hello_and_closes_the_link() {
         assert!(packets.try_recv().is_err());
         let log = read_log(&mut lines);
         assert!(
-            log.contains("local_version=1")
+            log.contains("local_version=2")
                 && log.contains(&format!("peer_version={}", reply[1]))
                 && log.contains("expected_node=3"),
             "{log}"
@@ -1066,7 +1121,7 @@ async fn dialer_sends_at_once_and_accepts_a_hello_after_six_seconds() {
     assert!(start.elapsed() >= Duration::from_secs(4));
     tokio::time::advance(delay.saturating_sub(start.elapsed())).await;
     tokio::time::resume();
-    peer.write_all(&[7, 1, 0, 0, 0, 0, 0, 3]).await.unwrap();
+    peer.write_all(&[7, 2, 0, 0, 0, 0, 0, 3]).await.unwrap();
     peer.write_all(&frame).await.unwrap();
     let Some(ProcessorPacket::ProcessPacket(received)) =
         timeout(WAIT, packets.recv()).await.unwrap()
@@ -1084,13 +1139,13 @@ async fn a_tree_hello_keeps_the_main_link_for_the_same_peer() {
     b.dial(&a).await;
     a.link_added().await;
     let mut tree = TcpStream::connect(a.addr).await.unwrap();
-    tree.write_all(&[7, 1, 0, 1, 0, 0, 0, 2]).await.unwrap();
+    tree.write_all(&[7, 2, 0, 1, 0, 0, 0, 2]).await.unwrap();
     let mut answer = [0; 8];
     timeout(WAIT, tree.read_exact(&mut answer))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(answer, [7, 1, 0, 1, 0, 0, 0, 1]);
+    assert_eq!(answer, [7, 2, 0, 1, 0, 0, 0, 1]);
     a.link_added().await;
     a.delivers_to(&b).await;
 }
@@ -1099,7 +1154,7 @@ async fn a_tree_hello_keeps_the_main_link_for_the_same_peer() {
 async fn link_writer_counts_and_discards_unrouted_packets() {
     let (_log, mut lines) = capture_logs();
     let (mut peer, mut link, _) = dial_tcp().await;
-    peer.write_all(&[7, 1, 0, 0, 0, 0, 0, 3]).await.unwrap();
+    peer.write_all(&[7, 2, 0, 0, 0, 0, 0, 3]).await.unwrap();
     let packet =
         Packet::build_ipv4_tcp_packet([10, 0, 0, 1].into(), 1, [10, 0, 0, 3].into(), 2, b"a");
     let mut batch = vec![packet.clone(); 4];
@@ -1108,10 +1163,10 @@ async fn link_writer_counts_and_discards_unrouted_packets() {
     batch.push(good);
     link.send(batch).await.unwrap();
     assert_eq!(link.drops.count, 4);
-    let mut drops = super::framing::Drops::default();
+    let mut reader = Default::default();
     let received = timeout(
         WAIT,
-        super::framing::read_record(&mut peer, TransportScope::Default, &mut drops),
+        super::framing::read_record(&mut peer, TransportScope::Default, &mut reader),
     )
     .await
     .unwrap()
