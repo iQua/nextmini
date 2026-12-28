@@ -418,6 +418,11 @@ impl RoutingTable {
             .get(&route_id)
             .ok_or_else(|| format!("Route {} not found in routing table", route_id))?;
 
+        if self.key_for_flow(flow_id, None) != Some(next_hops.key) {
+            return Err(format!(
+                "Route {route_id} has different endpoints from flow {flow_id:032x}"
+            ));
+        }
         if next_hops.nodes.is_empty() {
             return Err(format!("Route {} has no next hops", route_id));
         }
@@ -795,6 +800,17 @@ mod tests {
             dst_node_id: 5,
             next_hops,
             forward_mode: RouteForwardingMode::Unicast,
+        }
+    }
+
+    #[test]
+    fn a_pin_must_match_both_flow_endpoints() {
+        let mut table = RoutingTable::new(make_config(1));
+        table.install_routes(vec![unicast_route(12, vec![2])]);
+        for (src, dst) in [(3, 5), (1, 4)] {
+            let id = make_flow_id([10, 0, 0, src].into(), [10, 0, 0, dst].into(), 1, 2);
+            assert!(table.pin_route_for_flow(id, 12).is_err());
+            assert!(!table.cache.contains_key(&id));
         }
     }
 
