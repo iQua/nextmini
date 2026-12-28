@@ -159,6 +159,10 @@ def test_breaking_a_stalled_flow_leaves_its_neighbour_running(network, broken):
         ends[broken].close()
         remote = ends[1 - broken]
         remote.settimeout(6)
+        if broken == 0:
+            # The first node notices the lost client when it delivers a reply.
+            remote.sendall(b"reply")
+        exchange(*other)
         # The queued data may arrive first, but never a normal end.
         with pytest.raises(ConnectionResetError):
             while remote.recv(65536):
