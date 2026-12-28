@@ -101,12 +101,15 @@ impl TransportScope {
         let mut buf = [0; Self::ENCODED_LEN];
         {
             let mut read = std::pin::pin!(reader.read_exact(&mut buf));
-            if let Ok(result) = timeout(Duration::from_secs(5), &mut read).await {
-                result?;
+            let result = if let Ok(result) = timeout(Duration::from_secs(5), &mut read).await {
+                result
             } else {
                 warn!("node {node} hasn't answered, it may run an older version");
-                read.await?;
-            }
+                read.await
+            };
+            result.inspect_err(|error| {
+                warn!(scope = ?self, %error, "No hello from node {node}, it closed the link before answering; it may run an older version");
+            })?;
         }
         Self::check_hello(&buf, Some((node, self)))
             .map(|_| ())

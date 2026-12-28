@@ -858,6 +858,17 @@ async fn a_max_relay_forwards_on_the_packet_link_with_one_less_hop() {
 }
 
 #[tokio::test]
+async fn a_peer_closing_before_its_hello_answer_warns_once() {
+    let (_guard, mut lines) = capture_logs();
+    let (peer, _link, mut packets) = dial_tcp().await;
+    drop(peer);
+    assert!(timeout(WAIT, packets.recv()).await.unwrap().is_none());
+    let log = read_log(&mut lines);
+    let reason = "node 3, it closed the link before answering; it may run an older version";
+    assert_eq!(log.matches(reason).count(), 1, "{log}");
+}
+
+#[tokio::test]
 async fn dialer_logs_wrong_hello_and_closes_the_link() {
     let (_log, mut lines) = capture_logs();
     for reply in [
