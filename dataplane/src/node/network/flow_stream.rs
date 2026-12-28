@@ -93,9 +93,9 @@ fn dial_with(
                     .connect(Connect::new(addr).with_server_name("Nextmini"))
                     .await?;
                 conn.keep_alive(true)?;
-                StartResult::Ok(conn)
+                StartResult::Ok((client, conn))
             };
-            let mut conn = tokio::select! {
+            let (mut client, mut conn) = tokio::select! {
                 _ = publish.closed() => return,
                 result = connect => match result {
                     Ok(conn) => conn,
@@ -108,9 +108,17 @@ fn dial_with(
             }));
             // Only the client opens streams. Accept therefore wakes on connection loss.
             tokio::select! {
-                _ = publish.closed() => {}
+                _ = publish.closed() => {
+                    // The last flow can receive FIN just before the dial is retired.
+                    // Give s2n its delayed ACK interval before CONNECTION_CLOSE.
+                    let _ = conn.ping();
+                    tokio::time::sleep(Limits::default().ack_settings().max_ack_delay).await;
+                }
                 _ = conn.accept_bidirectional_stream() => {}
             }
+            // Keep the socket runtime alive until the client drains.
+            drop((publish, conn));
+            let _ = client.wait_idle().await;
         });
     });
     link
@@ -226,30 +234,35 @@ impl Flows {
         self: Arc<Self>,
         id: FlowId,
         incoming: Side,
-        route: FlowRoute,
+        mut route: FlowRoute,
         previous: Option<NodeId>,
         deadline: Instant,
     ) {
-        let next = match route {
+        let next = match &mut route {
             FlowRoute::None => Err(UNREACHABLE),
             FlowRoute::Here => Ok(None),
-            FlowRoute::Next(peer, mut link) => {
+            FlowRoute::Next(peer, link) => {
                 match timeout_at(deadline, link.wait_for(Option::is_some)).await {
-                    Ok(Ok(value)) => Ok(value.clone().map(|link| (peer, link))),
+                    Ok(Ok(value)) => Ok(value.clone().map(|link| (*peer, link))),
                     Ok(Err(_)) => Err(UNREACHABLE),
                     Err(_) => Err(FAILED),
                 }
             }
         };
         // Relays stay on the incoming socket. Move only the proxy's TCP client.
-        if incoming.is_tcp()
-            && let Ok(Some((_, link))) = &next
-        {
-            link.home
-                .clone()
-                .spawn(self.run(id, incoming, next, previous, deadline));
-        } else {
+        let home = match &next {
+            Ok(Some((_, link))) if incoming.is_tcp() => Some(link.home.clone()),
+            _ => None,
+        };
+        let flow = async move {
             self.run(id, incoming, next, previous, deadline).await;
+            // The dial stays subscribed until the last stream has finished.
+            drop(route);
+        };
+        if let Some(home) = home {
+            home.spawn(flow);
+        } else {
+            flow.await;
         }
     }
 
@@ -325,7 +338,9 @@ impl FlowLink {
             match code {
                 0 => Ok(side),
                 FAILED | DENIED | UNREACHABLE | REFUSED => {
-                    stream.write.close().await.map_err(|_| UNREACHABLE)?;
+                    // The peer may stop reading as soon as it rejects the opening.
+                    // A failed FIN cannot change an answer we already received.
+                    let _ = stream.write.close().await;
                     side.finish();
                     Err(code)
                 }
@@ -399,6 +414,10 @@ impl Side {
                 stream.write.write_u8(code).await?;
                 if code != 0 {
                     stream.write.close().await?;
+                    // Dropping the reader before FIN would send STOP_SENDING(0).
+                    if timeout(HANDSHAKE, stream.read.receive()).await??.is_some() {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
                 }
             }
         }
@@ -960,7 +979,11 @@ mod tests {
         tcp_max::write_opening(&mut sender, id(443).reverse())
             .await
             .unwrap();
-        let incoming = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+        let mut incoming = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+        assert_eq!(
+            tcp_max::read_opening(&mut incoming).await.unwrap(),
+            id(443).reverse()
+        );
         let task = tokio::spawn(exit.dispatch(
             id(443).reverse(),
             Side::quic(incoming),
@@ -969,8 +992,28 @@ mod tests {
             Instant::now() + OPEN_TIMEOUT,
         ));
         assert_eq!(timeout(WAIT, sender.read_u8()).await.unwrap().unwrap(), 2);
+        assert!(sender.receive().await.unwrap().is_none());
         sender.close().await.unwrap();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_peer_can_stop_reading_after_rejecting_the_opening() {
+        let (link, mut peer) = pair(4096, 2).await;
+        let mut dialer = link.borrow().clone().unwrap();
+        let reject = async {
+            let mut stream = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+            assert_eq!(tcp_max::read_opening(&mut stream).await.unwrap(), id(80));
+            stream.stop_sending(0u8.into()).unwrap();
+            stream.write_u8(REFUSED).await.unwrap();
+            stream.close().await.unwrap();
+        };
+        let (answer, ()) = timeout(WAIT, async {
+            tokio::join!(dialer.open(id(80), Instant::now() + OPEN_TIMEOUT), reject)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer.err(), Some(REFUSED));
     }
 
     struct Connected {
@@ -1465,15 +1508,27 @@ mod tests {
                 (&mut sender, &mut sink)
             };
             let mut actual = Vec::new();
+            let mut sent = false;
+            let mut acked = false;
             let write = async {
                 from.write_all(&data).await?;
-                from.close().await.map_err(io::Error::from)
+                sent = true;
+                from.close().await.map_err(io::Error::from)?;
+                acked = true;
+                io::Result::Ok(())
             };
             timeout(WAIT, async {
                 tokio::try_join!(write, to.read_to_end(&mut actual))
             })
             .await
-            .unwrap()
+            .unwrap_or_else(|_| {
+                panic!(
+                    "reverse={reverse} sent={sent} acked={acked} received={}/{} relay finished={}",
+                    actual.len(),
+                    data.len(),
+                    task.is_finished()
+                )
+            })
             .unwrap();
             assert!(actual == data);
             data.truncate(data.len() - 12345);
