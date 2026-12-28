@@ -60,12 +60,12 @@ Node operating mode.
 
 ## CongestionControl
 
-QUIC congestion control algorithm.
+Congestion control on the accepting side of a QUIC link. The dialing side always uses CUBIC.
 
 | Value | Description |
 |-------|-------------|
-| `bbr` | BBR congestion control (default). |
-| `cubic` | CUBIC congestion control. |
+| `bbr` | BBR congestion control. |
+| `cubic` | CUBIC congestion control (default). |
 
 ## RouteForwardingMode
 

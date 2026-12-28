@@ -79,7 +79,7 @@ The [controller](/docs/config/controller) selects the link protocol and scheduli
 
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
-| `quic_congestion_control` | `CongestionControl` | `bbr` | `--quic-congestion-control` | QUIC server congestion control, either `bbr` or `cubic`. |
+| `quic_congestion_control` | `CongestionControl` | `cubic` | `--quic-congestion-control` | Congestion control for links the node accepts, either `cubic` or `bbr`. The dialing side always uses the library default, CUBIC. |
 | `scheduler_drop_strategy` | `DropStrategy` | `TailDrop` | `--scheduler-drop-strategy` | Use `TailDrop` or `Red` in TOML and `tail-drop` or `red` on the command line. The source of a max-mode flow bypasses the scheduler. Its full queue drops the newest packet unless backpressure is enabled. |
 
 ## Processing Mode

@@ -16,10 +16,12 @@ The link protocol defaults to `tcp`. Use `udp` for datagrams or `quic` for QUIC 
 
 ## Dataplane settings
 
-For QUIC links, each server uses BBR by default. To select CUBIC, put the following in the node's configuration file or pass `--quic-congestion-control cubic` to `nextmini`.
+Both sides of a QUIC link use CUBIC by default. The `quic_congestion_control` setting applies only to the side that accepts the connection. The dialing side always uses the library's default, CUBIC.
+
+To use BBR on links a node accepts, put the following in the node's configuration file or pass `--quic-congestion-control bbr` to `nextmini`.
 
 ```toml
-quic_congestion_control = "cubic"
+quic_congestion_control = "bbr"
 ```
 
 To absorb bursts, each QUIC socket requests a 4 MiB receive buffer if the host default is smaller. On Linux, a node with `CAP_NET_ADMIN` can request more than `net.core.rmem_max`. If the socket reports less than 4 MiB, the node logs the available size and keeps using the socket.
