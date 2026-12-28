@@ -68,13 +68,16 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
     while !saw_block_data || !saw_source_done {
         let packet = common::recv_packet(&mut capture.packet_rx).await;
         let payload = packet.bytes();
-        if lossless_session::decode_block_data(payload).is_some() {
+        if let Some((_, block, bytes)) = lossless_session::decode_block_data(payload) {
+            assert_eq!(block.block_id, 0);
+            assert_eq!(bytes, b"abcdefghijklmnop");
             saw_block_data = true;
             continue;
         }
-        if let Some((_, LosslessSessionControl::SourceDone { .. })) =
+        if let Some((_, LosslessSessionControl::SourceDone { round_id: 0 })) =
             lossless_session::decode_control(payload)
         {
+            assert!(saw_block_data, "the block must precede SourceDone");
             saw_source_done = true;
         }
     }
@@ -95,7 +98,7 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn sender_opens_data_gate_after_ready_grace_without_ready() {
+async fn sender_aborts_after_ready_grace_without_sending_payload_when_nobody_is_ready() {
     let mut capture = common::packet_capture(SOURCE_NODE_ID, RECEIVER_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.fec_enabled = false;
@@ -127,24 +130,15 @@ async fn sender_opens_data_gate_after_ready_grace_without_ready() {
     ));
 
     let first_manifest = tokio::time::Instant::now();
-    let packet = common::recv_packet(&mut capture.packet_rx).await;
-    assert_eq!(first_manifest.elapsed(), Duration::from_millis(120));
-    let (_, block, bytes) = lossless_session::decode_block_data(packet.bytes()).unwrap();
-    assert_eq!(block.block_id, 0);
-    assert_eq!(bytes, b"qrstuvwxyzabcdef");
-
-    let done = common::recv_packet(&mut capture.packet_rx).await;
-    assert!(matches!(
-        lossless_session::decode_control(done.bytes()),
-        Some((_, LosslessSessionControl::SourceDone { round_id: 0 }))
-    ));
     assert_eq!(
         timeout(Duration::from_secs(5), session.wait())
             .await
             .unwrap(),
-        SessionOutcome::Completed,
-        "no peer joined the quorum, so no report was required"
+        SessionOutcome::Aborted
     );
+    assert_eq!(first_manifest.elapsed(), Duration::from_millis(120));
+    capture.processors.sync_workers().await;
+    assert!(capture.packet_rx.is_empty(), "no payload or SourceDone");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
