@@ -118,7 +118,7 @@ pub(super) fn check_write(written: usize, expected: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn packets(message: LocalInterfaceMessage) -> impl Iterator<Item = Packet> {
+pub(super) fn packets(message: LocalInterfaceMessage) -> impl Iterator<Item = Packet> {
     let (one, run) = match message {
         LocalInterfaceMessage::WritePacket(packet) => (Some(packet), None),
         LocalInterfaceMessage::WriteRun(run) => (None, run),
@@ -128,7 +128,10 @@ fn packets(message: LocalInterfaceMessage) -> impl Iterator<Item = Packet> {
 }
 
 // A run in the last slot can extend past the batch boundary.
-fn next_batch(ready: &mut impl Iterator<Item = Packet>, batch: &mut Vec<Packet>) -> bool {
+pub(super) fn next_batch(
+    ready: &mut impl Iterator<Item = Packet>,
+    batch: &mut Vec<Packet>,
+) -> bool {
     batch.clear();
     batch.extend(ready.take(BATCH_SIZE));
     !batch.is_empty()

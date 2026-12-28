@@ -1,0 +1,134 @@
+//! A node's newest established QUIC socket hosts its lanes. None ends the node.
+use std::io;
+
+use nextmini_messages::Protocol;
+use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::task::AbortOnDropHandle;
+
+use super::config::{Feature, LocalConfig};
+
+pub(super) type Homes = watch::Sender<Option<Home>>;
+pub(super) type Changes = watch::Receiver<Option<Home>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Home {
+    pub(super) runtime: Handle,
+    // A runtime handle alone does not keep its thread alive.
+    pub(super) alive: Option<mpsc::Sender<()>>,
+}
+
+pub(super) fn channel(config: &LocalConfig) -> Option<Homes> {
+    (cfg!(target_os = "linux")
+        && config.protocol == Protocol::Quic
+        && config.n_nodes == 1
+        && !(config.feature == Feature::Concurrent && config.enforce_tcp_order))
+        .then(|| {
+            let workers = Home {
+                runtime: Handle::current(),
+                alive: None,
+            };
+            watch::channel(Some(workers)).0
+        })
+}
+
+impl Home {
+    pub(super) fn start(name: &str, mut changes: Changes) -> io::Result<Self> {
+        let (alive, mut done) = mpsc::channel(1);
+        // Start the thread first. A spawn failure must not drop a runtime inside Tokio.
+        let (start, ready) = oneshot::channel::<Runtime>();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                if let Ok(runtime) = ready.blocking_recv() {
+                    runtime.block_on(async {
+                        tokio::select! {
+                            _ = done.recv() => {}
+                            _ = changes.wait_for(Option::is_none) => {}
+                        }
+                    });
+                }
+            })?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let handle = runtime.handle().clone();
+        start.send(runtime).map_err(|rt| {
+            rt.shutdown_background();
+            io::Error::other("Thread exited before startup")
+        })?;
+        Ok(Self {
+            runtime: handle,
+            alive: Some(alive),
+        })
+    }
+
+    pub(super) fn established(&self, homes: &Homes) {
+        // A late handshake cannot restart a stopped node. Accepted links share a socket.
+        homes.send_if_modified(|current| {
+            let Some(old) = current else { return false };
+            if old.runtime.id() == self.runtime.id() {
+                return false;
+            }
+            *old = self.clone();
+            true
+        });
+    }
+
+    pub(super) fn spawn(self, task: impl Future<Output = ()> + Send + 'static) {
+        self.runtime.spawn(async move {
+            let _alive = self.alive;
+            task.await;
+        });
+    }
+}
+
+pub(super) async fn on_socket<T: Send + 'static, F>(
+    homes: Option<&Homes>,
+    start: impl FnOnce(Option<Home>) -> F,
+) -> io::Result<T>
+where
+    F: Future<Output = T> + Send + 'static,
+{
+    let Some(homes) = homes else {
+        return Ok(start(None).await);
+    };
+    let socket = Home::start("quic", homes.subscribe())?;
+    let task = socket.runtime.spawn(start(Some(socket.clone())));
+    AbortOnDropHandle::new(task).await.map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_standalone_linux_quic_moves_workers_without_a_reorder_buffer() {
+        let mut config = LocalConfig::default();
+        assert!(channel(&config).is_none());
+        config.protocol = Protocol::Udp;
+        assert!(channel(&config).is_none());
+        config.protocol = Protocol::Quic;
+        assert_eq!(channel(&config).is_some(), cfg!(target_os = "linux"));
+        config.n_nodes = 2;
+        assert!(channel(&config).is_none());
+        config.n_nodes = 1;
+        config.feature = Feature::Concurrent;
+        config.enforce_tcp_order = true;
+        assert!(channel(&config).is_none());
+        config.enforce_tcp_order = false;
+        assert_eq!(channel(&config).is_some(), cfg!(target_os = "linux"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_panicking_dial_fails_without_moving_the_lanes() {
+        let config = LocalConfig {
+            protocol: Protocol::Quic,
+            ..Default::default()
+        };
+        let homes = channel(&config).unwrap();
+        let before = homes.subscribe();
+        let result = on_socket(Some(&homes), |_| async { panic!("dial failed") }).await;
+        assert!(result.is_err());
+        assert!(!before.has_changed().unwrap());
+    }
+}

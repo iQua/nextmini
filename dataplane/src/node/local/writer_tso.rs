@@ -54,6 +54,26 @@ impl GroBatch {
         self.finish(packets, result)
     }
 
+    pub(super) async fn send_on(
+        &mut self,
+        device: &tokio::io::unix::AsyncFd<tun_rs::SyncDevice>,
+        packets: &[Packet],
+    ) -> io::Result<()> {
+        let buffers = prepare_buffers(&mut self.buffers, packets);
+        let mut ready = device.writable().await?;
+        // A multi-frame write can already have sent a prefix. Never replay a batch.
+        let result = device
+            .get_ref()
+            .send_multiple(&mut self.table, buffers, VIRTIO_NET_HDR_LEN);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+        {
+            ready.clear_ready();
+        }
+        self.finish(packets, result)
+    }
+
     // Some stable kernels from 2023 and 2024 answer valid merged frames with
     // EINVAL. Without this, every later run on the queue would be lost too.
     fn finish(&mut self, packets: &[Packet], result: io::Result<usize>) -> io::Result<()> {

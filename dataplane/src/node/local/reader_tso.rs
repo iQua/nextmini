@@ -17,12 +17,7 @@ use crate::node::processor::ProcessorHandle;
 pub struct LocalReader {
     device: Arc<AsyncDevice>, // each device is shared by both LocalReader and LocalWriter actors
     shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
-    processor: ProcessorHandle,
-    flowstats_reporter: FlowStatsReporterHandle,
-    // for TSO support on Linux
-    original_buffer: Vec<u8>,
-    packet_buffers: Vec<Vec<u8>>,
-    packet_sizes: Vec<usize>,
+    batch: ReadBatch,
 }
 
 impl LocalReader {
@@ -30,69 +25,75 @@ impl LocalReader {
         device: Arc<AsyncDevice>,
         shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
         processor: ProcessorHandle,
-        flowstats_reporter: FlowStatsReporterHandle,
+        reporter: FlowStatsReporterHandle,
     ) -> Self {
-        // The interface has already applied config.mtu. Read it once per queue
-        // so both plain frames and offloaded segments fit their destination.
+        let batch = ReadBatch::new(&device, processor, reporter);
+        Self {
+            device,
+            shutdown_receiver,
+            batch,
+        }
+    }
+
+    pub async fn run(&mut self) {
+        let batch = &mut self.batch;
+        loop {
+            tokio::select! {
+                _ = self.shutdown_receiver.recv() => {
+                    info!("LocalReader received shutdown signal, stopping...");
+                    return;
+                }
+                result = self.device.recv_multiple(&mut batch.raw, &mut batch.buffers, &mut batch.sizes, 0) => {
+                    match result {
+                        Ok(count) => batch.forward(count).await,
+                        Err(error) => error!(%error, "Failed to read from TUN device"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A moving reader keeps its report history and all offload buffers.
+pub(super) struct ReadBatch {
+    processor: ProcessorHandle,
+    reporter: FlowStatsReporterHandle,
+    reports: TunReports,
+    pub(super) raw: Vec<u8>,
+    pub(super) buffers: Vec<Vec<u8>>,
+    pub(super) sizes: Vec<usize>,
+}
+
+impl ReadBatch {
+    pub(super) fn new(
+        device: &tun_rs::DeviceImpl,
+        processor: ProcessorHandle,
+        reporter: FlowStatsReporterHandle,
+    ) -> Self {
         let mtu = device.mtu().unwrap_or_else(|error| {
             warn!(%error, "Could not read TUN MTU. Using the maximum supported packet size");
             MAX_MTU as u16
         });
         Self {
-            device,
-            shutdown_receiver,
             processor,
-            flowstats_reporter,
-            original_buffer: vec![0; VIRTIO_NET_HDR_LEN + MAX_FRAMED_PACKET_SIZE],
-            packet_buffers: packet_buffers(mtu),
-            packet_sizes: vec![0; IDEAL_BATCH_SIZE],
+            reporter,
+            reports: TunReports::default(),
+            raw: vec![0; VIRTIO_NET_HDR_LEN + MAX_FRAMED_PACKET_SIZE],
+            buffers: packet_buffers(mtu),
+            sizes: vec![0; IDEAL_BATCH_SIZE],
         }
     }
 
-    pub async fn run(&mut self) {
-        let mut reports = TunReports::default();
-        loop {
-            tokio::select! {
-                // also stops when the handle is gone
-                _ = self.shutdown_receiver.recv() => {
-                    info!("LocalReader received shutdown signal, stopping...");
-                    break;
-                }
-                // receives packets with TSO support
-                result = self.device.recv_multiple(
-                    &mut self.original_buffer,
-                    &mut self.packet_buffers,
-                    &mut self.packet_sizes,
-                    0
-                ) => {
-                    let num_packets = match result {
-                        Ok(num) => num,
-                        Err(e) => {
-                            error!("Failed to read from TUN device: {:?}", e);
-                            continue;
-                        }
-                    };
-
-                    // processes each packet
-                    let read_at = Instant::now();
-                    let mut packets = Vec::with_capacity(num_packets);
-                    let sizes = &self.packet_sizes[..num_packets];
-                    for packet in packets_from_read(&self.packet_buffers, sizes) {
-                        // checks if packet creation was successful
-                        if packet.flow_id == flow::INVALID_FLOW_ID {
-                            continue;
-                        }
-
-                        // reports packet flow stats (app flow start and flow finish if FIN/RST)
-                        reports.report(&self.flowstats_reporter, &packet, read_at);
-
-                        packets.push(packet);
-                    }
-                    // sends to the processor for routing and forwarding
-                    self.processor.process_packets(packets).await;
-                }
+    pub(super) async fn forward(&mut self, count: usize) {
+        let read_at = Instant::now();
+        let mut packets = Vec::with_capacity(count);
+        for packet in packets_from_read(&self.buffers, &self.sizes[..count]) {
+            if packet.flow_id != flow::INVALID_FLOW_ID {
+                self.reports.report(&self.reporter, &packet, read_at);
+                packets.push(packet);
             }
         }
+        self.processor.process_packets(packets).await;
     }
 }
 

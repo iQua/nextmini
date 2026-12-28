@@ -96,12 +96,21 @@ impl SchedulerHandle {
 
         let queue_reader = AbortOnDropHandle::new(tokio::spawn(async move { reader.run().await }));
         let (in_use, replaced) = oneshot::channel::<()>();
+        let node_id = config.node_id;
         tokio::spawn(async move {
             // The network reader can finish while the others are blocked. Dropping
             // the writer then releases the socket.
             tokio::select! {
-                _ = &mut network_reader => return,
-                _ = queue_reader => {},
+                result = &mut network_reader => {
+                    if let Err(error) = result && error.is_panic() {
+                        error!(node_id, %error, "Link reader panicked");
+                    }
+                    return;
+                }
+                result = queue_reader => if let Err(error) = result {
+                    error!(node_id, %error, "Queue reader failed, closing the link");
+                    return;
+                },
                 _ = writer.run() => {},
                 _ = replaced => {},
             }
@@ -109,7 +118,11 @@ impl SchedulerHandle {
             // other one sends on. Free the queue, but keep both halves of the
             // socket open and receive until the peer closes it.
             let _interface = writer.into_interface();
-            let _ = network_reader.await;
+            if let Err(error) = network_reader.await
+                && error.is_panic()
+            {
+                error!(node_id, %error, "Replaced link reader panicked");
+            }
         });
 
         Self {

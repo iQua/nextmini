@@ -15,6 +15,16 @@ If the destination is the local node, routing stays inside the processor path. I
 
 In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
 
+### QUIC threads on Linux
+
+A standalone Linux node uses one thread per QUIC socket. Each link the node dials runs its socket, reader, writer and scheduler together. Dialing 64 neighbors takes 64 threads, plus one thread per listening socket. All links accepted on one socket share its thread. The controller, sessions and connector stay on the ordinary Tokio workers.
+
+Processor lanes start on the ordinary workers. Each established link, including a redial, moves all lanes to its socket's thread. Each lane finishes its current work before moving with its queue, routes and flow state. A sequential flow keeps the same lane and queue order. Packets already in flight over an old link can arrive after packets on its replacement. Concurrent processing can also reorder packets.
+
+A node with TUN enabled has one additional TUN thread. Each TUN reader or writer follows the lanes until it handles 64 packets within 1 ms. It then uses the TUN thread until it has handled fewer than 64 packets in the past 100 ms. It finishes its batch before moving.
+
+Namespace nodes, macOS, TCP and UDP links, and concurrent processing with `enforce_tcp_order` enabled keep the ordinary worker layout.
+
 ### Packet runs and queue limits
 
 A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. Each packet on the stream still has its own four-byte length and payload.

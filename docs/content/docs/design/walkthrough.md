@@ -1330,6 +1330,10 @@ switch because IDs may repeat.
 
 Start in `dataplane/src/node/`. The files below trace a QUIC link in normal mode.
 
+On standalone Linux nodes, `home.rs` starts one thread per QUIC socket. Dialing 64 neighbors adds 64 threads. Each listener adds one thread shared by all links it accepts. The socket, reader, writer and scheduler run together. The controller and sessions stay on the ordinary Tokio workers. Namespace mode, macOS, TCP, UDP and concurrent mode with `enforce_tcp_order` keep their existing workers.
+
+In `processor.rs`, a watch channel belongs to one node. The newest established link picks the thread for all its lanes. Losing that link leaves the lanes running there until the next link opens. Each lane moves between messages. In `local/socket.rs`, readers and writers follow the lanes and move independently to the node's one TUN thread at 64 packets in 1 ms. An actor returns to the lanes when it handles fewer than 64 packets in 100 ms. See [QUIC threads on Linux](/docs/design/dataplane#quic-threads-on-linux).
+
 1. **Read from the application.** In `local/interface.rs`, `LocalInterfaceHandle` starts a reader and a writer for each TUN queue. On Linux, `local/reader_tso.rs` can receive several packets in one read. Each reader [remembers recent TCP flow starts](/docs/design/dataplane#local-delivery-and-max-mode) across reads and reports every FIN or RST immediately.
 2. **Select a processor.** In `processor.rs`, `ProcessorHandle` sends consecutive packets on the same path to the same sequential lane. With backpressure off, `run.rs` lets them travel together in a run that reserves one channel slot per eight packets, rounded up. In [max mode](/docs/design/dataplane#max-mode), the connector receives individual packets.
 3. **Forward to the next hop.** The processor looks up the route in `route.rs`. A run with one remote next hop can travel intact to its scheduler. For multicast with several next hops, the processor handles each packet separately and sends one copy to each hop.

@@ -3,6 +3,7 @@ pub mod config;
 pub mod connector;
 pub mod controller;
 pub mod flow;
+mod home;
 #[cfg(feature = "python-extension")]
 pub mod integration_test;
 pub mod local;

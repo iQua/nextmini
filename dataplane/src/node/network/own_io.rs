@@ -24,7 +24,9 @@ use s2n_quic_platform::syscall;
 use tokio::io::unix::AsyncFd;
 use tokio::time::{Instant, Sleep, sleep_until};
 
-pub(super) struct Io(pub std::net::UdpSocket);
+use crate::node::home::Home;
+
+pub(super) struct Io(pub std::net::UdpSocket, pub Option<Home>);
 
 // At 1,472 bytes each, 44 datagrams fit in a UDP payload of 65,507 bytes.
 const DATAGRAMS_PER_SEND: usize = 44;
@@ -82,13 +84,12 @@ impl Provider for Io {
         );
 
         let (tx, waiting, gso) = tx_queue(mtu.max_mtu());
-        tokio::spawn(task::Sender::new(
-            waiting,
-            sender,
-            gso,
-            Cooldown::default(),
-            stats_sender,
-        ));
+        // The endpoint owns the producer until its last connection drains.
+        // Keep the runtime alive until the socket task flushes that ring.
+        tokio::spawn(async move {
+            let _socket = self.1;
+            task::Sender::new(waiting, sender, gso, Cooldown::default(), stats_sender).await;
+        });
 
         endpoint.set_mtu_config(mtu);
         let clock = Clock(Instant::now());

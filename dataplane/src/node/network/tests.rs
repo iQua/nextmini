@@ -271,21 +271,21 @@ fn credentials() -> Credentials {
     dir
 }
 
-fn quic_endpoints() -> (Server, Client) {
+fn quic_endpoints(home: Option<crate::node::home::Home>) -> (Server, Client) {
     let dir = credentials();
     let cert = dir.0.join("server_cert.pem");
     let key = dir.0.join("server_key.pem");
     let server = Server::builder()
         .with_tls((cert.as_path(), key.as_path()))
         .unwrap()
-        .with_io(socket_io("127.0.0.1:0".parse().unwrap()).unwrap())
+        .with_io(socket_io("127.0.0.1:0".parse().unwrap(), home.clone()).unwrap())
         .unwrap()
         .start()
         .unwrap();
     let client = Client::builder()
         .with_tls(cert.as_path())
         .unwrap()
-        .with_io(socket_io("127.0.0.1:0".parse().unwrap()).unwrap())
+        .with_io(socket_io("127.0.0.1:0".parse().unwrap(), home).unwrap())
         .unwrap()
         .start()
         .unwrap();
@@ -293,7 +293,7 @@ fn quic_endpoints() -> (Server, Client) {
 }
 
 async fn quic_join_after(bad_handshake: Option<&[u8]>) {
-    let (server, client) = quic_endpoints();
+    let (server, client) = quic_endpoints(None);
     let addr = server.local_addr().unwrap();
     let config = LocalConfig::default();
     let processors = ProcessorHandle::new(config.clone());
@@ -377,7 +377,7 @@ impl Node {
                 (addr, Box::pin(async move { server.serve(socket).await }))
             }
             Protocol::Quic => {
-                let (endpoint, client) = quic_endpoints();
+                let (endpoint, client) = quic_endpoints(None);
                 quic_client = Some(client);
                 let addr = endpoint.local_addr().unwrap();
                 let server = QuicServer::new(config.clone(), processors.clone(), reporter());
@@ -495,6 +495,80 @@ async fn nodes_that_dial_each_other_over_udp_deliver_both_ways() {
 #[tokio::test]
 async fn nodes_that_dial_each_other_over_quic_deliver_both_ways() {
     simultaneous_dials_deliver_both_ways(Protocol::Quic).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_stopped(task: tokio::task::JoinHandle<()>) {
+    let result = timeout(WAIT, task).await.expect("runtime still running");
+    assert!(result.unwrap_err().is_cancelled());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_socket_off_the_lanes_thread_lives_until_its_endpoint_drains() {
+    use crate::node::home;
+    let config = LocalConfig {
+        protocol: Protocol::Quic,
+        ..Default::default()
+    };
+    let homes = home::channel(&config).unwrap();
+    let (server, client, stopped) = home::on_socket(Some(&homes), |socket| async {
+        let (server, client) = quic_endpoints(socket);
+        (server, client, tokio::spawn(std::future::pending::<()>()))
+    })
+    .await
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let connect = client.connect(Connect::new(addr).with_server_name("Nextmini"));
+    let connection = timeout(WAIT, connect).await.unwrap().unwrap();
+    connection.close(0u32.into());
+    drop((connection, client, server));
+    assert_stopped(stopped).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_dead_home_keeps_routing_until_redial_and_threads_end_with_the_node() {
+    use crate::node::home;
+
+    let (a, _) = Node::bind(1, Protocol::Quic).await;
+    let (mut b, server) = Node::bind(2, Protocol::Quic).await;
+    let _server = AbortOnDropHandle::new(tokio::spawn(server));
+    a.dial(&b).await;
+    b.link_added().await;
+    let homes = a.processors.homes().unwrap();
+    let other = b.processors.homes().unwrap().subscribe();
+
+    // Close the newest link at the peer. The runtime's pending task is
+    // cancelled on shutdown and does not itself hold a lease.
+    let dial = || {
+        let processors = a.processors.clone();
+        home::on_socket(Some(homes), move |socket| async move {
+            let socket = socket.unwrap();
+            let (mut server, client) = quic_endpoints(Some(socket.clone()));
+            let addr = server.local_addr().unwrap();
+            let connect = Connect::new(addr).with_server_name("Nextmini");
+            let connection = client.connect(connect).await.unwrap();
+            let peer = server.accept().await.unwrap();
+            socket.established(processors.homes().unwrap());
+            processors.sync_workers().await;
+            peer.close(0u32.into());
+            drop(connection);
+            let stopped = tokio::spawn(std::future::pending::<()>());
+            (socket.runtime.id(), stopped)
+        })
+    };
+    let (old, stopped) = timeout(WAIT, dial()).await.unwrap().unwrap();
+    a.delivers_to(&b).await;
+    assert!(!stopped.is_finished());
+    let (new, last) = timeout(WAIT, dial()).await.unwrap().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(homes.borrow().as_ref().unwrap().runtime.id(), new);
+    assert_stopped(stopped).await;
+    a.delivers_to(&b).await;
+    assert!(!other.has_changed().unwrap());
+    homes.send_replace(None);
+    assert_stopped(last).await;
 }
 
 // The node is compiled both as a binary and as an embeddable library. Exercise
