@@ -119,7 +119,7 @@ async fn each_report_executes_one_statement_regardless_of_row_count(pool: PgPool
     db::apply_schema(&mut *pool.acquire().await?).await?;
     sqlx::query(
         "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes)
-         SELECT 1, 2, 'bytes', 100 FROM generate_series(1, 32)",
+         SELECT 1, 2, 'bytes', 100 FROM generate_series(1, 512)",
     )
     .execute(&pool)
     .await?;
@@ -137,9 +137,11 @@ async fn each_report_executes_one_statement_regardless_of_row_count(pool: PgPool
         .fetch_one(&session)
     };
     let mut node = join(&context(session.clone()), 1, "127.0.0.1:1").await;
+    read_control(&mut node).await;
     submit(&mut node, &[]).await?;
     let mut counts = Vec::new();
-    for n in [1, 32] {
+    // The larger batches exceed the registration limit for every report kind.
+    for n in [1, 32, 512] {
         let reports = [
             Report::Metrics {
                 metrics: (1..=n).map(|_| metric(10)).collect(),
@@ -172,7 +174,7 @@ async fn each_report_executes_one_statement_regardless_of_row_count(pool: PgPool
         }
     }
     assert_eq!(
-        counts, [1; 10],
+        counts, [1; 15],
         "metrics, user starts, app starts, routes and mixed finishes"
     );
     let finished: (i64, i64) = sqlx::query_as(
@@ -181,7 +183,7 @@ async fn each_report_executes_one_statement_regardless_of_row_count(pool: PgPool
     )
     .fetch_one(&pool)
     .await?;
-    assert_eq!(finished, (32, 32));
+    assert_eq!(finished, (512, 512));
     Ok(())
 }
 
@@ -189,6 +191,7 @@ async fn each_report_executes_one_statement_regardless_of_row_count(pool: PgPool
 async fn invalid_rows_do_not_wrap_or_discard_valid_siblings(pool: PgPool) -> AnyResult<()> {
     db::apply_schema(&mut *pool.acquire().await?).await?;
     let mut node = join(&context(pool.clone()), 1, "127.0.0.1:1").await;
+    read_control(&mut node).await;
     submit(
         &mut node,
         &[
@@ -254,6 +257,7 @@ async fn replayed_batches_keep_each_flow_and_its_own_times(pool: PgPool) -> AnyR
     .execute(&pool)
     .await?;
     let mut node = join(&context(pool.clone()), 1, "127.0.0.1:1").await;
+    read_control(&mut node).await;
     let reports = [
         Report::UserFlowStart {
             flows: [1, 999]

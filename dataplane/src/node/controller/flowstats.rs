@@ -524,7 +524,8 @@ impl FlowStore {
                         untracked_user_finish = Some(controller_id);
                         occupied.remove();
                     } else {
-                        error!(
+                        // ACK-only directions can get a route without starting an app flow.
+                        debug!(
                             "Removed pending route for flow {:?} because it finished before AppFlowStart.",
                             flow_id
                         );
@@ -788,6 +789,53 @@ mod tests {
         let mut bytes = packet.bytes().to_vec();
         bytes[33] = flags;
         Packet::from_vec(bytes)
+    }
+
+    #[tokio::test]
+    async fn ack_only_direction_releases_its_route_at_debug() {
+        let (sender, receiver) = unbounded_channel();
+        let config = LocalConfig {
+            node_id: 2,
+            ..LocalConfig::default()
+        };
+        let mut routes = crate::node::route::RoutingTable::new(config.clone());
+        routes.install_routes(vec![nextmini_messages::RoutingTableEntry {
+            route_id: 7,
+            next_hops: vec![3],
+            src_node_id: 2,
+            dst_node_id: 3,
+            forward_mode: Default::default(),
+        }]);
+        let handle = FlowStatsReporterHandle { sender, config };
+        let mut tun = TunReports::default();
+        let ack = tun_packet(5201, b"", 0x10);
+        let id = ack.flow_id;
+        let now = Instant::now();
+        tun.report(&handle, &ack, now);
+        routes.choose_path(id, None, Some(&handle)).unwrap();
+        tun.report(&handle, &tun_packet(5201, b"", 0x11), now);
+
+        let (controller, reports) = ControllerInterfaceHandle::test_handle();
+        let mut reporter = FlowStatsReporter::new(controller, receiver);
+        let route = reporter.receiver.try_recv().unwrap();
+        reporter.handle_message(route);
+        assert_eq!(reporter.flows.pending_route(id), Some(7));
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let finish = reporter.receiver.try_recv().unwrap();
+            reporter.handle_message(finish);
+            assert!(reporter.flows.entries.is_empty());
+            assert!(reporter.receiver.is_empty());
+        });
+        let log = std::io::read_to_string(reader).unwrap();
+        assert!(log.contains("DEBUG") && !log.contains("ERROR"), "{log}");
+        reporter.flush().await;
+        assert!(reports.is_empty());
     }
 
     #[test]
