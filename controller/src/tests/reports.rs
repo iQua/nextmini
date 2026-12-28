@@ -61,6 +61,23 @@ fn finish(controller_id: Option<i32>, start_time: i64) -> FlowFinishedInfo {
 }
 
 #[sqlx::test]
+async fn a_metrics_primary_key_conflict_is_reported(pool: PgPool) -> AnyResult<()> {
+    db::apply_schema(&mut *pool.acquire().await?).await?;
+    // A restored table can have a serial sequence behind its data.
+    sqlx::query(
+        "INSERT INTO metrics (id, flow_id, local_node_id, remote_node_id, bytes, time_read)
+         VALUES (1, 'sample', 1, 2, 42, now())",
+    )
+    .execute(&pool)
+    .await?;
+    let error = db::reports::insert_metrics(&pool, &[metric(42)])
+        .await
+        .unwrap_err();
+    assert!(error.as_database_error().unwrap().is_unique_violation());
+    Ok(())
+}
+
+#[sqlx::test]
 async fn each_report_executes_one_statement_regardless_of_row_count(pool: PgPool) -> AnyResult<()> {
     db::apply_schema(&mut *pool.acquire().await?).await?;
     sqlx::query(

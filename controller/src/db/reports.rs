@@ -21,8 +21,7 @@ pub(crate) async fn insert_metrics(pool: &PgPool, metrics: &[Metric]) -> Result<
         "INSERT INTO metrics (flow_id, local_node_id, remote_node_id, bytes, time_read)
          SELECT * FROM UNNEST($1::bytea[], $2::int[], $3::int[], $4::bigint[], $5::timestamptz[])
              AS m(flow_id, local_node_id, remote_node_id, bytes, time_read)
-         WHERE local_node_id IS NOT NULL AND remote_node_id IS NOT NULL AND bytes > 0
-         ON CONFLICT DO NOTHING",
+         WHERE local_node_id IS NOT NULL AND remote_node_id IS NOT NULL AND bytes > 0",
     )
     .bind(ids)
     .bind(local)

@@ -164,6 +164,8 @@ operating_mode = "max"  # normal (default) | max
 
 ## Database Configuration
 
+The controller logs successful metrics inserts at `DEBUG` and flow reports at `INFO`. It logs database write failures at `ERROR`.
+
 You can override individual `[db]` fields. Omitted fields use the defaults shown below. The port accepts an unsigned 16-bit integer or a quoted decimal string.
 
 ```toml

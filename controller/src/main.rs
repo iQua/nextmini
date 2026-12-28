@@ -25,7 +25,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use anyhow::Result as AnyResult;
 use controller::tailnet;
@@ -294,6 +294,9 @@ async fn next_frame<S: AsyncRead + AsyncWrite + Unpin>(
 
 fn log_insert(node_id: usize, report: &str, received: usize, result: sqlx::Result<u64>) {
     match result {
+        Ok(inserted) if report == "Metrics" => {
+            debug!(node_id, report, received, inserted, "Processed report")
+        }
         Ok(inserted) => info!(node_id, report, received, inserted, "Processed report"),
         Err(error) => error!(node_id, report, received, %error, "Failed to store report"),
     }
@@ -862,6 +865,29 @@ mod tests {
 
     fn context(db_pool: Pool<Postgres>) -> ConnectionContext {
         ConnectionContext::new(Arc::new(db_pool), Config::default())
+    }
+
+    #[test]
+    fn only_successful_metrics_inserts_log_at_debug() -> AnyResult<()> {
+        let (reader, writer) = std::io::pipe()?;
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_insert(1, "Metrics", 2, Ok(2));
+            log_insert(1, "AppFlowStart", 2, Ok(2));
+            log_insert(1, "Metrics", 2, Err(sqlx::Error::PoolClosed));
+        });
+        let log = std::io::read_to_string(reader)?;
+        let levels: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(levels, ["DEBUG", "INFO", "ERROR"]);
+        Ok(())
     }
 
     /// Connects a node and sends its StartUp message.
