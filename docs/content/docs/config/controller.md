@@ -12,6 +12,7 @@ Invalid TOML, unknown keys, incorrect types and invalid presets stop startup bef
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `port` | `u16` | `3000` | Port for the controller WebSocket server. |
+| `require_invite` | `bool` | `false` | Require TLS 1.3 and a valid invite on this port for every registration and reconnect. |
 | `max_server_port` | `u16` | `8081` | Port for max mode or [split TCP](#node-specifications). SOCKS5 uses the same port number over TCP. Set it to `0` to disable these listeners. |
 
 With TCP links, every node opens this port to any client if a node uses max mode or a configured route reaches outside the topology. Routes stored only in the database do not count.
@@ -23,6 +24,18 @@ Choose a port distinct from the QUIC link ports. The flow listener accepts only 
 The optional [tailnet listener](/docs/config/tailnet) runs on a separate port.
 It lets Tailscale clients join and reach one another directly or through
 your own relay. Leave out `[tailnet]` to keep it off.
+
+## Node invites
+
+By default the controller uses plain WebSocket. Anyone who can reach the port can claim a free node number. Use this mode only on a trusted network.
+
+1. Set `require_invite = true` at the top of the controller's `config.toml`, before any table.
+2. Run `controller invite` in that directory. It checks the configuration and creates `signer.pem` if needed, even with TCP or UDP links. It prints the full file path to standard error and one secret line to standard output. It needs no running controller or database.
+3. Give the same line to each node over a private channel. Put it in the node's [`invite` setting](/docs/config/dataplane#controller-connection). Start the controller and then the nodes. The port number stays the same.
+
+The first part of the line identifies the controller certificate. The second proves membership. All invited nodes trust each other. The invite does not reserve a number. It protects the controller connection only. See [link protection](/docs/config/transport#quic-certificates).
+
+The controller derives the line from the signer. It never expires and survives restarts and `--reset-db`. There is no individual revocation. If the line leaks, stop the controller and nodes, replace `signer.pem` by running `controller invite` after removing the old file, distribute the new line to every node and restart everything. If you lose the signer, restore a private backup or follow the same steps. Restarting alone leaves nodes with the old line.
 
 ## Network Address Configuration
 
@@ -50,7 +63,9 @@ Set these fields at the top of the controller file, before any TOML table. The c
 | `flow_transport` | `FlowTransport` | `tcp` | Transport for controller-managed flows: `tcp` or `lossless_unicast`. |
 | `scheduler_type` | `SchedulingDiscipline` | `fifo` | Scheduler discipline: `fifo` or `wrr` (weighted round-robin). |
 
-With `protocol = "quic"`, the controller creates `signer.pem` beside `config.toml` and uses it to sign one certificate per registered node. Keep the file private (mode `0600`) and keep it across restarts. The controller checks it before connecting to PostgreSQL, including with `--reset-db`. If it is missing, the controller creates a new signer and you must restart every node. A running node keeps its existing links and retries registration if the signer changes. An empty or damaged file, a mismatched key or access by other users stops startup.
+With `protocol = "quic"`, the controller uses `signer.pem` beside `config.toml` to sign one certificate per registered node. With [invites](#node-invites), the same file identifies the controller for any link protocol. Keep it private (mode `0600`) and keep it across restarts. The controller checks it before connecting to PostgreSQL, including with `--reset-db`. An empty or damaged file, a mismatched key or access by other users stops startup.
+
+If the file is missing, the controller creates a new signer. Running nodes keep existing links and retry registration. Update any invites and restart every node.
 
 With Compose, mount the controller's working directory and put the configuration inside it. This keeps the signer across container recreation. Removing the volume with `docker compose down -v` also deletes the signer.
 

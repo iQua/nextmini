@@ -161,6 +161,7 @@ async fn attempt(config: &LocalConfig, tls_key: &[u8]) -> Result<(Socket, Messag
         ),
         node_id: Some(config.node_id),
         tls_key: tls_key.to_vec(),
+        invite: None,
     };
     let bytes = rmp_serde::to_vec(&startup).map_err(|e| e.to_string())?;
     let reply = timeout(FRAME_TIMEOUT, async {

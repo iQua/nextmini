@@ -8,6 +8,67 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 #[tokio::test]
+async fn invite_requires_opt_in_and_survives_a_change_of_protocol() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("nextmini-invite-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let config = dir.join("config.toml");
+    let path = dir.join("signer.pem");
+    let issue = async || {
+        Command::new(env!("CARGO_BIN_EXE_controller"))
+            .arg("invite")
+            .current_dir(&dir)
+            .kill_on_drop(true)
+            .output()
+            .await
+    };
+    let result = timeout(Duration::from_secs(15), async {
+        for (input, reason) in [(None, "config.toml"), (Some(""), "require_invite = true")] {
+            if let Some(input) = input {
+                fs::write(&config, input)?;
+            }
+            let out = issue().await?;
+            anyhow::ensure!(!out.status.success() && !path.exists() && out.stdout.is_empty());
+            anyhow::ensure!(
+                String::from_utf8_lossy(&out.stderr).contains(reason),
+                "{reason}"
+            );
+        }
+        let mut original = None;
+        for protocol in ["tcp", "udp", "quic"] {
+            fs::write(
+                &config,
+                format!("protocol = '{protocol}'\nrequire_invite = true"),
+            )?;
+            let out = issue().await?;
+            anyhow::ensure!(out.status.success());
+            let line = std::str::from_utf8(&out.stdout)?
+                .strip_suffix('\n')
+                .unwrap();
+            let (a, b) = line
+                .strip_prefix("nminvite-")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            for part in [a, b] {
+                anyhow::ensure!(part.len() == 64 && part.bytes().all(|c| c.is_ascii_hexdigit()));
+            }
+            anyhow::ensure!(
+                String::from_utf8_lossy(&out.stderr).trim()
+                    == path.canonicalize()?.to_string_lossy()
+            );
+            anyhow::ensure!(
+                original.get_or_insert_with(|| line.to_string()) == line,
+                "invite changed"
+            );
+        }
+        anyhow::Ok(())
+    })
+    .await;
+    fs::remove_dir_all(dir)?;
+    result?
+}
+
+#[tokio::test]
 async fn checks_the_quic_signer_before_resetting_the_database() -> anyhow::Result<()> {
     let db = TcpListener::bind("127.0.0.1:0").await?;
     let port = db.local_addr()?.port();

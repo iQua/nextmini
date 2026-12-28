@@ -37,7 +37,7 @@ socket2 = { version = "0.6.7", default-features = false, features = ["all"] }
 time.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-tungstenite.workspace = true
-tokio-util = { version = "0.7.20", features = ["rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
