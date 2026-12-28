@@ -13,12 +13,19 @@ import pytest
 from testbed.adapters import Nextmini
 from testbed.lab import until
 
-CASES = [(protocol, size) for protocol in ("tcp", "max", "udp", "quic") for size in (2, 3)]
+PROTOCOLS = ("tcp", "max", "udp", "quic", "quic-split")
+CASES = [(protocol, size) for protocol in PROTOCOLS for size in (2, 3)]
+
+
+def nextmini(protocol, size):
+    if protocol == "quic-split":
+        return Nextmini("quic", size, split=True)
+    return Nextmini(protocol, size)
 
 
 @pytest.fixture(scope="module", params=CASES, ids=lambda p: f"{p[0]}-{p[1]}")
 def network(request):
-    with Nextmini(*request.param) as net:
+    with nextmini(*request.param) as net:
         yield net
 
 
@@ -94,9 +101,10 @@ def test_parallel_tcp_checksums(network):
             future.result()
 
 
-def test_quic_relay_mixes_tcp_ping_and_fragmented_udp():
+@pytest.mark.parametrize("split", [False, True], ids=["quic", "quic-split"])
+def test_quic_relay_mixes_tcp_ping_and_fragmented_udp(split):
     with (
-        Nextmini("quic", 3) as net,
+        Nextmini("quic", 3, split=split) as net,
         net.hosts[0].bind(net.address(0), socket.SOCK_DGRAM) as src,
         net.hosts[1].bind(net.address(1), socket.SOCK_DGRAM) as relay,
         net.hosts[2].bind(net.address(2), socket.SOCK_DGRAM) as dst,
@@ -129,7 +137,7 @@ def test_quic_relay_mixes_tcp_ping_and_fragmented_udp():
 
 @pytest.mark.parametrize(("protocol", "size"), CASES)
 def test_killed_node_rejoins(protocol, size):
-    with Nextmini(protocol, size) as net:
+    with nextmini(protocol, size) as net:
         assert net.hosts[0].ping(net.address(-1))
         net.restart_node(1)  # destination in a pair, only transit node in a chain
         until(lambda: net.hosts[0].ping(net.address(-1)), "ping after node restart", timeout=10)
@@ -153,9 +161,9 @@ def test_nodes_that_start_together_all_reach_each_other():
         check_every_pair(net)
 
 
-@pytest.mark.parametrize("protocol", ["tcp", "max", "udp", "quic"])
+@pytest.mark.parametrize("protocol", PROTOCOLS)
 def test_second_run_with_new_node_ports_on_the_same_database(protocol):
-    with Nextmini(protocol, 2) as net:
+    with nextmini(protocol, 2) as net:
         assert net.hosts[0].ping(net.address(-1))
         net.restart_with_new_node_ports()
         net.wait_ready()
@@ -171,7 +179,7 @@ def test_second_run_where_nodes_start_together_on_the_same_database():
 
 @pytest.fixture(scope="module", params=CASES, ids=lambda p: f"{p[0]}-{p[1]}")
 def restarted_controller(request):
-    with Nextmini(*request.param) as net:
+    with nextmini(*request.param) as net:
         assert net.hosts[0].ping(net.address(-1))
         assert net.registrations() == net.size
         assert net.registered_ids() == list(range(1, net.size + 1))

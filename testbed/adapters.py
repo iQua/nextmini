@@ -107,10 +107,13 @@ class Nextmini(Direct):
     """A chain of nodes that start in order, or a full mesh of nodes that start together.
 
     The protocol "max" stands for TCP with every node in max mode.
+    With split TCP, only node 1 offers a SOCKS5 proxy.
     """
 
-    def __init__(self, protocol, size=2, *, mesh=False, delay_ms=0, flow_transport="tcp"):
+    def __init__(self, protocol, size=2, *, mesh=False, delay_ms=0, flow_transport="tcp", split=False):
         self.flow_transport = flow_transport
+        self.split = split
+        self.max_port = MAX_PORT
         self.max_mode = protocol == "max"
         self.protocol = "tcp" if self.max_mode else protocol
         self.size = size
@@ -135,8 +138,12 @@ class Nextmini(Direct):
         modes = "".join(
             f'[[nodes]]\nnode_id = {i}\noperating_mode = "max"\n' for i in ids if self.max_mode
         )
+        if self.split:
+            with self.hosts[0].bind("127.0.0.1") as proxy:
+                self.max_port = proxy.getsockname()[1]
+            modes = '[[nodes]]\nnode_id = 1\nsplit_tcp = "proxy"\n'
         (self.lab.path / "config.toml").write_text(f"""port = {self.port}
-max_server_port = {MAX_PORT}
+max_server_port = {self.max_port}
 protocol = "{self.protocol}"
 flow_transport = "{self.flow_transport}"
 [topology]
@@ -185,6 +192,16 @@ tun_interface_name = "nm0"
             lambda: host.run("ss", "-Hlnt" if tcp else "-Hlnu", "sport", "=", f":{port}"),
             f"{self.protocol} listener",
         )
+        if self.split:
+            child.wait_for(
+                lambda: host.run("ss", "-Hlnu", "sport", "=", f":{self.max_port}"),
+                "QUIC flow listener",
+            )
+            if i == 0:
+                child.wait_for(
+                    lambda: f"127.0.0.1:{self.max_port}" in host.run("ss", "-Hlnt"),
+                    "SOCKS5 listener",
+                )
         return child
 
     def wait_ready(self):
@@ -211,12 +228,12 @@ tun_interface_name = "nm0"
         rows = self.query("SELECT id FROM nodes ORDER BY id")
         return [int(row) for row in rows.splitlines()]
 
-    def restart_node(self, i):
+    def restart_node(self, i, *, port=None):
         self.nodes[i].stop(kill=True)
         self.controller.wait_for(
             lambda: f"Connection closed for node {i + 1}." in self.controller.logs(), "disconnect"
         )
-        node = self.nodes[i] = self._node(i)
+        node = self.nodes[i] = self._node(i, port)
         node.wait_for(lambda: "Local topology ready" in node.logs(), "local topology")
 
     def restart_controller(self):
