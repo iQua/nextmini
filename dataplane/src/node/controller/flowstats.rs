@@ -70,6 +70,7 @@ pub struct UserSpaceFlowStart {
 pub enum FlowStatsMessage {
     AppFlowStart(AppFlowStart),
     UserFlowStart(UserSpaceFlowStart),
+    ForgetUserFlow(FlowId),
     RouteAssigned(RouteAssigned),
     FlowFinished(FlowFinished),
 }
@@ -199,6 +200,10 @@ impl FlowStatsReporterHandle {
                 e
             );
         }
+    }
+
+    pub(super) fn forget_user_flow(&self, flow_id: FlowId) {
+        let _ = self.sender.send(FlowStatsMessage::ForgetUserFlow(flow_id));
     }
 
     /// Report the start of a user-space flow (controller-managed).
@@ -723,6 +728,12 @@ impl FlowStatsReporter {
             }
             FlowStatsMessage::UserFlowStart(user_flow_start) => {
                 self.flows.handle_user_flow_start(user_flow_start);
+            }
+            FlowStatsMessage::ForgetUserFlow(id) => {
+                if let Some(FlowEntry::User(flow)) = self.flows.entries.get_mut(&id) {
+                    // Flush any pending start, then drop the entry without a finish report.
+                    flow.stage = UserStage::Finished;
+                }
             }
         }
     }
