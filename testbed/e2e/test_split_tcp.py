@@ -212,6 +212,14 @@ def test_forgotten_connection_survives_one_lost_fin_ack(monkeypatch):
         assert "both directions finished" in last.logs()
 
 
+def test_idle_flow_outlives_the_quic_idle_timeout():
+    with Nextmini("quic", 3, split=True) as net, pair(net) as endpoints:
+        exchange(*endpoints)
+        # Neither application sends data for longer than the 30-second idle timeout.
+        assert not select.select(endpoints, [], [], 35)[0]
+        exchange(*endpoints)
+
+
 @pytest.mark.parametrize("size", [2, 3])
 def test_existing_and_new_flows_work_without_the_controller(size):
     with Nextmini("quic", size, split=True) as net, pair(net) as running:

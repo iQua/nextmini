@@ -165,7 +165,6 @@ impl Flows {
             while let Some(mut conn) = server.accept().await {
                 let flows = self.clone();
                 tokio::spawn(async move {
-                    let _ = conn.keep_alive(true);
                     while let Ok(Some(stream)) = conn.accept_bidirectional_stream().await {
                         // Guard before spawning, even if the future never gets polled.
                         tokio::spawn(flows.clone().hop(Side::quic(stream)));
