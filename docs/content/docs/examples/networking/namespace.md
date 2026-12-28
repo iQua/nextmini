@@ -57,7 +57,7 @@ The monitor appends the before and after memory readings to `examples/namespace/
 
 ## Address assignment and cleanup
 
-Each node gets ID `idx + node_id_offset + 1`, where `idx` starts at zero. The default bridge address is `172.16.8.1` and the first node gets `172.16.8.2`. Each bridge uses a `/22` subnet. The `subnet` setting only controls the source range for the optional NAT rule.
+Each node gets ID `idx + node_id_offset + 1`, where `idx` starts at zero. The default bridge address is `172.16.8.1` and the first node gets `172.16.8.2`. Each bridge uses a `/22` subnet and keeps its own MAC address as nodes join or leave. The `subnet` setting only controls the source range for the optional NAT rule.
 
 The manager uses the launcher's PID in hexadecimal as part of each default bridge and veth name. For example, PID 42 uses bridge `nm2a-br0` and the first veth pair `nm2a-0a` and `nm2a-0b`. The host ends carry the alias `nextmini:42`. If you configure a different `bridge_name`, the name must be free. The manager refuses a collision and leaves the existing device alone. Choose separate `bridge_ip` subnets for concurrent runs.
 

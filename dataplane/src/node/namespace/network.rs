@@ -195,7 +195,11 @@ impl RunNetwork {
             .add(index, ip.into(), subnet)
             .execute()
             .await?;
-        self.bring_up(index).await?;
+        // Pin a local unicast MAC so adding ports keeps existing ARP entries valid.
+        let mut mac = vec![0x02, 0x00];
+        mac.extend(index.to_be_bytes());
+        let bridge = LinkUnspec::new_with_index(index).address(mac).up().build();
+        self.handle.link().set(bridge).execute().await?;
         Ok(index)
     }
 

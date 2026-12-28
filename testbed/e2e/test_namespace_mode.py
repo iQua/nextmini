@@ -1,5 +1,6 @@
 """Run the real launcher and controller together on a host with no default route."""
 
+import json
 import os
 import signal
 import sys
@@ -192,6 +193,17 @@ def test_dead_nodes_are_reported_and_reaped(net, mode, node, sig, reason):
 
 def test_ping_across_sixty_node_quic_ring(net):
     net.tun("quic", 60)
+    bridge = f"nm{net.launcher.process.pid:x}-br0"
+
+    def bridge_mac():
+        return json.loads(net.host.run("ip", "-j", "link", "show", bridge))[0]["address"]
+
+    mac = bridge_mac()
+    assert int(mac[:2], 16) & 3 == 2  # Locally administered unicast.
+    for i in (2, 1):
+        net.host.run("ip", "link", "add", f"low{i}", "address", f"00:00:00:00:00:0{i}",
+                     "master", bridge, "type", "dummy")
+        assert bridge_mac() == mac
     until(lambda: net.hosts[0].ping(net.address(-1)), "30-hop ping")
 
 
