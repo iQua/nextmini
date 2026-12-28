@@ -394,7 +394,14 @@ async fn the_first_returning_machine_gets_a_complete_map_with_stored_peers(
     assert_eq!(first["Domain"], "tailnet.internal");
     assert_eq!(first["DERPMap"]["Regions"], json!({}));
     assert_eq!(first["Debug"]["DisableLogTail"], true);
-    assert!(first.get("DNSConfig").is_none());
+    let mut routes = json!({"0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa":[]});
+    for i in 64..128 {
+        routes[format!("{i}.100.in-addr.arpa")] = json!([]);
+    }
+    assert_eq!(
+        first["DNSConfig"],
+        json!({"Domains":["tailnet.internal"], "Proxied":true, "Routes":routes})
+    );
     assert_eq!(
         first["PacketFilters"]["base"],
         json!([{
@@ -441,6 +448,9 @@ async fn replacing_a_stream_preserves_online_status_until_the_last_stream_closes
     assert_eq!(peer["Name"], "travel.tailnet.internal.");
     assert_eq!(peer["HomeDERP"], 999);
     assert_eq!(peer["Endpoints"].as_array().unwrap().len(), 64);
+    let own = timeout(Duration::from_secs(5), read_map(&mut new)).await?;
+    assert_eq!(own["Node"]["Name"], peer["Name"]);
+    assert!(own.get("PeersRemoved").is_none());
     drop(new);
     assert_eq!(
         read_map(&mut changes).await["PeersChanged"][0]["Online"],

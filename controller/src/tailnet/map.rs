@@ -10,7 +10,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::address::user_id;
 use super::keys::{MachineKey, NodeKey};
-use super::messages::{DerpMap, FilterRule, MapDebug, MapResponse, Node, UserProfile};
+use super::messages::{DerpMap, DnsConfig, FilterRule, MapDebug, MapResponse, Node, UserProfile};
 use super::state::Tailnet;
 use super::store::Device;
 
@@ -36,7 +36,8 @@ impl Subscription {
         let _ = self.wake.try_recv();
         let (version, mut map) = state.changes(self.key.clone(), self.revision).await?;
         self.revision = Some(version);
-        if map.node.is_some() {
+        // A rename also sends Node, but only a full snapshot includes the relay map.
+        if map.derp_map.is_some() {
             // An empty full list means "unchanged" on the wire. Even when history
             // rolled over, explicitly remove the last peers this stream saw.
             if map.peers.is_empty() {
@@ -128,6 +129,10 @@ impl Maps {
             if old.node_key != node.node_key {
                 self.keys.remove(&old.node_key);
                 self.online.remove(&id);
+            } else if old.name != node.name
+                && let Some(wake) = self.online.get(&id)
+            {
+                let _ = wake.try_send(());
             }
         }
         self.keys.insert(node.node_key, id);
@@ -268,6 +273,7 @@ impl Maps {
                 .collect();
             for peer in ids {
                 if peer == id {
+                    map.node = Some(describe(self.nodes.get(&id)?));
                     continue;
                 }
                 match self.nodes.get(&peer) {
@@ -284,6 +290,17 @@ impl Maps {
                 .map(describe)
                 .collect();
             map.domain = DOMAIN.into();
+            // Headscale 0.29.7 routes reverse DNS for 100.64/10 and fd7a:115c:a1e0::/48
+            // to the client and leaves ordinary lookups with its existing resolvers.
+            let mut routes: BTreeMap<_, _> = (64..128)
+                .map(|i| (format!("{i}.100.in-addr.arpa"), []))
+                .collect();
+            routes.insert("0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".into(), []);
+            map.dns_config = Some(DnsConfig {
+                proxied: true,
+                domains: vec![DOMAIN.into()],
+                routes,
+            });
             map.derp_map = Some(self.relays.clone());
             map.debug = Some(MapDebug {
                 disable_log_tail: true,

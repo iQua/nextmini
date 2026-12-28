@@ -2,6 +2,7 @@
 
 import os
 import signal
+import socket
 import time
 
 import pytest
@@ -72,6 +73,69 @@ def test_clients_reach_each_other_directly(pair):
     assert a.ip != b.ip
     a.wait_direct(b, "192.0.2.2")
     b.wait_direct(a, "192.0.2.1")
+
+
+def start_resolver(host):
+    # Answer one ordinary name and return NXDOMAIN for everything else, including
+    # the short name that falls back to this resolver after a rename.
+    dns = host.start("resolver", "python3", "-u", "-c", r"""
+import socket
+import struct
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("127.0.0.1", 0))
+print(sock.getsockname()[1])
+answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 0, 4) + socket.inet_aton("192.0.2.42")
+while True:
+    query, src = sock.recvfrom(4096)
+    end = query.find(b"\0", 12)
+    if end < 0 or end + 5 > len(query):
+        continue
+    question = query[12:end + 5]
+    found = question == b"\x03www\x07example\x03org\0\0\x01\0\x01"
+    header = query[:2] + struct.pack("!5H", 0x8180 if found else 0x8183, 1, found, 0, 0)
+    sock.sendto(header + question + (answer if found else b""), src)
+""")
+    port = dns.wait_for(lambda: dns.logs().strip(), "loopback resolver")
+    host.run(
+        "iptables", "-t", "nat", "-I", "OUTPUT", "-p", "udp", "-d", "127.0.0.1",
+        "--dport", "53", "-j", "REDIRECT", "--to-ports", port,
+    )
+
+
+def test_magic_dns_tracks_renames_and_preserves_the_local_resolver(net):
+    a, b = [net.client(host(net, i), f"node{i}", locked=False) for i in (13, 14)]
+    a.wait_ready()
+    b.wait_ready()
+    wait_for_join([a], b)
+    a.wait_direct(b, "192.0.2.14")
+
+    def resolvers():
+        return a.host.run("cat", "/etc/resolv.conf")
+
+    def lookup(name):
+        return a.host.run("getent", "ahostsv4", name).split()[0]
+
+    start_resolver(a.host)
+    original = resolvers()
+    assert original == "nameserver 127.0.0.1"
+    a.cli("set", "--accept-dns=true")
+    until(lambda: "100.100.100.100" in resolvers(), "Tailscale DNS", timeout=5)
+    assert lookup(b.name) == lookup("node14.tailnet.internal") == b.ip
+    assert a.host.ping(b.name) and a.host.ping("node14.tailnet.internal")
+    assert lookup("www.example.org.") == "192.0.2.42"
+    b.cli("set", "--hostname=renamed")
+    name = "renamed.tailnet.internal."
+    until(lambda: a.peer(b)["DNSName"] == b.status()["Self"]["DNSName"] == name, "rename")
+    assert lookup("renamed") == lookup(name) == b.ip
+    for old in (b.name, "node14.tailnet.internal."):
+        with pytest.raises(RuntimeError, match="exited 2"):
+            lookup(old)
+    a.cli("set", "--accept-dns=false")
+    until(lambda: resolvers() == original, "original resolver")
+    assert lookup("www.example.org.") == "192.0.2.42"
+    with pytest.raises(RuntimeError, match="exited 2"):
+        lookup(name)
 
 
 def test_blocked_peers_use_relay_for_ping_and_tcp(net):

@@ -90,7 +90,8 @@ node:
   ephemeral:
     inactivity_timeout: 66s
 dns:
-  magic_dns: false
+  magic_dns: true
+  base_domain: tailnet.internal
   override_local_dns: false
 disable_check_updates: true
 auto_update:
