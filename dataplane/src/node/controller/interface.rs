@@ -23,7 +23,6 @@ use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 #[cfg(feature = "python-extension")]
 use crate::node::python::interface::{PythonEvent, PythonInterfaceHandle};
-use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::session::api::LosslessRuntimeHandle;
 
 #[path = "connection.rs"]
@@ -614,7 +613,7 @@ impl ControllerToDataplaneReceiver {
             return;
         }
 
-        let network_interface = NetworkInterfaceHandle::new_as_client(
+        let link = NetworkInterfaceHandle::connect(
             self.config.clone(),
             remote_node_id,
             remote_addr,
@@ -624,8 +623,15 @@ impl ControllerToDataplaneReceiver {
         )
         .await;
 
-        let scheduler = SchedulerHandle::new(self.config.clone(), network_interface);
-        let _ = self.processors.add_node(remote_node_id, scope, scheduler);
+        match link {
+            Ok(scheduler) => {
+                let _ = self.processors.add_node(remote_node_id, scope, scheduler);
+            }
+            Err(error) => {
+                self.connected_scopes.remove(&(remote_node_id, scope));
+                error!(remote_node_id, ?scope, %error, "QUIC link failed to start");
+            }
+        }
     }
 
     async fn ensure_tree_scope_connections(&mut self, routes: &[GroupRoutingTableEntry]) {

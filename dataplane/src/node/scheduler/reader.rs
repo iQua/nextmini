@@ -1,23 +1,86 @@
+use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
+use ahash::AHashMap;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tracing::warn;
 
 use nextmini_messages::SchedulingDiscipline;
 
+use crate::node::FlowId;
+use crate::node::config::LocalConfig;
 use crate::node::packet::Packet;
 use crate::node::run::Run;
-use crate::node::scheduler::drop::PacketDrop;
+use crate::node::scheduler::drop::{DropStrategy, PacketDrop};
 use crate::node::scheduler::queue::SchedulerQueue;
 use crate::node::scheduler::sched::SchedulerReaderMessage;
 
 const MAX_MESSAGES: usize = 128;
 
+// Leave room for short bursts beside a busy flow, with a fixed bound across all flows.
+const SMALL_FLOW_PACKETS: usize = 8;
+const EXTRA_FIFO_SLOTS: usize = 256;
+
+/// Only the reader enqueues packets. The writer removes them in FIFO order,
+/// so the reader can track each flow's share without sharing a counter.
+pub(super) struct FifoReserve {
+    recent: VecDeque<FlowId>,
+    counts: AHashMap<FlowId, usize>,
+}
+
+impl FifoReserve {
+    pub(super) fn for_config(config: &LocalConfig) -> (usize, Option<Self>) {
+        let capacity = config.queue_capacity;
+        if capacity == 0
+            || config.channel_backpressure
+            || !matches!(config.scheduler_type, SchedulingDiscipline::Fifo)
+            || !matches!(config.scheduler_drop_strategy, DropStrategy::TailDrop)
+        {
+            return (capacity, None);
+        }
+
+        let limit = capacity + EXTRA_FIFO_SLOTS;
+        let reserve = Self {
+            recent: VecDeque::with_capacity(limit),
+            // Leave space for deleted entries as flows turn over.
+            counts: AHashMap::with_capacity(2 * limit),
+        };
+        (limit, Some(reserve))
+    }
+
+    fn should_drop(&mut self, flow: FlowId, queued: usize, capacity: usize) -> bool {
+        // The last `queued` admissions were still in the FIFO at the length
+        // sample. A concurrent dequeue is accounted for on the next packet.
+        while self.recent.len() > queued {
+            let old = self.recent.pop_front().unwrap();
+            if let Entry::Occupied(mut count) = self.counts.entry(old) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                }
+            }
+        }
+        let count = self.counts.entry(flow);
+        if queued >= capacity
+            && (queued >= capacity + EXTRA_FIFO_SLOTS
+                || matches!(&count, Entry::Occupied(n) if *n.get() >= SMALL_FLOW_PACKETS))
+        {
+            return true;
+        }
+        // No other producer can take this slot before enqueue.
+        *count.or_default() += 1;
+        self.recent.push_back(flow);
+        false
+    }
+}
+
 /// Producer side of scheduler
 pub struct SchedulerReader {
     queue: Arc<dyn SchedulerQueue + Send + Sync>,
     packets_dropped: usize,
+    pub(super) reserve: Option<FifoReserve>,
     drop_strategy: Box<dyn PacketDrop + Send + Sync>,
     queues_not_empty: Arc<Notify>,
     capacity: usize,
@@ -43,6 +106,7 @@ impl SchedulerReader {
         Self {
             queue,
             packets_dropped: 0,
+            reserve: None,
             drop_strategy,
             queues_not_empty,
             capacity,
@@ -95,10 +159,12 @@ impl SchedulerReader {
         let queue_len = self.queue.queue_len(flow_id);
 
         if self.capacity_semaphore.is_none() {
-            // drops the packet based on the drop strategy
-            let should_drop_packet =
-                self.drop_strategy
-                    .should_drop(packet.packet_size, queue_len, queue_len);
+            let should_drop_packet = match &mut self.reserve {
+                Some(reserve) => reserve.should_drop(flow_id, queue_len, self.capacity),
+                None => self
+                    .drop_strategy
+                    .should_drop(packet.packet_size, queue_len, queue_len),
+            };
 
             // the case that this packet will be dropped
             if should_drop_packet {
@@ -172,8 +238,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::time::{Duration, timeout};
-
-    use crate::node::FlowId;
 
     #[derive(Default)]
     struct MockQueue {
@@ -315,6 +379,94 @@ mod tests {
             rx,
             SchedulingDiscipline::Fifo,
         )
+    }
+
+    fn tail_drop_reader(capacity: usize) -> SchedulerReader {
+        use crate::node::scheduler::drop::{CapacityUnit, TailDrop};
+        use crate::node::scheduler::fifo::FifoQueue;
+
+        let (slots, reserve) = FifoReserve::for_config(&LocalConfig {
+            queue_capacity: capacity,
+            ..LocalConfig::default()
+        });
+        let mut reader = SchedulerReader::new(
+            Arc::new(FifoQueue::new(slots)),
+            Box::new(TailDrop::new(capacity, CapacityUnit::Packets)),
+            Arc::new(Notify::new()),
+            capacity,
+            None,
+            mpsc::channel(1).1,
+            SchedulingDiscipline::Fifo,
+        );
+        reader.reserve = reserve;
+        reader
+    }
+
+    #[tokio::test]
+    async fn full_fifo_admits_only_flows_with_fewer_than_eight_packets_still_queued() {
+        let mut reader = tail_drop_reader(2);
+        for _ in 0..9 {
+            reader.enqueue(make_tcp_packet(1, 0)).await;
+            reader.enqueue(make_non_tcp_packet(2)).await;
+        }
+        assert_eq!(reader.queue.queue_len(1), 16);
+        assert_eq!(reader.packets_dropped, 2);
+
+        // Only flow 1 has room for another packet after the first dequeue.
+        reader.queue.collect_packets(&mut Vec::new(), 1);
+        reader.enqueue(make_non_tcp_packet(2)).await;
+        assert_eq!(reader.queue.queue_len(2), 15);
+        reader.enqueue(make_tcp_packet(1, 0)).await;
+        assert_eq!(reader.queue.queue_len(1), 16);
+    }
+
+    #[tokio::test]
+    async fn fifo_limits_small_flows_to_256_extra_places_in_total() {
+        let mut reader = tail_drop_reader(9);
+        for _ in 0..9 {
+            reader.enqueue(make_tcp_packet(1, 0)).await;
+        }
+        assert_eq!(reader.packets_dropped, 0);
+
+        // Of 33 new flows, only 32 can fit eight packets each.
+        for flow in 2..=34 {
+            for _ in 0..8 {
+                reader.enqueue(make_non_tcp_packet(flow)).await;
+            }
+        }
+        assert_eq!(reader.queue.queue_len(1), 9 + 256);
+        assert_eq!(reader.packets_dropped, 8);
+    }
+
+    #[tokio::test]
+    async fn fifo_forgets_flows_after_their_last_packet_leaves() {
+        let mut reader = tail_drop_reader(1);
+        reader.enqueue(make_non_tcp_packet(1)).await;
+        reader.queue.collect_packets(&mut Vec::new(), 1);
+        reader.enqueue(make_non_tcp_packet(2)).await;
+        assert_eq!(reader.reserve.unwrap().counts.len(), 1);
+    }
+
+    #[test]
+    fn backpressure_red_and_weighted_queues_keep_the_configured_capacity() {
+        use DropStrategy::{Red, TailDrop};
+        use SchedulingDiscipline::{Fifo, Wrr};
+
+        for (channel_backpressure, scheduler_type, scheduler_drop_strategy) in [
+            (true, Fifo, TailDrop),
+            (false, Fifo, Red),
+            (false, Wrr, TailDrop),
+        ] {
+            let config = LocalConfig {
+                channel_backpressure,
+                scheduler_type,
+                scheduler_drop_strategy,
+                ..LocalConfig::default()
+            };
+            let (slots, reserve) = FifoReserve::for_config(&config);
+            assert_eq!(slots, config.queue_capacity);
+            assert!(reserve.is_none());
+        }
     }
 
     #[tokio::test]

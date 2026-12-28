@@ -13,12 +13,14 @@ use ahash::AHashMap;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::flow::PROBE_FLOW_ID;
+use crate::node::home;
 use crate::node::network::quic::{QuicClient, QuicReader, QuicWriter};
 use crate::node::network::scope::TransportScope;
 use crate::node::network::tcp::{TcpClient, TcpReader, TcpWriter};
 use crate::node::network::udp::{UdpClient, UdpReader, UdpStream, UdpWriter};
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
+use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::{FlowId, NodeId};
 
 pub enum NetworkStream {
@@ -83,6 +85,39 @@ impl NetworkInterfaceHandle {
         }
     }
 
+    /// The dial, socket tasks and both halves of the scheduler share one runtime.
+    pub(crate) async fn connect(
+        config: LocalConfig,
+        peer: NodeId,
+        addr: String,
+        scope: TransportScope,
+        processors: ProcessorHandle,
+        reporter: ControllerReporterHandle,
+    ) -> std::io::Result<SchedulerHandle> {
+        let homes = processors.homes().cloned();
+        home::on_socket(homes.as_ref(), move |socket| async move {
+            let Some(socket) = socket else {
+                let link =
+                    Self::new_as_client(config.clone(), peer, addr, scope, processors, reporter)
+                        .await;
+                return SchedulerHandle::new(config, link);
+            };
+            let client = QuicClient {
+                config: config.clone(),
+            };
+            let stream = client
+                .connect_on(peer, &addr, scope, Some(socket.clone()))
+                .await;
+            let stream = NetworkStream::Quic(stream);
+            let homes = processors.homes().cloned().unwrap();
+            let link = Self::new(config.clone(), stream, processors, reporter, peer, scope).await;
+            let scheduler = SchedulerHandle::new(config, link);
+            socket.established(&homes);
+            scheduler
+        })
+        .await
+    }
+
     /// Creates and runs a new network interface actor as a client.
     pub async fn new_as_client(
         config: LocalConfig,
@@ -97,8 +132,6 @@ impl NetworkInterfaceHandle {
         let mut network_interface =
             NetworkInterface::new(config, processors).with_reporter(reporter.clone());
 
-        // there is no need to call tokio::spawn here, as the reader task will be
-        // spawned in init() itself
         let (writer, reader) = network_interface
             .init_as_client(remote_node_id, remote_addr, scope)
             .await;
@@ -185,42 +218,20 @@ impl NetworkInterface {
         remote_addr: String,
         scope: TransportScope,
     ) -> (ProtocolWriter, JoinHandle<()>) {
-        // connects to the remote node
-        match self.config.protocol {
+        let config = self.config.clone();
+        let (peer, addr) = (remote_node_id, remote_addr.as_str());
+        let stream = match config.protocol {
             Protocol::Tcp => {
-                let tcp_client = TcpClient {
-                    config: self.config.clone(),
-                };
-
-                let tcp_stream = tcp_client
-                    .connect(remote_node_id, remote_addr.as_str(), scope)
-                    .await;
-
-                self.init(NetworkStream::Tcp(tcp_stream), remote_node_id, scope)
+                NetworkStream::Tcp(TcpClient { config }.connect(peer, addr, scope).await)
             }
             Protocol::Quic => {
-                let quic_client = QuicClient {
-                    config: self.config.clone(),
-                };
-
-                let quic_stream = quic_client
-                    .connect(remote_node_id, remote_addr.as_str(), scope)
-                    .await;
-
-                self.init(NetworkStream::Quic(quic_stream), remote_node_id, scope)
+                NetworkStream::Quic(QuicClient { config }.connect(peer, addr, scope).await)
             }
             Protocol::Udp => {
-                let udp_client = UdpClient {
-                    config: self.config.clone(),
-                };
-
-                let udp_stream = udp_client
-                    .connect(remote_node_id, remote_addr.as_str(), scope)
-                    .await;
-
-                self.init(NetworkStream::Udp(udp_stream), remote_node_id, scope)
+                NetworkStream::Udp(UdpClient { config }.connect(peer, addr, scope).await)
             }
-        }
+        };
+        self.init(stream, peer, scope)
     }
 
     pub fn init(

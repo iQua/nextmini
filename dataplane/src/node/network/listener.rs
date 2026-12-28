@@ -88,7 +88,7 @@ where
 
 pub(super) struct IncomingLinks {
     pub(super) config: LocalConfig,
-    processors: ProcessorHandle,
+    pub(super) processors: ProcessorHandle,
     reporter: ControllerReporterHandle,
 }
 

@@ -316,7 +316,7 @@ impl NamespaceManager {
             };
 
             let mut config = self.config.clone();
-            config.n_nodes = 1;
+            // Preserve n_nodes so each child keeps the namespace worker layout.
             config.node_id = self
                 .config
                 .node_id_offset

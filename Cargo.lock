@@ -1743,6 +1743,8 @@ dependencies = [
  "rmp-serde",
  "rtnetlink",
  "s2n-quic",
+ "s2n-quic-core",
+ "s2n-quic-platform",
  "serde",
  "sha2",
  "smallvec 2.0.0",

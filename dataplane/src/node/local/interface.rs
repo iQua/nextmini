@@ -31,7 +31,7 @@ pub enum ShutdownMessage {
 #[derive(Debug)]
 pub enum LocalInterfaceMessage {
     WritePacket(Packet), // the processor sends a packet to the application via the local interface
-    /// Empty in the places of the further packets of a run.
+    /// Only the first reserved slot carries the run.
     WriteRun(Option<Run>),
 }
 
@@ -59,6 +59,23 @@ impl LocalInterfaceHandle {
             return Self {
                 shutdown_sender,
                 write_senders: Vec::new(),
+            };
+        }
+
+        #[cfg(target_os = "linux")]
+        if processor.homes().is_some() {
+            let devices = Self::linux_queues(&config);
+            let write_senders = super::socket::start(
+                devices,
+                &config,
+                &shutdown_sender,
+                processor,
+                flowstats_reporter,
+            )
+            .expect("Failed to attach TUN queues to the QUIC node");
+            return Self {
+                shutdown_sender,
+                write_senders,
             };
         }
 
@@ -172,6 +189,14 @@ impl LocalInterfaceHandle {
     /// Creates local TUN devices for communicating with the application.
     #[cfg(target_os = "linux")]
     pub fn create_tun_devices(config: LocalConfig) -> Vec<Arc<AsyncDevice>> {
+        Self::linux_queues(&config)
+            .into_iter()
+            .map(|dev| Arc::new(AsyncDevice::new(dev).expect("Failed to register TUN queue")))
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_queues(config: &LocalConfig) -> Vec<tun_rs::SyncDevice> {
         let num_queues = config.num_tun_queues;
 
         let if_name = config.tun_interface_name.clone();
@@ -183,7 +208,7 @@ impl LocalInterfaceHandle {
             .mtu(config.mtu as u16)
             .multi_queue(true) // enables multi-queue support
             .offload(true) // enables TSO support
-            .build_async()
+            .build_sync()
             .expect("Failed to create tun device");
 
         let mut queues = Vec::with_capacity(num_queues);
@@ -193,7 +218,7 @@ impl LocalInterfaceHandle {
         for _ in 0..num_queues - 1 {
             match dev.try_clone() {
                 Ok(cloned_dev) => {
-                    queues.push(Arc::new(cloned_dev));
+                    queues.push(cloned_dev);
                 }
                 Err(e) => {
                     // if we are unable to create all the queues, use what we have
@@ -207,12 +232,7 @@ impl LocalInterfaceHandle {
             }
         }
 
-        queues.push(Arc::new(dev));
-
-        // ensures that we have at least one queue
-        if queues.is_empty() {
-            panic!("Failed to create even a single TUN queue. Terminating.");
-        }
+        queues.push(dev);
 
         queues
     }

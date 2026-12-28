@@ -14,7 +14,7 @@ use crate::node::run::Run;
 use crate::node::scheduler::drop::{CapacityUnit, DropStrategy, PacketDrop, Red, TailDrop};
 use crate::node::scheduler::fifo::FifoQueue;
 use crate::node::scheduler::queue::SchedulerQueue;
-use crate::node::scheduler::reader::SchedulerReader;
+use crate::node::scheduler::reader::{FifoReserve, SchedulerReader};
 use crate::node::scheduler::writer::SchedulerWriter;
 use crate::node::scheduler::wrr::WrrQueue;
 
@@ -22,7 +22,7 @@ use crate::node::scheduler::wrr::WrrQueue;
 #[derive(Debug)]
 pub enum SchedulerReaderMessage {
     InboundPacket(Packet),
-    /// Empty in the places of the further packets of a run.
+    /// Only the first reserved slot carries the run.
     InboundRun(Option<Run>),
 }
 
@@ -58,8 +58,9 @@ impl SchedulerHandle {
             DropStrategy::Red => Box::new(Red::new(capacity, capacity_unit, 0.7, 0.9, 0.8)),
         };
 
+        let (fifo_capacity, reserve) = FifoReserve::for_config(&config);
         let queue_strategy: Arc<dyn SchedulerQueue + Send + Sync> = match config.scheduler_type {
-            SchedulingDiscipline::Fifo => Arc::new(FifoQueue::new(capacity)),
+            SchedulingDiscipline::Fifo => Arc::new(FifoQueue::new(fifo_capacity)),
             SchedulingDiscipline::Wrr => Arc::new(WrrQueue::new(capacity)),
         };
 
@@ -82,6 +83,7 @@ impl SchedulerHandle {
             reader_receiver,
             config.scheduler_type,
         );
+        reader.reserve = reserve;
 
         let mut network_reader = net_interface.take_reader_task();
         let mut writer = SchedulerWriter::new(
@@ -94,12 +96,21 @@ impl SchedulerHandle {
 
         let queue_reader = AbortOnDropHandle::new(tokio::spawn(async move { reader.run().await }));
         let (in_use, replaced) = oneshot::channel::<()>();
+        let node_id = config.node_id;
         tokio::spawn(async move {
             // The network reader can finish while the others are blocked. Dropping
             // the writer then releases the socket.
             tokio::select! {
-                _ = &mut network_reader => return,
-                _ = queue_reader => {},
+                result = &mut network_reader => {
+                    if let Err(error) = result && error.is_panic() {
+                        error!(node_id, %error, "Link reader panicked");
+                    }
+                    return;
+                }
+                result = queue_reader => if let Err(error) = result {
+                    error!(node_id, %error, "Queue reader failed, closing the link");
+                    return;
+                },
                 _ = writer.run() => {},
                 _ = replaced => {},
             }
@@ -107,7 +118,11 @@ impl SchedulerHandle {
             // other one sends on. Free the queue, but keep both halves of the
             // socket open and receive until the peer closes it.
             let _interface = writer.into_interface();
-            let _ = network_reader.await;
+            if let Err(error) = network_reader.await
+                && error.is_panic()
+            {
+                error!(node_id, %error, "Replaced link reader panicked");
+            }
         });
 
         Self {
@@ -337,10 +352,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_leaves_the_33rd_packet_for_the_next_turn() {
+    async fn writer_takes_256_packets_per_turn_without_a_rate_limit() {
+        assert_writer_round(256, None).await;
+    }
+
+    #[tokio::test]
+    async fn writer_takes_32_packets_per_turn_with_a_rate_limit() {
+        let limit = TokenBucketSpec {
+            rate: 100_000,
+            bucket_size: 100_000,
+        };
+        assert_writer_round(32, Some(limit)).await;
+    }
+
+    async fn assert_writer_round(packets: usize, limit: Option<TokenBucketSpec>) {
         let processors = ProcessorHandle::new(LocalConfig::default());
         let (interface, _peer) = connected_interface(&processors).await;
-        let queue = Arc::new(FifoQueue::new(33));
+        let queue = Arc::new(FifoQueue::new(packets + 1));
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
@@ -348,10 +376,15 @@ mod tests {
             5000,
             b"waiting",
         );
-        for _ in 0..33 {
+        for _ in 0..=packets {
             assert!(queue.enqueue(packet.clone()).is_ok());
         }
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        if let Some(spec) = limit {
+            sender
+                .send(SchedulerWriterMessage::RateLimit(spec))
+                .unwrap();
+        }
         let mut writer = SchedulerWriter::new(
             queue.clone(),
             interface,
@@ -368,7 +401,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shared_link_holds_a_thousand_packets_and_keeps_each_senders_order() {
-        let (tx, mut rx) = mpsc::channel(1000);
+        // Each sender sends ten groups of one single packet and a 24-packet run.
+        const SLOTS: usize = 4 * 10 * (1 + 3);
+        let (tx, mut rx) = mpsc::channel(SLOTS);
         let scheduler = SchedulerHandle::new_for_test(tx.clone(), false);
         let mut senders = tokio::task::JoinSet::new();
         for port in 0..4 {
@@ -392,7 +427,7 @@ mod tests {
         }
         senders.join_all().await;
         assert_eq!(tx.capacity(), 0);
-        assert_eq!(rx.len(), 1000);
+        assert_eq!(rx.len(), SLOTS);
         scheduler.send(Packet::from_vec(vec![0xff])).await;
         let mut ids = [const { Vec::new() }; 4];
         let mut record = |p: Packet| {
@@ -410,14 +445,14 @@ mod tests {
         for received in ids {
             assert!(received.into_iter().eq(0..250));
         }
-        assert_eq!(tx.capacity(), 1000);
+        assert_eq!(tx.capacity(), SLOTS);
     }
 
     #[tokio::test]
     async fn a_partially_admitted_run_uses_ordinary_packets_for_the_prefix() {
         let (tx, mut rx) = mpsc::channel(2);
         let link = SchedulerHandle::new_for_test(tx, false);
-        let packets = (0..4).map(|id| Packet::from_vec(vec![id])).collect();
+        let packets = (0..17).map(|id| Packet::from_vec(vec![id])).collect();
         link.send_run(Run::split(packets).next().unwrap());
         for id in 0..2 {
             let SchedulerReaderMessage::InboundPacket(packet) = rx.try_recv().unwrap() else {

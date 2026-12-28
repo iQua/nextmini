@@ -1,11 +1,12 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 use tun_rs::AsyncDevice;
 
 use crate::node::RECEIVE_BUF_SIZE;
-use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::controller::flowstats::{FlowStatsReporterHandle, TunReports};
 use crate::node::flow;
 use crate::node::local::interface::ShutdownMessage;
 use crate::node::packet::{Packet, PacketBuf};
@@ -35,6 +36,7 @@ impl LocalReader {
     }
 
     pub async fn run(&mut self) {
+        let mut reports = TunReports::default();
         loop {
             let mut packet_buf = PacketBuf::new();
             let recv_slice = packet_buf.prepare_for_read(RECEIVE_BUF_SIZE);
@@ -72,7 +74,7 @@ impl LocalReader {
                     }
 
                     // reports packet flow stats (app flow start and flow finish if FIN/RST)
-                    self.flowstats_reporter.report_packet(&packet, &mut None);
+                    reports.report(&self.flowstats_reporter, &packet, Instant::now());
 
                     // sends to the processor for routing and forwarding
                     self.processor.process_packet(packet).await;

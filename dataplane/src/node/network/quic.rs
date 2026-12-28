@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::node::config::CongestionControl;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
+use crate::node::home::{self, Home};
 use crate::node::network::framing::{self, RunFinder};
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::listener::{Handshakes, IncomingLinks, startup_failed};
@@ -61,13 +62,20 @@ fn bind_socket(addr: SocketAddr, minimum: usize) -> Result<std::net::UdpSocket> 
     Ok(socket)
 }
 
-fn socket_io(addr: SocketAddr) -> Result<io::Default> {
-    io::Default::builder()
-        .with_rx_socket(bind_socket(addr, RECEIVE_BUFFER_BYTES)?)?
-        .build()
+pub(super) fn socket_io(addr: SocketAddr, home: Option<Home>) -> Result<impl io::Provider> {
+    let socket = bind_socket(addr, RECEIVE_BUFFER_BYTES)?;
+    #[cfg(target_os = "linux")]
+    {
+        Ok(super::own_io::Io(socket, home))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = home;
+        io::Default::builder().with_rx_socket(socket)?.build()
+    }
 }
 
-pub struct QuicServer(Arc<IncomingLinks>);
+pub struct QuicServer(Arc<IncomingLinks>, Option<Home>);
 
 impl QuicServer {
     pub fn new(
@@ -75,13 +83,22 @@ impl QuicServer {
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
     ) -> Self {
-        Self(IncomingLinks::new(config, processors, reporter))
+        Self(IncomingLinks::new(config, processors, reporter), None)
     }
 
     pub async fn start_listening(&mut self, addr: &str) {
-        match self.bind(addr) {
-            Ok(server) => self.serve(server).await,
-            Err(error) => startup_failed("QUIC", addr, error),
+        let links = self.0.clone();
+        let address = addr.to_owned();
+        let result = home::on_socket(self.0.processors.homes(), move |socket| async move {
+            let listener = Self(links, socket);
+            match listener.bind(&address) {
+                Ok(server) => listener.serve(server).await,
+                Err(error) => startup_failed("QUIC", &address, error),
+            }
+        })
+        .await;
+        if let Err(error) = result {
+            startup_failed("QUIC", addr, error);
         }
     }
 
@@ -91,7 +108,7 @@ impl QuicServer {
     ) -> std::result::Result<Server, Box<dyn std::error::Error + Send + Sync>> {
         let builder = Server::builder()
             .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))?
-            .with_io(socket_io(addr.parse()?)?)?;
+            .with_io(socket_io(addr.parse()?, self.1.clone())?)?;
         Ok(match self.0.config.quic_congestion_control {
             CongestionControl::Cubic => builder
                 .with_congestion_controller(congestion_controller::Cubic::default())?
@@ -109,6 +126,7 @@ impl QuicServer {
                 continue;
             };
             let links = self.0.clone();
+            let socket = self.1.clone();
             let handshake = async move {
                 let _ = connection.keep_alive(true);
                 let stream = connection
@@ -118,7 +136,11 @@ impl QuicServer {
                     .ok_or_else(|| {
                         std::io::Error::other("connection closed before first stream")
                     })?;
-                links.handshake(stream, NetworkStream::Quic).await
+                links.clone().handshake(stream, NetworkStream::Quic).await?;
+                if let Some(socket) = socket {
+                    socket.established(links.processors.homes().unwrap());
+                }
+                Ok(())
             };
             pending.spawn(peer, handshake).await;
         }
@@ -136,11 +158,23 @@ impl QuicClient {
         remote_addr: &str,
         scope: TransportScope,
     ) -> BidirectionalStream {
+        self.connect_on(remote_node_id, remote_addr, scope, None)
+            .await
+    }
+
+    pub(super) async fn connect_on(
+        &self,
+        remote_node_id: usize,
+        remote_addr: &str,
+        scope: TransportScope,
+        socket: Option<Home>,
+    ) -> BidirectionalStream {
         let client = Client::builder()
             .with_tls(Path::new("server_cert.pem"))
             .expect("Failed to set TLS configuration")
             .with_io(
-                socket_io(SocketAddr::from(([0, 0, 0, 0], 0))).expect("Failed to bind the client"),
+                socket_io(SocketAddr::from(([0, 0, 0, 0], 0)), socket)
+                    .expect("Failed to bind the client"),
             )
             .expect("Failed to set the client socket")
             .start()

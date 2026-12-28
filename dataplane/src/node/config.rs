@@ -23,8 +23,9 @@ use crate::node::{FlowId, FlowIdExt, NodeId, NodeIdExt};
 #[derive(Clone, Default, Debug, PartialEq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum CongestionControl {
-    #[default]
     Bbr,
+    // Match the congestion controller that the QUIC client uses when dialing.
+    #[default]
     Cubic,
 }
 
@@ -265,8 +266,8 @@ pub struct LocalConfig {
     #[arg(long)]
     pub enforce_tcp_order: bool,
 
-    /// QUIC congestion control algorithm to use.
-    #[default(CongestionControl::Bbr)]
+    /// Congestion control for accepted QUIC links. Dialed links always use CUBIC.
+    #[default(Default::default())]
     #[arg(long, value_enum)]
     pub quic_congestion_control: CongestionControl,
 
@@ -1107,6 +1108,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("wss://") && error.contains("TLS"), "{error}");
+    }
+
+    #[test]
+    fn quic_defaults_to_cubic_and_accepts_bbr() {
+        use super::CongestionControl::{Bbr, Cubic};
+
+        let config = LocalConfig::parse_file("").unwrap();
+        assert_eq!(config.quic_congestion_control, Cubic);
+
+        let file = LocalConfig::parse_file("quic_congestion_control = 'bbr'").unwrap();
+        assert_eq!(file.quic_congestion_control, Bbr);
+        let mut cli = Args::try_parse_from(["nextmini", "--quic-congestion-control=bbr"]).unwrap();
+        assert_eq!(config.merge(&mut cli.args).quic_congestion_control, Bbr);
     }
 
     #[test]
