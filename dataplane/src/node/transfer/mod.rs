@@ -11,12 +11,46 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout, timeout_at};
 
+use crate::node::FlowId;
+use crate::node::connector::ConnectorMessage;
+use crate::node::processor::ProcessorHandle;
 use tree::Tree;
 pub(crate) use wire::Opening;
 use wire::{Answer, Record};
+
+pub struct Route {
+    pub header: crate::node::header::Header,
+    pub id: FlowId,
+    pub next: Vec<(u32, String)>,
+}
+
+pub(crate) async fn route(
+    processors: &ProcessorHandle,
+    flow: FlowId,
+    pin: Option<usize>,
+    key: u64,
+    total: u64,
+) -> Result<(Opening, Vec<(u32, String)>), String> {
+    let (reply, route) = oneshot::channel();
+    let request = ConnectorMessage::RouteTransfer(flow, pin, reply);
+    processors
+        .connector_message_sender()
+        .send(request)
+        .await
+        .map_err(|_| "connector stopped")?;
+    let route = route.await.map_err(|_| "connector stopped")??;
+    let size = processors
+        .config()
+        .lossless_runtime_config
+        .default_block_size;
+    let size = u32::try_from(size).map_err(|_| "block size too large")?;
+    let open = Opening::plain(route.header, route.id, key, total, size);
+    open.check().map_err(|e| e.to_string())?;
+    Ok((open, route.next))
+}
 
 const MAX_RECEIVERS: usize = 1024;
 

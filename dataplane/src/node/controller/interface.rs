@@ -584,7 +584,7 @@ impl ControllerToDataplaneReceiver {
         });
     }
 
-    /// Stores the address for links to a node, and the address of its max port for the connector.
+    /// The connector needs the link port even on a network without a max port.
     /// All nodes use the same max port.
     async fn set_node_address(&mut self, remote_node_id: usize, remote_addr: String) {
         if let Some(previous) = self.neighbor_addrs.get(&remote_node_id) {
@@ -602,7 +602,7 @@ impl ControllerToDataplaneReceiver {
         if let Some((host, _)) = remote_addr.rsplit_once(':') {
             let max_addr = format!("{host}:{}", self.config.max_server_port);
             self.processors
-                .add_node_address(remote_node_id, max_addr)
+                .add_node_address(remote_node_id, max_addr, remote_addr.clone())
                 .await;
         }
         self.neighbor_addrs.insert(remote_node_id, remote_addr);
@@ -966,6 +966,35 @@ mod tests {
         }
         assert_eq!(receiver.pending_tcp_flows.len(), 1);
         assert_eq!(receiver.pending_lossless_flows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_keeps_its_pinned_path_and_link_port_after_the_table_changes() {
+        use crate::node::transfer::route;
+        let mut node = state();
+        node.config.max_server_port = 0;
+        let addr = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let link = addr.local_addr().unwrap().to_string();
+        node.set_node_address(2, link.clone()).await;
+        let path = |next| RoutingTableEntry {
+            route_id: 10 * next,
+            src_node_id: 1,
+            dst_node_id: 4,
+            next_hops: vec![next],
+            forward_mode: nextmini_messages::RouteForwardingMode::Unicast,
+        };
+        let id = Packet::lossless_flow_id([192, 168, 0, 1].into(), [192, 168, 0, 4].into(), 99);
+        let p = &node.processors;
+        p.update_routing_table(vec![path(2), path(3)]).await;
+        let (open, via_two) = route(p, id, Some(20), 7, 42).await.unwrap();
+        let (other, absent) = route(p, id, Some(30), 8, 42).await.unwrap();
+        assert_eq!(other.header.path, 30);
+        assert!(absent.is_empty());
+        p.update_routing_table(vec![path(3)]).await;
+        assert!(route(p, id, Some(20), 9, 42).await.is_err());
+        assert_eq!(open.header.path, 20);
+        assert_eq!(open.header.label, 99);
+        assert_eq!(via_two, [(2, link)]);
     }
 
     #[tokio::test]

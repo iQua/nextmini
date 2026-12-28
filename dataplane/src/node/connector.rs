@@ -24,8 +24,8 @@ use crate::node::network::socks5;
 use crate::node::network::tcp_max::{CONNECT_TIMEOUT, PACKETS, STREAM, TcpMaxClient};
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorPacket;
-use crate::node::route::RoutingTable;
-use crate::node::transfer::{Opening, Options, actor::Actor};
+use crate::node::route::{HopBuffer, RoutingTable};
+use crate::node::transfer::{Opening, Options, Route, actor::Actor};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 /// How many packets the connector handles before it looks at its messages again.
@@ -38,11 +38,16 @@ pub enum FlowRoute {
 }
 
 pub enum ConnectorMessage {
-    AddNodeAddress(NodeId, String),
+    AddNodeAddress(NodeId, String, String),
     UpdateRoutingTable(Vec<RoutingTableEntry>),
     ConnectTcpMaxClient(Box<TcpMaxClient>),
     InboundMaxRequest(FlowId, Option<(Header, u8)>, TcpStream),
     InboundTransfer(Opening, NetworkStream),
+    RouteTransfer(
+        FlowId,
+        Option<usize>,
+        oneshot::Sender<Result<Route, String>>,
+    ),
     RouteFlow(
         FlowId,
         Option<Header>,
@@ -68,8 +73,9 @@ pub struct Connector {
     routing_table: RoutingTable,
     transfers: Actor,
 
-    /// the remote node addresses
+    /// Max and split TCP use the max port. Transfers use the link port.
     node_addresses: AHashMap<NodeId, String>,
+    link_addresses: AHashMap<NodeId, String>,
 
     /// One pending or established dial per neighbour, shared by the flows routed there.
     flow_links: AHashMap<NodeId, watch::Receiver<Option<FlowLink>>>,
@@ -104,6 +110,7 @@ impl Connector {
             transfers: Actor::new(config.node_id as u32),
             routing_table: RoutingTable::new(config),
             node_addresses: AHashMap::new(),
+            link_addresses: AHashMap::new(),
             flow_links: AHashMap::new(),
             flows: AHashMap::new(),
             drops: Drops::default(),
@@ -147,16 +154,20 @@ impl Connector {
             ConnectorMessage::ConnectTcpMaxClient(tcp_max_client) => {
                 self.tcp_max_client = Some(*tcp_max_client);
             }
-            ConnectorMessage::AddNodeAddress(node_id, address) => {
+            ConnectorMessage::AddNodeAddress(node_id, address, link) => {
                 // Even an unchanged address can be a restart. Old streams keep their handles.
                 self.flow_links.remove(&node_id);
                 self.node_addresses.insert(node_id, address);
+                self.link_addresses.insert(node_id, link);
             }
             ConnectorMessage::UpdateRoutingTable(routes) => {
                 self.routing_table.install_routes(routes);
             }
             ConnectorMessage::InboundMaxRequest(flow_id, opening, stream) => {
                 self.handle_inbound_request(flow_id, opening, stream);
+            }
+            ConnectorMessage::RouteTransfer(id, pin, reply) => {
+                let _ = reply.send(self.route_transfer(id, pin));
             }
             ConnectorMessage::InboundTransfer(open, stream) => {
                 let id = self.routing_table.local_id;
@@ -189,6 +200,31 @@ impl Connector {
                 self.flowstats_reporter = Some(*flowstats_reporter);
             }
         }
+    }
+
+    fn route_transfer(&mut self, mut id: FlowId, pin: Option<usize>) -> Result<Route, String> {
+        let table = &mut self.routing_table;
+        if let Some(path) = pin {
+            table.pin_route_for_flow(id, path)?;
+        }
+        let (header, hops) = table.choose_lossless_path(&mut id, None)?;
+        Ok(Route {
+            id,
+            header,
+            next: self.transfer_hops(hops),
+        })
+    }
+
+    // Only reachable branches participate in admission. The source names
+    // missing receivers even when no branch can be opened.
+    fn transfer_hops(&self, hops: HopBuffer) -> Vec<(u32, String)> {
+        hops.into_iter()
+            .filter_map(|id| {
+                self.link_addresses
+                    .get(&id)
+                    .map(|addr| (id as u32, addr.clone()))
+            })
+            .collect()
     }
 
     fn next_hop(
@@ -487,7 +523,11 @@ mod tests {
             };
             let mut routes = vec![route(92, 9, 1, 1)];
             for &(id, address) in neighbours {
-                setup.push(ConnectorMessage::AddNodeAddress(id, address.to_string()));
+                setup.push(ConnectorMessage::AddNodeAddress(
+                    id,
+                    address.to_string(),
+                    address.to_string(),
+                ));
                 routes.push(route(10 * id, 1, id, id));
                 routes.push(route(10 * id + 1, 9, id, id));
                 routes.push(route(10 * id + 2, id, 1, 1));
@@ -629,7 +669,8 @@ mod tests {
     async fn route_flow_shares_a_pending_dial_but_retries_after_failure_or_an_address_message() {
         let mut connector = flow_connector();
         // A bad address fails deterministically. Both requests arrive before the task runs.
-        let address = || ConnectorMessage::AddNodeAddress(2, "bad address".into());
+        let address =
+            || ConnectorMessage::AddNodeAddress(2, "bad address".into(), "bad link".into());
         connector.handle_message(address());
         let ask = |connector: &mut Connector, port| {
             let (reply, mut result) = oneshot::channel();

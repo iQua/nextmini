@@ -254,7 +254,9 @@ async fn max_node(node_id: usize, next: usize, peer: Option<SocketAddr>) -> Sock
         ..Default::default()
     });
     if let Some(addr) = peer {
-        processors.add_node_address(next, addr.to_string()).await;
+        processors
+            .add_node_address(next, addr.to_string(), addr.to_string())
+            .await;
     }
     processors
         .update_routing_table(vec![RoutingTableEntry {

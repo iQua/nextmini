@@ -596,10 +596,10 @@ impl ProcessorHandle {
         };
     }
 
-    pub async fn add_node_address(&self, node_id: NodeId, remote_addr: String) {
+    pub async fn add_node_address(&self, node_id: NodeId, max: String, link: String) {
         if let Err(e) = self
             .connector_message_sender()
-            .send(ConnectorMessage::AddNodeAddress(node_id, remote_addr))
+            .send(ConnectorMessage::AddNodeAddress(node_id, max, link))
             .await
         {
             error!(

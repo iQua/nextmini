@@ -944,7 +944,7 @@ mod tests {
         let (entry, _reports) = node(2).await;
         entry
             .processors
-            .add_node_address(1, "bad address".into())
+            .add_node_address(1, "bad address".into(), "bad link".into())
             .await;
         let (mut client, proxy) = tcp().await;
         entry.route(id(443), None, Side::tcp(proxy).unwrap()).await;
