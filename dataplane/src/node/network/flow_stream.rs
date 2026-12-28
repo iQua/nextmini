@@ -1,12 +1,12 @@
 //! A separate QUIC connection carries independent, flow-controlled TCP streams.
 
-use std::io::{self, IoSlice};
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, BytesMut};
 use nextmini_messages::SplitTcp;
 use s2n_quic::provider::limits::Limits;
 use s2n_quic::stream::{BidirectionalStream, ReceiveStream, SendStream};
@@ -460,9 +460,8 @@ async fn copy(
     count: &mut Direction<'_>,
 ) -> io::Result<()> {
     let mut buffer = BytesMut::new();
-    let mut chunks = [const { Bytes::new() }; 4];
     loop {
-        let n = match &mut from {
+        let chunk = match &mut from {
             Reader::Tcp(reader) => {
                 if buffer.capacity() < 4096 {
                     buffer.reserve(COPY_SIZE);
@@ -470,44 +469,19 @@ async fn copy(
                 if reader.read_buf(&mut (&mut buffer).limit(COPY_SIZE)).await? == 0 {
                     break;
                 }
-                chunks[0] = buffer.split().freeze();
-                1
+                buffer.split().freeze()
             }
-            Reader::Quic(reader) => {
-                // s2n 0.94 grows receive allocations from 4 to 16, 32 and finally 64 KiB.
-                // Narrow the vector before each growth boundary to stay within one turn.
-                let slots = match count.bytes / 1024 {
-                    0..128 => 4,
-                    128..512 => 2,
-                    _ => 1,
-                };
-                let (n, _) = reader.receive_vectored(&mut chunks[..slots]).await?;
-                if n == 0 {
-                    break;
-                }
-                n
-            }
+            Reader::Quic(reader) => match reader.receive().await? {
+                Some(chunk) => chunk,
+                None => break,
+            },
         };
+        let size = chunk.len();
         match &mut to {
-            Writer::Quic(writer) => {
-                let size = chunks[..n].iter().map(Bytes::len).sum();
-                writer.send_vectored(&mut chunks[..n]).await?;
-                count.wrote(size);
-            }
-            Writer::Tcp(writer) => {
-                let mut slices = chunks.each_ref().map(|chunk| IoSlice::new(chunk));
-                let mut remaining = &mut slices[..n];
-                while !remaining.is_empty() {
-                    let written = writer.write_vectored(remaining).await?;
-                    if written == 0 {
-                        return Err(io::ErrorKind::WriteZero.into());
-                    }
-                    count.wrote(written);
-                    IoSlice::advance_slices(&mut remaining, written);
-                }
-                chunks[..n].fill(Bytes::new());
-            }
+            Writer::Quic(writer) => writer.send(chunk).await?,
+            Writer::Tcp(writer) => writer.write_all(&chunk).await?,
         }
+        count.wrote(size);
         tokio::task::consume_budget().await;
     }
     match to {
@@ -617,6 +591,7 @@ impl Drop for Report<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use s2n_quic::Connection;
     use s2n_quic::provider::limits::{self as provider, Provider};
     use tokio::runtime::Handle;
