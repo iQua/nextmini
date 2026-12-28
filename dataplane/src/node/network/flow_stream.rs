@@ -1,5 +1,6 @@
 //! A separate QUIC connection carries independent, flow-controlled TCP streams.
 
+use std::future::poll_fn;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{BufMut, BytesMut};
+use futures_util::FutureExt;
 use nextmini_messages::SplitTcp;
 use s2n_quic::provider::limits::Limits;
 use s2n_quic::stream::{BidirectionalStream, ReceiveStream, SendStream};
@@ -413,7 +415,12 @@ impl Side {
     async fn abort(mut self) {
         if let Some(Socket::Quic(stream)) = &mut self.0 {
             let _ = stream.read.stop_sending(1u8.into());
-            let _ = stream.write.flush().await;
+            // A writer that has ended must see its end through `close`, or its slot is lost.
+            let ready = poll_fn(|cx| stream.write.poll_send_ready(cx));
+            let _ = match ready.now_or_never() {
+                Some(Err(_)) => stream.write.close().await,
+                _ => stream.write.flush().await,
+            };
         }
     }
 
@@ -451,8 +458,12 @@ impl Side {
 impl Drop for Side {
     fn drop(&mut self) {
         if let Some(Socket::Quic(stream)) = &mut self.0 {
+            // s2n 0.94 frees a slot once we have seen both halves end. Ending a half
+            // that the peer has already ended doesn't count, so ask each once more.
             let _ = stream.write.reset(1u8.into());
+            let _ = stream.write.finish();
             let _ = stream.read.stop_sending(1u8.into());
+            let _ = stream.read.receive().now_or_never();
         }
     }
 }
@@ -610,7 +621,6 @@ mod tests {
     use tokio::runtime::Handle;
 
     use crate::node::controller::interface::ControllerInterfaceHandle;
-    use futures_util::FutureExt;
     use nextmini_messages::{
         DataplaneToController, Protocol, RouteForwardingMode, RoutingTableEntry,
     };
@@ -1282,6 +1292,61 @@ mod tests {
         let received = peer.accept_bidirectional_stream().await.unwrap().unwrap();
         drop(exit.hop(Side::quic(received)));
         reset(&mut sender).await;
+    }
+
+    #[tokio::test]
+    async fn broken_streams_return_their_slots() {
+        // One signal from the peer at a time, since each can hide the loss of another.
+        async fn reuse(case: &str, listener: bool, abort: bool) -> usize {
+            let (link, mut peer) = pair(FLOW_WINDOW, 4).await;
+            for opened in 0..8 {
+                let mut link = link.borrow().clone().unwrap();
+                let open = link.connection.open_bidirectional_stream();
+                let Ok(ours) = timeout(WAIT, open).await else {
+                    return opened;
+                };
+                let mut ours = ours.unwrap();
+                ours.write_u8(1).await.unwrap();
+                let mut theirs = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+                assert_eq!(theirs.read_u8().await.unwrap(), 1);
+                if listener {
+                    std::mem::swap(&mut ours, &mut theirs);
+                }
+                match case {
+                    "peer resets" => theirs.reset(1u8.into()).unwrap(),
+                    "peer stops" => theirs.stop_sending(1u8.into()).unwrap(),
+                    _ => {
+                        // The other direction can break while `copy` waits for this close.
+                        assert!(ours.close().now_or_never().is_none());
+                        assert_eq!(theirs.receive().await.unwrap(), None);
+                    }
+                }
+                // Polling our halves would tell us their end, so only wait for the signal.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let ours = Side::quic(ours);
+                if abort {
+                    timeout(WAIT, ours.abort()).await.unwrap();
+                } else {
+                    drop(ours);
+                }
+                drop(Side::quic(theirs));
+            }
+            8
+        }
+        let mut runs = Vec::new();
+        for case in ["peer resets", "peer stops", "closed"] {
+            for listener in [false, true] {
+                for abort in [false, true] {
+                    runs.push(async move {
+                        let opened = reuse(case, listener, abort).await;
+                        (case, listener, abort, opened)
+                    });
+                }
+            }
+        }
+        let mut lost = futures_util::future::join_all(runs).await;
+        lost.retain(|run| run.3 < 8);
+        assert!(lost.is_empty(), "(case, listener, abort, opened): {lost:?}");
     }
 
     #[tokio::test]

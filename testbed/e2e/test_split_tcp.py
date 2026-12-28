@@ -117,6 +117,23 @@ def test_reset_only_breaks_its_own_stream(network, reverse):
         exchange(*other)
 
 
+def test_cancelled_downloads_release_their_stream_slots(network):
+    payload = b"x" * (1024 * 1024)
+    for _ in range(512):
+        with pair(network) as (client, server):
+            # Cancel while data is still queued, then wait for the reset before starting another.
+            server.setblocking(False)
+            assert server.send(payload) > 1
+            assert client.recv(1) == b"x"
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            client.close()
+            server.settimeout(3)
+            with pytest.raises(ConnectionResetError):
+                server.recv(1)
+    with pair(network) as fresh:
+        exchange(*fresh)
+
+
 def test_proxy_reports_refusal_and_rejects_nonvirtual_addresses(network):
     # A bound socket without listen() reserves a port that will refuse the connection.
     with network.hosts[-1].bind(network.address(-1)) as bound:
