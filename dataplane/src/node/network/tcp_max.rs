@@ -252,7 +252,7 @@ pub(super) fn keep_alive(stream: &TcpStream) {
 /// this direction when it changes, and once per tick while packets arrive.
 async fn receive(
     read: OwnedReadHalf,
-    processors: ProcessorHandle,
+    mut processors: ProcessorHandle,
     report: watch::Sender<Direction>,
 ) {
     let mut read = BufReader::with_capacity(32 * 1024, read);
@@ -282,7 +282,7 @@ async fn receive(
                     reported = Instant::now();
                     let _ = report.send(received);
                 }
-                processors.process_packet(packet).await;
+                processors.process_input(packet).await;
             }
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return,
             Err(error) => return warn!(%error, "Max-mode packet reader stopped"),

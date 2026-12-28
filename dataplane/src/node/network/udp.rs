@@ -67,6 +67,7 @@ impl UdpServer {
         configure_socket_buffers(&raw_socket);
 
         let socket = Arc::new(raw_socket);
+        let mut drops = Drops::default();
         let mut peers = HashMap::<SocketAddr, PeerState>::new();
         let mut recv_buf = BytesMut::new();
         // Keep the old limit of one waiting datagram per worker. Only a full
@@ -121,6 +122,7 @@ impl UdpServer {
             if let Ok(handshake) = datagram.as_ref().try_into() {
                 let Some((remote_node_id, scope)) = TransportScope::decode_handshake(handshake)
                 else {
+                    drops.record("invalid UDP hello", None);
                     continue;
                 };
                 if peers.contains_key(&addr) {
@@ -301,7 +303,7 @@ impl UdpReader {
             };
             let packet =
                 Packet::from_link(header, self.scope, buf.into_bytes().slice(Header::LEN..));
-            self.processors.process_packet(packet).await;
+            self.processors.process_input(packet).await;
         }
     }
 }

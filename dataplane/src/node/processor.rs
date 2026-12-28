@@ -183,8 +183,7 @@ impl ProcessorHandle {
             broadcast_sender,
             packet_senders: vec![packet_sender],
             ordinary_lanes: Arc::from([0]),
-            drops_since_last_log: 0,
-            last_drop_log: Instant::now(),
+            drops: Drops::default(),
             connector_packet_sender,
             connector_message_sender,
             sync_tracker: Arc::new(SyncTracker::new()),
@@ -420,10 +419,52 @@ impl ProcessorHandle {
         };
     }
 
+    /// Each link or TUN reader owns a handle and counts all of its queue drops together.
+    pub(crate) async fn process_input(&mut self, packet: Packet) {
+        let id = packet.flow_id;
+        if !self.enqueue(packet).await {
+            let drops = match self {
+                Self::Sequential(h) => &mut h.drops,
+                Self::Concurrent(h) => &mut h.drops,
+            };
+            drops.add(
+                1,
+                "processor or connector channel full or closed",
+                None,
+                Some(id),
+            );
+        }
+    }
+
     pub async fn process_packet(&self, packet: Packet) {
+        self.enqueue(packet).await;
+    }
+
+    async fn enqueue(&self, packet: Packet) -> bool {
+        if !self.config().channel_backpressure {
+            return self.try_process_packet(packet) == SendOutcome::Queued;
+        }
+        let connector = uses_connector(self.config(), &packet);
         match self {
-            ProcessorHandle::Sequential(handle) => handle.process_packet(packet).await,
-            ProcessorHandle::Concurrent(handle) => handle.process_packet(packet).await,
+            Self::Sequential(h) => {
+                let sender = if connector {
+                    &h.connector_packet_sender
+                } else {
+                    &h.packet_senders[h.select_processor_ingress_lane(&packet)]
+                };
+                sender
+                    .send(ProcessorPacket::ProcessPacket(packet))
+                    .await
+                    .is_ok()
+            }
+            Self::Concurrent(h) => {
+                let message = ProcessorPacket::ProcessPacket(packet);
+                if connector {
+                    h.connector_packet_sender.send(message).await.is_ok()
+                } else {
+                    h.packet_sender.send_async(message).await.is_ok()
+                }
+            }
         }
     }
 
@@ -444,7 +485,7 @@ impl ProcessorHandle {
             return handle.process_run(run);
         }
         for packet in run.into_packets() {
-            self.process_packet(packet).await;
+            self.process_input(packet).await;
         }
     }
 
@@ -607,9 +648,7 @@ impl ProcessorHandle {
 
 #[derive(Clone, Debug)]
 pub struct SequentialProcHandle {
-    // Each TUN or QUIC reader owns its handle and counts drops across all lanes.
-    drops_since_last_log: usize,
-    last_drop_log: Instant,
+    drops: Drops,
     homes: Option<Homes>,
     config: LocalConfig,
     broadcast_sender: broadcast::Sender<ProcessorMessage>,
@@ -691,8 +730,7 @@ impl SequentialProcHandle {
 
         Self {
             homes,
-            drops_since_last_log: 0,
-            last_drop_log: Instant::now(),
+            drops: Drops::default(),
             ordinary_lanes: Self::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
@@ -739,14 +777,6 @@ impl SequentialProcHandle {
             nonce,
             worker_count, "Finished sequential processor worker sync"
         );
-    }
-
-    pub async fn process_packet(&self, packet: Packet) {
-        if uses_connector(&self.config, &packet) {
-            self.send_to_connector(packet).await;
-        } else {
-            self.send_to_processor(packet).await;
-        }
     }
 
     pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
@@ -803,47 +833,8 @@ impl SequentialProcHandle {
             ProcessorPacket::ProcessPacket,
         );
         if dropped > 0 {
-            self.drops_since_last_log += dropped;
-            let now = Instant::now();
-            if now.duration_since(self.last_drop_log) >= Duration::from_millis(500) {
-                warn!(
-                    node_id = self.config.node_id,
-                    dropped = self.drops_since_last_log,
-                    "Processor channel full or closed"
-                );
-                self.drops_since_last_log = 0;
-                self.last_drop_log = now;
-            }
-        }
-    }
-
-    async fn send_to_processor(&self, packet: Packet) {
-        let idx = self.select_processor_ingress_lane(&packet);
-        let sender = &self.packet_senders[idx];
-
-        if self.config.channel_backpressure {
-            if let Err(e) = sender.send(ProcessorPacket::ProcessPacket(packet)).await {
-                error!("SequentialProcHandle: processor channel closed; dropping packet: {e}");
-            }
-        } else if let Err(e) = sender.try_send(ProcessorPacket::ProcessPacket(packet)) {
-            warn!("SequentialProcHandle: processor channel full; dropping packet: {e}");
-        }
-    }
-
-    async fn send_to_connector(&self, packet: Packet) {
-        if self.config.channel_backpressure {
-            if let Err(e) = self
-                .connector_packet_sender
-                .send(ProcessorPacket::ProcessPacket(packet))
-                .await
-            {
-                error!("SequentialProcHandle: connector channel closed; dropping packet: {e}");
-            }
-        } else if let Err(e) = self
-            .connector_packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(packet))
-        {
-            warn!("SequentialProcHandle: connector channel full; dropping packet: {e}");
+            self.drops
+                .add(dropped, "processor channel full or closed", None, None);
         }
     }
 
@@ -910,6 +901,7 @@ impl SequentialProcHandle {
 
 #[derive(Clone, Debug)]
 pub struct ConcurrentProcHandle {
+    drops: Drops,
     homes: Option<Homes>,
     config: LocalConfig,
     broadcast_sender: broadcast::Sender<ProcessorMessage>,
@@ -969,6 +961,7 @@ impl ConcurrentProcHandle {
         });
 
         Self {
+            drops: Drops::default(),
             homes,
             config,
             broadcast_sender,
@@ -1019,14 +1012,6 @@ impl ConcurrentProcHandle {
         );
     }
 
-    pub async fn process_packet(&self, packet: Packet) {
-        if uses_connector(&self.config, &packet) {
-            self.send_to_connector(packet).await;
-        } else {
-            self.send_to_processor(packet).await;
-        }
-    }
-
     pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
         if uses_connector(&self.config, &packet) {
             self.try_send_to_connector(packet)
@@ -1044,40 +1029,6 @@ impl ConcurrentProcHandle {
             self.send_to_connector_blocking(packet);
         } else {
             self.send_to_processor_blocking(packet);
-        }
-    }
-
-    async fn send_to_processor(&self, packet: Packet) {
-        if self.config.channel_backpressure {
-            if let Err(e) = self
-                .packet_sender
-                .send_async(ProcessorPacket::ProcessPacket(packet))
-                .await
-            {
-                warn!("ConcurrentProcHandle: flume channel closed; dropping packet: {e}");
-            }
-        } else if let Err(e) = self
-            .packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(packet))
-        {
-            warn!("ConcurrentProcHandle: flume channel full; dropping packet: {e}");
-        }
-    }
-
-    async fn send_to_connector(&self, packet: Packet) {
-        if self.config.channel_backpressure {
-            if let Err(e) = self
-                .connector_packet_sender
-                .send(ProcessorPacket::ProcessPacket(packet))
-                .await
-            {
-                warn!("ConcurrentProcHandle: connector channel closed; dropping packet: {e}");
-            }
-        } else if let Err(e) = self
-            .connector_packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(packet))
-        {
-            warn!("ConcurrentProcHandle: connector channel full; dropping packet: {e}");
         }
     }
 
@@ -1683,9 +1634,15 @@ impl Processor {
 
                 let dest = self.user_space_sender(&packet);
                 if let Some(sender) = dest
-                    && sender.try_send(packet).is_err()
+                    && let Err(err) = sender.try_send(packet)
                 {
-                    error!("Failed to send a packet in user-space flows to its local destination.");
+                    let packet = err.into_inner();
+                    self.drops.add(
+                        1,
+                        "user-space queue full or closed",
+                        packet.envelope.header,
+                        Some(packet.flow_id),
+                    );
                 }
             }
         } else {
@@ -1696,10 +1653,11 @@ impl Processor {
             } else if let Some(scheduler) = self.schedulers.get(&key) {
                 scheduler.send(packet).await;
             } else {
-                error!(
-                    next_hop_id,
-                    ?scope,
-                    "No scheduler available for scoped remote transport"
+                self.drops.add(
+                    1,
+                    "no scheduler for scoped transport",
+                    packet.envelope.header,
+                    Some(packet.flow_id),
                 );
             }
         }
@@ -1784,8 +1742,7 @@ mod tests {
         let (connector_message_sender, _) = mpsc::channel(1);
         SequentialProcHandle {
             homes: None,
-            drops_since_last_log: 0,
-            last_drop_log: Instant::now(),
+            drops: Drops::default(),
             ordinary_lanes: SequentialProcHandle::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
@@ -1818,18 +1775,19 @@ mod tests {
         let mut config = base_config(OperatingMode::Normal);
         config.channel_backpressure = false;
         let (mut reader, _queue) = ProcessorHandle::new_sequential_stub_for_test(config);
-        for _ in 0..2 {
+        for expected in 1..=2 {
             for _ in 0..100 {
                 reader
                     .process_packets(vec![make_packet([10, 0, 0, 2].into())])
                     .await;
             }
+            assert_eq!(logs.len(), expected);
             tokio::time::advance(Duration::from_millis(500)).await;
         }
         reader
             .process_packets(vec![make_packet([10, 0, 0, 2].into())])
             .await;
-        assert_eq!(logs.len(), 2);
+        assert_eq!(logs.len(), 3);
     }
 
     #[tokio::test]
@@ -2465,6 +2423,7 @@ mod tests {
         let (broadcast_sender, _) = broadcast::channel(1);
         let (connector_message_sender, _) = mpsc::channel(1);
         ConcurrentProcHandle {
+            drops: Drops::default(),
             homes: None,
             config,
             broadcast_sender,
@@ -3161,7 +3120,7 @@ mod tests {
         let config = base_config(OperatingMode::Max);
         let (tx, mut local) = mpsc::channel(4);
         let (cx, remote) = mpsc::channel(4);
-        let handle = make_sequential_handle(config, tx, cx);
+        let handle = ProcessorHandle::Sequential(make_sequential_handle(config, tx, cx));
         let mut packet = ip(2, 1);
         packet.envelope.header = Some(TEST_HEADER);
         handle.process_packet(packet).await;
@@ -3174,7 +3133,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn unknown_path_warnings_are_limited_to_twice_per_second() {
+    async fn packet_drop_warnings_are_limited_to_twice_per_second_per_reader_and_worker() {
         let (tx, logs) = mpsc::unbounded_channel();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
@@ -3185,9 +3144,20 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
         let mut relay = worker(3, vec![path(1, &[2])]);
-        let _output = link(&mut relay, 2);
+        let mut last = worker(2, vec![path(1, &[2])]);
+        let _full = sink(&mut last, ip(1, 2).flow_id);
+        let mut config = base_config(OperatingMode::Max);
+        config.channel_backpressure = false;
+        let (tx, _local) = mpsc::channel(1);
+        let (cx, _remote) = mpsc::channel(1);
+        let mut input = ProcessorHandle::Sequential(make_sequential_handle(config, tx, cx));
         for _ in 0..2 {
-            for _ in 0..5 {
+            for _ in 0..16 {
+                input
+                    .process_packets(vec![ip(1, 2), arriving(TEST_HEADER)])
+                    .await;
+                last.process_packet(arriving(TEST_HEADER)).await;
+                relay.process_packet(arriving(TEST_HEADER)).await;
                 relay
                     .process_packet(arriving(Header {
                         path: 99,
@@ -3197,7 +3167,9 @@ mod tests {
             }
             tokio::time::advance(Duration::from_millis(500)).await;
         }
-        assert_eq!(logs.len(), 2);
+        assert_eq!(relay.drops.count, 64);
+        assert_eq!(last.drops.count, 24);
+        assert_eq!(logs.len(), 6);
     }
 
     #[tokio::test]

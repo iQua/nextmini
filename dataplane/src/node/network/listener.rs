@@ -118,7 +118,7 @@ impl IncomingLinks {
             .write_all(&scope.encode_handshake(self.config.node_id))
             .await?;
         let (remote_node_id, scope) =
-            TransportScope::decode_handshake(&buf).ok_or(io::ErrorKind::InvalidData)?;
+            TransportScope::check_hello(&buf, None).ok_or(io::ErrorKind::InvalidData)?;
 
         let interface = NetworkInterfaceHandle::new(
             self.config.clone(),

@@ -65,23 +65,24 @@ impl TransportScope {
     }
 
     pub fn decode_handshake(buf: &[u8; Self::ENCODED_LEN]) -> Option<(NodeId, Self)> {
-        Self::check_hello(buf, None)
+        if buf[0] != Self::HELLO || buf[1] != Self::VERSION || buf[4] != 0 {
+            return None;
+        }
+        let node = u32::from_be_bytes([0, buf[5], buf[6], buf[7]]) as NodeId;
+        Some((node, Self::hello_scope(buf)?))
     }
 
-    fn check_hello(
+    pub(super) fn check_hello(
         buf: &[u8; Self::ENCODED_LEN],
         expected: Option<(NodeId, Self)>,
     ) -> Option<(NodeId, Self)> {
+        if let Some(peer) = Self::decode_handshake(buf)
+            && expected.is_none_or(|want| want == peer)
+        {
+            return Some(peer);
+        }
         let peer_node = u32::from_be_bytes([0, buf[5], buf[6], buf[7]]) as NodeId;
         let scope = Self::hello_scope(buf);
-        if buf[0] == Self::HELLO
-            && buf[1] == Self::VERSION
-            && buf[4] == 0
-            && let Some(scope) = scope
-            && expected.is_none_or(|peer| peer == (peer_node, scope))
-        {
-            return Some((peer_node, scope));
-        }
         warn!(
             peer_node, expected_node = expected.map(|(node, _)| node),
             local_version = Self::VERSION, peer_version = buf[1], first_byte = buf[0],

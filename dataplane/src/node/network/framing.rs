@@ -18,7 +18,7 @@ const PREFIX: usize = FRAME_LEN_BYTES + Header::LEN;
 /// is as much as the buffers of seven packets that arrive over TCP or UDP.
 const MIN_SHARED_PACKETS: usize = 7;
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Drops {
     pub count: u64,
     last_log: Option<Instant>,

@@ -158,7 +158,7 @@ impl TcpReader {
                     if packet.envelope.header.is_some_and(|h| h.kind == CONTROL) {
                         self.handle_probe(packet);
                     } else {
-                        self.processors.process_packet(packet).await;
+                        self.processors.process_input(packet).await;
                     }
                 }
                 Err(error) => {

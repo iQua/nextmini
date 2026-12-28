@@ -681,6 +681,21 @@ fn link_hello_encodes_node_and_tree_in_eight_bytes() {
 const OLD_HELLO: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0];
 const VERSION_TWO: &[u8] = &[7, 2, 0, 0, 0, 0, 0, 3];
 
+#[tokio::test]
+async fn bad_udp_hellos_share_one_warning_before_a_valid_hello() {
+    let (_guard, mut lines) = capture_logs();
+    let (mut node, serve) = Node::bind(1, Protocol::Udp).await;
+    let _server = AbortOnDropHandle::new(tokio::spawn(serve));
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for _ in 0..10 {
+        peer.send_to(VERSION_TWO, node.addr).await.unwrap();
+    }
+    let hello = TransportScope::Tree(1).encode_handshake(3);
+    peer.send_to(&hello, node.addr).await.unwrap();
+    expect_join(&mut node.messages).await;
+    assert_eq!(read_log(&mut lines).matches("WARN").count(), 1);
+}
+
 fn capture_logs() -> (
     tracing::subscriber::DefaultGuard,
     mpsc::UnboundedReceiver<String>,

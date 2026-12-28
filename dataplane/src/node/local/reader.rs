@@ -77,7 +77,7 @@ impl LocalReader {
                     reports.report(&self.flowstats_reporter, &packet, Instant::now());
 
                     // sends to the processor for routing and forwarding
-                    self.processor.process_packet(packet).await;
+                    self.processor.process_input(packet).await;
                 }
             }
         }
