@@ -45,9 +45,9 @@ admission flags below.
 Create the directory for `key_file` before startup and allow only the
 controller account to write there. The first start creates the file,
 which holds the controller's Noise identity. Back it up separately from
-PostgreSQL and keep it across restarts. The controller account must own
-the file. Restrict access with `chmod 600`. Restore a damaged file from a
-trusted backup. Delete an empty file only if no client has joined yet.
+PostgreSQL and keep it across restarts. Restrict access with `chmod 600`.
+Restore a damaged file from a trusted backup. Delete an empty file only
+if no client has joined yet.
 
 For an isolated, trusted network, you can omit both TLS settings and use
 an HTTP URL with a private IP address, a loopback address or `localhost`.
@@ -67,7 +67,9 @@ still contacts `log.tailscale.com` at startup and can ask Tailscale's
 public servers to resolve the controller's name if the initial HTTP
 connection fails. For the HTTPS setup above, set `TS_FORCE_NOISE_443=1`
 in the daemon's environment to skip that HTTP attempt and start
-`tailscaled --no-logs-no-support` to disable log uploads.
+`tailscaled --no-logs-no-support` to disable log uploads. Even with both
+settings, clients still ask Tailscale's public servers for the controller's
+name when the controller is unreachable or its name fails to resolve.
 
 Choose one of the following `derper` commands. Replace the host names
 and allow TCP port 443 for DERP and UDP port 3478 for STUN. With a public
@@ -171,10 +173,11 @@ the second client. On the first, check `tailscale status` and run
 an IP address and port. A relayed path shows `via DERP(lab)` for the
 example above.
 
-With MagicDNS, applications can use a short name such as `laptop` or the
-full name `laptop.tailnet.internal`. The client answers from its peer
-list and uses the machine's existing DNS resolvers for ordinary names.
-Pass `--accept-dns=false` to `tailscale up` to leave system DNS unchanged.
+MagicDNS resolves short names like `laptop` from the peer list. A member
+can take a local machine's short name. The full name `laptop.tailnet.internal`
+always selects the tailnet machine. Other names use the existing resolvers.
+To keep system DNS unchanged, pass `--accept-dns=false` to `tailscale up`
+when joining or run `tailscale set --accept-dns=false` after joining.
 
 To change the name, run `tailscale set --hostname=laptop` on the machine
 you want to rename. The controller numbers duplicates, for example
@@ -249,9 +252,13 @@ its machine key, node key and host name all match the controller's list.
 New machines, changed identities, renames and logouts need PostgreSQL.
 For an unchanged machine, the controller shares new endpoints and
 discovery keys from memory. It returns HTTP 503 for these reports so the
-client retries until PostgreSQL can save them. After reconnecting, the
-controller reloads the list to catch any removals it missed. If a commit
-fails, it pauses writes and ephemeral removal until it can reload.
+client retries until PostgreSQL can save them. If a commit fails, the
+controller pauses writes and ephemeral removal until it can reload.
+
+After 60 seconds without a notification, the controller checks the
+listening connection for up to 10 seconds. It reloads the list after a
+successful check or after reconnecting. A silent disconnect can delay
+removal by up to 70 seconds plus the time to reconnect and reload.
 
 If the controller itself is down, a restarted client must wait for it.
 Nextmini omits `cache-network-maps` so a client cannot restart with a
