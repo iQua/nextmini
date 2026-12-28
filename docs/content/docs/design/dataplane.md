@@ -112,7 +112,9 @@ A TCP half-close ends just that direction after the final bytes. A reset aborts 
 
 Running flows keep their path when routes change. When the controller announces a neighbor again, even at the same address, the next flow dials a fresh connection.
 
-The controller records the first node's virtual address as the source and the client's source port. Both endpoints report the start and finish, using the reversed flow ID at the last node. Each hop reports application bytes written to its neighbor in each direction. For reply metrics the node infers the neighbor from the reverse route. An asymmetric route can attribute replies to a different neighbor, and a missing reverse route can leave those metrics out.
+The controller records the first node's virtual address as the source and the client's source port. Both endpoints report the start and finish, using the reversed flow ID at the last node. Each hop reports application bytes written to its neighbor in each direction.
+
+Replies travel back along the original streams. For reporting, each node looks up the reverse route using the reversed flow ID. If the directions follow different routes or a pair of nodes has several routes, both the stored reply route and the reply byte counts per link can be wrong. A missing reverse route can leave those counts out.
 
 ## Route lifecycle and coherence
 
