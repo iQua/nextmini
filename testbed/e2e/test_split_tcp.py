@@ -143,6 +143,29 @@ def test_stalled_reader_leaves_other_flows_and_the_tunnel_running(network):
         assert stalled.recv(1) == b""
 
 
+@pytest.mark.parametrize("broken", [0, 1], ids=["sender", "reader"])
+def test_breaking_a_stalled_flow_leaves_its_neighbour_running(network, broken):
+    with pair(network) as other, pair(network, slow=True) as ends:
+        exchange(*other)
+        src = ends[0]
+        src.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 128 * 1024)
+        src.setblocking(False)
+        payload = memoryview(bytes(8 * 1024 * 1024))
+        sent = 0
+        while sent < len(payload) and select.select([], [src], [], 0.5)[1]:
+            sent += src.send(payload[sent:])
+        assert 0 < sent < len(payload)
+        ends[broken].setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        ends[broken].close()
+        remote = ends[1 - broken]
+        remote.settimeout(6)
+        # The queued data may arrive first, but never a normal end.
+        with pytest.raises(ConnectionResetError):
+            while remote.recv(65536):
+                pass
+        exchange(*other)
+
+
 @pytest.mark.parametrize("size", [2, 3])
 @pytest.mark.parametrize("kill", [False, True], ids=["sigterm", "sigkill"])
 @pytest.mark.parametrize("node", [-1, 0], ids=["upload", "download"])

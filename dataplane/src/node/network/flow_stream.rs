@@ -307,7 +307,11 @@ impl Flows {
                 b.finish();
                 report.reason = "both directions finished";
             }
-            Err(error) => report.error = Some(error.kind()),
+            Err(error) => {
+                report.error = Some(error.kind());
+                drop(report);
+                tokio::join!(a.abort(), b.abort());
+            }
         }
     }
 }
@@ -400,6 +404,16 @@ impl Side {
     fn finish(mut self) {
         if let Some(Socket::Tcp(tcp)) = self.0.take() {
             let _ = SockRef::from(&tcp).set_linger(None);
+        }
+    }
+
+    /// TCP resets at once. A QUIC stream first delivers what it has queued.
+    /// Resetting a blocked stream would make s2n 0.94 report a final size above
+    /// the peer's window, and the peer would close the whole connection.
+    async fn abort(mut self) {
+        if let Some(Socket::Quic(stream)) = &mut self.0 {
+            let _ = stream.read.stop_sending(1u8.into());
+            let _ = stream.write.flush().await;
         }
     }
 
@@ -1204,6 +1218,59 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn breaking_a_blocked_flow_delivers_its_queue_and_spares_its_neighbour() {
+        for forgotten in [false, true] {
+            let (entry, _reports) = node(2).await;
+            let (link, mut peer) = pair(FLOW_WINDOW, 4).await;
+            let mut neighbour = stream(&link).await;
+            neighbour.write_u8(1).await.unwrap();
+            let mut other = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+            assert_eq!(other.read_u8().await.unwrap(), 1);
+
+            let (mut app, proxy) = tcp().await;
+            entry
+                .dispatch(
+                    id(80),
+                    Side::tcp(proxy).unwrap(),
+                    FlowRoute::Next(1, link.clone()),
+                    None,
+                    Instant::now() + OPEN_TIMEOUT,
+                )
+                .await;
+            let mut blocked = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+            assert_eq!(tcp_max::read_opening(&mut blocked).await.unwrap(), id(80));
+            blocked.write_u8(0).await.unwrap();
+            reply(&mut app, 0).await;
+            if forgotten {
+                drop(link);
+            }
+            // Fill the peer's window, the send buffer and both TCP buffers.
+            let data = vec![7; COPY_SIZE];
+            while let Ok(n) = timeout(Duration::from_millis(200), app.write(&data)).await {
+                n.unwrap();
+            }
+
+            blocked.reset(1u8.into()).unwrap();
+            assert_tcp_reset(&mut app).await;
+            for n in [2, 3] {
+                neighbour.write_u8(n).await.unwrap();
+                let received = timeout(WAIT, other.read_u8()).await.unwrap();
+                assert_eq!(received.expect("the neighbour broke as well"), n);
+                if n == 2 {
+                    let mut size = 0;
+                    while size < 2 * FLOW_WINDOW as usize - COPY_SIZE {
+                        let chunk = timeout(WAIT, blocked.receive()).await.unwrap().unwrap();
+                        size += chunk.expect("a broken flow ended normally").len();
+                    }
+                    while !matches!(blocked.receive().now_or_never(), Some(Err(_))) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
