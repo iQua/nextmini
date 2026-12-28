@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::{Stream, StreamExt};
 use tokio::io::Result;
 
-use s2n_quic::provider::{congestion_controller, io};
+use s2n_quic::provider::{congestion_controller, io, limits::Limits};
 use s2n_quic::stream::BidirectionalStream;
 use s2n_quic::stream::{ReceiveStream, SendStream};
 use s2n_quic::{Client, Server, client};
@@ -75,6 +75,43 @@ pub(super) fn socket_io(addr: SocketAddr, home: Option<Home>) -> Result<impl io:
     }
 }
 
+pub(super) type StartResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub(super) fn server(
+    addr: SocketAddr,
+    socket: Option<Home>,
+    congestion: &CongestionControl,
+    limits: Limits,
+    directory: &Path,
+) -> StartResult<Server> {
+    let cert = directory.join("server_cert.pem");
+    let key = directory.join("server_key.pem");
+    let builder = Server::builder()
+        .with_tls((cert.as_path(), key.as_path()))?
+        .with_io(socket_io(addr, socket)?)?
+        .with_limits(limits)?;
+    Ok(match congestion {
+        CongestionControl::Cubic => builder
+            .with_congestion_controller(congestion_controller::Cubic::default())?
+            .start()?,
+        CongestionControl::Bbr => builder
+            .with_congestion_controller(congestion_controller::Bbr::default())?
+            .start()?,
+    })
+}
+
+pub(super) fn client(
+    socket: Option<Home>,
+    limits: Limits,
+    directory: &Path,
+) -> StartResult<Client> {
+    Ok(Client::builder()
+        .with_tls(directory.join("server_cert.pem").as_path())?
+        .with_io(socket_io(SocketAddr::from(([0, 0, 0, 0], 0)), socket)?)?
+        .with_limits(limits)?
+        .start()?)
+}
+
 pub struct QuicServer(Arc<IncomingLinks>, Option<Home>);
 
 impl QuicServer {
@@ -102,21 +139,14 @@ impl QuicServer {
         }
     }
 
-    fn bind(
-        &self,
-        addr: &str,
-    ) -> std::result::Result<Server, Box<dyn std::error::Error + Send + Sync>> {
-        let builder = Server::builder()
-            .with_tls((Path::new("server_cert.pem"), Path::new("server_key.pem")))?
-            .with_io(socket_io(addr.parse()?, self.1.clone())?)?;
-        Ok(match self.0.config.quic_congestion_control {
-            CongestionControl::Cubic => builder
-                .with_congestion_controller(congestion_controller::Cubic::default())?
-                .start()?,
-            CongestionControl::Bbr => builder
-                .with_congestion_controller(congestion_controller::Bbr::default())?
-                .start()?,
-        })
+    fn bind(&self, addr: &str) -> StartResult<Server> {
+        server(
+            addr.parse()?,
+            self.1.clone(),
+            &self.0.config.quic_congestion_control,
+            Limits::default(),
+            Path::new("."),
+        )
     }
 
     pub(super) async fn serve(&self, mut server: Server) {
@@ -169,16 +199,8 @@ impl QuicClient {
         scope: TransportScope,
         socket: Option<Home>,
     ) -> BidirectionalStream {
-        let client = Client::builder()
-            .with_tls(Path::new("server_cert.pem"))
-            .expect("Failed to set TLS configuration")
-            .with_io(
-                socket_io(SocketAddr::from(([0, 0, 0, 0], 0)), socket)
-                    .expect("Failed to bind the client"),
-            )
-            .expect("Failed to set the client socket")
-            .start()
-            .expect("Failed to start client");
+        let client =
+            client(socket, Limits::default(), Path::new(".")).expect("Failed to start QUIC client");
 
         let mut retry_count = 0;
         const MAX_RETRY: usize = 10;

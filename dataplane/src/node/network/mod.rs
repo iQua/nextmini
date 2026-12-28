@@ -9,6 +9,7 @@
 //! but receives until the peer closes it. Max mode requires TCP. Each of its flows
 //! has a connection of its own, which closes with the flow.
 
+pub(crate) mod flow_stream;
 pub(crate) mod framing;
 pub mod interface;
 mod listener;

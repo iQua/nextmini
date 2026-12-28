@@ -560,6 +560,20 @@ impl ProcessorHandle {
         }
     }
 
+    pub(super) async fn route_flow(
+        &self,
+        flow_id: FlowId,
+    ) -> (super::connector::FlowRoute, Option<NodeId>) {
+        let (reply, route) = tokio::sync::oneshot::channel();
+        let _ = self
+            .connector_message_sender()
+            .send(ConnectorMessage::RouteFlow { flow_id, reply })
+            .await;
+        route
+            .await
+            .unwrap_or((super::connector::FlowRoute::None, None))
+    }
+
     pub async fn inbound_max_request(&self, flow_id: FlowId, stream: TcpStream) {
         if let Err(e) = self
             .connector_message_sender()
