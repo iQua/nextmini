@@ -65,8 +65,8 @@ const MAX_MTU: usize = 9000;
 #[cfg(any(not(target_os = "linux"), test))]
 const RECEIVE_BUF_SIZE: usize = MAX_MTU + 4;
 
-/// The flow ID is a 128-bit integer, used to store complete 4-tuple: src_ip(32) + dst_ip(32) + src_port(16)
-/// + dst_port(16) + reserved(32)
+/// Two IPv4 addresses followed by either a 64-bit session ID or
+/// two 16-bit ports and 32 reserved bits for an ordinary packet.
 pub type FlowId = u128;
 
 pub trait FlowIdExt {

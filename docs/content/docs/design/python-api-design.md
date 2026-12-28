@@ -18,7 +18,7 @@ After that, `Conductor::run` is spawned in the same process. Startup handshake, 
 
 ## Where packets enter and exit
 
-Python traffic has two paths. For sending, both synchronous and asynchronous payload APIs end up as `Packet` objects and call the processor with `process_packet_blocking`.
+`send_to_node` builds an IPv4 packet and waits for `ProcessorHandle::process_packet` to return. The lossless methods submit frames through the session runtime.
 
 For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and register a receiver slot in `PythonInterfaceHandle`. For local IPv4 packets, `python_interface.deliver` sends the payload to a matching listener as `PayloadDelivery`. If no listener is ready, normal forwarding continues to the user-space sender or local socket. Lossless frames bypass these packet receivers even when the session runtime is unavailable.
 

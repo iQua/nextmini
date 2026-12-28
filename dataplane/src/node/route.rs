@@ -245,28 +245,6 @@ impl RoutingTable {
         })
     }
 
-    /// Returns the next hops for a flow, supporting multicast fan-out.
-    #[cfg(test)]
-    fn get_next_hops_by_flow(
-        &mut self,
-        flow_id: FlowId,
-        flowstats_reporter: Option<&FlowStatsReporterHandle>,
-    ) -> Result<HopBuffer, String> {
-        self.get_next_hops_by_flow_and_tree(flow_id, None, flowstats_reporter)
-    }
-
-    /// Returns the next hops for a flow, optionally forcing a multicast tree id.
-    #[cfg(test)]
-    fn get_next_hops_by_flow_and_tree(
-        &mut self,
-        flow_id: FlowId,
-        tree_id: Option<u16>,
-        flowstats_reporter: Option<&FlowStatsReporterHandle>,
-    ) -> Result<HopBuffer, String> {
-        self.choose_path(flow_id, tree_id, flowstats_reporter)
-            .map(|(_, hops)| hops)
-    }
-
     /// The caller can supply a TUN address. Metrics and controller flow pins
     /// always use the user-space addresses of the installed endpoints.
     fn lossless_flow_id(&self, key: RouteKey, session: u64) -> Result<FlowId, &'static str> {
@@ -506,14 +484,6 @@ impl RoutingTable {
         header.kind = CONTROL;
         Ok((header, hops[(header.label % hops.len() as u64) as usize]))
     }
-
-    pub fn get_next_hop_by_flow(
-        &mut self,
-        flow_id: FlowId,
-        reporter: Option<&FlowStatsReporterHandle>,
-    ) -> Result<NodeId, String> {
-        self.opening(flow_id, None, reporter).map(|(_, node)| node)
-    }
 }
 
 #[cfg(test)]
@@ -565,8 +535,8 @@ mod tests {
             config.user_space_server_port,
         );
 
-        let hops = table
-            .get_next_hops_by_flow(flow_id, None)
+        let (_, hops) = table
+            .choose_path(flow_id, None, None)
             .expect("multicast next hops should be available");
 
         assert_eq!(&hops[..], &[3, 4]);
@@ -611,14 +581,11 @@ mod tests {
             ],
         );
 
-        let first = table
-            .get_next_hops_by_flow(flow_id, None)
+        let (header, first) = table
+            .choose_path(flow_id, None, None)
             .expect("initial multicast hop");
         assert_eq!(&first[..], &[5]);
-        assert_eq!(
-            table.choose_path(flow_id, None, None).unwrap().0.path,
-            10_000_101
-        );
+        assert_eq!(header.path, 10_000_101);
 
         table.install_group_routes(
             9,
@@ -640,20 +607,13 @@ mod tests {
                 },
             ],
         );
-        assert!(
-            table
-                .get_next_hops_by_flow_and_tree(flow_id, Some(2), None)
-                .is_err()
-        );
+        assert!(table.choose_path(flow_id, Some(2), None).is_err());
 
-        let updated = table
-            .get_next_hops_by_flow(flow_id, None)
+        let (header, updated) = table
+            .choose_path(flow_id, None, None)
             .expect("updated multicast hop");
         assert_eq!(&updated[..], &[6]);
-        assert_eq!(
-            table.choose_path(flow_id, None, None).unwrap().0.path,
-            10_000_103
-        );
+        assert_eq!(header.path, 10_000_103);
     }
 
     #[test]
@@ -702,14 +662,11 @@ mod tests {
             config.user_space_server_port,
         );
 
-        let hops = table
-            .get_next_hops_by_flow(flow_id, None)
+        let (header, hops) = table
+            .choose_path(flow_id, None, None)
             .expect("multicast control-tree lookup should resolve");
         assert_eq!(&hops[..], &[10]);
-        assert_eq!(
-            table.choose_path(flow_id, None, None).unwrap().0.path,
-            10_000_105
-        );
+        assert_eq!(header.path, 10_000_105);
     }
 
     #[test]
@@ -751,17 +708,14 @@ mod tests {
             config.user_space_server_port,
         );
 
-        let default_tree_hops = table
-            .get_next_hops_by_flow(flow_id, None)
+        let (header, default_tree_hops) = table
+            .choose_path(flow_id, None, None)
             .expect("default tree should resolve");
         assert_eq!(&default_tree_hops[..], &[5]);
-        assert_eq!(
-            table.choose_path(flow_id, None, None).unwrap().0.path,
-            10_000_107
-        );
+        assert_eq!(header.path, 10_000_107);
 
-        let explicit_tree_hops = table
-            .get_next_hops_by_flow_and_tree(flow_id, Some(1), None)
+        let (_, explicit_tree_hops) = table
+            .choose_path(flow_id, Some(1), None)
             .expect("explicit tree should resolve");
         assert_eq!(&explicit_tree_hops[..], &[6, 7]);
     }
@@ -797,7 +751,7 @@ mod tests {
         );
 
         let err = table
-            .get_next_hops_by_flow_and_tree(flow_id, Some(3), None)
+            .choose_path(flow_id, Some(3), None)
             .expect_err("unknown tree must hard fail");
         assert!(
             err.contains("Unknown multicast tree route"),
@@ -845,11 +799,11 @@ mod tests {
         let mut counts = [0; 3];
         let mut choices = Vec::new();
         for flow in (4000..5000).map(unicast_flow) {
-            let hop = table.get_next_hop_by_flow(flow, None).unwrap();
-            assert_eq!(
-                &table.get_next_hops_by_flow(flow, None).unwrap()[..],
-                &[hop]
-            );
+            let (opening, hop) = table.opening(flow, None, None).unwrap();
+            let (header, hops) = table.choose_path(flow, None, None).unwrap();
+            assert_eq!(opening.path, header.path);
+            assert_eq!(opening.label, header.label);
+            assert_eq!(&hops[..], &[hop]);
             counts[hop - 2] += 1;
             choices.push((flow, hop));
         }
@@ -858,15 +812,14 @@ mod tests {
         let (flow, hop) = choices[0];
         let pinned = routes.iter().find(|r| r.next_hops[0] != hop).unwrap();
         table.pin_route_for_flow(flow, pinned.route_id).unwrap();
-        assert_eq!(
-            &table.get_next_hops_by_flow(flow, None).unwrap()[..],
-            &pinned.next_hops
-        );
+        let (header, hops) = table.choose_path(flow, None, None).unwrap();
+        assert_eq!(header.path as usize, pinned.route_id);
+        assert_eq!(&hops[..], &pinned.next_hops);
 
         routes.reverse();
         table.install_routes(routes);
         for (flow, hop) in choices {
-            assert_eq!(table.get_next_hop_by_flow(flow, None).unwrap(), hop);
+            assert_eq!(table.opening(flow, None, None).unwrap().1, hop);
         }
     }
 
@@ -882,10 +835,11 @@ mod tests {
         transit.install_routes(vec![unicast_route(13, vec![3]), unicast_route(14, vec![4])]);
         let mut used = [false; 2];
         for flow in (4000..5000).map(unicast_flow) {
-            if source.get_next_hop_by_flow(flow, None).unwrap() == 6 {
-                let hop = transit.get_next_hop_by_flow(flow, None).unwrap();
+            let (header, next) = source.opening(flow, None, None).unwrap();
+            if next == 6 {
+                let (_, hop) = transit.opening(flow, None, None).unwrap();
                 assert_eq!(source.cache[&flow].number, hop + 10);
-                let (header, _) = source.opening(flow, None, None).unwrap();
+                assert_eq!(header.path as usize, hop + 10);
                 let other = if hop == 3 { 14 } else { 13 };
                 transit.pin_route_for_flow(flow, other).unwrap();
                 let relayed = transit.opening(flow, Some(header), None).unwrap();
@@ -905,20 +859,15 @@ mod tests {
             let mut hash = DefaultHasher::new();
             hash.write(&flow.to_be_bytes());
             for _ in 0..2 {
-                assert_eq!(
-                    &table.get_next_hops_by_flow(flow, None).unwrap()[..],
-                    &[route.next_hops[(hash.finish() % 2) as usize]]
-                );
+                let (header, hops) = table.choose_path(flow, None, None).unwrap();
+                assert_eq!(header.label, hash.finish());
+                assert_eq!(&hops[..], &[route.next_hops[(hash.finish() % 2) as usize]]);
             }
         }
         route.forward_mode = RouteForwardingMode::Multicast;
         table.install_routes(vec![route]);
-        assert_eq!(
-            &table
-                .get_next_hops_by_flow(unicast_flow(4000), None)
-                .unwrap()[..],
-            &[2, 3]
-        );
+        let (_, hops) = table.choose_path(unicast_flow(4000), None, None).unwrap();
+        assert_eq!(&hops[..], &[2, 3]);
     }
 
     #[test]
@@ -941,8 +890,8 @@ mod tests {
             config.user_space_server_port + 1,
         );
 
-        let hops = table
-            .get_next_hops_by_flow(flow_id, None)
+        let (_, hops) = table
+            .choose_path(flow_id, None, None)
             .expect("unicast hop should resolve");
 
         assert_eq!(&hops[..], &[7]);
@@ -952,8 +901,8 @@ mod tests {
         );
 
         // ensure cached path also stays inline
-        let hops_cached = table
-            .get_next_hops_by_flow(flow_id, None)
+        let (_, hops_cached) = table
+            .choose_path(flow_id, None, None)
             .expect("cached unicast hop should resolve");
 
         assert_eq!(&hops_cached[..], &[7]);
@@ -1089,11 +1038,10 @@ mod tests {
                 config.user_space_server_port,
             );
 
-            let result = table.get_next_hops_by_flow(flow_id, None);
-
-            // Should succeed but return empty hop list
-            assert!(result.is_ok());
-            assert_eq!(result.unwrap().len(), 0);
+            let (_, hops) = table
+                .choose_path(flow_id, None, None)
+                .expect("an installed leaf has a path with no next hops");
+            assert!(hops.is_empty());
         }
 
         #[test]
@@ -1155,8 +1103,8 @@ mod tests {
                 config.user_space_server_port,
             );
 
-            let hops_1 = table.get_next_hops_by_flow(flow_1, None).unwrap();
-            let hops_2 = table.get_next_hops_by_flow(flow_2, None).unwrap();
+            let (_, hops_1) = table.choose_path(flow_1, None, None).unwrap();
+            let (_, hops_2) = table.choose_path(flow_2, None, None).unwrap();
 
             assert_eq!(&hops_1[..], &[2, 3]);
             assert_eq!(&hops_2[..], &[4, 5]);
@@ -1204,7 +1152,7 @@ mod tests {
                 config.user_space_server_port,
             );
 
-            let result = table.get_next_hops_by_flow(flow_id, None);
+            let result = table.choose_path(flow_id, None, None);
             assert!(
                 matches!(result, Err(ref msg) if msg.contains("Unable to build route key")),
                 "Expected error about missing route key, got {:?}",
@@ -1335,7 +1283,7 @@ mod tests {
                 10000,
                 config.user_space_server_port + 1,
             );
-            let unicast_hops = table.get_next_hops_by_flow(unicast_flow, None).unwrap();
+            let (_, unicast_hops) = table.choose_path(unicast_flow, None, None).unwrap();
             assert_eq!(&unicast_hops[..], &[7]);
 
             // Verify multicast flow
@@ -1345,12 +1293,12 @@ mod tests {
                 10001,
                 config.user_space_server_port,
             );
-            let multicast_hops = table.get_next_hops_by_flow(multicast_flow, None).unwrap();
+            let (_, multicast_hops) = table.choose_path(multicast_flow, None, None).unwrap();
             assert_eq!(&multicast_hops[..], &[8, 9]);
         }
 
         #[test]
-        fn get_next_hop_by_flow_picks_single_from_multicast() {
+        fn an_opening_picks_one_hop_from_a_multicast_tree() {
             let config = make_config(1);
             let mut table = RoutingTable::new(config.clone());
 
@@ -1379,7 +1327,7 @@ mod tests {
                 config.user_space_server_port,
             );
 
-            let hop = table.get_next_hop_by_flow(flow_id, None).unwrap();
+            let (_, hop) = table.opening(flow_id, None, None).unwrap();
 
             // Should pick one of the three
             assert!([10, 11, 12].contains(&hop));
@@ -1432,7 +1380,7 @@ mod tests {
                 let flow = unicast_flow(port);
                 let (header, hops) = table.choose_path(flow, None, None).unwrap();
                 let expected = hops[(header.label % 3) as usize];
-                assert_eq!(table.get_next_hop_by_flow(flow, None).unwrap(), expected);
+                assert_eq!(table.opening(flow, None, None).unwrap().1, expected);
             }
         }
     }

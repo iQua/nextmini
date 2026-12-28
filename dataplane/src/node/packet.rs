@@ -185,11 +185,6 @@ impl Packet {
         &bytes[..self.packet_size]
     }
 
-    #[cfg(feature = "python-extension")]
-    pub fn tcp_payload_range(&self) -> Option<std::ops::Range<usize>> {
-        self.tcp_payload_bounds().map(|(start, end)| start..end)
-    }
-
     /// An empty, fragmented or malformed datagram must end the Linux TUN writer's GRO run.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn is_udp_data(&self) -> bool {
@@ -259,18 +254,7 @@ impl Packet {
     }
 
     pub fn tcp_payload(&self) -> Option<&[u8]> {
-        let (start, end) = self.tcp_payload_bounds()?;
-        Some(&self.bytes()[start..end])
-    }
-
-    /// Consumes the packet and returns its TCP payload as a zero-copy `Bytes` view of the packet
-    /// storage, or gives the packet back untouched when it carries no TCP payload.
-    #[allow(dead_code, reason = "Public TCP helper unused by the standalone node")]
-    pub fn into_tcp_payload_bytes(self) -> Result<Bytes, Packet> {
-        let Some((start, end)) = self.tcp_payload_bounds() else {
-            return Err(self);
-        };
-        Ok(self.into_bytes().slice(start..end))
+        Some(&self.bytes()[self.tcp_payload_range()?])
     }
 
     pub fn lossless_fec_tree_id(&self) -> Option<u16> {
@@ -294,13 +278,13 @@ impl Packet {
         }
     }
 
-    fn tcp_payload_bounds(&self) -> Option<(usize, usize)> {
+    pub fn tcp_payload_range(&self) -> Option<std::ops::Range<usize>> {
         let buf = self.bytes();
         let offset = self.tcp_offset()?;
         let end = usize::from(BigEndian::read_u16(&buf[2..4])).min(buf.len());
         let header_len = usize::from(buf[offset + 12] >> 4) * 4;
         let start = offset + header_len;
-        (header_len >= Self::TCP_BASE_HLEN && start <= end).then_some((start, end))
+        (header_len >= Self::TCP_BASE_HLEN && start <= end).then_some(start..end)
     }
 
     /// Compute the flow identifier directly from the IPv4+TCP tuple.
@@ -501,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn into_tcp_payload_bytes_returns_payload_of_a_vector() {
+    fn tcp_payload_range_selects_the_payload_of_a_vector() {
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
@@ -509,12 +493,14 @@ mod tests {
             5000,
             b"payload",
         );
-        let payload = packet.into_tcp_payload_bytes().expect("tcp payload");
+        let range = packet.tcp_payload_range().expect("tcp payload");
+        assert_eq!(range, 40..47);
+        let payload = packet.into_bytes().slice(range);
         assert_eq!(&payload[..], b"payload");
     }
 
     #[test]
-    fn into_tcp_payload_bytes_keeps_the_receive_buffer_alive() {
+    fn slicing_the_tcp_payload_keeps_the_receive_buffer_alive() {
         let wire = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
@@ -525,9 +511,11 @@ mod tests {
         let mut buf = PacketBuf::new();
         buf.prepare_for_read(wire.packet_size)
             .copy_from_slice(wire.bytes());
-        let payload = Packet::new(wire.packet_size, buf)
-            .into_tcp_payload_bytes()
-            .expect("tcp payload");
+        let packet = Packet::new(wire.packet_size, buf);
+        let range = packet.tcp_payload_range().expect("tcp payload");
+        let start = packet.bytes()[range.clone()].as_ptr();
+        let payload = packet.into_bytes().slice(range);
+        assert_eq!(payload.as_ptr(), start);
 
         for _ in 0..4 {
             let mut churn = PacketBuf::new();
@@ -539,15 +527,14 @@ mod tests {
     }
 
     #[test]
-    fn into_tcp_payload_bytes_returns_non_tcp_packet_unchanged() {
+    fn a_non_tcp_packet_has_no_payload_range_and_keeps_its_bytes() {
         let mut bytes = vec![0u8; 40];
         bytes[0] = 0x45;
         bytes[9] = 17; // UDP
         let packet = Packet::from_vec(bytes.clone());
-        let packet = packet
-            .into_tcp_payload_bytes()
-            .expect_err("udp packet has no tcp payload");
+        assert_eq!(packet.tcp_payload_range(), None);
         assert_eq!(packet.bytes(), &bytes[..]);
+        assert_eq!(packet.into_bytes(), bytes);
     }
 
     #[rustfmt::skip]

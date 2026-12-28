@@ -187,7 +187,7 @@ pub struct UdpClient {
 impl UdpClient {
     pub async fn connect(
         &self,
-        _remote_node_id: usize,
+        remote_node_id: usize,
         remote_addr: &str,
         scope: TransportScope,
     ) -> UdpStream {
@@ -233,7 +233,7 @@ impl UdpClient {
                         }
                     }
                     Err(e) => {
-                        warn!("UDP client recv failed: {e}");
+                        warn!(remote_node_id, "UDP client recv failed: {e}");
                         break;
                     }
                 }

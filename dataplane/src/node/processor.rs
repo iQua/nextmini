@@ -522,7 +522,7 @@ impl ProcessorHandle {
 
     #[allow(
         dead_code,
-        reason = "Used by Python bindings when this module is built as a library."
+        reason = "Synchronous entry point for Rust callers outside the Tokio runtime."
     )]
     pub fn process_packet_blocking(&self, packet: Packet) {
         match self {
@@ -850,7 +850,7 @@ impl SequentialProcHandle {
         )
     }
 
-    /// For sync producers (Python API, TCP readers, and QUIC readers).
+    /// Blocking sends must run outside the Tokio runtime.
     pub fn process_packet_blocking(&self, packet: Packet) {
         if uses_connector(&self.config, &packet) {
             self.send_to_connector_blocking(packet);
@@ -2943,10 +2943,8 @@ mod tests {
             3,
             vec![path(own.path as usize, &[4]), path(pinned as usize, &[2])],
         );
-        assert_eq!(
-            relay.routing_table.get_next_hop_by_flow(id, None).unwrap(),
-            4
-        );
+        let (_, own_hops) = relay.routing_table.choose_path(id, None, None).unwrap();
+        assert_eq!(&own_hops[..], &[4]);
         let mut a = link(&mut first, 3);
         let b = link(&mut relay, 4);
         let mut c = link(&mut relay, 2);

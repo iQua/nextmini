@@ -190,8 +190,9 @@ impl Connector {
         // Replies use the incoming stream. Look up their route for reporting only.
         let previous = self
             .routing_table
-            .get_next_hop_by_flow(flow_id.reverse(), self.flowstats_reporter.as_ref())
+            .opening(flow_id.reverse(), None, self.flowstats_reporter.as_ref())
             .ok()
+            .map(|(_, id)| id)
             .filter(|&id| id != self.routing_table.local_id);
         if next == self.routing_table.local_id {
             return (FlowRoute::Here, previous);
