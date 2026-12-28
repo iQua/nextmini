@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::{fmt, str::FromStr};
 
@@ -9,11 +9,6 @@ use blake2::digest::zeroize::Zeroizing;
 use chacha20poly1305::aead::common::getrandom;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use x25519_dalek::{PublicKey, StaticSecret};
-
-// POSIX geteuid takes no arguments and cannot fail. uid_t is u32 on Linux and macOS.
-unsafe extern "C" {
-    safe fn geteuid() -> u32;
-}
 
 pub struct ServerKey(pub(super) StaticSecret);
 
@@ -55,12 +50,7 @@ impl ServerKey {
                 let mut secret = Zeroizing::new([0; 32]);
                 let mut public = [0; 32];
                 let damaged = "Incomplete or damaged tailnet key_file. Restore it from backup";
-                let metadata = file.metadata()?;
-                ensure!(
-                    metadata.uid() == geteuid(),
-                    "The tailnet key_file owner must be the controller account"
-                );
-                let len = metadata.len();
+                let len = file.metadata()?.len();
                 ensure!(
                     len != 0,
                     "Empty tailnet key_file. Restore it from backup or delete it if no client has joined yet"
@@ -201,26 +191,21 @@ mod tests {
     }
 
     #[test]
-    fn checks_the_key_owner_and_access_to_the_directory() -> anyhow::Result<()> {
+    fn creating_an_identity_requires_access_to_sync_its_directory() -> anyhow::Result<()> {
         use std::fs;
-        use std::os::unix::fs::{PermissionsExt, chown};
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("tailnet-key-{}", std::process::id()));
         fs::create_dir(&dir)?;
-        let path = dir.join("identity");
-        let (result, reason) = if geteuid() == 0 {
-            // The Linux test container can read a file owned by another user.
-            ServerKey::load_or_create(&path)?;
-            chown(&path, Some(1), None)?;
-            (ServerKey::load_or_create(&path), "owner")
-        } else {
-            // Creation is allowed but opening the directory for fsync is not.
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o300))?;
-            let result = ServerKey::load_or_create(&path);
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-            (result, "directory")
-        };
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300))?;
+        let readable = File::open(&dir).is_ok(); // Root can still open it.
+        let result = ServerKey::load_or_create(&dir.join("identity"));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         fs::remove_dir_all(dir)?;
-        assert!(result.unwrap_err().to_string().contains(reason));
+        if readable {
+            result?;
+        } else {
+            assert!(result.unwrap_err().to_string().contains("directory"));
+        }
         Ok(())
     }
 

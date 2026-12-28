@@ -257,7 +257,6 @@ async fn run(
     let mut counts = HashMap::new();
     let mut busy = HashSet::new();
     let mut writes = FuturesUnordered::new();
-    let mut owner_checks = FuturesUnordered::new();
     let mut ended = FuturesUnordered::new();
     let mut closed = false;
     let mut reload = false;
@@ -278,7 +277,6 @@ async fn run(
                 removal.set(next_removal(&pool, listener));
                 continue;
             }
-            Some(_) = owner_checks.next() => continue,
             // A broken COMMIT can have succeeded. Drain writes, then keep serving
             // the current list while the same reload progresses across requests.
             nodes = &mut snapshot, if !closed && reload && writes.is_empty() => {
@@ -352,18 +350,6 @@ async fn run(
             if store::check_host(host).is_err() {
                 job.answer(Answer::Invalid);
                 continue;
-            }
-            // A presented join key cannot change ownership. Bound the optional
-            // mismatch checks and never wait for one to answer a login.
-            if !database_offline
-                && owner_checks.len() < 4
-                && let Some(hash) = store::auth_hash(req)
-            {
-                let node = node.clone();
-                let pool = &pool;
-                owner_checks.push(async move {
-                    store::warn_if_user_changed(pool, &node, Some(hash)).await
-                });
             }
             job.answer(Answer::Registered(node.user_name.clone()));
             continue;
@@ -714,7 +700,7 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn logs_owner_mismatches_and_counts_new_nodes_per_reusable_key(
+    async fn counts_new_nodes_per_reusable_key_without_logging_secrets(
         pool: PgPool,
     ) -> anyhow::Result<()> {
         use tracing::instrument::WithSubscriber;
@@ -778,10 +764,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(single.len(), 1);
         assert!(single[0].contains("node_id=3"));
-        assert!(text.lines().any(|line| line.contains("WARN")
-            && line.contains("bob")
-            && line.contains("al\\u{202e}ice")
-            && line.contains("node_id=1")));
         for n in 1..=2 {
             assert!(
                 text.lines()

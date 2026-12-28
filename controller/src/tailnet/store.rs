@@ -305,13 +305,6 @@ pub enum Registration {
     WrongMachine,
 }
 
-pub(super) fn auth_hash(req: &RegisterRequest) -> Option<[u8; 32]> {
-    req.auth
-        .as_ref()
-        .filter(|auth| auth.auth_key.len() == KEY_PREFIX.len() + 64)
-        .map(|auth| Sha256::digest(&auth.auth_key).into())
-}
-
 /// Leave COMMIT to the tailnet task so it can abandon a disconnected request.
 pub async fn prepare_registration(
     pool: &PgPool,
@@ -323,7 +316,11 @@ pub async fn prepare_registration(
     if let Some(host) = &req.hostinfo {
         check_host(host)?;
     }
-    let hash = auth_hash(req);
+    let hash = req
+        .auth
+        .as_ref()
+        .filter(|auth| auth.auth_key.len() == KEY_PREFIX.len() + 64)
+        .map(|auth| <[u8; 32]>::from(Sha256::digest(&auth.auth_key)));
     loop {
         let mut tx = pool.begin().await?;
         if req.node_key == NodeKey::default() {
@@ -342,7 +339,6 @@ pub async fn prepare_registration(
                     continue;
                 }
             }
-            warn_if_user_changed(&mut *tx, &node, hash).await?;
             return Ok((Known(node), tx));
         }
         if req.old_node_key != NodeKey::default() {
@@ -359,9 +355,7 @@ pub async fn prepare_registration(
                 continue;
             }
             if let Some(row) = renewal? {
-                let node = device(row)?;
-                warn_if_user_changed(&mut *tx, &node, hash).await?;
-                return Ok((Renewed(node), tx));
+                return Ok((Renewed(device(row)?), tx));
             }
         }
         let Some(hash) = hash else {
@@ -404,27 +398,6 @@ pub async fn prepare_registration(
         let node = device(row?)?;
         return Ok((Created(node, reusable.then_some(ReusableKey(hash))), tx));
     }
-}
-
-// A presented key can explain an operator mistake, but never changes a known owner.
-pub(super) async fn warn_if_user_changed(
-    db: impl PgExecutor<'_>,
-    node: &Device,
-    hash: Option<[u8; 32]>,
-) -> sqlx::Result<()> {
-    if let Some(hash) = hash
-        && let Some(user) = sqlx::query_scalar::<_, String>(
-            "SELECT user_name FROM tailnet_auth_keys WHERE hash = $1 AND user_name <> $2",
-        )
-        .bind(hash)
-        .bind(&node.user_name)
-        .fetch_optional(db)
-        .await?
-    {
-        tracing::warn!(node_id = node.id, owner = ?node.user_name, requested_user = ?user,
-            "Keeping the existing tailnet owner. Log out before switching users");
-    }
-    Ok(())
 }
 
 /// The registry passes only changed short reports. Go omits an empty endpoint list.
