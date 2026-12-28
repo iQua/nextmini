@@ -7,11 +7,13 @@ use tracing::info;
 use nextmini_messages::Protocol;
 
 use crate::node::config::LocalConfig;
+use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
 #[cfg(feature = "python-extension")]
 use crate::node::integration_test;
 use crate::node::local::interface::LocalInterfaceHandle;
+use crate::node::network::flow_stream::Flows;
 use crate::node::network::quic::QuicServer;
 use crate::node::network::tcp::TcpServer;
 use crate::node::network::tcp_max::TcpMaxServer;
@@ -33,6 +35,7 @@ pub struct Conductor {
 
     /// the reporter that allows the dataplane node to communicate with the controller
     reporter: ControllerReporterHandle,
+    flowstats: FlowStatsReporterHandle,
 
     /// the controller interface for sending messages upstream to the controller
     #[cfg(feature = "python-extension")]
@@ -63,8 +66,11 @@ impl Conductor {
         let config = controller_interface.config.clone();
         let processors = controller_interface.processors.clone();
 
-        let local_interface: LocalInterfaceHandle =
-            LocalInterfaceHandle::new(config.clone(), processors.clone(), flowstats_reporter);
+        let local_interface: LocalInterfaceHandle = LocalInterfaceHandle::new(
+            config.clone(),
+            processors.clone(),
+            flowstats_reporter.clone(),
+        );
         processors.connect_local_interface(local_interface.clone());
 
         #[cfg(feature = "python-extension")]
@@ -88,6 +94,7 @@ impl Conductor {
             local_interface,
             processors,
             reporter,
+            flowstats: flowstats_reporter,
             #[cfg(feature = "python-extension")]
             controller: controller_interface,
             #[cfg(feature = "python-extension")]
@@ -162,34 +169,29 @@ impl Conductor {
                 }
             }
             Protocol::Quic => {
-                if public_port == private_port {
-                    let mut quic_server = QuicServer::new(
+                let links = |port| async move {
+                    QuicServer::new(
                         self.config.clone(),
                         self.processors.clone(),
                         self.reporter.clone(),
-                    );
-                    quic_server
-                        .start_listening(&format!("{}:{}", "0.0.0.0", public_port))
-                        .await;
-                } else {
-                    let mut quic_server_public = QuicServer::new(
-                        self.config.clone(),
-                        self.processors.clone(),
-                        self.reporter.clone(),
-                    );
-                    let mut quic_server_private = QuicServer::new(
-                        self.config.clone(),
-                        self.processors.clone(),
-                        self.reporter.clone(),
-                    );
-
-                    let public_addr = format!("{}:{}", "0.0.0.0", public_port);
-                    let private_addr = format!("{}:{}", "0.0.0.0", private_port);
-
-                    tokio::select! {
-                        _ = quic_server_public.start_listening(&public_addr) => {},
-                        _ = quic_server_private.start_listening(&private_addr) => {},
+                    )
+                    .start_listening(&format!("0.0.0.0:{port}"))
+                    .await
+                };
+                let flows = async {
+                    Flows {
+                        config: self.config.clone(),
+                        processors: self.processors.clone(),
+                        stats: self.flowstats.clone(),
+                        metrics: self.reporter.clone(),
                     }
+                    .listen()
+                    .await
+                };
+                tokio::select! {
+                    _ = links(public_port) => {},
+                    _ = links(private_port), if public_port != private_port => {},
+                    _ = flows, if max_server_port != 0 => {},
                 }
             }
             Protocol::Udp => {

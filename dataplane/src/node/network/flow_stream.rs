@@ -1,19 +1,46 @@
 //! A separate QUIC connection carries independent, flow-controlled TCP streams.
 
-use std::path::PathBuf;
+use std::io::{self, IoSlice};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{BufMut, Bytes, BytesMut};
+use nextmini_messages::SplitTcp;
 use s2n_quic::provider::limits::Limits;
-use s2n_quic::{Connection, client::Connect, connection};
+use s2n_quic::stream::{BidirectionalStream, ReceiveStream, SendStream};
+use s2n_quic::{client::Connect, connection};
+use socket2::SockRef;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tracing::warn;
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{debug, warn};
 
+use super::listener::{serve_tcp, startup_failed};
 use super::quic::{self, StartResult};
+use super::{socks5, tcp_max};
+use crate::node::config::LocalConfig;
+use crate::node::connector::FlowRoute;
+use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::home::Home;
+use crate::node::packet::Packet;
+use crate::node::processor::ProcessorHandle;
+use crate::node::{FlowId, FlowIdExt, NodeId};
 
 const FLOW_WINDOW: u32 = 256 * 1024;
 const MAX_FLOWS: u64 = 128;
+const COPY_SIZE: usize = 64 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(5);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+const FAILED: u8 = 1;
+const DENIED: u8 = 2;
+const UNREACHABLE: u8 = 4;
+const REFUSED: u8 = 5;
 
 fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits> {
     // s2n batches MAX_STREAMS and MAX_DATA updates in tenths. Without spare
@@ -55,9 +82,19 @@ fn dial_with(
             Err(error) => return warn!(%address, %error, "Failed to start a flow socket"),
         };
         home.clone().spawn(async move {
+            let connect = async {
+                let addr = address.parse::<SocketAddr>()?;
+                let client =
+                    quic::client(Some(home.clone()), limits(window, count, 0)?, &directory)?;
+                let mut conn = client
+                    .connect(Connect::new(addr).with_server_name("Nextmini"))
+                    .await?;
+                conn.keep_alive(true)?;
+                StartResult::Ok(conn)
+            };
             let mut conn = tokio::select! {
                 _ = publish.closed() => return,
-                result = connect(&address, &home, window, count, &directory) => match result {
+                result = connect => match result {
                     Ok(conn) => conn,
                     Err(error) => return warn!(%address, %error, "Failed to dial a flow peer"),
                 }
@@ -76,33 +113,499 @@ fn dial_with(
     link
 }
 
-async fn connect(
-    address: &str,
-    home: &Home,
-    window: u32,
-    count: u64,
-    directory: &std::path::Path,
-) -> StartResult<Connection> {
-    let addr = address.parse::<std::net::SocketAddr>()?;
-    let client = quic::client(Some(home.clone()), limits(window, count, 0)?, directory)?;
-    let mut conn = client
-        .connect(Connect::new(addr).with_server_name("Nextmini"))
-        .await?;
-    conn.keep_alive(true)?;
-    Ok(conn)
+/// Only handles and immutable settings cross from the listener to a flow.
+pub(crate) struct Flows {
+    pub(crate) config: LocalConfig,
+    pub(crate) processors: ProcessorHandle,
+    pub(crate) stats: FlowStatsReporterHandle,
+    pub(crate) metrics: ControllerReporterHandle,
+}
+
+impl Flows {
+    pub(crate) async fn listen(self) {
+        let port = self.config.max_server_port;
+        let flows = Arc::new(self);
+        let udp = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        let tcp = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let socks = async {
+            match TcpListener::bind(tcp).await {
+                Ok(listener) => flows.clone().proxy(listener).await,
+                Err(error) => startup_failed("SOCKS5", &tcp.to_string(), error),
+            }
+        };
+        tokio::select! {
+            result = flows.clone().serve(udp) => {
+                if let Err(error) = result {
+                    startup_failed("QUIC flow", &udp.to_string(), error);
+                }
+            }
+            _ = socks, if flows.config.split_tcp == SplitTcp::Proxy => {}
+        }
+    }
+
+    async fn serve(self: Arc<Self>, addr: SocketAddr) -> StartResult<()> {
+        // The listener owns the runtime. Dropping it stops accepted flows as well.
+        let home = Home::flow()?;
+        let task = home.runtime.spawn(async move {
+            let mut server = quic::server(
+                addr,
+                None,
+                &self.config.quic_congestion_control,
+                limits(FLOW_WINDOW, 0, MAX_FLOWS)?,
+                Path::new("."),
+            )?;
+            while let Some(mut conn) = server.accept().await {
+                let flows = self.clone();
+                tokio::spawn(async move {
+                    let _ = conn.keep_alive(true);
+                    while let Ok(Some(stream)) = conn.accept_bidirectional_stream().await {
+                        // Guard before spawning, even if the future never gets polled.
+                        tokio::spawn(flows.clone().hop(Side::quic(stream)));
+                    }
+                });
+            }
+            Ok(())
+        });
+        AbortOnDropHandle::new(task).await?
+    }
+
+    async fn proxy(self: Arc<Self>, listener: TcpListener) {
+        serve_tcp(listener, |mut tcp| {
+            let entry = self.clone();
+            async move {
+                let request = socks5::request(&mut tcp).await?;
+                let id = Packet::flow_id_from_parts(
+                    entry.config.local_address,
+                    request.src_port(),
+                    request.dst_ip(),
+                    request.dst_port(),
+                );
+                let client = Side::tcp(tcp)?;
+                // Release the five-second handshake slot before waiting for a dial or stream.
+                tokio::spawn(entry.route(id, client));
+                Ok(())
+            }
+        })
+        .await;
+    }
+
+    async fn hop(self: Arc<Self>, mut incoming: Side) {
+        let Some(Socket::Quic(stream)) = &mut incoming.0 else {
+            return;
+        };
+        let Ok(Ok(id)) = timeout(HANDSHAKE, tcp_max::read_opening(&mut stream.read)).await else {
+            return;
+        };
+        if id as u32 != 0 {
+            return;
+        }
+        self.route(id, incoming).await;
+    }
+
+    fn virtual_ip(&self, ip: Ipv4Addr) -> bool {
+        let base = self.config.virtual_base_addr.to_bits();
+        ip.to_bits() > base && (ip.to_bits() ^ base) & self.config.local_netmask.to_bits() == 0
+    }
+
+    async fn route(self: Arc<Self>, id: FlowId, incoming: Side) {
+        let deadline = Instant::now() + OPEN_TIMEOUT;
+        if !self.virtual_ip(id.dst_ip()) || !self.virtual_ip(id.src_ip()) || id.dst_port() == 0 {
+            self.run(id, incoming, Err(DENIED), None, deadline).await;
+            return;
+        }
+        match timeout_at(deadline, self.processors.route_flow(id)).await {
+            Ok((route, previous)) => self.dispatch(id, incoming, route, previous, deadline).await,
+            Err(_) => self.run(id, incoming, Err(FAILED), None, deadline).await,
+        }
+    }
+
+    async fn dispatch(
+        self: Arc<Self>,
+        id: FlowId,
+        incoming: Side,
+        route: FlowRoute,
+        previous: Option<NodeId>,
+        deadline: Instant,
+    ) {
+        let next = match route {
+            FlowRoute::None => Err(UNREACHABLE),
+            FlowRoute::Here => Ok(None),
+            FlowRoute::Next(peer, mut link) => {
+                match timeout_at(deadline, link.wait_for(Option::is_some)).await {
+                    Ok(Ok(value)) => Ok(value.clone().map(|link| (peer, link))),
+                    Ok(Err(_)) => Err(UNREACHABLE),
+                    Err(_) => Err(FAILED),
+                }
+            }
+        };
+        // Relays stay on the incoming socket. Move only the proxy's TCP client.
+        if incoming.is_tcp()
+            && let Ok(Some((_, link))) = &next
+        {
+            link.home
+                .clone()
+                .spawn(self.run(id, incoming, next, previous, deadline));
+        } else {
+            self.run(id, incoming, next, previous, deadline).await;
+        }
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        id: FlowId,
+        mut a: Side,
+        mut next: Result<Option<(NodeId, FlowLink)>, u8>,
+        previous: Option<NodeId>,
+        deadline: Instant,
+    ) {
+        let mut report = Report::new(&self, id);
+        let outgoing = match &mut next {
+            Ok(Some((node, link))) => {
+                report.up.peer = Some(*node);
+                if a.rebind_client().is_err() {
+                    return;
+                }
+                link.open(id, deadline).await
+            }
+            Ok(None) if id.dst_ip() == self.config.local_address => connect_server(id).await,
+            Ok(None) => Err(DENIED),
+            Err(code) => Err(*code),
+        };
+        let mut b = match outgoing {
+            Ok(side) => side,
+            Err(code) => {
+                report.code = code;
+                if a.answer(code).await.is_ok() {
+                    report.reason = "connect failed";
+                    a.finish();
+                }
+                return;
+            }
+        };
+        if a.answer(0).await.is_err() {
+            return;
+        }
+        report.down.peer = previous;
+        report.start(a.is_tcp(), b.is_tcp());
+        let (ar, aw) = a.split();
+        let (br, bw) = b.split();
+        match tokio::try_join!(copy(ar, bw, &mut report.up), copy(br, aw, &mut report.down)) {
+            Ok(_) => {
+                a.finish();
+                b.finish();
+                report.reason = "both directions finished";
+            }
+            Err(error) => report.error = Some(error.kind()),
+        }
+    }
+}
+
+impl FlowLink {
+    async fn open(&mut self, id: FlowId, deadline: Instant) -> Result<Side, u8> {
+        let request = async {
+            // A cancelled s2n opener keeps its place in the wake queue. Re-poll
+            // this same handle if a timed-out flow took the only wakeup.
+            let stream = loop {
+                let open = self.connection.open_bidirectional_stream();
+                if let Ok(result) = timeout(Duration::from_millis(250), open).await {
+                    break result.map_err(|_| UNREACHABLE)?;
+                }
+            };
+            let mut side = Side::quic(stream);
+            let Some(Socket::Quic(stream)) = &mut side.0 else {
+                unreachable!()
+            };
+            tcp_max::write_opening(&mut stream.write, id)
+                .await
+                .map_err(|_| UNREACHABLE)?;
+            let code = stream.read.read_u8().await.map_err(|_| UNREACHABLE)?;
+            match code {
+                0 => Ok(side),
+                FAILED | DENIED | UNREACHABLE | REFUSED => {
+                    stream.write.close().await.map_err(|_| UNREACHABLE)?;
+                    side.finish();
+                    Err(code)
+                }
+                _ => Err(FAILED),
+            }
+        };
+        timeout_at(deadline, request).await.unwrap_or(Err(FAILED))
+    }
+}
+
+async fn connect_server(id: FlowId) -> Result<Side, u8> {
+    match timeout(HANDSHAKE, TcpStream::connect((id.dst_ip(), id.dst_port()))).await {
+        Ok(Ok(tcp)) => Side::tcp(tcp).map_err(|_| FAILED),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => Err(REFUSED),
+        _ => Err(FAILED),
+    }
+}
+
+enum Socket {
+    Tcp(TcpStream),
+    Quic(Box<Stream>),
+}
+
+struct Stream {
+    read: ReceiveStream,
+    write: SendStream,
+}
+
+/// A dropped s2n stream would normally send FIN. Disarm only after a clean end.
+struct Side(Option<Socket>);
+
+impl Side {
+    fn tcp(tcp: TcpStream) -> io::Result<Self> {
+        tcp.set_nodelay(true)?;
+        tcp_max::keep_alive(&tcp);
+        let socket = SockRef::from(&tcp);
+        socket.set_send_buffer_size(FLOW_WINDOW as usize)?;
+        socket.set_recv_buffer_size(FLOW_WINDOW as usize)?;
+        Ok(Self(Some(Socket::Tcp(tcp))))
+    }
+
+    fn quic(stream: BidirectionalStream) -> Self {
+        let (read, write) = stream.split();
+        Self(Some(Socket::Quic(Box::new(Stream { read, write }))))
+    }
+
+    fn is_tcp(&self) -> bool {
+        matches!(self.0, Some(Socket::Tcp(_)))
+    }
+
+    fn rebind_client(&mut self) -> io::Result<()> {
+        self.0 = match self.0.take() {
+            Some(Socket::Tcp(tcp)) => Some(Socket::Tcp(TcpStream::from_std(tcp.into_std()?)?)),
+            other => other,
+        };
+        Ok(())
+    }
+
+    fn finish(mut self) {
+        self.0.take();
+    }
+
+    async fn answer(&mut self, code: u8) -> io::Result<()> {
+        match self.0.as_mut().unwrap() {
+            Socket::Tcp(tcp) => socks5::reply(tcp, code).await?,
+            Socket::Quic(stream) => {
+                stream.write.write_u8(code).await?;
+                if code != 0 {
+                    stream.write.close().await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn split(&mut self) -> (Reader<'_>, Writer<'_>) {
+        match self.0.as_mut().unwrap() {
+            Socket::Tcp(tcp) => {
+                let (read, write) = tcp.split();
+                (Reader::Tcp(read), Writer::Tcp(write))
+            }
+            Socket::Quic(stream) => (
+                Reader::Quic(&mut stream.read),
+                Writer::Quic(&mut stream.write),
+            ),
+        }
+    }
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        match &mut self.0 {
+            Some(Socket::Tcp(tcp)) => {
+                let _ = SockRef::from(&*tcp).set_linger(Some(Duration::ZERO));
+            }
+            Some(Socket::Quic(stream)) => {
+                let _ = stream.write.reset(1u8.into());
+                let _ = stream.read.stop_sending(1u8.into());
+            }
+            None => {}
+        }
+    }
+}
+
+enum Reader<'a> {
+    Tcp(tokio::net::tcp::ReadHalf<'a>),
+    Quic(&'a mut ReceiveStream),
+}
+
+enum Writer<'a> {
+    Tcp(tokio::net::tcp::WriteHalf<'a>),
+    Quic(&'a mut SendStream),
+}
+
+async fn copy(
+    mut from: Reader<'_>,
+    mut to: Writer<'_>,
+    count: &mut Direction<'_>,
+) -> io::Result<()> {
+    let mut buffer = BytesMut::new();
+    let mut chunks = [const { Bytes::new() }; 4];
+    loop {
+        let n = match &mut from {
+            Reader::Tcp(reader) => {
+                if buffer.capacity() < 4096 {
+                    buffer.reserve(COPY_SIZE);
+                }
+                if reader.read_buf(&mut (&mut buffer).limit(COPY_SIZE)).await? == 0 {
+                    break;
+                }
+                chunks[0] = buffer.split().freeze();
+                1
+            }
+            Reader::Quic(reader) => {
+                // s2n 0.94 grows receive allocations from 4 to 16, 32 and finally 64 KiB.
+                // Narrow the vector before each growth boundary to stay within one turn.
+                let slots = match count.bytes / 1024 {
+                    0..128 => 4,
+                    128..512 => 2,
+                    _ => 1,
+                };
+                let (n, _) = reader.receive_vectored(&mut chunks[..slots]).await?;
+                if n == 0 {
+                    break;
+                }
+                n
+            }
+        };
+        match &mut to {
+            Writer::Quic(writer) => {
+                let size = chunks[..n].iter().map(Bytes::len).sum();
+                writer.send_vectored(&mut chunks[..n]).await?;
+                count.wrote(size);
+            }
+            Writer::Tcp(writer) => {
+                let mut slices = chunks.each_ref().map(|chunk| IoSlice::new(chunk));
+                let mut remaining = &mut slices[..n];
+                while !remaining.is_empty() {
+                    let written = writer.write_vectored(remaining).await?;
+                    if written == 0 {
+                        return Err(io::ErrorKind::WriteZero.into());
+                    }
+                    count.wrote(written);
+                    IoSlice::advance_slices(&mut remaining, written);
+                }
+                chunks[..n].fill(Bytes::new());
+            }
+        }
+        tokio::task::consume_budget().await;
+    }
+    match to {
+        Writer::Tcp(mut writer) => writer.shutdown().await?,
+        // A FIN alone can lose the tail when this is the connection's last handle.
+        Writer::Quic(writer) => writer.close().await?,
+    }
+    Ok(())
+}
+
+struct Direction<'a> {
+    node: &'a Flows,
+    id: FlowId,
+    peer: Option<NodeId>,
+    started: bool,
+    bytes: usize,
+    reported: usize,
+    last_report: Instant,
+}
+
+impl<'a> Direction<'a> {
+    fn new(node: &'a Flows, id: FlowId) -> Self {
+        Self {
+            node,
+            id,
+            peer: None,
+            started: false,
+            bytes: 0,
+            reported: 0,
+            last_report: Instant::now(),
+        }
+    }
+
+    fn wrote(&mut self, n: usize) {
+        self.bytes += n;
+        if self.peer.is_some() && self.last_report.elapsed() >= Duration::from_secs(1) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(remote_node_id) = self.peer
+            && self.reported != self.bytes
+        {
+            self.node.metrics.send(vec![FlowMetric {
+                flow_id: self.id,
+                local_node_id: self.node.config.node_id,
+                remote_node_id,
+                bytes: self.bytes - self.reported,
+            }]);
+            self.last_report = Instant::now();
+            self.reported = self.bytes;
+        }
+    }
+}
+
+struct Report<'a> {
+    up: Direction<'a>,
+    down: Direction<'a>,
+    reason: &'static str,
+    code: u8,
+    error: Option<io::ErrorKind>,
+}
+
+impl<'a> Report<'a> {
+    fn new(node: &'a Flows, id: FlowId) -> Self {
+        Self {
+            up: Direction::new(node, id),
+            down: Direction::new(node, id.reverse()),
+            reason: "aborted",
+            code: 0,
+            error: None,
+        }
+    }
+
+    fn start(&mut self, first: bool, last: bool) {
+        for (direction, active) in [(&mut self.up, first), (&mut self.down, last)] {
+            if active {
+                direction.node.stats.report_app_flow(direction.id);
+                direction.started = true;
+            }
+        }
+    }
+}
+
+impl Drop for Report<'_> {
+    fn drop(&mut self) {
+        for direction in [&mut self.up, &mut self.down] {
+            direction.flush();
+            if direction.started {
+                direction
+                    .node
+                    .stats
+                    .report_flow_finished(direction.id, None);
+            }
+        }
+        debug!(flow_id=%self.up.id, sent=self.up.bytes, received=self.down.bytes,
+            reason=self.reason, code=self.code, error=?self.error, "Split TCP flow ended");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
-    use futures_util::FutureExt;
+    use s2n_quic::Connection;
     use s2n_quic::provider::limits::{self as provider, Provider};
-    use s2n_quic::stream::BidirectionalStream;
-    use std::path::PathBuf;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::runtime::Handle;
-    use tokio::time::timeout;
+
+    use crate::node::controller::interface::ControllerInterfaceHandle;
+    use futures_util::FutureExt;
+    use nextmini_messages::{
+        DataplaneToController, Protocol, RouteForwardingMode, RoutingTableEntry,
+    };
+    use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
 
     const WAIT: Duration = Duration::from_secs(3);
 
@@ -259,12 +762,342 @@ mod tests {
         assert!(timeout(WAIT, link.changed()).await.unwrap().is_err());
     }
 
+    fn id(port: u16) -> FlowId {
+        Packet::flow_id_from_parts([127, 0, 0, 2].into(), 1234, Ipv4Addr::LOCALHOST, port)
+    }
+
+    async fn node(local: usize) -> (Arc<Flows>, mpsc::UnboundedReceiver<DataplaneToController>) {
+        let config = LocalConfig {
+            node_id: local,
+            local_address: [127, 0, 0, local as u8].into(),
+            virtual_base_addr: [127, 0, 0, 0].into(),
+            protocol: Protocol::Quic,
+            num_packet_processors: 1,
+            ..Default::default()
+        };
+        let processors = ProcessorHandle::new(config.clone());
+        let (controller, reports) = ControllerInterfaceHandle::test_handle();
+        let stats = FlowStatsReporterHandle::new(controller.clone(), config.clone());
+        let metrics = ControllerReporterHandle::new(controller, 1);
+        processors.set_flowstats_reporter(stats.clone()).await;
+        let route = |src, dst| RoutingTableEntry {
+            route_id: src * 10 + dst,
+            src_node_id: src,
+            dst_node_id: dst,
+            next_hops: vec![dst],
+            forward_mode: RouteForwardingMode::Unicast,
+        };
+        processors
+            .update_routing_table(vec![route(2, 1), route(1, 2)])
+            .await;
+        (
+            Arc::new(Flows {
+                config,
+                processors,
+                stats,
+                metrics,
+            }),
+            reports,
+        )
+    }
+
+    async fn tcp() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        (client, listener.accept().await.unwrap().0)
+    }
+
     async fn stream(link: &watch::Receiver<Option<FlowLink>>) -> BidirectionalStream {
         let mut link = link.borrow().clone().unwrap();
         timeout(WAIT, link.connection.open_bidirectional_stream())
             .await
             .unwrap()
             .unwrap()
+    }
+
+    async fn reset(stream: &mut BidirectionalStream) {
+        let error = timeout(WAIT, stream.receive()).await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, s2n_quic::stream::Error::StreamReset {error, ..} if error == 1u8.into()),
+            "{error:?}"
+        );
+    }
+
+    async fn assert_tcp_reset(stream: &mut TcpStream) {
+        let error = timeout(WAIT, stream.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    async fn reply(client: &mut TcpStream, code: u8) {
+        let mut bytes = [0; 10];
+        timeout(WAIT, client.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, [5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn socks_waits_for_the_real_answer_and_preserves_every_code_and_the_opening() {
+        let (entry, _reports) = node(2).await;
+        let (link, mut peer) = pair(4096, 4).await;
+        for code in [0, 1, 2, 4, 5] {
+            let (mut client, proxy) = tcp().await;
+            let start = Side::tcp(proxy).unwrap();
+            let route = FlowRoute::Next(1, link.clone());
+            entry
+                .clone()
+                .dispatch(id(443), start, route, None, Instant::now() + OPEN_TIMEOUT)
+                .await;
+            let mut request = timeout(WAIT, peer.accept_bidirectional_stream())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let mut header = [0; 17];
+            request.read_exact(&mut header).await.unwrap();
+            assert_eq!(
+                header,
+                [6, 127, 0, 0, 2, 127, 0, 0, 1, 4, 210, 1, 187, 0, 0, 0, 0]
+            );
+            assert!(client.read_u8().now_or_never().is_none(), "early success");
+            request.write_u8(code).await.unwrap();
+            if code != 0 {
+                request.close().await.unwrap();
+            }
+            reply(&mut client, code).await;
+            client.shutdown().await.unwrap();
+            if code == 0 {
+                request.close().await.unwrap();
+            }
+            assert!(request.receive().await.unwrap().is_none());
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_reaches_the_socks_client_as_host_unreachable() {
+        let (entry, _reports) = node(2).await;
+        entry
+            .processors
+            .add_node_address(1, "bad address".into())
+            .await;
+        let (mut client, proxy) = tcp().await;
+        entry.route(id(443), Side::tcp(proxy).unwrap()).await;
+        reply(&mut client, 4).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_non_virtual_destinations_and_replaces_loopback_at_entry() {
+        let (entry, _reports) = node(2).await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(entry.proxy(listener));
+        for (ip, code) in [
+            ([192, 168, 0, 1], 2),
+            ([172, 16, 8, 4], 2),
+            ([127, 0, 0, 0], 2),
+            ([127, 0, 0, 1], 4),
+        ] {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&[5, 1, 0, 5, 1, 0, 1]).await.unwrap();
+            client.write_all(&ip).await.unwrap();
+            client.write_u16(443).await.unwrap();
+            assert_eq!(
+                timeout(WAIT, client.read_u16()).await.unwrap().unwrap(),
+                0x0500
+            );
+            reply(&mut client, code).await;
+        }
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn opening_failures_reset_only_their_stream_and_the_last_node_checks_its_own_ip() {
+        let (exit, _reports) = node(1).await;
+        let (link, mut peer) = pair(4096, 4).await;
+        for payload in [&[7][..], &[6, 0, 1][..], &[6][..], &[][..], &[6; 17][..]] {
+            let mut sender = stream(&link).await;
+            sender.write_all(payload).await.unwrap();
+            if payload.len() > 1 {
+                sender.finish().unwrap();
+            }
+            let received = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+            let mut hop = std::pin::pin!(exit.clone().hop(Side::quic(received)));
+            if payload == [6] || payload.is_empty() {
+                tokio::time::pause();
+                assert!((&mut hop).now_or_never().is_none());
+                tokio::time::advance(Duration::from_secs(4)).await;
+                assert!((&mut hop).now_or_never().is_none());
+                // Timers round the deadline up to the next millisecond.
+                timeout(Duration::from_millis(1002), &mut hop)
+                    .await
+                    .unwrap();
+                tokio::time::resume();
+            } else {
+                timeout(WAIT, hop).await.unwrap();
+            }
+            reset(&mut sender).await;
+        }
+        // This route has a local sink, but the requested address belongs to a different node.
+        let mut sender = stream(&link).await;
+        tcp_max::write_opening(&mut sender, id(443).reverse())
+            .await
+            .unwrap();
+        let incoming = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+        let task = tokio::spawn(exit.dispatch(
+            id(443).reverse(),
+            Side::quic(incoming),
+            FlowRoute::Here,
+            None,
+            Instant::now() + OPEN_TIMEOUT,
+        ));
+        assert_eq!(timeout(WAIT, sender.read_u8()).await.unwrap().unwrap(), 2);
+        sender.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    struct Connected {
+        client: TcpStream,
+        server: TcpStream,
+        task: JoinHandle<()>,
+        link: watch::Receiver<Option<FlowLink>>,
+        up: mpsc::UnboundedReceiver<DataplaneToController>,
+        down: mpsc::UnboundedReceiver<DataplaneToController>,
+        flow_id: FlowId,
+    }
+
+    async fn connected_flow() -> Connected {
+        let (entry, up) = node(2).await;
+        let (exit, down) = node(1).await;
+        let (link, mut conn) = pair(FLOW_WINDOW, 4).await;
+        let (mut app, proxy) = tcp().await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let flow_id = id(listener.local_addr().unwrap().port());
+        // Select the installed route, then use the connection with the test certificate.
+        let _ = entry.processors.route_flow(flow_id).await;
+        entry
+            .dispatch(
+                flow_id,
+                Side::tcp(proxy).unwrap(),
+                FlowRoute::Next(1, link.clone()),
+                None,
+                Instant::now() + OPEN_TIMEOUT,
+            )
+            .await;
+        let stream = conn.accept_bidirectional_stream().await.unwrap().unwrap();
+        let task = tokio::spawn(exit.hop(Side::quic(stream)));
+        let (server, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        reply(&mut app, 0).await;
+        Connected {
+            client: app,
+            server,
+            task,
+            link,
+            up,
+            down,
+            flow_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn both_half_closes_preserve_the_final_64_kib_after_the_connector_forgets_the_link() {
+        for reverse in [false, true] {
+            let Connected {
+                client: a,
+                server: b,
+                task,
+                link,
+                ..
+            } = connected_flow().await;
+            drop(link);
+            let (mut first, mut second) = if reverse { (b, a) } else { (a, b) };
+            timeout(WAIT, async {
+                first.write_all(b"first").await.unwrap();
+                first.shutdown().await.unwrap();
+                let mut data = Vec::new();
+                second.read_to_end(&mut data).await.unwrap();
+                assert_eq!(data, b"first");
+                let tail = vec![42; 65536];
+                second.write_all(&tail).await.unwrap();
+                second.shutdown().await.unwrap();
+                data.clear();
+                first.read_to_end(&mut data).await.unwrap();
+                assert_eq!(data, tail);
+                task.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_resets_propagate_in_both_directions() {
+        for reverse in [false, true] {
+            let Connected {
+                client: a,
+                server: b,
+                task,
+                link: _link,
+                ..
+            } = connected_flow().await;
+            let (first, mut second) = if reverse { (b, a) } else { (a, b) };
+            SockRef::from(&first)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(first);
+            assert_tcp_reset(&mut second).await;
+            timeout(WAIT, task).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_flow_resets_both_ends_and_reports_the_abort() {
+        let Connected {
+            mut client,
+            mut server,
+            task,
+            link: _link,
+            up,
+            down,
+            flow_id,
+        } = connected_flow().await;
+        client.write_all(b"abc").await.unwrap();
+        let mut data = [0; 3];
+        timeout(WAIT, server.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data, b"abc");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_tcp_reset(&mut server).await;
+        assert_tcp_reset(&mut client).await;
+        timeout(WAIT, async {
+            tokio::join!(
+                reports(up, flow_id, 3, 21),
+                reports(down, flow_id.reverse(), 0, 12)
+            )
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unpolled_flow_resets_instead_of_sending_fin() {
+        let (exit, _) = node(1).await;
+        let (link, mut peer) = pair(4096, 1).await;
+        let mut sender = stream(&link).await;
+        sender.write_u8(6).await.unwrap();
+        let received = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+        drop(exit.hop(Side::quic(received)));
+        reset(&mut sender).await;
     }
 
     #[tokio::test]
@@ -322,6 +1155,158 @@ mod tests {
         timeout(WAIT, sender.write_u8(3)).await.unwrap().unwrap();
         assert_eq!(receiver.read_u8().await.unwrap(), 2);
         assert_eq!(receiver.read_u8().await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn excess_streams_wait_for_a_slot_or_fail_after_ten_seconds() {
+        let (link, mut peer) = pair(4096, 1).await;
+        let mut first = stream(&link).await;
+        first.write_u8(1).await.unwrap();
+        let mut received = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+        let mut excess = link.borrow().clone().unwrap();
+        tokio::time::pause();
+        {
+            let mut late = std::pin::pin!(excess.open(id(81), Instant::now() + OPEN_TIMEOUT));
+            assert!((&mut late).now_or_never().is_none());
+            tokio::time::advance(Duration::from_secs(9)).await;
+            assert!((&mut late).now_or_never().is_none());
+            assert!(matches!(
+                timeout(Duration::from_millis(1002), &mut late).await,
+                Ok(Err(1))
+            ));
+        }
+        tokio::time::resume();
+        let mut another = link.borrow().clone().unwrap();
+        let (polled, pending) = tokio::sync::oneshot::channel();
+        let waiting = tokio::spawn(async move {
+            let mut open = std::pin::pin!(another.open(id(80), Instant::now() + OPEN_TIMEOUT));
+            assert!(futures_util::poll!(&mut open).is_pending());
+            polled.send(()).unwrap();
+            open.await
+        });
+        pending.await.unwrap();
+        first.finish().unwrap();
+        received.finish().unwrap();
+        assert_eq!(received.read_u8().await.unwrap(), 1);
+        assert_eq!(received.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+        first.close().await.unwrap();
+        received.close().await.unwrap();
+        drop((first, received));
+
+        let serve = async {
+            let mut accepted = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+
+            assert_eq!(tcp_max::read_opening(&mut accepted).await.unwrap(), id(80));
+
+            accepted.write_u8(0).await.unwrap();
+            accepted.close().await.unwrap();
+        };
+        let (result, ()) = timeout(WAIT, async { tokio::join!(waiting, serve) })
+            .await
+            .unwrap();
+        assert!(result.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refused_server_returns_five_on_the_same_quic_connection() {
+        let (exit, _reports) = node(1).await;
+        let (link, mut peer) = pair(4096, 3).await;
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        for _ in 0..2 {
+            let mut sender = stream(&link).await;
+            tcp_max::write_opening(&mut sender, id(port)).await.unwrap();
+            let incoming = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+            let task = tokio::spawn(exit.clone().hop(Side::quic(incoming)));
+            assert_eq!(timeout(WAIT, sender.read_u8()).await.unwrap().unwrap(), 5);
+            sender.close().await.unwrap();
+            assert!(sender.receive().await.unwrap().is_none());
+            task.await.unwrap();
+        }
+    }
+
+    async fn reports(
+        mut rx: mpsc::UnboundedReceiver<DataplaneToController>,
+        flow_id: FlowId,
+        bytes: u64,
+        route: usize,
+    ) {
+        let mut seen = [false; 3];
+        let mut total = 0;
+        while !seen.into_iter().all(|v| v) || total < bytes {
+            match rx.recv().await.unwrap() {
+                DataplaneToController::AppFlowStart { appflows } => {
+                    assert_eq!(appflows.len(), 1);
+                    assert_eq!(appflows[0].flow_id, flow_id.to_be_bytes());
+                    assert_eq!(
+                        (appflows[0].src_node_id, appflows[0].dst_node_id),
+                        (route / 10, route % 10)
+                    );
+                    seen[0] = true;
+                }
+                DataplaneToController::FlowFinished { flows } => {
+                    assert_eq!(flows.len(), 1);
+                    assert_eq!(flows[0].flow_id, flow_id.to_be_bytes());
+                    assert!(flows[0].controller_id.is_none());
+                    seen[1] = true;
+                }
+                DataplaneToController::RouteAssigned { assignments } => {
+                    assert_eq!(assignments.len(), 1);
+                    assert_eq!(assignments[0].flow_id, flow_id.to_be_bytes());
+                    assert_eq!(assignments[0].route_id, route);
+                    seen[2] = true;
+                }
+                DataplaneToController::Metrics { metrics } => {
+                    for metric in metrics {
+                        assert_eq!(metric.flow_id, flow_id.to_be_bytes());
+                        assert_eq!(
+                            (metric.local_node_id, metric.remote_node_id),
+                            (route / 10, route % 10)
+                        );
+                        total += metric.bytes;
+                    }
+                }
+                other => panic!("unexpected report: {other:?}"),
+            }
+        }
+        assert_eq!(total, bytes);
+    }
+
+    #[tokio::test]
+    async fn endpoints_report_start_finish_route_and_only_the_payload_written_to_the_neighbour() {
+        let Connected {
+            mut client,
+            mut server,
+            task,
+            link: _link,
+            up,
+            down,
+            flow_id,
+        } = connected_flow().await;
+        client.write_all(b"request").await.unwrap();
+        server.write_all(b"answer").await.unwrap();
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut data = Vec::new();
+        server.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"request");
+        data.clear();
+        client.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"answer");
+        task.await.unwrap();
+        timeout(WAIT, async {
+            tokio::join!(
+                reports(up, flow_id, 7, 21),
+                reports(down, flow_id.reverse(), 6, 12)
+            )
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -394,5 +1379,117 @@ mod tests {
             let accepted = peer.accept_bidirectional_stream().await.unwrap().unwrap();
             open.push((replacement, accepted));
         }
+    }
+
+    #[tokio::test]
+    async fn the_proxy_can_connect_to_a_local_route_sink() {
+        let (local, _) = node(1).await;
+        local
+            .processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 11,
+                src_node_id: 1,
+                dst_node_id: 1,
+                next_hops: vec![1],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (mut app, client) = tcp().await;
+        let flow = Packet::flow_id_from_parts(
+            Ipv4Addr::LOCALHOST,
+            1234,
+            Ipv4Addr::LOCALHOST,
+            listener.local_addr().unwrap().port(),
+        );
+        let task = tokio::spawn(local.route(flow, Side::tcp(client).unwrap()));
+        reply(&mut app, 0).await;
+        let (mut server, _) = listener.accept().await.unwrap();
+        app.write_all(b"local").await.unwrap();
+        app.shutdown().await.unwrap();
+        let mut data = Vec::new();
+        timeout(WAIT, server.read_to_end(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(data, b"local");
+        server.shutdown().await.unwrap();
+        timeout(WAIT, task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_relay_passes_multiple_windows_and_counts_only_forwarded_bytes() {
+        let (relay, mut metrics) = node(3).await;
+        let (link1, mut conn1) = pair(FLOW_WINDOW, 2).await;
+        let (link2, mut conn2) = pair(FLOW_WINDOW, 2).await;
+        let flow = id(443);
+        let mut sender = stream(&link1).await;
+        tcp_max::write_opening(&mut sender, flow).await.unwrap();
+        let mut inbound = conn1.accept_bidirectional_stream().await.unwrap().unwrap();
+        assert_eq!(tcp_max::read_opening(&mut inbound).await.unwrap(), flow);
+        let task = tokio::spawn(relay.dispatch(
+            flow,
+            Side::quic(inbound),
+            FlowRoute::Next(1, link2),
+            Some(2),
+            Instant::now() + OPEN_TIMEOUT,
+        ));
+        let mut sink = timeout(WAIT, conn2.accept_bidirectional_stream())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(tcp_max::read_opening(&mut sink).await.unwrap(), flow);
+        assert!(sender.read_u8().now_or_never().is_none());
+        sink.write_u8(0).await.unwrap();
+        assert_eq!(sender.read_u8().await.unwrap(), 0);
+
+        let mut data: Vec<u8> = (0..(6 * FLOW_WINDOW + 57))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut totals = [0; 2];
+        for reverse in [false, true] {
+            let (from, to) = if reverse {
+                (&mut sink, &mut sender)
+            } else {
+                (&mut sender, &mut sink)
+            };
+            let mut actual = Vec::new();
+            let write = async {
+                from.write_all(&data).await?;
+                from.close().await.map_err(io::Error::from)
+            };
+            timeout(WAIT, async {
+                tokio::try_join!(write, to.read_to_end(&mut actual))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(actual == data);
+            data.truncate(data.len() - 12345);
+        }
+        timeout(WAIT, task).await.unwrap().unwrap();
+        let expected = [
+            (6 * FLOW_WINDOW + 57) as u64,
+            (6 * FLOW_WINDOW + 57 - 12345) as u64,
+        ];
+        timeout(WAIT, async {
+            while totals != expected {
+                let DataplaneToController::Metrics { metrics: batch } =
+                    metrics.recv().await.unwrap()
+                else {
+                    panic!("app report from a relay")
+                };
+                for m in batch {
+                    assert_eq!(m.local_node_id, 3);
+                    let i = m.remote_node_id - 1;
+                    assert_eq!(m.flow_id, [flow, flow.reverse()][i].to_be_bytes());
+                    totals[i] += m.bytes;
+                    assert!(totals[i] <= expected[i]);
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 }
