@@ -1328,6 +1328,8 @@ switch because IDs may repeat.
 
 Start in `dataplane/src/node/`. The files below trace a QUIC link in normal mode.
 
+The dialer sends the [eight-byte hello](/docs/design/dataplane#link-hello) from `network/scope.rs`. The listener in `network/listener.rs` answers before checking the version. The dialer's reader in `network/interface.rs` checks the answer while the writer can already send records.
+
 On standalone Linux nodes, `home.rs` starts one thread per QUIC socket. Dialing 64 neighbors adds 64 threads. Each listener adds one thread shared by all links it accepts. The socket, reader, writer and scheduler run together. The controller and sessions stay on the ordinary Tokio workers. Namespace mode, macOS, TCP, UDP and concurrent mode with `enforce_tcp_order` keep their existing workers.
 
 In `processor.rs`, a watch channel belongs to one node. The newest established link picks the thread for all its lanes. Losing that link leaves the lanes running there until the next link opens. Each lane moves between messages. In `local/socket.rs`, readers and writers follow the lanes and move independently to the node's one TUN thread at 64 packets in 1 ms. An actor returns to the lanes when it handles fewer than 64 packets in 100 ms. See [QUIC threads on Linux](/docs/design/dataplane#quic-threads-on-linux).

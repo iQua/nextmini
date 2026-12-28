@@ -13,15 +13,13 @@ use tracing::{debug, error, info, warn};
 use crate::node::RECEIVE_BUF_SIZE;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::network::interface::{NetworkInterfaceHandle, NetworkStream};
+use crate::node::network::interface::{LinkPeer, NetworkInterfaceHandle, NetworkStream};
 use crate::node::network::listener::startup_failed;
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::{Packet, PacketBuf};
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
 
-const HANDSHAKE_MAGIC: u8 = 0xAA;
-const HANDSHAKE_LEN: usize = 1 + TransportScope::ENCODED_LEN;
 const SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_PENDING_DATAGRAMS: usize = 2;
 // Several datagrams share one allocation.
@@ -117,12 +115,9 @@ impl UdpServer {
                 continue;
             }
 
-            if datagram.len() == HANDSHAKE_LEN && datagram[0] == HANDSHAKE_MAGIC {
-                let mut handshake = [0; TransportScope::ENCODED_LEN];
-                handshake.copy_from_slice(&datagram[1..]);
-                let Some((remote_node_id, scope)) = TransportScope::decode_handshake(&handshake)
+            if let Ok(handshake) = datagram.as_ref().try_into() {
+                let Some((remote_node_id, scope)) = TransportScope::decode_handshake(handshake)
                 else {
-                    warn!("UDP server received invalid scoped transport handshake.");
                     continue;
                 };
                 if peers.contains_key(&addr) {
@@ -139,7 +134,7 @@ impl UdpServer {
                     NetworkStream::Udp(stream),
                     self.processors.clone(),
                     self.reporter.clone(),
-                    remote_node_id,
+                    LinkPeer::Accepted(remote_node_id),
                     scope,
                 )
                 .await;
@@ -206,13 +201,8 @@ impl UdpClient {
             .await
             .expect("Failed to connect UDP socket");
 
-        let local_node_id = self.config.node_id;
-        let mut handshake = [0u8; HANDSHAKE_LEN];
-        handshake[0] = HANDSHAKE_MAGIC;
-        handshake[1..].copy_from_slice(&scope.encode_handshake(local_node_id));
-
         socket
-            .send(&handshake)
+            .send(&scope.encode_handshake(self.config.node_id))
             .await
             .expect("Failed to send UDP handshake");
 
@@ -228,7 +218,7 @@ impl UdpClient {
                             continue;
                         }
 
-                        if datagram.len() == HANDSHAKE_LEN && datagram[0] == HANDSHAKE_MAGIC {
+                        if datagram.len() == TransportScope::ENCODED_LEN {
                             continue;
                         }
 
@@ -410,8 +400,7 @@ mod tests {
         let addr = socket.local_addr().unwrap();
         let task = tokio::spawn(async move { server.serve(socket).await });
 
-        let mut handshake = [HANDSHAKE_MAGIC; HANDSHAKE_LEN];
-        handshake[1..].copy_from_slice(&TransportScope::Tree(1).encode_handshake(3));
+        let handshake = TransportScope::Tree(1).encode_handshake(3);
         let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let packet = Packet::build_ipv4_tcp_packet(
@@ -495,10 +484,12 @@ mod tests {
         let addr = peer.local_addr().unwrap().to_string();
         let mut stream = client.connect(3, &addr, TransportScope::Tree(1)).await;
         let mut handshake = [0; 64];
-        let (_, client_addr) = timeout(WAIT, peer.recv_from(&mut handshake))
+        let (n, client_addr) = timeout(WAIT, peer.recv_from(&mut handshake))
             .await
             .unwrap()
             .unwrap();
+
+        assert_eq!(&handshake[..n], &[7, 1, 0, 2, 0, 0, 0, 0]);
 
         for (round, size) in SIZES.repeat(8).into_iter().enumerate() {
             let sent = payload(round, size);

@@ -15,6 +15,22 @@ If the destination is the local node, routing stays inside the processor path. I
 
 In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
 
+### Link hello
+
+A TCP or QUIC link starts with eight bytes in each direction. A UDP dialer sends the same bytes once as a datagram. All integers use network byte order.
+
+| Bytes | Value |
+| --- | --- |
+| 0 | `07` |
+| 1 | Version `01` |
+| 2–3 | Zero for the main link or the tree ID plus one |
+| 4 | Zero |
+| 5–7 | Sending node ID |
+
+The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version, node ID or tree closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. The hello identifies a peer by its claim alone. Keep link ports on a trusted network.
+
+The separate QUIC connection for split TCP streams has no link hello.
+
 ### QUIC threads on Linux
 
 A standalone Linux node uses one thread per QUIC socket. Each link the node dials runs its socket, reader, writer and scheduler together. Dialing 64 neighbors takes 64 threads, plus one thread per listening socket. All links accepted on one socket share its thread. The controller, sessions and connector stay on the ordinary Tokio workers.

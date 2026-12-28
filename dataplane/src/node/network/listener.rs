@@ -3,13 +3,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 use tracing::{error, info, warn};
 
-use super::interface::{NetworkInterfaceHandle, NetworkStream};
+use super::interface::{LinkPeer, NetworkInterfaceHandle, NetworkStream};
 use super::scope::TransportScope;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
@@ -105,22 +105,27 @@ impl IncomingLinks {
         })
     }
 
-    pub(super) async fn handshake<S: AsyncRead + Unpin>(
+    pub(super) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         self: Arc<Self>,
         mut stream: S,
         wrap: fn(S) -> NetworkStream,
     ) -> io::Result<()> {
         let mut buf = [0; TransportScope::ENCODED_LEN];
         stream.read_exact(&mut buf).await?;
-        let (remote_node_id, scope) = TransportScope::decode_handshake(&buf)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid transport scope"))?;
+        // Even an incompatible dialer should learn our version before the link closes.
+        let scope = TransportScope::hello_scope(&buf).unwrap_or(TransportScope::Default);
+        stream
+            .write_all(&scope.encode_handshake(self.config.node_id))
+            .await?;
+        let (remote_node_id, scope) =
+            TransportScope::decode_handshake(&buf).ok_or(io::ErrorKind::InvalidData)?;
 
         let interface = NetworkInterfaceHandle::new(
             self.config.clone(),
             wrap(stream),
             self.processors.clone(),
             self.reporter.clone(),
-            remote_node_id,
+            LinkPeer::Accepted(remote_node_id),
             scope,
         )
         .await;

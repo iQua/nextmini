@@ -469,7 +469,7 @@ async fn reconnect_logs_once_each_time_the_failure_reason_changes() {
 }
 
 async fn expect_dial(peer: &TcpListener, expected: TransportScope) -> TcpStream {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     timeout(Duration::from_secs(2), async {
         let (mut stream, _) = peer.accept().await.unwrap();
         let mut hello = [0; TransportScope::ENCODED_LEN];
@@ -478,6 +478,10 @@ async fn expect_dial(peer: &TcpListener, expected: TransportScope) -> TcpStream 
             TransportScope::decode_handshake(&hello),
             Some((1, expected))
         );
+        stream
+            .write_all(&expected.encode_handshake(2))
+            .await
+            .unwrap();
         stream
     })
     .await

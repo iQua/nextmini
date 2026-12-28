@@ -1,3 +1,10 @@
+use std::io;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::time::timeout;
+use tracing::warn;
+
 use crate::node::NodeId;
 use crate::node::packet::Packet;
 
@@ -29,34 +36,77 @@ impl From<Option<u16>> for TransportScope {
 }
 
 impl TransportScope {
-    pub const ENCODED_LEN: usize = std::mem::size_of::<u64>() + 1 + std::mem::size_of::<u16>();
+    pub const ENCODED_LEN: usize = 8;
+    const HELLO: u8 = 7;
+    const VERSION: u8 = 1;
 
     pub fn from_packet(packet: &Packet) -> Self {
         packet.lossless_fec_tree_id().into()
     }
 
     pub fn encode_handshake(self, local_node_id: NodeId) -> [u8; Self::ENCODED_LEN] {
-        let mut buf = [0u8; Self::ENCODED_LEN];
-        buf[..8].copy_from_slice(&(local_node_id as u64).to_be_bytes());
-        match self {
-            Self::Default => {
-                buf[8] = 0;
-            }
-            Self::Tree(tree_id) => {
-                buf[8] = 1;
-                buf[9..11].copy_from_slice(&tree_id.to_be_bytes());
-            }
+        let slot = match self {
+            Self::Default => 0,
+            Self::Tree(id) => id.saturating_add(1),
+        };
+        let [high, low] = slot.to_be_bytes();
+        let [_, a, b, c] = (local_node_id as u32).to_be_bytes();
+        [Self::HELLO, Self::VERSION, high, low, 0, a, b, c]
+    }
+
+    pub(super) fn hello_scope(buf: &[u8; Self::ENCODED_LEN]) -> Option<Self> {
+        match u16::from_be_bytes([buf[2], buf[3]]) {
+            0 => Some(Self::Default),
+            n @ 1..=256 => Some(Self::Tree(n - 1)),
+            _ => None,
         }
-        buf
     }
 
     pub fn decode_handshake(buf: &[u8; Self::ENCODED_LEN]) -> Option<(NodeId, Self)> {
-        let remote_node_id = u64::from_be_bytes(buf[..8].try_into().ok()?) as NodeId;
-        let scope = match buf[8] {
-            0 => Self::Default,
-            1 => Self::Tree(u16::from_be_bytes(buf[9..11].try_into().ok()?)),
-            _ => return None,
-        };
-        Some((remote_node_id, scope))
+        Self::check_hello(buf, None)
+    }
+
+    fn check_hello(
+        buf: &[u8; Self::ENCODED_LEN],
+        expected: Option<(NodeId, Self)>,
+    ) -> Option<(NodeId, Self)> {
+        let peer_node = u32::from_be_bytes([0, buf[5], buf[6], buf[7]]) as NodeId;
+        let scope = Self::hello_scope(buf);
+        if buf[0] == Self::HELLO
+            && buf[1] == Self::VERSION
+            && buf[4] == 0
+            && let Some(scope) = scope
+            && expected.is_none_or(|peer| peer == (peer_node, scope))
+        {
+            return Some((peer_node, scope));
+        }
+        warn!(
+            peer_node, expected_node = expected.map(|(node, _)| node),
+            local_version = Self::VERSION, peer_version = buf[1], first_byte = buf[0],
+            ?scope, expected_scope = ?expected.map(|(_, scope)| scope),
+            "Rejected incompatible link hello"
+        );
+        None
+    }
+
+    /// Keep the same read across the warning, including any partial answer.
+    pub(super) async fn read_answer(
+        self,
+        reader: &mut (impl AsyncRead + Unpin),
+        node: NodeId,
+    ) -> io::Result<()> {
+        let mut buf = [0; Self::ENCODED_LEN];
+        {
+            let mut read = std::pin::pin!(reader.read_exact(&mut buf));
+            if let Ok(result) = timeout(Duration::from_secs(5), &mut read).await {
+                result?;
+            } else {
+                warn!("node {node} hasn't answered, it may run an older version");
+                read.await?;
+            }
+        }
+        Self::check_hello(&buf, Some((node, self)))
+            .map(|_| ())
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 }

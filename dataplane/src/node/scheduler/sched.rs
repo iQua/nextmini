@@ -226,7 +226,7 @@ mod tests {
     use crate::node::controller::interface::ControllerInterfaceHandle;
     use crate::node::controller::reporter::ControllerReporterHandle;
     use crate::node::network::framing;
-    use crate::node::network::interface::NetworkStream;
+    use crate::node::network::interface::{LinkPeer, NetworkStream};
     use crate::node::network::scope::TransportScope;
     use crate::node::processor::ProcessorHandle;
 
@@ -245,7 +245,7 @@ mod tests {
             NetworkStream::Tcp(stream.unwrap().0),
             processors.clone(),
             ControllerReporterHandle::new(controller, 60),
-            2,
+            LinkPeer::Accepted(2),
             TransportScope::Default,
         )
         .await;
