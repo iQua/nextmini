@@ -56,6 +56,9 @@ fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits> {
         .with_bidirectional_local_data_window(window.into())?
         .with_bidirectional_remote_data_window(window.into())?
         .with_data_window(u64::from(window) * credit(local.max(remote)))?
+        // The first ping after a packet can restart the 30 s idle timer once.
+        // Waiting the default 22.5 s to ping can hide a dead relay for 52.5 s.
+        .with_max_keep_alive_period(Duration::from_secs(3))?
         .with_max_handshake_duration(HANDSHAKE)?)
 }
 
@@ -662,10 +665,7 @@ mod tests {
                 flow.max_idle_timeout(),
                 Limits::default().max_idle_timeout()
             );
-            assert_eq!(
-                flow.max_keep_alive_period(),
-                Limits::default().max_keep_alive_period()
-            );
+            assert_eq!(flow.max_keep_alive_period(), Duration::from_secs(3));
             assert_eq!(flow.max_handshake_duration(), Duration::from_secs(5));
             assert_eq!(
                 flow.stream_batch_size(),
