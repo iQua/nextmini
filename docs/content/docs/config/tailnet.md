@@ -193,10 +193,6 @@ already has `laptop`, your machine can receive `laptop-1`. The machine
 and its peers learn the assigned name. The old name stops resolving to
 that machine.
 
-If `tailscale status` shows `userid:...` for a new user, check the name
-with `tailscale whois` and the peer's address. Tailscale 1.104.7 can
-keep showing the number until you restart `tailscaled` on that client.
-
 ## Use Rex between machines
 
 Join both machines with separate keys issued for the same `--user`.
