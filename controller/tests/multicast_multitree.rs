@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
-use controller::utils::{build_group_routes_for_node_multitree, compute_multitree_route_id};
-use nextmini_messages::{ControllerToDataplane, GroupRouteTree, MULTITREE_STRIDE};
+use controller::utils::{build_group_routes_for_node_multitree, tree_path_number};
+use nextmini_messages::{ControllerToDataplane, GroupRouteTree};
 
 #[test]
 fn multitree_install_payloads_are_stable_and_complete() {
@@ -43,9 +43,9 @@ fn multitree_install_payloads_are_stable_and_complete() {
     );
 
     let expected_route_ids = vec![
-        compute_multitree_route_id(group_id, 1).unwrap(),
-        compute_multitree_route_id(group_id, 3).unwrap(),
-        compute_multitree_route_id(group_id, 5).unwrap(),
+        tree_path_number(group_id, 1).unwrap(),
+        tree_path_number(group_id, 3).unwrap(),
+        tree_path_number(group_id, 5).unwrap(),
     ];
     let actual_route_ids: Vec<usize> = routes_a.iter().map(|r| r.route_id).collect();
     assert_eq!(actual_route_ids, expected_route_ids);
@@ -85,9 +85,7 @@ fn single_tree_payload_maps_to_tree_zero_route_id() {
     let routes = build_group_routes_for_node_multitree(group_id, 1, &trees, 1, &members).unwrap();
     let route = routes.first().unwrap();
 
-    assert_eq!(
-        route.route_id,
-        compute_multitree_route_id(group_id, 0).unwrap()
-    );
-    assert_eq!(route.route_id / MULTITREE_STRIDE, group_id);
+    assert_eq!(route.route_id, tree_path_number(group_id, 0).unwrap());
+    assert_eq!(route.tree_id, 0);
+    assert_eq!(route.group_id, group_id);
 }

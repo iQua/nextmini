@@ -16,7 +16,7 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 | `peer_report_timeout_ms` | `15000` | Time in milliseconds before the sender aborts a round with missing receiver reports. |
 | `fec_enabled` | `false` | Enable RaptorQ forward error correction (FEC) on senders and receivers. A receiver with this disabled rejects FEC manifests. |
 | `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block, from 1 to 56,403. |
-| `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs in ascending order. |
+| `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs from 0 to 255 in ascending order. |
 | `fec_default_tree_weights` | `[]` | Relative weights for Cloudcast, in tree ID order. The runtime uses equal weights if the number of weights differs from the number of trees. |
 | `cloudcast_stripes` | `0` | Number of stripes for the weighted tree assignment. Zero uses the number of trees. |
 | `cloudcast_stripe_tree_ids` | `[]` | Explicit tree ID for each stripe. The runtime keeps IDs in `fec_default_tree_ids` and uses the weighted assignment if none remain. |

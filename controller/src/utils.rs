@@ -4,13 +4,12 @@ use std::net::Ipv4Addr;
 
 use petgraph::Direction;
 use petgraph::graph::DiGraph;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use nextmini_messages::{
-    ControllerToDataplane, Flow, FlowLen, FlowSpec, FlowTransport, GroupId, GroupRouteTree,
-    GroupRoutingTableEntry, INVALID, MULTICAST_ROUTE_FLAG, MULTITREE_STRIDE, NodeSpec,
-    OperatingMode, Protocol, RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline,
-    SplitTcp,
+    ControllerToDataplane, FIRST_TREE_PATH, Flow, FlowLen, FlowSpec, FlowTransport, GroupId,
+    GroupRouteTree, GroupRoutingTableEntry, INVALID, NodeSpec, OperatingMode, Protocol,
+    RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline, SplitTcp,
 };
 
 use crate::config;
@@ -291,33 +290,15 @@ pub fn allocate_multicast_ip(base_addr: Ipv4Addr, mask: Ipv4Addr, ordinal: u32) 
     Ipv4Addr::from(network | offset)
 }
 
-/// Computes a deterministic multicast route ID for a `(group_id, tree_id)` pair.
-///
-/// The result is bounded so it can be safely namespaced under the dataplane's
-/// multicast route flag (`MULTICAST_ROUTE_FLAG`).
-pub fn compute_multitree_route_id(group_id: GroupId, tree_id: usize) -> Result<usize, String> {
-    if tree_id >= MULTITREE_STRIDE {
-        return Err(format!(
-            "tree_id {} exceeds stride {}",
-            tree_id, MULTITREE_STRIDE
-        ));
+/// Using the group and tree keeps a path stable when its edges change.
+pub fn tree_path_number(group_id: GroupId, tree_id: usize) -> Result<usize, String> {
+    if !(1..=32_767).contains(&group_id) {
+        return Err(format!("group_id {group_id} must be in 1..=32767"));
     }
-
-    let base = group_id
-        .checked_mul(MULTITREE_STRIDE)
-        .ok_or_else(|| format!("group_id {} overflows route-id computation", group_id))?;
-    let route_id = base
-        .checked_add(tree_id)
-        .ok_or_else(|| "route-id addition overflowed".to_string())?;
-
-    if route_id >= MULTICAST_ROUTE_FLAG {
-        return Err(format!(
-            "route_id {} must stay below {}",
-            route_id, MULTICAST_ROUTE_FLAG
-        ));
+    if tree_id > 255 {
+        return Err(format!("tree_id {tree_id} must be in 0..=255"));
     }
-
-    Ok(route_id)
+    Ok(FIRST_TREE_PATH + group_id * 256 + tree_id)
 }
 
 /// Returns a canonicalized copy of group trees: sorted by tree_id ascending and validated.
@@ -336,27 +317,26 @@ pub fn canonicalize_group_route_trees(
                 tree.tree_id, group_id
             ));
         }
-        compute_multitree_route_id(group_id, tree.tree_id)?;
+        tree_path_number(group_id, tree.tree_id)?;
         previous_tree_id = Some(tree.tree_id);
     }
 
     Ok(ordered)
 }
 
-/// Build one per-node multicast routing entry for a specific precomputed route ID.
-pub fn build_group_routes_for_node_with_route_id(
+fn group_route_for_node(
     group_id: GroupId,
     route_id: usize,
     src_node_id: u32,
-    dag_edges: &[(u32, u32)],
+    tree: &GroupRouteTree,
     node_id: u32,
     member_node_ids: &HashSet<u32>,
 ) -> Option<GroupRoutingTableEntry> {
-    if dag_edges.is_empty() && !member_node_ids.contains(&node_id) {
+    if tree.edges.is_empty() && !member_node_ids.contains(&node_id) {
         return None;
     }
 
-    let (_node_ids, node_map, graph) = create_graph_with_mapping(dag_edges);
+    let (_node_ids, node_map, graph) = create_graph_with_mapping(&tree.edges);
 
     let mut next_hops = Vec::new();
     if let Some(&node_idx) = node_map.get(&node_id) {
@@ -375,6 +355,7 @@ pub fn build_group_routes_for_node_with_route_id(
 
     Some(GroupRoutingTableEntry {
         route_id,
+        tree_id: tree.tree_id as u16,
         next_hops,
         src_node_id: src_node_id as usize,
         group_id,
@@ -395,12 +376,12 @@ pub fn build_group_routes_for_node_multitree(
     let mut routes = Vec::with_capacity(trees.len());
 
     for tree in &trees {
-        let route_id = compute_multitree_route_id(group_id, tree.tree_id)?;
-        if let Some(route) = build_group_routes_for_node_with_route_id(
+        let route_id = tree_path_number(group_id, tree.tree_id)?;
+        if let Some(route) = group_route_for_node(
             group_id,
             route_id,
             src_node_id,
-            &tree.edges,
+            tree,
             node_id,
             member_node_ids,
         ) {
@@ -476,6 +457,14 @@ pub fn build_routes_for_node(routes: Vec<Route>, node_id: u32) -> Option<Control
     );
 
     for route in &routes {
+        if !(1..FIRST_TREE_PATH).contains(&route.route_id) {
+            error!(
+                node_id,
+                route_id = route.route_id,
+                "Skipping route outside 1..=8388607"
+            );
+            continue;
+        }
         let forward_mode = if route_has_multiple_destinations(route) {
             RouteForwardingMode::Multicast
         } else {
@@ -569,8 +558,7 @@ mod tests {
     use crate::config;
     use crate::models::{DbFlow, DbFlowRoute, Route};
     use nextmini_messages::{
-        FlowLen, FlowTransport, GroupRouteTree, MULTICAST_ROUTE_FLAG, NodeSpec, OperatingMode,
-        Protocol,
+        FlowLen, FlowTransport, GroupRouteTree, NodeSpec, OperatingMode, Protocol,
     };
     use std::collections::HashSet;
     use std::net::Ipv4Addr;
@@ -1201,17 +1189,45 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_multitree_route_id_bounds() {
-        let route_id = compute_multitree_route_id(7, 3).unwrap();
-        assert_eq!(route_id, 7 * MULTITREE_STRIDE + 3);
-        assert!(route_id < MULTICAST_ROUTE_FLAG);
+    fn path_numbers_keep_routes_and_trees_disjoint() {
+        let routes = [0, 1, 8_388_607, 8_388_608, usize::MAX].map(|route_id| Route {
+            route_id,
+            src_node_id: 1,
+            dst_node_id: 2,
+            edges: vec![(1, 2)],
+        });
+        let entries = expect_install_routes(build_routes_for_node(routes.into(), 1));
+        assert_eq!(
+            entries.iter().map(|r| r.route_id).collect::<Vec<_>>(),
+            [1, 8_388_607]
+        );
+        assert_eq!(tree_path_number(1, 0).unwrap(), 8_388_864);
+        assert_eq!(tree_path_number(32_767, 255).unwrap(), 16_777_215);
+    }
 
-        let too_large_tree = compute_multitree_route_id(7, MULTITREE_STRIDE);
-        assert!(too_large_tree.is_err());
+    #[test]
+    fn tree_path_rejects_out_of_range_groups_and_trees() {
+        for (group, tree) in [(1, 256), (0, 0), (32_768, 0), (usize::MAX, usize::MAX)] {
+            assert!(tree_path_number(group, tree).is_err(), "{group} {tree}");
+        }
+    }
 
-        let max_group = (MULTICAST_ROUTE_FLAG / MULTITREE_STRIDE) - 1;
-        assert!(compute_multitree_route_id(max_group, MULTITREE_STRIDE - 1).is_ok());
-        assert!(compute_multitree_route_id(max_group + 1, 0).is_err());
+    #[test]
+    fn tree_path_number_survives_edge_changes() {
+        let install = |hop| {
+            let tree = GroupRouteTree {
+                tree_id: 13,
+                weight: None,
+                edges: vec![(1, hop)],
+            };
+            build_group_routes_for_node_multitree(7, 1, &[tree], 1, &HashSet::new())
+                .unwrap()
+                .remove(0)
+        };
+        let (before, after) = (install(2), install(3));
+        assert_ne!(before.next_hops, after.next_hops);
+        assert_eq!(before.route_id, after.route_id);
+        assert_eq!(after.route_id, 8_390_413);
     }
 
     #[test]
@@ -1233,10 +1249,12 @@ mod tests {
         let routes = build_group_routes_for_node_multitree(11, 1, &trees, 1, &members).unwrap();
         assert_eq!(routes.len(), 2);
 
-        let expected_first = compute_multitree_route_id(11, 1).unwrap();
-        let expected_second = compute_multitree_route_id(11, 4).unwrap();
+        let expected_first = tree_path_number(11, 1).unwrap();
+        let expected_second = tree_path_number(11, 4).unwrap();
+        assert_eq!(routes[0].tree_id, 1);
         assert_eq!(routes[0].route_id, expected_first);
         assert_eq!(routes[0].next_hops, vec![3]);
+        assert_eq!(routes[1].tree_id, 4);
         assert_eq!(routes[1].route_id, expected_second);
         assert_eq!(routes[1].next_hops, vec![2]);
     }

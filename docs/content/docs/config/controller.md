@@ -29,7 +29,7 @@ your own relay. Leave out `[tailnet]` to keep it off.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `base_addr` | `Ipv4Addr` | `10.0.0.0` | Base IPv4 address for the TUN network. |
-| `net_mask` | `Ipv4Addr` | `255.255.0.0` | Network mask (accommodates up to 65,535 nodes). |
+| `net_mask` | `Ipv4Addr` | `255.255.0.0` | Network mask. Node IDs must fit the subnet and cannot exceed 16,777,215. |
 | `user_space_base_addr` | `Ipv4Addr` | `192.168.0.0` | Base IPv4 address for user-space TCP flows. |
 | `external_base_addr` | `Ipv4Addr` | `172.16.8.3` | Base address for external network traffic. |
 
@@ -38,7 +38,7 @@ your own relay. Leave out `[tailnet]` to keep it off.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `multicast_pool_base` | `Ipv4Addr` | `239.255.0.0` | Base address for multicast group IP allocation. |
-| `multicast_pool_mask` | `Ipv4Addr` | `255.255.0.0` | Netmask for multicast pool (/16 = 65,535 groups). |
+| `multicast_pool_mask` | `Ipv4Addr` | `255.255.0.0` | Netmask for the multicast pool. Path numbers allow at most 32,767 groups. |
 
 ## Protocol Settings
 

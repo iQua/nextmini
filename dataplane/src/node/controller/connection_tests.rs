@@ -2,8 +2,8 @@ use std::net::Ipv4Addr;
 
 use futures_util::{SinkExt, StreamExt};
 use nextmini_messages::{
-    ControllerToDataplane as Down, DataplaneToController as Up, GroupRoutingTableEntry,
-    MULTITREE_STRIDE, NodeSpec, OperatingMode, Protocol, SchedulingDiscipline,
+    ControllerToDataplane as Down, DataplaneToController as Up, GroupRoutingTableEntry, NodeSpec,
+    OperatingMode, Protocol, SchedulingDiscipline,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, timeout};
@@ -490,7 +490,8 @@ fn tree_to_peer() -> Down {
         src_node_id: 1,
         routes: vec![GroupRoutingTableEntry {
             group_id: 1,
-            route_id: MULTITREE_STRIDE + 7,
+            route_id: 9_000_001,
+            tree_id: 7,
             src_node_id: 1,
             next_hops: vec![2],
         }],

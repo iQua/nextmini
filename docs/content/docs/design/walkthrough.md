@@ -324,7 +324,16 @@ pub enum ControllerToDataplane {
     },
 }
 
-/// Routing table entry: route_id → next_hop, with source and destination node IDs.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct GroupRoutingTableEntry {
+    pub route_id: usize,
+    pub tree_id: u16,
+    pub next_hops: Vec<usize>,
+    pub src_node_id: usize,
+    pub group_id: GroupId,
+}
+
+/// Ordinary route IDs range from 1 to 8,388,607.
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub struct RoutingTableEntry {
     pub route_id: usize,
@@ -452,11 +461,11 @@ use std::net::Ipv4Addr;
 
 use petgraph::Direction;
 use petgraph::graph::DiGraph;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use nextmini_messages::{
     ControllerToDataplane, Flow, FlowLen, FlowSpec, FlowTransport, GroupId, GroupRouteTree,
-    GroupRoutingTableEntry, INVALID, MULTICAST_ROUTE_FLAG, MULTITREE_STRIDE, NodeSpec,
+    FIRST_TREE_PATH, GroupRoutingTableEntry, INVALID, NodeSpec,
     OperatingMode, Protocol, RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline,
 };
 
@@ -633,6 +642,17 @@ LC_ALL=C LANG=C sed -n '377,620p' controller/src/utils.rs
 ```
 
 ```rust
+/// Using the group and tree keeps a path stable when its edges change.
+pub fn tree_path_number(group_id: GroupId, tree_id: usize) -> Result<usize, String> {
+    if !(1..=32_767).contains(&group_id) {
+        return Err(format!("group_id {group_id} must be in 1..=32767"));
+    }
+    if tree_id > 255 {
+        return Err(format!("tree_id {tree_id} must be in 0..=255"));
+    }
+    Ok(FIRST_TREE_PATH + group_id * 256 + tree_id)
+}
+
 pub fn build_group_routes_for_node_multitree(
     group_id: GroupId,
     src_node_id: u32,
@@ -644,12 +664,12 @@ pub fn build_group_routes_for_node_multitree(
     let mut routes = Vec::with_capacity(trees.len());
 
     for tree in &trees {
-        let route_id = compute_multitree_route_id(group_id, tree.tree_id)?;
-        if let Some(route) = build_group_routes_for_node_with_route_id(
+        let route_id = tree_path_number(group_id, tree.tree_id)?;
+        if let Some(route) = group_route_for_node(
             group_id,
             route_id,
             src_node_id,
-            &tree.edges,
+            tree,
             node_id,
             member_node_ids,
         ) {
@@ -658,36 +678,6 @@ pub fn build_group_routes_for_node_multitree(
     }
 
     Ok(routes)
-}
-
-/// Build per-node multicast routing entries including local delivery for members.
-#[allow(dead_code)]
-pub fn build_group_routes_for_node(
-    group_id: GroupId,
-    src_node_id: u32,
-    dag_edges: &[(u32, u32)],
-    node_id: u32,
-    member_node_ids: &HashSet<u32>,
-) -> Option<GroupRoutingTableEntry> {
-    let route_id = match compute_multitree_route_id(group_id, 0) {
-        Ok(route_id) => route_id,
-        Err(e) => {
-            warn!(
-                "Skipping legacy multicast route for group {} due to invalid route-id: {}",
-                group_id, e
-            );
-            return None;
-        }
-    };
-
-    build_group_routes_for_node_with_route_id(
-        group_id,
-        route_id,
-        src_node_id,
-        dag_edges,
-        node_id,
-        member_node_ids,
-    )
 }
 
 /// Merge all routes from configuration (both custom and topology-generated).
@@ -763,6 +753,14 @@ pub fn build_routes_for_node(routes: Vec<Route>, node_id: u32) -> Option<Control
     );
 
     for route in &routes {
+        if !(1..FIRST_TREE_PATH).contains(&route.route_id) {
+            error!(
+                node_id,
+                route_id = route.route_id,
+                "Skipping route outside 1..=8388607"
+            );
+            continue;
+        }
         let forward_mode = if route_has_multiple_destinations(route) {
             RouteForwardingMode::Multicast
         } else {
@@ -856,7 +854,7 @@ mod tests {
     use crate::config;
     use crate::models::{DbFlow, DbFlowRoute, Route};
     use nextmini_messages::{
-        FlowLen, FlowTransport, GroupRouteTree, MULTICAST_ROUTE_FLAG, NodeSpec, OperatingMode,
+        FlowLen, FlowTransport, GroupRouteTree, NodeSpec, OperatingMode,
         Protocol,
     };
     use std::collections::HashSet;

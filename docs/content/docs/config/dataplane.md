@@ -163,4 +163,4 @@ The [ns-lossless example](/docs/examples/networking/ns-lossless) generates a TOM
 | `artifact_dir`, `payload_path`, `synthetic_payload`, `payload_size` | Set the output directory and choose a file or a synthetic payload of the given size in bytes. |
 | `group_timeout_ms`, `receive_timeout_ms` | Limit the time spent on group setup and reception, in milliseconds. |
 | `src_port`, `dst_port`, `block_size` | Set the session ports and block size in bytes. |
-| `[[integration_test.trees]]` | Supply a `tree_id` and directed `edges` for each tree. The source requires at least one tree. |
+| `[[integration_test.trees]]` | Supply a `tree_id` from 0 to 255 and directed `edges` for each tree. The source requires at least one tree. |

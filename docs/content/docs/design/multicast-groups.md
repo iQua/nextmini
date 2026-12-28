@@ -45,20 +45,9 @@ In message flow terms, the controller continues to use the same websocket envelo
 
 ## Dataplane flow and forwarding behavior
 
-Within the dataplane routing table, group packets are handled by extending existing route-keyed lookup to include multicast source/group keys. Incoming packets are first checked for group destination context:
+The group directory maps a destination IP to its group ID. The controller sends the path number, tree ID and next hops for each tree. The node indexes these paths by source, group and tree. It also records the path with the lowest tree ID for packets without an explicit tree. A group update replaces both sets of entries for that source and group.
 
-1. when destination resolves to a known `group_ip`, the key becomes `(src, group_id)`;
-2. route lookup returns zero, one, or many next hops;
-3. multiple next hops are fanned out as packet copies into the scheduler.
-
-This keeps multicast inside the normal scheduling and transport stack instead of introducing a separate forwarding pipeline.
-
-The dataplane also tracks two cache layers for multicast lookup:
-
-- exact `(src_node_id, group_id, tree_id)` entries for steady-state forwarding;
-- fallback control-tree cache entries when tree context is absent.
-
-Both caches are refreshed when group routes are installed so stale entries are short-lived and replacement is consistent.
+The controller assigns path number `8388608 + group_id * 256 + tree_id`. Groups range from 1 to 32,767 and trees from 0 to 255. The path stays the same when the edges change. Each forwarding node sends a copy to every next hop, including itself when it is a member.
 
 ## Control-frame routing in the absence of `tree_id`
 
@@ -84,4 +73,4 @@ The default multicast pool remains `239.255.0.0/16`; override controller pool se
 
 ## Validation focus
 
-Most behavior is covered in controller and route-table tests. The main areas are DAG materialization, per-node route assembly, cache refresh behavior, and control-plane replay correctness when route updates arrive under churn.
+Most behavior is covered in controller and route-table tests. The main areas are DAG materialization, per-node route assembly, tree replacement, and control-plane replay correctness when route updates arrive under churn.

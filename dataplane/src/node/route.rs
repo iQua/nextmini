@@ -5,8 +5,8 @@ use std::net::Ipv4Addr;
 use tracing::debug;
 
 use nextmini_messages::{
-    GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, INVALID, MULTICAST_ROUTE_FLAG,
-    MULTITREE_STRIDE, RouteForwardingMode, RoutingTableEntry,
+    GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, INVALID, RouteForwardingMode,
+    RoutingTableEntry,
 };
 
 use crate::node::config::LocalConfig;
@@ -20,7 +20,7 @@ pub enum RouteKey {
     Multicast {
         src_node_id: NodeId,
         group_id: GroupId,
-        tree_id: u16,
+        tree_id: Option<u16>,
     },
 }
 
@@ -35,20 +35,26 @@ pub struct RoutingTable {
     /// Route key (unicast/multicast) -> available route IDs
     available_routes: AHashMap<RouteKey, Vec<usize>>,
 
-    /// Route ID -> next hops
-    route_next_hop: AHashMap<usize, RouteHops>,
-
-    /// Multicast group directory (group_ip -> group_id)
+    paths: AHashMap<usize, RouteHops>,
     group_dir: AHashMap<Ipv4Addr, GroupId>,
+    cache: AHashMap<FlowId, Selection>,
+}
 
-    /// Cache for flow to route ID mappings
-    cache: AHashMap<FlowId, usize>,
+#[derive(Clone, Copy)]
+struct Selection {
+    number: usize,
+    label: u64,
+}
 
-    /// Fast path cache for multicast tree selections keyed by `(src, group, tree)`.
-    multicast_tree_cache: AHashMap<(NodeId, GroupId, u16), usize>,
-
-    /// Cached control-tree selections for multicast lookups with `tree_id=None`.
-    multicast_control_tree_cache: AHashMap<(NodeId, GroupId), u16>,
+impl Selection {
+    fn new(number: usize, flow_id: FlowId) -> Self {
+        let mut hash = DefaultHasher::new();
+        hash.write(&flow_id.to_be_bytes());
+        Self {
+            number,
+            label: hash.finish(),
+        }
+    }
 }
 
 const INLINE_HOPS: usize = 4;
@@ -56,49 +62,23 @@ pub type HopBuffer = SmallVec<NodeId, INLINE_HOPS>;
 
 #[derive(Clone)]
 struct RouteHops {
+    key: RouteKey,
     nodes: Vec<NodeId>,
     mode: RouteForwardingMode,
 }
 
 impl RouteHops {
-    fn for_flow(&self, route_id: usize, flow_id: FlowId) -> Result<HopBuffer, String> {
+    fn for_label(&self, route_id: usize, label: u64) -> Result<HopBuffer, String> {
         if self.nodes.contains(&INVALID) {
             return Err(format!("Route {} invalid at this node", route_id));
         }
         // A unicast DAG can branch, but only multicast should duplicate a packet.
         if self.mode == RouteForwardingMode::Unicast && self.nodes.len() > 1 {
-            let index = flow_id.hash(self.nodes.len());
+            let index = (label % self.nodes.len() as u64) as usize;
             return Ok(HopBuffer::from(&self.nodes[index..=index]));
         }
         Ok(HopBuffer::from(self.nodes.as_slice()))
     }
-}
-
-fn encode_multicast_route_id(route_id: usize) -> usize {
-    MULTICAST_ROUTE_FLAG | route_id
-}
-
-fn deterministic_multicast_route_id(group_id: GroupId, tree_id: u16) -> Option<usize> {
-    let tree = usize::from(tree_id);
-    if tree >= MULTITREE_STRIDE {
-        return None;
-    }
-    group_id
-        .checked_mul(MULTITREE_STRIDE)?
-        .checked_add(tree)
-        .filter(|route_id| *route_id < MULTICAST_ROUTE_FLAG)
-}
-
-fn tree_id_from_route_id(group_id: GroupId, route_id: usize) -> Option<u16> {
-    let base = group_id.checked_mul(MULTITREE_STRIDE)?;
-    if route_id < base {
-        return None;
-    }
-    let tree = route_id - base;
-    if tree >= MULTITREE_STRIDE {
-        return None;
-    }
-    u16::try_from(tree).ok()
 }
 
 impl RoutingTable {
@@ -106,13 +86,11 @@ impl RoutingTable {
     pub fn new(config: LocalConfig) -> Self {
         Self {
             available_routes: AHashMap::default(),
-            route_next_hop: AHashMap::default(),
+            paths: AHashMap::default(),
             group_dir: AHashMap::default(),
             local_id: config.node_id,
             config,
             cache: AHashMap::default(),
-            multicast_tree_cache: AHashMap::default(),
-            multicast_control_tree_cache: AHashMap::default(),
         }
     }
 
@@ -121,23 +99,11 @@ impl RoutingTable {
         // drop cached selections so flows can pick up the refreshed routing set
         self.cache.clear();
 
-        // purge existing unicast entries before installing replacements
-        let existing_unicast_keys: Vec<RouteKey> = self
-            .available_routes
-            .keys()
-            .filter(|key| matches!(key, RouteKey::Unicast(_, _)))
-            .copied()
-            .collect();
+        self.available_routes
+            .retain(|key, _| matches!(key, RouteKey::Multicast { .. }));
+        self.paths
+            .retain(|_, path| matches!(path.key, RouteKey::Multicast { .. }));
 
-        for key in existing_unicast_keys {
-            if let Some(route_ids) = self.available_routes.remove(&key) {
-                for route_id in route_ids {
-                    self.route_next_hop.remove(&route_id);
-                }
-            }
-        }
-
-        // builds the routing table from routes
         for route in routes {
             let key = RouteKey::Unicast(route.src_node_id, route.dst_node_id);
             self.available_routes
@@ -153,9 +119,10 @@ impl RoutingTable {
                 route.next_hops,
                 route.forward_mode
             );
-            self.route_next_hop.insert(
+            self.paths.insert(
                 route.route_id,
                 RouteHops {
+                    key,
                     nodes: route.next_hops,
                     mode: route.forward_mode,
                 },
@@ -178,81 +145,41 @@ impl RoutingTable {
         src_node_id: NodeId,
         routes: Vec<GroupRoutingTableEntry>,
     ) {
-        let existing_multicast_keys: Vec<RouteKey> = self
-            .available_routes
-            .keys()
-            .filter(|key| {
-                matches!(
-                    key,
-                    RouteKey::Multicast {
-                        src_node_id: existing_src,
-                        group_id: existing_group,
-                        ..
-                    } if *existing_src == src_node_id && *existing_group == group_id
-                )
-            })
-            .copied()
-            .collect();
+        let key = |tree_id| RouteKey::Multicast {
+            src_node_id,
+            group_id,
+            tree_id,
+        };
+        self.available_routes.retain(|k, _| {
+            !matches!(k,
+                RouteKey::Multicast { src_node_id: src, group_id: group, .. }
+                if *src == src_node_id && *group == group_id
+            )
+        });
+        self.paths.retain(|_, path| {
+            !matches!(path.key,
+                RouteKey::Multicast { src_node_id: src, group_id: group, .. }
+                if src == src_node_id && group == group_id
+            )
+        });
 
-        for key in existing_multicast_keys {
-            if let Some(old_route_ids) = self.available_routes.remove(&key) {
-                for route_id in old_route_ids {
-                    self.route_next_hop.remove(&route_id);
-                }
-            }
+        // An unspecified tree follows the lowest installed tree, even without tree zero.
+        if let Some(first) = routes.iter().min_by_key(|route| route.tree_id) {
+            self.available_routes
+                .insert(key(None), vec![first.route_id]);
         }
-        self.multicast_tree_cache
-            .retain(|(cached_src, cached_group, _), _| {
-                *cached_src != src_node_id || *cached_group != group_id
-            });
-        self.multicast_control_tree_cache
-            .retain(|(cached_src, cached_group), _| {
-                *cached_src != src_node_id || *cached_group != group_id
-            });
-
         for route in routes {
-            let Some(tree_id) = tree_id_from_route_id(group_id, route.route_id) else {
-                debug!(
-                    "RoutingTable: skipping multicast route {} for group {} due to invalid deterministic tree mapping",
-                    route.route_id, group_id
-                );
-                continue;
-            };
-            let Some(expected_route_id) = deterministic_multicast_route_id(group_id, tree_id)
-            else {
-                debug!(
-                    "RoutingTable: skipping multicast route {} for group {} tree {} due to deterministic route-id overflow",
-                    route.route_id, group_id, tree_id
-                );
-                continue;
-            };
-            if expected_route_id != route.route_id {
-                debug!(
-                    "RoutingTable: skipping multicast route {} for group {} tree {} (expected deterministic route id {})",
-                    route.route_id, group_id, tree_id, expected_route_id
-                );
-                continue;
-            }
-
-            let key = RouteKey::Multicast {
-                src_node_id,
-                group_id,
-                tree_id,
-            };
-            let encoded_id = encode_multicast_route_id(route.route_id);
-
-            self.route_next_hop.insert(
-                encoded_id,
+            let tree = key(Some(route.tree_id));
+            self.available_routes.insert(tree, vec![route.route_id]);
+            self.paths.insert(
+                route.route_id,
                 RouteHops {
+                    key: tree,
                     nodes: route.next_hops,
                     mode: RouteForwardingMode::Multicast,
                 },
             );
-            self.available_routes.insert(key, vec![encoded_id]);
         }
-
-        // clear cache so flows pick up the refreshed routes immediately
-        self.cache.clear();
     }
 
     /// Builds the routing key for a flow, incorporating multicast groups when applicable.
@@ -270,7 +197,7 @@ impl RoutingTable {
             return Some(RouteKey::Multicast {
                 src_node_id: src_node,
                 group_id,
-                tree_id: tree_id.unwrap_or(0),
+                tree_id,
             });
         }
 
@@ -279,110 +206,20 @@ impl RoutingTable {
             .map(|(src_node, dst_node)| RouteKey::Unicast(src_node, dst_node))
     }
 
-    fn select_multicast_control_tree(
-        &mut self,
-        src_node_id: NodeId,
-        group_id: GroupId,
-    ) -> Option<u16> {
-        let cache_key = (src_node_id, group_id);
-        if let Some(cached_tree_id) = self.multicast_control_tree_cache.get(&cache_key).copied() {
-            let cached_route_key = RouteKey::Multicast {
-                src_node_id,
-                group_id,
-                tree_id: cached_tree_id,
-            };
-            if self
-                .available_routes
-                .get(&cached_route_key)
-                .is_some_and(|route_ids| !route_ids.is_empty())
-            {
-                return Some(cached_tree_id);
-            }
-            self.multicast_control_tree_cache.remove(&cache_key);
+    fn select_route_for_key(&self, key: &RouteKey, flow_id: FlowId) -> Option<usize> {
+        let ids = self.available_routes.get(key)?;
+        if let [id] = ids[..] {
+            return Some(id);
         }
 
-        let mut smallest_tree_id: Option<u16> = None;
-        let mut has_tree_zero = false;
-        for (route_key, route_ids) in &self.available_routes {
-            if route_ids.is_empty() {
-                continue;
-            }
-            let RouteKey::Multicast {
-                src_node_id: route_src_node_id,
-                group_id: route_group_id,
-                tree_id: route_tree_id,
-            } = route_key
-            else {
-                continue;
-            };
-
-            if *route_src_node_id != src_node_id || *route_group_id != group_id {
-                continue;
-            }
-
-            if *route_tree_id == 0 {
-                has_tree_zero = true;
-                break;
-            }
-
-            smallest_tree_id = Some(
-                smallest_tree_id
-                    .map(|current| current.min(*route_tree_id))
-                    .unwrap_or(*route_tree_id),
-            );
-        }
-
-        let selected_tree = if has_tree_zero {
-            Some(0)
-        } else {
-            smallest_tree_id
-        }?;
-        self.multicast_control_tree_cache
-            .insert(cache_key, selected_tree);
-        Some(selected_tree)
-    }
-
-    /// Selects a route id for the provided route key.
-    fn select_route_for_key(&mut self, key: &RouteKey, flow_id: FlowId) -> Option<usize> {
-        match key {
-            RouteKey::Unicast(_, _) => {
-                let ids = self.available_routes.get(key)?;
-                if ids.len() == 1 {
-                    return Some(ids[0]);
-                }
-
-                // Transit nodes receive only the routes that cross them. Rendezvous
-                // hashing keeps the winning route when other candidates are absent
-                // or installed in a different order. Only cache misses rank routes.
-                ids.iter().copied().max_by_key(|&id| {
-                    let mut hash = DefaultHasher::new();
-                    hash.write(&flow_id.to_be_bytes());
-                    hash.write(&(id as u64).to_be_bytes());
-                    (hash.finish(), id)
-                })
-            }
-            RouteKey::Multicast {
-                src_node_id,
-                group_id,
-                tree_id,
-            } => {
-                let cache_key = (*src_node_id, *group_id, *tree_id);
-                if let Some(cached_route_id) = self.multicast_tree_cache.get(&cache_key)
-                    && self.route_next_hop.contains_key(cached_route_id)
-                {
-                    return Some(*cached_route_id);
-                }
-
-                let route_id = deterministic_multicast_route_id(*group_id, *tree_id)?;
-                let encoded_id = encode_multicast_route_id(route_id);
-                if self.route_next_hop.contains_key(&encoded_id) {
-                    self.multicast_tree_cache.insert(cache_key, encoded_id);
-                    Some(encoded_id)
-                } else {
-                    None
-                }
-            }
-        }
+        // Rendezvous hashing keeps the winning route when other candidates
+        // are absent or the controller installs them in a different order.
+        ids.iter().copied().max_by_key(|&id| {
+            let mut hash = DefaultHasher::new();
+            hash.write(&flow_id.to_be_bytes());
+            hash.write(&(id as u64).to_be_bytes());
+            (hash.finish(), id)
+        })
     }
 
     /// Returns the next hops for a flow, supporting multicast fan-out.
@@ -401,83 +238,46 @@ impl RoutingTable {
         tree_id: Option<u16>,
         flowstats_reporter: Option<&FlowStatsReporterHandle>,
     ) -> Result<HopBuffer, String> {
+        let choice = self.select(flow_id, tree_id, flowstats_reporter)?;
+        let path = self
+            .paths
+            .get(&choice.number)
+            .ok_or_else(|| format!("No next hops found for route {}", choice.number))?;
+        path.for_label(choice.number, choice.label)
+    }
+
+    fn select(
+        &mut self,
+        flow_id: FlowId,
+        tree_id: Option<u16>,
+        flowstats_reporter: Option<&FlowStatsReporterHandle>,
+    ) -> Result<Selection, String> {
         if flow_id == flow::INVALID_FLOW_ID {
-            // the flow ID cannot be successfully extracted, no routing is possible
             return Err("No route can be selected.".to_string());
         }
-
-        let mut key = self
+        let key = self
             .key_for_flow(flow_id, tree_id)
             .ok_or_else(|| "Unable to build route key for flow".to_string())?;
-
-        if tree_id.is_none()
-            && let RouteKey::Multicast {
-                src_node_id,
-                group_id,
-                ..
-            } = key
-        {
-            let selected_tree_id = self
-                .select_multicast_control_tree(src_node_id, group_id)
-                .ok_or_else(|| {
-                    format!(
-                        "Unknown multicast control tree route for src_node_id={}, group_id={}",
-                        src_node_id, group_id
-                    )
-                })?;
-            key = RouteKey::Multicast {
-                src_node_id,
-                group_id,
-                tree_id: selected_tree_id,
-            };
-        }
-
         if matches!(key, RouteKey::Unicast(_, _))
-            && let Some(route_id) = self.cache.get(&flow_id)
-            && let Some(next_hops) = self.route_next_hop.get(route_id)
+            && let Some(&choice) = self.cache.get(&flow_id)
         {
-            return next_hops.for_flow(*route_id, flow_id);
+            return Ok(choice);
         }
-
-        let route_id = self
-            .select_route_for_key(&key, flow_id)
-            .ok_or_else(|| match key {
-                RouteKey::Multicast {
-                    src_node_id,
-                    group_id,
-                    tree_id,
-                } => format!(
-                    "Unknown multicast tree route for src_node_id={}, group_id={}, tree_id={}",
-                    src_node_id, group_id, tree_id
-                ),
-                RouteKey::Unicast(_, _) => "No route ids available for route key".to_string(),
-            })?;
-
-        self.report_route_assignment(flow_id, route_id, flowstats_reporter);
-
-        debug!(
-            "Route ID {} is selected for source {}:{} → destination {}:{} from {} available routes.",
-            route_id,
-            flow_id.src_ip(),
-            flow_id.src_port(),
-            flow_id.dst_ip(),
-            flow_id.dst_port(),
-            self.available_routes
-                .get(&key)
-                .map(|entries| entries.len())
-                .unwrap_or(0)
-        );
-
+        let number = self.select_route_for_key(&key, flow_id).ok_or_else(|| match key {
+            RouteKey::Multicast { src_node_id, group_id, tree_id: Some(tree_id) } => format!(
+                "Unknown multicast tree route for src_node_id={src_node_id}, group_id={group_id}, tree_id={tree_id}"
+            ),
+            RouteKey::Multicast { src_node_id, group_id, tree_id: None } => format!(
+                "Unknown multicast control tree route for src_node_id={src_node_id}, group_id={group_id}"
+            ),
+            RouteKey::Unicast(_, _) => "No route ids available for route key".to_string(),
+        })?;
+        let choice = Selection::new(number, flow_id);
+        self.report_route_assignment(flow_id, number, flowstats_reporter);
         if matches!(key, RouteKey::Unicast(_, _)) {
-            self.cache.insert(flow_id, route_id);
+            self.cache.insert(flow_id, choice);
         }
-
-        let hops = self
-            .route_next_hop
-            .get(&route_id)
-            .ok_or_else(|| format!("No next hops found for route {}", route_id))?;
-
-        hops.for_flow(route_id, flow_id)
+        Ok(choice)
     }
 
     /// Pins the local choice until the next routing table installation. Packets
@@ -485,7 +285,7 @@ impl RoutingTable {
     pub fn pin_route_for_flow(&mut self, flow_id: FlowId, route_id: usize) -> Result<(), String> {
         // Validate route exists
         let next_hops = self
-            .route_next_hop
+            .paths
             .get(&route_id)
             .ok_or_else(|| format!("Route {} not found in routing table", route_id))?;
 
@@ -498,7 +298,8 @@ impl RoutingTable {
         }
 
         // Pre-populate cache - flow will hit cache on first packet
-        self.cache.insert(flow_id, route_id);
+        self.cache
+            .insert(flow_id, Selection::new(route_id, flow_id));
         debug!("Pinned route {} for flow {:032x}", route_id, flow_id);
 
         Ok(())
@@ -578,10 +379,6 @@ mod tests {
         }
     }
 
-    fn multicast_route_id(group_id: GroupId, tree_id: u16) -> usize {
-        deterministic_multicast_route_id(group_id, tree_id).expect("deterministic multicast route")
-    }
-
     #[test]
     fn returns_multicast_next_hops_from_group_routes() {
         let config = make_config(2);
@@ -597,7 +394,8 @@ mod tests {
             7,
             1,
             vec![GroupRoutingTableEntry {
-                route_id: multicast_route_id(7, 0),
+                route_id: 10_000_100,
+                tree_id: 0,
                 next_hops: vec![3, 4],
                 src_node_id: 1,
                 group_id: 7,
@@ -619,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn reinstalls_group_routes_clears_cached_selection() {
+    fn reinstalling_group_routes_updates_the_default_and_removes_old_trees() {
         let config = make_config(2);
         let mut table = RoutingTable::new(config.clone());
 
@@ -641,13 +439,15 @@ mod tests {
             1,
             vec![
                 GroupRoutingTableEntry {
-                    route_id: multicast_route_id(9, 2),
+                    route_id: 10_000_101,
+                    tree_id: 2,
                     next_hops: vec![5],
                     src_node_id: 1,
                     group_id: 9,
                 },
                 GroupRoutingTableEntry {
-                    route_id: multicast_route_id(9, 7),
+                    route_id: 10_000_102,
+                    tree_id: 7,
                     next_hops: vec![8],
                     src_node_id: 1,
                     group_id: 9,
@@ -659,20 +459,25 @@ mod tests {
             .get_next_hops_by_flow(flow_id, None)
             .expect("initial multicast hop");
         assert_eq!(&first[..], &[5]);
-        assert_eq!(table.multicast_control_tree_cache.get(&(1, 9)), Some(&2));
+        assert_eq!(
+            table.select(flow_id, None, None).unwrap().number,
+            10_000_101
+        );
 
         table.install_group_routes(
             9,
             1,
             vec![
                 GroupRoutingTableEntry {
-                    route_id: multicast_route_id(9, 5),
+                    route_id: 10_000_103,
+                    tree_id: 5,
                     next_hops: vec![6],
                     src_node_id: 1,
                     group_id: 9,
                 },
                 GroupRoutingTableEntry {
-                    route_id: multicast_route_id(9, 7),
+                    route_id: 10_000_102,
+                    tree_id: 7,
                     next_hops: vec![9],
                     src_node_id: 1,
                     group_id: 9,
@@ -680,15 +485,19 @@ mod tests {
             ],
         );
         assert!(
-            !table.multicast_control_tree_cache.contains_key(&(1, 9)),
-            "control-tree cache should be invalidated when group routes are reinstalled"
+            table
+                .get_next_hops_by_flow_and_tree(flow_id, Some(2), None)
+                .is_err()
         );
 
         let updated = table
             .get_next_hops_by_flow(flow_id, None)
             .expect("updated multicast hop");
         assert_eq!(&updated[..], &[6]);
-        assert_eq!(table.multicast_control_tree_cache.get(&(1, 9)), Some(&5));
+        assert_eq!(
+            table.select(flow_id, None, None).unwrap().number,
+            10_000_103
+        );
     }
 
     #[test]
@@ -707,19 +516,22 @@ mod tests {
             1,
             vec![
                 GroupRoutingTableEntry {
-                    route_id: multicast_route_id(14, 5),
+                    route_id: 10_000_104,
+                    tree_id: 5,
                     next_hops: vec![50],
                     src_node_id: 1,
                     group_id: 14,
                 },
                 GroupRoutingTableEntry {
-                    route_id: multicast_route_id(14, 1),
+                    route_id: 10_000_105,
+                    tree_id: 1,
                     next_hops: vec![10],
                     src_node_id: 1,
                     group_id: 14,
                 },
                 GroupRoutingTableEntry {
-                    route_id: multicast_route_id(14, 3),
+                    route_id: 10_000_106,
+                    tree_id: 3,
                     next_hops: vec![30],
                     src_node_id: 1,
                     group_id: 14,
@@ -738,7 +550,10 @@ mod tests {
             .get_next_hops_by_flow(flow_id, None)
             .expect("multicast control-tree lookup should resolve");
         assert_eq!(&hops[..], &[10]);
-        assert_eq!(table.multicast_control_tree_cache.get(&(1, 14)), Some(&1));
+        assert_eq!(
+            table.select(flow_id, None, None).unwrap().number,
+            10_000_105
+        );
     }
 
     #[test]
@@ -757,13 +572,15 @@ mod tests {
             1,
             vec![
                 GroupRoutingTableEntry {
-                    route_id: multicast_route_id(12, 0),
+                    route_id: 10_000_107,
+                    tree_id: 0,
                     next_hops: vec![5],
                     src_node_id: 1,
                     group_id: 12,
                 },
                 GroupRoutingTableEntry {
-                    route_id: multicast_route_id(12, 1),
+                    route_id: 10_000_108,
+                    tree_id: 1,
                     next_hops: vec![6, 7],
                     src_node_id: 1,
                     group_id: 12,
@@ -782,7 +599,10 @@ mod tests {
             .get_next_hops_by_flow(flow_id, None)
             .expect("default tree should resolve");
         assert_eq!(&default_tree_hops[..], &[5]);
-        assert_eq!(table.multicast_control_tree_cache.get(&(1, 12)), Some(&0));
+        assert_eq!(
+            table.select(flow_id, None, None).unwrap().number,
+            10_000_107
+        );
 
         let explicit_tree_hops = table
             .get_next_hops_by_flow_and_tree(flow_id, Some(1), None)
@@ -805,7 +625,8 @@ mod tests {
             13,
             1,
             vec![GroupRoutingTableEntry {
-                route_id: multicast_route_id(13, 0),
+                route_id: 10_000_109,
+                tree_id: 0,
                 next_hops: vec![9],
                 src_node_id: 1,
                 group_id: 13,
@@ -896,7 +717,7 @@ mod tests {
         for flow in (4000..5000).map(unicast_flow) {
             if source.get_next_hop_by_flow(flow, None).unwrap() == 6 {
                 let hop = transit.get_next_hop_by_flow(flow, None).unwrap();
-                assert_eq!(source.cache[&flow], hop + 10);
+                assert_eq!(source.cache[&flow].number, hop + 10);
                 used[hop - 3] = true;
             }
         }
@@ -909,10 +730,12 @@ mod tests {
         let mut route = unicast_route(10, vec![2, 3]);
         table.install_routes(vec![route.clone()]);
         for flow in (4000..4064).map(unicast_flow) {
+            let mut hash = DefaultHasher::new();
+            hash.write(&flow.to_be_bytes());
             for _ in 0..2 {
                 assert_eq!(
                     &table.get_next_hops_by_flow(flow, None).unwrap()[..],
-                    &[route.next_hops[flow.hash(2)]]
+                    &[route.next_hops[(hash.finish() % 2) as usize]]
                 );
             }
         }
@@ -988,7 +811,8 @@ mod tests {
                 1,
                 1,
                 vec![GroupRoutingTableEntry {
-                    route_id: multicast_route_id(1, 0),
+                    route_id: 10_000_110,
+                    tree_id: 0,
                     next_hops: vec![2, 3],
                     src_node_id: 1,
                     group_id: 1,
@@ -999,12 +823,12 @@ mod tests {
             let key = RouteKey::Multicast {
                 src_node_id: 1,
                 group_id: 1,
-                tree_id: 0,
+                tree_id: Some(0),
             };
             assert!(table.available_routes.contains_key(&key));
             assert_eq!(table.available_routes.get(&key).unwrap().len(), 1);
-            let encoded = encode_multicast_route_id(multicast_route_id(1, 0));
-            assert_eq!(table.route_next_hop[&encoded].nodes, [2, 3]);
+            let number = 10_000_110;
+            assert_eq!(table.paths[&number].nodes, [2, 3]);
         }
 
         #[test]
@@ -1023,7 +847,8 @@ mod tests {
                 2,
                 1,
                 vec![GroupRoutingTableEntry {
-                    route_id: multicast_route_id(2, 0),
+                    route_id: 10_000_111,
+                    tree_id: 0,
                     next_hops: vec![2, 3],
                     src_node_id: 1,
                     group_id: 2,
@@ -1035,7 +860,8 @@ mod tests {
                 2,
                 1,
                 vec![GroupRoutingTableEntry {
-                    route_id: multicast_route_id(2, 1),
+                    route_id: 10_000_112,
+                    tree_id: 1,
                     next_hops: vec![2, 4],
                     src_node_id: 1,
                     group_id: 2,
@@ -1043,21 +869,21 @@ mod tests {
             );
 
             // Old route should be removed
-            let old_encoded = encode_multicast_route_id(multicast_route_id(2, 0));
-            assert!(table.route_next_hop.get(&old_encoded).is_none());
+            let old_number = 10_000_111;
+            assert!(table.paths.get(&old_number).is_none());
 
             // New route should be active
-            let encoded = encode_multicast_route_id(multicast_route_id(2, 1));
-            assert_eq!(table.route_next_hop[&encoded].nodes, [2, 4]);
+            let number = 10_000_112;
+            assert_eq!(table.paths[&number].nodes, [2, 4]);
 
             let key = RouteKey::Multicast {
                 src_node_id: 1,
                 group_id: 2,
-                tree_id: 1,
+                tree_id: Some(1),
             };
             let route_ids = table.available_routes.get(&key).unwrap();
             assert_eq!(route_ids.len(), 1);
-            assert_eq!(route_ids[0], encoded);
+            assert_eq!(route_ids[0], number);
         }
 
         #[test]
@@ -1076,7 +902,8 @@ mod tests {
                 4,
                 1,
                 vec![GroupRoutingTableEntry {
-                    route_id: multicast_route_id(4, 0),
+                    route_id: 10_000_113,
+                    tree_id: 0,
                     next_hops: vec![],
                     src_node_id: 1,
                     group_id: 4,
@@ -1121,7 +948,8 @@ mod tests {
                 10,
                 1,
                 vec![GroupRoutingTableEntry {
-                    route_id: multicast_route_id(10, 0),
+                    route_id: 10_000_114,
+                    tree_id: 0,
                     next_hops: vec![2, 3],
                     src_node_id: 1,
                     group_id: 10,
@@ -1133,7 +961,8 @@ mod tests {
                 20,
                 1,
                 vec![GroupRoutingTableEntry {
-                    route_id: multicast_route_id(20, 0),
+                    route_id: 10_000_115,
+                    tree_id: 0,
                     next_hops: vec![4, 5],
                     src_node_id: 1,
                     group_id: 20,
@@ -1236,7 +1065,7 @@ mod tests {
                 Some(RouteKey::Multicast {
                     src_node_id: 1,
                     group_id: 100,
-                    tree_id: 0
+                    tree_id: None
                 })
             );
         }
@@ -1258,13 +1087,15 @@ mod tests {
                 1,
                 vec![
                     GroupRoutingTableEntry {
-                        route_id: multicast_route_id(200, 1),
+                        route_id: 10_000_116,
+                        tree_id: 1,
                         next_hops: vec![3],
                         src_node_id: 1,
                         group_id: 200,
                     },
                     GroupRoutingTableEntry {
-                        route_id: multicast_route_id(200, 2),
+                        route_id: 10_000_117,
+                        tree_id: 2,
                         next_hops: vec![4],
                         src_node_id: 1,
                         group_id: 200,
@@ -1275,20 +1106,20 @@ mod tests {
             let key = RouteKey::Multicast {
                 src_node_id: 1,
                 group_id: 200,
-                tree_id: 1,
+                tree_id: Some(1),
             };
             let route_ids = table.available_routes.get(&key).unwrap();
             assert_eq!(route_ids.len(), 1);
-            let enc1 = encode_multicast_route_id(multicast_route_id(200, 1));
+            let enc1 = 10_000_116;
             assert_eq!(route_ids[0], enc1);
             let key_tree_2 = RouteKey::Multicast {
                 src_node_id: 1,
                 group_id: 200,
-                tree_id: 2,
+                tree_id: Some(2),
             };
             let route_ids_tree_2 = table.available_routes.get(&key_tree_2).unwrap();
             assert_eq!(route_ids_tree_2.len(), 1);
-            let enc2 = encode_multicast_route_id(multicast_route_id(200, 2));
+            let enc2 = 10_000_117;
             assert_eq!(route_ids_tree_2[0], enc2);
         }
 
@@ -1317,7 +1148,8 @@ mod tests {
                 500,
                 1,
                 vec![GroupRoutingTableEntry {
-                    route_id: multicast_route_id(500, 0),
+                    route_id: 10_000_118,
+                    tree_id: 0,
                     next_hops: vec![8, 9],
                     src_node_id: 1,
                     group_id: 500,
@@ -1360,7 +1192,8 @@ mod tests {
                 999,
                 1,
                 vec![GroupRoutingTableEntry {
-                    route_id: multicast_route_id(999, 0),
+                    route_id: 10_000_119,
+                    tree_id: 0,
                     next_hops: vec![10, 11, 12],
                     src_node_id: 1,
                     group_id: 999,
@@ -1383,42 +1216,40 @@ mod tests {
         #[test]
         fn copy_next_hops_rejects_invalid_nodes() {
             let result = RouteHops {
+                key: RouteKey::Unicast(1, 2),
                 nodes: vec![1, 2, INVALID, 4],
                 mode: RouteForwardingMode::Unicast,
             }
-            .for_flow(123, 1);
+            .for_label(123, 1);
 
             assert!(result.is_err());
             assert!(result.unwrap_err().contains("Route 123 invalid"));
         }
 
         #[test]
-        fn select_route_for_multicast_tree_is_deterministic_and_cached() {
-            let config = make_config(1);
-            let mut table = RoutingTable::new(config);
-
+        fn explicit_tree_uses_the_controller_number_for_every_flow() {
+            let mut table = RoutingTable::new(make_config(1));
             let key = RouteKey::Multicast {
                 src_node_id: 1,
                 group_id: 200,
-                tree_id: 3,
+                tree_id: Some(3),
             };
-            let encoded = encode_multicast_route_id(multicast_route_id(200, 3));
-            table.route_next_hop.insert(
-                encoded,
-                RouteHops {
-                    nodes: vec![42],
-                    mode: RouteForwardingMode::Multicast,
-                },
+            table.install_group_routes(
+                200,
+                1,
+                vec![GroupRoutingTableEntry {
+                    route_id: 10_000_009,
+                    tree_id: 3,
+                    src_node_id: 1,
+                    group_id: 200,
+                    next_hops: vec![42],
+                }],
             );
-
-            // Call multiple times to verify deterministic selection
-            let first = table.select_route_for_key(&key, 1);
-            let second = table.select_route_for_key(&key, 2);
-
-            assert_eq!(first, second, "Same key should select same route");
-            assert_eq!(first, Some(encoded));
-            assert_eq!(table.multicast_tree_cache.get(&(1, 200, 3)), Some(&encoded));
+            for flow in [1, 2] {
+                assert_eq!(table.select_route_for_key(&key, flow), Some(10_000_009));
+            }
         }
+
         #[test]
         fn pick_single_hop_chooses_from_multiple() {
             let hops = vec![10, 20, 30, 40, 50];

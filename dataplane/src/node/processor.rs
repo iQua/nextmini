@@ -1741,8 +1741,6 @@ impl Processor {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use nextmini_messages::MULTITREE_STRIDE;
-
     use super::*;
     use crate::node::scheduler::sched::SchedulerReaderMessage;
 
@@ -1945,7 +1943,8 @@ mod tests {
                 group_id: GROUP_ID,
                 src_node_id: 1,
                 routes: vec![GroupRoutingTableEntry {
-                    route_id: GROUP_ID * MULTITREE_STRIDE + usize::from(tree_id),
+                    route_id: 9_000_001,
+                    tree_id,
                     next_hops,
                     src_node_id: 1,
                     group_id: GROUP_ID,

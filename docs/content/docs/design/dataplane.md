@@ -55,18 +55,15 @@ Processor lanes receive route and group updates over a broadcast channel. The [m
 
 ## Processor Route Resolution
 
-Routing decisions are centralized in `RoutingTable`.
+Every processor worker and the connector keep their own routing table. The controller installs path numbers, endpoints and next hops by message. Upgrade all nodes and the controller together. The group route message now includes a separate `tree_id`.
 
-Route keys are derived from two inputs: extracted node IDs from a packet flow and local group-directory state. Unicast keys become `(src_node_id, dst_node_id)`. Group destination IPs are first mapped to `(src_node_id, group_id)` and then either include an explicit tree id or fall back to control-tree selection.
+An ordinary path uses its database `route_id`, from 1 to 8,388,607. The controller logs and skips other IDs. Keep the number when editing a path with `UPDATE`. Deleting and inserting routes consumes new numbers. A full mesh of 100 nodes uses 9,900 numbers per installation, so about 847 complete installations fit. Do not reuse numbers while nodes are running.
 
-For unicast, the first resolution result for a flow is cached, so subsequent packets from the same flow reuse the same route id.  
-For multicast, route selection is tree-aware: if a packet carries an explicit tree, that tree is used; if not, the table chooses tree 0 when available, otherwise the smallest installed tree for that `(src, group)` pair.
+The controller computes a group path as `8388608 + group_id * 256 + tree_id`. Group IDs run from 1 to 32,767 and tree IDs from 0 to 255. A tree keeps its number when its edges change. Nodes use the supplied number and tree ID directly.
 
-The routing table keeps two multicast caches, one for explicit tree selection and one for control-tree fallback. Both caches are invalidated when the corresponding route set is reinstalled, so new controller state becomes effective on the next lookup.
+For unicast, the table selects among routes for the source and destination using rendezvous hashing. It caches the path number and a 64-bit hash of the flow ID as the flow label. A unicast path with several next hops uses the label modulo the hop count. A path to multiple destinations sends a copy to every next hop.
 
-On success, unicast and processor-local multicast can return multiple next hops. The processor sends one copy per hop. In connector mode, `get_next_hop_by_flow` enforces the single-hop behavior needed by max mode, where each flow has one connection to one next hop.
-
-If resolution fails, the packet is intentionally dropped with a clear error path in logs. That is the design intent: forwarding only relies on control-plane-installed route state.
+For groups, the directory maps the destination address to a group ID. The table looks up the source, group and requested tree. With no tree specified it uses the lowest installed tree. A missing route drops the packet.
 
 ## Max mode
 

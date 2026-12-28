@@ -8,7 +8,7 @@ use tracing::{error, info, warn};
 
 use nextmini_messages::{
     ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupDirectoryEntry,
-    GroupRoutingTableEntry, MULTITREE_STRIDE, RoutingTableEntry,
+    GroupRoutingTableEntry, RoutingTableEntry,
 };
 
 use crate::node::config::LocalConfig;
@@ -643,8 +643,7 @@ impl ControllerToDataplaneReceiver {
         let mut seen = HashSet::new();
 
         for route in routes {
-            let tree_id = (route.route_id % MULTITREE_STRIDE) as u16;
-            let scope = TransportScope::Tree(tree_id);
+            let scope = TransportScope::Tree(route.tree_id);
             for &next_hop_id in &route.next_hops {
                 if next_hop_id == self.config.node_id {
                     continue;
@@ -889,8 +888,8 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use bytes::Bytes;
+    use nextmini_messages::GroupDirectoryEntry;
     use nextmini_messages::lossless_session::{self, LosslessSessionControl};
-    use nextmini_messages::{GroupDirectoryEntry, MULTITREE_STRIDE};
     use tokio::net::TcpListener;
     use tokio::time::{sleep, timeout};
 
@@ -1029,7 +1028,8 @@ mod tests {
             src_node_id: 1,
             routes: vec![GroupRoutingTableEntry {
                 group_id: 1,
-                route_id: MULTITREE_STRIDE,
+                route_id: 9_000_001,
+                tree_id: 0,
                 src_node_id: 1,
                 next_hops: vec![next_hop],
             }],
@@ -1318,7 +1318,8 @@ mod tests {
             group_ip,
         }];
         let routes = vec![GroupRoutingTableEntry {
-            route_id: GROUP_ID * MULTITREE_STRIDE,
+            route_id: 9_000_002,
+            tree_id: 0,
             next_hops: vec![RECEIVER_NODE_ID],
             src_node_id: SOURCE_NODE_ID,
             group_id: GROUP_ID,
@@ -1613,7 +1614,8 @@ mod tests {
                     src_node_id: 1,
                     routes: vec![GroupRoutingTableEntry {
                         group_id,
-                        route_id: group_id * MULTITREE_STRIDE,
+                        route_id: 9_000_000 + group_id,
+                        tree_id: 0,
                         src_node_id: 1,
                         next_hops: vec![1],
                     }],

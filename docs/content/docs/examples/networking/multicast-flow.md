@@ -45,14 +45,15 @@ SetGroupRoutes { group_id: 7, edges: [(1, 3), (1, 6)] }
 The controller stores the edges in `group_routes` and pushes `InstallGroupRoutes` to
 nodes referenced by the DAG.
 
-`SetGroupRoutes` installs tree `0`. The controller computes each route ID as `group_id * 65536 + tree_id`, so group `7` on tree `0` uses route `458752`. The source, node `1`, receives the following entry.
+`SetGroupRoutes` installs tree `0`. The controller computes each route ID as `8388608 + group_id * 256 + tree_id`, so group `7` on tree `0` uses route `8390400`. The source, node `1`, receives the following entry.
 
 ```
 InstallGroupRoutes {
     group_id: 7,
     src_node_id: 1,
     routes: [{
-        route_id: 458752,
+        route_id: 8390400,
+        tree_id: 0,
         next_hops: [3, 6],
         src_node_id: 1,
         group_id: 7
@@ -84,7 +85,8 @@ InstallGroupRoutes {
     group_id: 7,
     src_node_id: 1,
     routes: [{
-        route_id: 458752,
+        route_id: 8390400,
+        tree_id: 0,
         next_hops: [3],
         src_node_id: 1,
         group_id: 7

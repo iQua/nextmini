@@ -30,7 +30,7 @@ use tracing::{debug, error, info, warn};
 use anyhow::Result as AnyResult;
 use controller::tailnet;
 use nextmini_messages::{
-    ControllerToDataplane, DataplaneToController, GroupDirectoryEntry, GroupRouteTree,
+    ControllerToDataplane, DataplaneToController, GroupDirectoryEntry, GroupRouteTree, MAX_WIRE_ID,
 };
 
 use crate::addr::normalize_private_network_name;
@@ -180,6 +180,14 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
     else {
         anyhow::bail!("Expected StartUp with a node ID");
     };
+    if node_id > MAX_WIRE_ID {
+        let refusal = CloseFrame {
+            code: CloseCode::Policy,
+            reason: format!("node ID {node_id} exceeds {MAX_WIRE_ID}").into(),
+        };
+        timeout_at(deadline, socket.send(Message::Close(Some(refusal)))).await??;
+        return Ok(());
+    }
     let node = Node {
         id: i32::try_from(node_id)?,
         private_network_name: normalize_private_network_name(&private_network_name),
@@ -912,6 +920,44 @@ mod tests {
         let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
         node.send(request).await.unwrap();
         node
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_a_node_outside_the_path_header_before_saving() {
+        let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(database.local_addr().unwrap().port());
+        let context = context(PgPoolOptions::new().connect_lazy_with(options));
+        let mut node = join(&context, 16_777_216, "127.0.0.1:1").await;
+        tokio::select! {
+            _ = database.accept() => panic!("invalid node reached the database"),
+            reply = node.next() => assert!(matches!(reply, Some(Ok(Message::Close(Some(frame))))
+                if frame.code == CloseCode::Policy && frame.reason.contains("16777215"))),
+        }
+    }
+
+    #[cfg(feature = "postgres-tests")]
+    #[sqlx::test]
+    async fn hand_written_route_ids_cannot_enter_the_tree_range(
+        pool: Pool<Postgres>,
+    ) -> AnyResult<()> {
+        crate::db::apply_schema(&mut *pool.acquire().await?).await?;
+        sqlx::query(
+            "INSERT INTO routes (route_id, src_node_id, dst_node_id, edges)
+            VALUES (8388607,1,2,'[[1,2]]'), (8388608,1,2,'[[1,2]]')",
+        )
+        .execute(&pool)
+        .await?;
+        let message = db_sync::routes_for_node(db_sync::load_routes(&pool).await?, 1);
+        let ControllerToDataplane::InstallRoutes { routes } = message else {
+            unreachable!()
+        };
+        assert_eq!(
+            routes.iter().map(|r| r.route_id).collect::<Vec<_>>(),
+            [8_388_607]
+        );
+        Ok(())
     }
 
     #[tokio::test]
