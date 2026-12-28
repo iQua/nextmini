@@ -339,7 +339,13 @@ pub struct UserProfile {
 }
 
 #[derive(Serialize)]
-pub struct DnsConfig {}
+#[serde(rename_all = "PascalCase")]
+pub struct DnsConfig {
+    pub proxied: bool,
+    pub domains: Vec<String>,
+    // An empty resolver list keeps reverse lookups inside the client.
+    pub routes: BTreeMap<String, [(); 0]>,
+}
 
 #[derive(Serialize)]
 pub struct MapDebug {

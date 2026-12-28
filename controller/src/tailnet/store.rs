@@ -170,7 +170,7 @@ impl fmt::Debug for StoreError {
     }
 }
 
-fn check_host(host: &Hostinfo) -> Result<(), StoreError> {
+pub(super) fn check_host(host: &Hostinfo) -> Result<(), StoreError> {
     let valid = |s: &str, max| s.len() <= max && !s.contains(char::is_control);
     if valid(&host.hostname, 255)
         && valid(&host.os, 64)
@@ -339,7 +339,6 @@ pub async fn prepare_registration(
                     continue;
                 }
             }
-            warn_if_user_changed(&mut tx, &node, hash).await?;
             return Ok((Known(node), tx));
         }
         if req.old_node_key != NodeKey::default() {
@@ -356,9 +355,7 @@ pub async fn prepare_registration(
                 continue;
             }
             if let Some(row) = renewal? {
-                let node = device(row)?;
-                warn_if_user_changed(&mut tx, &node, hash).await?;
-                return Ok((Renewed(node), tx));
+                return Ok((Renewed(device(row)?), tx));
             }
         }
         let Some(hash) = hash else {
@@ -403,27 +400,6 @@ pub async fn prepare_registration(
     }
 }
 
-// A presented key can explain an operator mistake, but never changes a known owner.
-async fn warn_if_user_changed(
-    db: &mut PgConnection,
-    node: &Device,
-    hash: Option<[u8; 32]>,
-) -> sqlx::Result<()> {
-    if let Some(hash) = hash
-        && let Some(user) = sqlx::query_scalar::<_, String>(
-            "SELECT user_name FROM tailnet_auth_keys WHERE hash = $1 AND user_name <> $2",
-        )
-        .bind(hash)
-        .bind(&node.user_name)
-        .fetch_optional(db)
-        .await?
-    {
-        tracing::warn!(node_id = node.id, owner = ?node.user_name, requested_user = ?user,
-            "Keeping the existing tailnet owner. Log out before switching users");
-    }
-    Ok(())
-}
-
 /// The registry passes only changed short reports. Go omits an empty endpoint list.
 pub async fn update_reported(
     pool: &PgPool,
@@ -466,11 +442,41 @@ pub async fn delete_node(
     .await
 }
 
+pub(super) const REMOVALS: &str = "tailnet_removed";
+
+pub async fn remove_by_name(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<bool> {
+    // RETURNING sends the notification only for a deleted row, in the same transaction.
+    let result =
+        sqlx::query("DELETE FROM tailnet_nodes WHERE name = $1 RETURNING pg_notify($2, '')")
+            .bind(name)
+            .bind(REMOVALS)
+            .execute(db)
+            .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 pub async fn delete_ephemeral(db: impl PgExecutor<'_>, ids: &[i64]) -> sqlx::Result<Vec<i64>> {
     sqlx::query_scalar("DELETE FROM tailnet_nodes WHERE ephemeral AND id = ANY($1) RETURNING id")
         .bind(ids)
         .fetch_all(db)
         .await
+}
+
+#[cfg(all(test, feature = "postgres-tests"))]
+pub(super) async fn wait_for_blocked_query(lock: &mut PgConnection) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *lock)
+        .await?
+        {}
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+
+    Ok(())
 }
 
 #[cfg(test)]

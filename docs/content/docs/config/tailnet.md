@@ -1,6 +1,6 @@
 ---
 title: "Connect Tailscale clients"
-description: "Join standard Tailscale clients to Nextmini, configure a private relay and check connectivity."
+description: "Join Tailscale clients to Nextmini, reach machines by name, use Rex and manage membership."
 ---
 
 The controller lets standard Tailscale clients find and reach one another.
@@ -14,8 +14,11 @@ routes for the same addresses.
 
 ## Configure the controller
 
-Add this section to the controller's `config.toml`. Leave it out to keep the
-listener off. Use a separate port from the controller's WebSocket port.
+In the controller's `config.toml`, check the [PostgreSQL settings](/docs/config/controller#database-configuration)
+under `[db]` (`host`, `port`, `database`, `user` and `password`). Add the
+following section with a port separate from the controller's WebSocket
+port. Without `[tailnet]` the listener stays off and `controller tailnet-key`
+refuses to issue keys.
 
 ```toml
 [tailnet]
@@ -27,16 +30,24 @@ tls_key = "/etc/nextmini/key.pem"
 relays = "relays.json"
 ```
 
-Set `server_url` to the address clients use. Provide a PEM certificate chain
-for that host and the matching PEM private key. Clients must trust the
-issuer. Run `chmod 600` on the private key and keep the controller's data
-directory writable only by the controller account.
+Keep the controller and relay names outside `tailnet.internal`, which
+clients reserve for MagicDNS. Provide a PEM certificate chain for the
+host in `server_url` and run `chmod 600` on the matching PEM private key.
 
-The first start creates `key_file`, which holds the controller's Noise
-identity. Back it up separately from PostgreSQL. Keep the same file across
-restarts. If the file is empty, restore it from backup or delete it if no
-client has joined yet. Restore any other damaged file from a trusted backup.
-If startup reports unsafe permissions, restrict access to the owner.
+If a private CA signed the controller certificate, install the CA certificate
+in the system trust store on clients and the relay. On Linux you can also
+set `SSL_CERT_FILE` to the path of the PEM bundle in the environment of
+both `tailscaled` and `derper`. Without that trust, `tailscale up` can hang
+silently. Check the `tailscaled` log for the certificate error. A relay
+that cannot verify the controller refuses all new connections with the
+admission flags below.
+
+Create the directory for `key_file` before startup and allow only the
+controller account to write there. The first start creates the file,
+which holds the controller's Noise identity. Back it up separately from
+PostgreSQL and keep it across restarts. Restrict access with `chmod 600`.
+Restore a damaged file from a trusted backup. Delete an empty file only
+if no client has joined yet.
 
 For an isolated, trusted network, you can omit both TLS settings and use
 an HTTP URL with a private IP address, a loopback address or `localhost`.
@@ -45,35 +56,56 @@ outage, the client can switch to HTTPS on port 443 for other hosts. On
 plain HTTP, anyone who can alter the initial key lookup can impersonate
 the server and read join keys.
 
-The listener allows 600 connections, including at most 200 unregistered
-ones. **At most 600 machines can be online at once.** At either limit a
-new connection displaces the oldest unregistered connection from the IPv4
-address or IPv6 /64 with the most unregistered connections. If all 600
-connections are registered, the listener closes the newcomer.
-
-Each machine can hold one registered connection. When a new connection
-registers, the controller closes the previous one for that machine. A
-returning client counts as registered from its first valid map request.
-
-The listener allows 10 seconds through the handshake, 8 KiB of headers,
-64 KiB per request body and 16 simultaneous HTTP/2 streams per connection.
-It pings idle connections every 30 seconds. Failed or cancelled registrations
-and map requests with an unknown or mismatched node key incur a one-second
-delay. A busy registry returns HTTP 503 with `Retry-After: 1`.
-
 ## Configure a private relay
 
-Run your own `derper` and set `relays = "relays.json"` under `[tailnet]`.
-Paths are relative to the controller's working directory.
+Without `relays`, clients get **no relay and no STUN**. Even on the same
+LAN, Tailscale 1.104.7 clients can stay in `Starting` after receiving their
+addresses and peer lists. Configure a relay even if you expect a direct path.
 
-Without `relays`, clients get **no relay and no STUN**. Nextmini never
-adds Tailscale's public regions. Even on the same LAN, Tailscale 1.104.7
-clients can stay in `Starting` after receiving their addresses and peer
-lists. Configure a relay even if you expect a direct path.
+Nextmini never adds Tailscale's public relay regions. The stock client
+still contacts `log.tailscale.com` at startup and can ask Tailscale's
+public servers to resolve the controller's name if the initial HTTP
+connection fails. For the HTTPS setup above, set `TS_FORCE_NOISE_443=1`
+in the daemon's environment to skip that HTTP attempt and start
+`tailscaled --no-logs-no-support` to disable log uploads. Even with both
+settings, clients still ask Tailscale's public servers for the controller's
+name when the controller is unreachable or its name fails to resolve.
 
-Here is a Tailscale DERP map for a relay with a trusted certificate.
-Replace the example host name. Allow TCP to the DERP port and UDP to the
-STUN port.
+Choose one of the following `derper` commands. Replace the host names
+and allow TCP port 443 for DERP and UDP port 3478 for STUN. With a public
+name, this command uses Let's Encrypt and also listens on TCP port 80.
+
+```sh
+derper -hostname relay.example.com \
+  -verify-client-url https://control.example.com:8443/verify \
+  -verify-client-url-fail-open=false
+```
+
+For a self-signed relay, first put `relay.example.com.crt` and
+`relay.example.com.key` in `DIR`. From that directory, compute the
+certificate pin before writing `relays.json`.
+
+```sh
+openssl x509 -in relay.example.com.crt -outform der | sha256sum
+```
+
+Start the relay with the path to that directory in place of `DIR`.
+
+```sh
+derper -hostname relay.example.com -certmode manual -certdir DIR -http-port -1 \
+  -verify-client-url https://control.example.com:8443/verify \
+  -verify-client-url-fail-open=false
+```
+
+For each new connection `derper` asks the controller whether it knows the
+node key. The reply contains only `Allow`. Keep both admission flags so
+the relay refuses new connections while the controller is unreachable.
+Existing relay connections can continue.
+
+Save the DERP map as `relays.json` in the controller's working directory.
+For a self-signed relay, add `"CertName": "sha256-raw:HEX"` to the node,
+replacing `HEX` with the 64 lowercase hex digits from `sha256sum`.
+Update the pin and restart the controller when the certificate changes.
 
 ```json
 {
@@ -97,30 +129,14 @@ STUN port.
 The controller validates the whole file at startup. Keep it within 1 MiB.
 Use unique region IDs from 1 to 65535, matching node region IDs and unique
 node names. It also accepts `IPv4`, `IPv6`, `CertName` and `STUNOnly` on
-nodes. Set `STUNPort` to `-1` to disable STUN on a relay. For a self-signed
-relay certificate, set `CertName` to `sha256-raw:` followed by the 64 lowercase
-hex digits of the SHA-256 hash of its DER bytes. Update the pin and restart
-the controller when the certificate changes. Unknown fields stop startup.
-
-Set both admission flags on the relay. Use the controller's HTTPS origin
-and make sure the relay trusts its certificate.
-
-```sh
-derper -hostname relay.example.com \
-  -verify-client-url https://control.example.com:8443/verify \
-  -verify-client-url-fail-open=false
-```
-
-For each new connection `derper` asks the controller whether it knows the
-node key. The reply contains only `Allow`. The second flag makes the relay
-refuse new connections while the controller is unreachable. Existing relay
-connections can continue.
+nodes. Set `STUNPort` to `-1` to disable STUN on a relay. Unknown fields
+stop startup.
 
 ## Issue a key and join
 
-Run the command from the directory containing the controller's
-`config.toml`. The controller can stay running. Store the output in a new,
-private file and transfer it securely to the intended client.
+Start `controller` in the directory containing `config.toml`. From the
+same directory, issue a key while the controller runs. Store the output
+in a new, private file and transfer it securely to the intended client.
 
 ```sh
 umask 077
@@ -149,7 +165,7 @@ of the key file.
 tailscale up --login-server=https://control.example.com:8443 --auth-key=file:/path/to/alice.join
 ```
 
-## Check connectivity
+## Reach a machine by name
 
 Issue a second key and join a second client. Run `tailscale ip -4` on
 the second client. On the first, check `tailscale status` and run
@@ -157,16 +173,72 @@ the second client. On the first, check `tailscale status` and run
 an IP address and port. A relayed path shows `via DERP(lab)` for the
 example above.
 
-Clients get names such as `laptop.tailnet.internal.` in their maps.
-The controller adds a numeric suffix for duplicate names. It does not
-configure DNS or serve MagicDNS. Use the assigned addresses for connections.
+MagicDNS resolves short names like `laptop` from the peer list. A member
+can take a local machine's short name. The full name `laptop.tailnet.internal`
+always selects the tailnet machine. Other names use the existing resolvers.
+To keep system DNS unchanged, pass `--accept-dns=false` to `tailscale up`
+when joining or run `tailscale set --accept-dns=false` after joining.
 
-Query the database named in `[db]` to verify the node.
+To change the name, run `tailscale set --hostname=laptop` on the machine
+you want to rename. The controller numbers duplicates, for example
+`laptop-1`. The machine and its peers learn the assigned name. The old
+name stops resolving to that machine.
 
-```sql
-SELECT id, name, user_name, ephemeral, created_at
-FROM tailnet_nodes ORDER BY id;
+If `tailscale status` shows `userid:...` for a new user, check the name
+with `tailscale whois` and the peer's address. Tailscale 1.104.7 can
+keep showing the number until you restart `tailscaled` on that client.
+
+## Use Rex between machines
+
+Join both machines with separate keys issued for the same `--user`.
+Rex accepts that owner's machines by default. **Anyone who can join as
+that user can run commands on the user's Rex servers.**
+
+Once `tailscaled` is running and connected on the first machine, start
+Rex alongside it and check the listener.
+
+```sh
+rex server start --extra-listen tailnet://:7297
+rex server status
 ```
+
+On the second machine, use the first machine's address or MagicDNS name.
+
+```sh
+rex -S 100.64.0.1:7297 whoami --json
+rex -S laptop:7297 whoami --json
+```
+
+Avoid `rex server start --tailscale`. Its built-in node needs an HTTPS
+certificate that Nextmini does not issue. It consumes a single-use key
+and leaves a machine in the list. Check the assigned name with
+`controller tailnet-nodes`. If it is `rex`, run
+`controller tailnet-nodes --remove rex` and issue a fresh key for the
+standard Tailscale client.
+
+## List and remove machines
+
+Run `controller tailnet-nodes` in the directory containing `config.toml`.
+It reads PostgreSQL directly and shows each machine's name, IPv4 and IPv6
+addresses, user, ephemeral flag, join time and last known home relay.
+The database has no online status. Check `tailscale status` on a client
+to see which peers are online.
+
+To remove a machine, use its short name from the list.
+
+```sh
+controller tailnet-nodes --remove laptop
+```
+
+The command deletes the registration and notifies the running controller.
+The controller closes the machine's map stream and tells peers to forget
+it. New map requests with the old node key receive HTTP 404. The relay
+refuses new connections from that machine. **An existing relay connection
+stays open until the client or relay disconnects.** Removal leaves reusable
+join keys valid until expiry. Joining again creates a new registration
+with new addresses.
+
+## Restarts and outages
 
 The controller stores each node's last reported endpoints, discovery key
 and home relay. After a restart the first returning client receives its
@@ -174,10 +246,23 @@ peers with this information, even before those peers reconnect. The map
 shows a node online only while it has an open stream.
 
 If PostgreSQL goes offline, the running controller keeps serving peer maps
-and checking relay admission from its in-memory list. Known clients can
-reconnect by requesting a map. Clients that need to register must wait for
-PostgreSQL. If a commit fails, the controller returns HTTP 503 for new
-writes and pauses ephemeral node removal until it can reload the list.
+and checking relay admission from memory. A restarted `tailscaled`
+registers before requesting a map. It can reconnect during the outage if
+its machine key, node key and host name all match the controller's list.
+New machines, changed identities, renames and logouts need PostgreSQL.
+For an unchanged machine, the controller shares new endpoints and
+discovery keys from memory. It returns HTTP 503 for these reports so the
+client retries until PostgreSQL can save them. If a commit fails, the
+controller pauses writes and ephemeral removal until it can reload.
+
+After 60 seconds without a notification, the controller checks the
+listening connection for up to 10 seconds. It reloads the list after a
+successful check or after reconnecting. A silent disconnect can delay
+removal by up to 70 seconds plus the time to reconnect and reload.
+
+If the controller itself is down, a restarted client must wait for it.
+Nextmini omits `cache-network-maps` so a client cannot restart with a
+saved peer list that still trusts a removed machine.
 
 A client with a saved machine and node identity can reconnect with its
 spent join key. A fresh Tailscale 1.104.7 client needs its first map to save
@@ -189,3 +274,21 @@ case. The original registration remains in the database.
 A logout request deletes the node. Restarting the controller retains both
 nodes and join keys. Running `controller --reset-db` clears both tables
 along with the experiment. All clients must then join again.
+
+## Listener limits
+
+The listener allows 600 connections, including at most 200 unregistered
+ones. **At most 600 machines can be online at once.** At either limit a
+new connection displaces the oldest unregistered connection from the IPv4
+address or IPv6 /64 with the most unregistered connections. If all 600
+connections are registered, the listener closes the newcomer.
+
+Each machine can hold one registered connection. When a new connection
+registers, the controller closes the previous one for that machine. A
+returning client counts as registered from its first valid map request.
+
+The listener allows 10 seconds through the handshake, 8 KiB of headers,
+64 KiB per request body and 16 simultaneous HTTP/2 streams per connection.
+It pings idle connections every 30 seconds. Failed or cancelled registrations
+and map requests with an unknown or mismatched node key incur a one-second
+delay. A busy registry returns HTTP 503 with `Retry-After: 1`.

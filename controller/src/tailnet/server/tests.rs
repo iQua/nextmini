@@ -4,7 +4,7 @@ use crate::tailnet::noise::tests::client_handshake;
 use crate::tailnet::{
     frame,
     keys::{DiscoKey, NodeKey},
-    store::{self, KeyOptions},
+    store::{self, KeyOptions, wait_for_blocked_query},
 };
 use h2::{RecvStream, client::SendRequest};
 use serde_json::{Value, json};
@@ -394,7 +394,14 @@ async fn the_first_returning_machine_gets_a_complete_map_with_stored_peers(
     assert_eq!(first["Domain"], "tailnet.internal");
     assert_eq!(first["DERPMap"]["Regions"], json!({}));
     assert_eq!(first["Debug"]["DisableLogTail"], true);
-    assert!(first.get("DNSConfig").is_none());
+    let mut routes = json!({"0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa":[]});
+    for i in 64..128 {
+        routes[format!("{i}.100.in-addr.arpa")] = json!([]);
+    }
+    assert_eq!(
+        first["DNSConfig"],
+        json!({"Domains":["tailnet.internal"], "Proxied":true, "Routes":routes})
+    );
     assert_eq!(
         first["PacketFilters"]["base"],
         json!([{
@@ -441,6 +448,9 @@ async fn replacing_a_stream_preserves_online_status_until_the_last_stream_closes
     assert_eq!(peer["Name"], "travel.tailnet.internal.");
     assert_eq!(peer["HomeDERP"], 999);
     assert_eq!(peer["Endpoints"].as_array().unwrap().len(), 64);
+    let own = timeout(Duration::from_secs(5), read_map(&mut new)).await?;
+    assert_eq!(own["Node"]["Name"], peer["Name"]);
+    assert!(own.get("PeersRemoved").is_none());
     drop(new);
     assert_eq!(
         read_map(&mut changes).await["PeersChanged"][0]["Online"],
@@ -521,11 +531,140 @@ async fn relay_admission_only_confirms_current_node_keys(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn removal_during_a_pending_report_ends_the_stream_and_revokes_admission(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let b = join(&pool, endpoint, 2, "bob").await;
+    let mut stream = maps(&b, 2).await;
+    let old = read_map(&mut stream).await;
+    let mut observer = maps(&a, 1).await;
+    assert_eq!(read_map(&mut observer).await["Peers"][0]["Online"], true);
+    read_map(&mut stream).await;
+
+    let mut tx = pool.begin().await?;
+    assert!(store::remove_by_name(&mut *tx, "box-1").await?);
+    let body = json!({"NodeKey":NodeKey([2;32]), "OmitPeers":true, "Endpoints":["192.0.2.2:1234"]});
+    let saving = post(&b, MAP, serde_json::to_vec(&body)?);
+    tokio::pin!(saving);
+    tokio::select! {
+        result = wait_for_blocked_query(&mut tx) => result?,
+        _ = &mut saving => panic!("the report did not wait for removal"),
+    }
+    tx.commit().await?;
+    assert_eq!(saving.await.0, StatusCode::NOT_FOUND);
+    let removed = timeout(Duration::from_secs(5), read_map(&mut observer)).await?;
+    assert_eq!(removed["PeersRemoved"], json!([2]));
+    while let Some(chunk) = timeout(Duration::from_secs(5), stream.data()).await? {
+        assert!(chunk?.is_empty());
+    }
+    let req = json!({"NodeKey":NodeKey([2;32]), "Stream":true});
+    assert_eq!(
+        send(&b, MAP, serde_json::to_vec(&req)?).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    verify(
+        endpoint.0,
+        json!({"NodePublic":NodeKey([2;32])}).to_string(),
+        false,
+    )
+    .await;
+
+    let key = store::create_key(&pool, KeyOptions::new("bob"))
+        .await?
+        .into_string();
+    assert_eq!(
+        register(&b, request(3, &key), StatusCode::OK).await["MachineAuthorized"],
+        true
+    );
+    let new = read_map(&mut maps(&b, 3).await).await;
+    assert_eq!(new["Node"]["Name"], old["Node"]["Name"]);
+    assert_ne!(new["Node"]["Addresses"], old["Node"]["Addresses"]);
+    Ok(())
+}
+
+#[sqlx::test]
+async fn losing_the_listener_reloads_missed_offline_removals(pool: PgPool) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    drop(join(&pool, endpoint, 2, "bob").await);
+    let mut observer = maps(&a, 1).await;
+    assert_eq!(read_map(&mut observer).await["Peers"][0]["Online"], false);
+    sqlx::query("DELETE FROM tailnet_nodes WHERE id=2")
+        .execute(&pool)
+        .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname=current_database() AND query LIKE 'LISTEN%tailnet_removed%'"
+        )
+        .fetch_one(&pool)
+        .await?
+    );
+    let removed = timeout(Duration::from_secs(5), read_map(&mut observer)).await?;
+    assert_eq!(removed["PeersRemoved"], json!([2]));
+    Ok(())
+}
+
+#[sqlx::test]
+async fn only_an_unchanged_identity_can_restart_without_postgres(pool: PgPool) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    drop(join(&pool, endpoint, 1, "alice").await);
+    pool.close().await;
+    let c = client(endpoint, 1).await;
+    let answer = register(&c, request(1, "spent"), StatusCode::OK).await;
+    assert_eq!(answer["Login"]["LoginName"], "alice");
+    assert_eq!(read_map(&mut maps(&c, 1).await).await["Node"]["ID"], 1);
+    let mut invalid = request(1, "");
+    invalid["Hostinfo"]["OS"] = json!("x".repeat(65));
+    register(&c, invalid, StatusCode::BAD_REQUEST).await;
+    let mut renamed = request(1, "");
+    renamed["Hostinfo"]["Hostname"] = json!("different");
+    let mut rotated = request(2, "");
+    rotated["OldNodeKey"] = json!(NodeKey([1; 32]));
+    let mut logout = request(1, "");
+    logout["Expiry"] = json!("1970-01-01T00:00:01Z");
+    for change in [renamed, rotated, logout] {
+        register(&c, change, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+    let other = client(endpoint, 2).await;
+    for n in [1, 2] {
+        register(&other, request(n, ""), StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+async fn a_restarting_client_can_advertise_a_new_endpoint_while_postgres_is_away(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let b = join(&pool, endpoint, 2, "bob").await;
+    let mut observer = maps(&a, 1).await;
+    read_map(&mut observer).await;
+    pool.close().await;
+    let report = json!({"NodeKey":NodeKey([2;32]), "DiscoKey":DiscoKey([3;32]),
+                        "OmitPeers":true, "Endpoints":["192.0.2.2:1234"]});
+    // Even the repeat needs a retry until PostgreSQL can save it.
+    for _ in 0..2 {
+        let answer = send(&b, MAP, serde_json::to_vec(&report)?).await;
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let map = timeout(Duration::from_secs(5), read_map(&mut observer)).await?;
+    let peer = &map["PeersChanged"][0];
+    assert_eq!(peer["Endpoints"][0], "192.0.2.2:1234");
+    assert!(peer["DiscoKey"] == report["DiscoKey"]);
+    Ok(())
+}
+
+#[sqlx::test]
 async fn a_pending_reload_serves_maps_and_relay_admission_but_refuses_writes(
     pool: PgPool,
 ) -> Result<()> {
     let db = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
+        .max_connections(2) // One listener and one connection for writes and reloads.
         .connect_with((*pool.connect_options()).clone())
         .await?;
     let endpoint = listen(&db).await;
@@ -552,7 +691,7 @@ async fn a_pending_reload_serves_maps_and_relay_admission_but_refuses_writes(
     let failed = send(&b, MAP, update.clone());
     tokio::pin!(failed);
     tokio::select! {
-        result = wait_for_blocked_write(&mut lock) => result?,
+        result = wait_for_blocked_query(&mut lock) => result?,
         _ = &mut failed => panic!("report did not reach PostgreSQL"),
     }
     // Queue for the registry's only connection before letting COMMIT fail.
@@ -704,22 +843,6 @@ async fn one_grant_wins_and_all_bad_keys_get_the_same_delayed_error(
     Ok(())
 }
 
-async fn wait_for_blocked_write(lock: &mut sqlx::PgConnection) -> Result<()> {
-    timeout(Duration::from_secs(5), async {
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
-             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-        )
-        .fetch_one(&mut *lock)
-        .await?
-        {}
-        Ok::<_, sqlx::Error>(())
-    })
-    .await??;
-
-    Ok(())
-}
-
 #[sqlx::test]
 async fn a_returning_client_is_protected_while_its_first_short_report_is_saving(
     pool: PgPool,
@@ -734,7 +857,7 @@ async fn a_returning_client_is_protected_while_its_first_short_report_is_saving(
     let saving = report(&returning, 999);
     tokio::pin!(saving);
     tokio::select! {
-        result = wait_for_blocked_write(&mut lock) => result?,
+        result = wait_for_blocked_query(&mut lock) => result?,
         _ = &mut saving => panic!("the report did not reach PostgreSQL"),
     }
     let mut extra = TcpStream::connect(endpoint.0).await?;
@@ -760,7 +883,7 @@ async fn cancelling_a_busy_registration_delays_the_next_on_that_connection(
     let (_pending, mut body) = client.send_request(req, false)?;
     let join = json!({"NodeKey":NodeKey([1;32])});
     body.send_data(serde_json::to_vec(&join)?.into(), true)?;
-    wait_for_blocked_write(&mut lock).await?;
+    wait_for_blocked_query(&mut lock).await?;
 
     // The first write still holds the machine busy, so the next reply has no delay of its own.
     let start = std::time::Instant::now();
@@ -798,7 +921,7 @@ async fn cut(pool: PgPool, during_commit: bool) -> anyhow::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(42)")
         .execute(&mut *tx)
         .await?;
-    let (actor, task) = Tailnet::spawn(pool.clone(), Default::default());
+    let (actor, task) = Tailnet::spawn(pool.clone(), Default::default(), None);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let server = ServerKey::generate()?;
     let endpoint = (listener.local_addr()?, server.public());
