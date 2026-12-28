@@ -5,10 +5,11 @@ use std::error::Error;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use sqlx::PgPool;
 use sqlx::postgres::PgListener;
+use sqlx::{Executor, PgPool};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
 use tracing::{error, info, warn};
 
 use super::keys::{MachineKey, NodeKey};
@@ -184,7 +185,12 @@ async fn subscribe(pool: &PgPool) -> sqlx::Result<PgListener> {
 
 async fn next_removal(pool: &PgPool, listener: Option<PgListener>) -> Option<PgListener> {
     if let Some(mut listener) = listener {
-        return match listener.try_recv().await {
+        let Ok(received) = timeout(Duration::from_secs(60), listener.try_recv()).await else {
+            // A dead host may never close the socket. Probe the idle listener, then reload.
+            let alive = timeout(Duration::from_secs(10), listener.execute("SELECT 1")).await;
+            return matches!(alive, Ok(Ok(_))).then_some(listener);
+        };
+        return match received {
             Ok(Some(_)) => Some(listener),
             Ok(None) => None,
             Err(e) => {
@@ -630,6 +636,39 @@ mod tests {
         assert_eq!(observer.fetch(&actor).await.unwrap().peers_removed, [2]);
         assert!(!actor.known(NodeKey([2; 32]), None).await);
         assert_eq!(store::load_nodes(&pool).await?.len(), 1);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn a_silent_listener_is_replaced_and_missed_removals_are_reloaded(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        drop(members(&pool, 3).await?);
+        let mut listener = subscribe(&pool).await?;
+        // Hold the backend in a query. It can neither send notifications nor reply to a probe.
+        let mut tx = pool.begin().await?;
+        let lock = "SELECT pg_advisory_xact_lock(42)";
+        tx.execute(lock).await?;
+        tokio::select! {
+            _ = listener.execute(lock) => panic!("the listener did not block"),
+            result = store::wait_for_blocked_query(&mut tx) => result?,
+        }
+        let maps = Maps::new(store::load_nodes(&pool).await?, Default::default());
+        let (actor, _) = Tailnet::spawn(pool.clone(), maps, Some(listener));
+        let mut observer = open(&actor, 1).await;
+        assert_eq!(observer.fetch(&actor).await.unwrap().peers.len(), 2);
+        assert!(store::remove_by_name(&pool, "node2").await?);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(actor.known(NodeKey([2; 32]), None).await);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+        timeout(Duration::from_secs(5), observer.wake.recv()).await?;
+        assert_eq!(observer.fetch(&actor).await.unwrap().peers_removed, [2]);
+        // The old backend is still blocked. Only a fresh LISTEN can get this one.
+        assert!(store::remove_by_name(&pool, "node3").await?);
+        timeout(Duration::from_secs(5), observer.wake.recv()).await?;
+        assert_eq!(observer.fetch(&actor).await.unwrap().peers_removed, [3]);
         Ok(())
     }
 

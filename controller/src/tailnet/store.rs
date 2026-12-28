@@ -489,6 +489,23 @@ pub async fn delete_ephemeral(db: impl PgExecutor<'_>, ids: &[i64]) -> sqlx::Res
         .await
 }
 
+#[cfg(all(test, feature = "postgres-tests"))]
+pub(super) async fn wait_for_blocked_query(lock: &mut PgConnection) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *lock)
+        .await?
+        {}
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,7 +4,7 @@ use crate::tailnet::noise::tests::client_handshake;
 use crate::tailnet::{
     frame,
     keys::{DiscoKey, NodeKey},
-    store::{self, KeyOptions},
+    store::{self, KeyOptions, wait_for_blocked_query},
 };
 use h2::{RecvStream, client::SendRequest};
 use serde_json::{Value, json};
@@ -549,7 +549,7 @@ async fn removal_during_a_pending_report_ends_the_stream_and_revokes_admission(
     let saving = post(&b, MAP, serde_json::to_vec(&body)?);
     tokio::pin!(saving);
     tokio::select! {
-        result = wait_for_blocked_write(&mut tx) => result?,
+        result = wait_for_blocked_query(&mut tx) => result?,
         _ = &mut saving => panic!("the report did not wait for removal"),
     }
     tx.commit().await?;
@@ -691,7 +691,7 @@ async fn a_pending_reload_serves_maps_and_relay_admission_but_refuses_writes(
     let failed = send(&b, MAP, update.clone());
     tokio::pin!(failed);
     tokio::select! {
-        result = wait_for_blocked_write(&mut lock) => result?,
+        result = wait_for_blocked_query(&mut lock) => result?,
         _ = &mut failed => panic!("report did not reach PostgreSQL"),
     }
     // Queue for the registry's only connection before letting COMMIT fail.
@@ -843,22 +843,6 @@ async fn one_grant_wins_and_all_bad_keys_get_the_same_delayed_error(
     Ok(())
 }
 
-async fn wait_for_blocked_write(lock: &mut sqlx::PgConnection) -> Result<()> {
-    timeout(Duration::from_secs(5), async {
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
-             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-        )
-        .fetch_one(&mut *lock)
-        .await?
-        {}
-        Ok::<_, sqlx::Error>(())
-    })
-    .await??;
-
-    Ok(())
-}
-
 #[sqlx::test]
 async fn a_returning_client_is_protected_while_its_first_short_report_is_saving(
     pool: PgPool,
@@ -873,7 +857,7 @@ async fn a_returning_client_is_protected_while_its_first_short_report_is_saving(
     let saving = report(&returning, 999);
     tokio::pin!(saving);
     tokio::select! {
-        result = wait_for_blocked_write(&mut lock) => result?,
+        result = wait_for_blocked_query(&mut lock) => result?,
         _ = &mut saving => panic!("the report did not reach PostgreSQL"),
     }
     let mut extra = TcpStream::connect(endpoint.0).await?;
@@ -899,7 +883,7 @@ async fn cancelling_a_busy_registration_delays_the_next_on_that_connection(
     let (_pending, mut body) = client.send_request(req, false)?;
     let join = json!({"NodeKey":NodeKey([1;32])});
     body.send_data(serde_json::to_vec(&join)?.into(), true)?;
-    wait_for_blocked_write(&mut lock).await?;
+    wait_for_blocked_query(&mut lock).await?;
 
     // The first write still holds the machine busy, so the next reply has no delay of its own.
     let start = std::time::Instant::now();
