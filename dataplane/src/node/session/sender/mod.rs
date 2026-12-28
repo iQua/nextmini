@@ -305,11 +305,6 @@ impl SenderShared {
         ctrl_rx: &mut mpsc::Receiver<InboundFrame>,
         mode: &mut M,
     ) -> bool {
-        if self.active_quorum.configured_len() == 0 {
-            self.freeze_active_quorum();
-            return true;
-        }
-
         let deadline = Instant::now() + self.ready_grace;
         let mut next_manifest_at = Instant::now();
 
@@ -335,6 +330,14 @@ impl SenderShared {
             }
         }
 
+        if self.active_quorum_is_empty() {
+            warn!(
+                session_id = self.session.session_id,
+                missing = ?self.receiver_ids,
+                "Lossless sender aborted because no receivers sent Ready"
+            );
+            return false;
+        }
         if self.active_quorum.active_members().len() < self.active_quorum.configured_len() {
             let missing = self
                 .active_quorum
@@ -920,7 +923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_byte_sender_completes_immediately_when_ready_grace_freezes_empty_quorum() {
+    async fn zero_byte_sender_aborts_when_no_receiver_is_ready() {
         let processors = ProcessorHandle::new(LocalConfig {
             node_id: 0,
             n_nodes: 1,
@@ -963,7 +966,7 @@ mod tests {
             })
             .await
             .expect("sender task should finish"),
-            SessionOutcome::Completed
+            SessionOutcome::Aborted
         );
     }
 

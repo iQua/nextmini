@@ -829,7 +829,7 @@ impl Default for LosslessConfig {
             default_block_size: 8500,
             session_mode: LosslessRuntimeSessionMode::Plain,
             data_bucket: None,
-            ready_grace_ms: 1500,
+            ready_grace_ms: 15_000,
             peer_report_timeout_ms: 15_000,
             fec_enabled: false,
             fec_default_symbols_per_block: 32,
@@ -1405,6 +1405,7 @@ mod tests {
         let lossless = cfg.lossless_runtime_config;
 
         assert_eq!(lossless.default_block_size, 8500);
+        assert_eq!(lossless.ready_grace_ms, 15_000);
         assert_eq!(lossless.session_mode, LosslessRuntimeSessionMode::Plain);
         assert!(
             !lossless.fec_enabled,

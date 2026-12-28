@@ -14,7 +14,7 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 | `default_block_size` | `8500` | Block size in bytes for controller-managed transfers. |
 | `session_mode` | `"plain"` | Cloudcast (`"cloudcast"`) stripes plain blocks across trees. With `"plain"` or `"fec"`, the `fec_enabled` flag selects the wire mode. |
 | `data_bucket` | Omitted | Optional pacing table with `rate` in bytes per second and `bucket_size` in bytes. |
-| `ready_grace_ms` | `1500` | Maximum wait for configured receivers to send `Ready` before the sender fixes the participant list. |
+| `ready_grace_ms` | `15000` | Maximum time in milliseconds to wait for configured receivers to send `Ready`. |
 | `peer_report_timeout_ms` | `15000` | Time in milliseconds before the sender aborts a round with missing receiver reports. |
 | `fec_enabled` | `false` | Enable RaptorQ forward error correction (FEC) on senders and receivers. A receiver with this disabled rejects FEC manifests. |
 | `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block, from 1 to 56,403. |
@@ -56,7 +56,7 @@ For a multi-tree example, see [ns-lossless](/docs/examples/networking/ns-lossles
 Version 8 uses four control messages, defined in `messages/src/lossless_session/types.rs`.
 
 1. The sender advertises a `Manifest` with the block size, total bytes, block count and wire mode. Each receiver that accepts it replies with `Ready`.
-2. The sender begins once all configured receivers are ready or the grace period expires. Only receivers that replied in time participate in feedback for the session.
+2. The sender starts as soon as all receivers are ready. If the wait expires (15 seconds by default), it logs the missing receiver IDs and proceeds only with the receivers that replied in time. If none replied, the transfer fails without sending data. A receiver that misses the last manifest waits for the next transfer with the same session ID or until its own timeout expires.
 3. The sender transmits `BlockData` in plain and Cloudcast sessions, or `BlockSymbol` in FEC sessions. It marks the end of the round with `SourceDone` and a round ID.
 4. Each participating receiver replies with `Need` for that round. It reports completion, missing block ranges for plain data, or the number of additional symbols needed per FEC block. A plain receiver reports up to 255 missing ranges per round and checks for remaining gaps in the next round.
 5. Plain and FEC senders run repair rounds until receivers report completion. A missing report can trigger another `SourceDone` before the timeout.

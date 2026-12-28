@@ -25,8 +25,10 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::server::TlsStream;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::protocol::{
+    CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode,
+};
+use tokio_tungstenite::{accept_async_with_config, tungstenite::Message};
 use tokio_util::either::Either;
 use tracing::{debug, error, info, warn};
 
@@ -177,14 +179,7 @@ async fn main() -> AnyResult<()> {
         let tls = tls.clone();
         tokio::spawn(async move {
             let result: AnyResult<()> = async {
-                let socket = timeout(FRAME_TIMEOUT, async {
-                    let stream = match tls {
-                        Some(tls) => Either::Right(tls.accept(stream).await?),
-                        None => Either::Left(stream),
-                    };
-                    accept_async(stream).await
-                })
-                .await??;
+                let socket = timeout(FRAME_TIMEOUT, accept(stream, tls)).await??;
                 handle_connection(socket, context).await
             }
             .await;
@@ -193,6 +188,19 @@ async fn main() -> AnyResult<()> {
             }
         });
     }
+}
+
+async fn accept(stream: TcpStream, tls: Option<tokio_rustls::TlsAcceptor>) -> AnyResult<Socket> {
+    const STARTUP_LIMIT: usize = 4096;
+    let stream = match tls {
+        Some(tls) => Either::Right(tls.accept(stream).await?),
+        None => Either::Left(stream),
+    };
+    let config = WebSocketConfig::default()
+        .read_buffer_size(STARTUP_LIMIT)
+        .max_frame_size(Some(STARTUP_LIMIT))
+        .max_message_size(Some(STARTUP_LIMIT));
+    Ok(accept_async_with_config(stream, Some(config)).await?)
 }
 
 async fn refuse(mut socket: Socket, deadline: Instant, reason: String) -> AnyResult<()> {
@@ -254,6 +262,9 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         return refuse(socket, deadline, reason).await;
     };
 
+    // Nodes wait for our StartUp before sending reports, so no report is buffered
+    // in the registration decoder. Restore the normal limits on the same stream.
+    let mut socket = Socket::from_raw_socket(socket.into_inner(), Role::Server, None).await;
     let result = serve(&mut socket, &context, &mut session, deadline, point).await;
     context.nodes.leave(session.key).await;
     info!("Connection closed for node {node_id}.");
@@ -958,15 +969,55 @@ mod tests {
         Ok(())
     }
 
-    async fn open(context: &ConnectionContext) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+    async fn sockets() -> (WebSocketStream<MaybeTlsStream<TcpStream>>, Socket) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (node, stream) = tokio::join!(connect_async(url), async {
-            accept_async(Either::Left(listener.accept().await.unwrap().0)).await
+            accept(listener.accept().await.unwrap().0, None).await
         });
-        let (node, _) = node.unwrap();
-        tokio::spawn(handle_connection(stream.unwrap(), context.clone()));
+        (node.unwrap().0, stream.unwrap())
+    }
+
+    async fn open(context: &ConnectionContext) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+        let (node, stream) = sockets().await;
+        tokio::spawn(handle_connection(stream, context.clone()));
         node
+    }
+
+    #[tokio::test]
+    async fn registration_limits_frames_and_fragmented_messages() -> AnyResult<()> {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+        use tokio_tungstenite::tungstenite::{Error, protocol::frame::Frame};
+        let (mut node, mut socket) = sockets().await;
+        for (kind, last) in [(Data::Binary, false), (Data::Continue, true)] {
+            let frame = Frame::message(vec![0; 2049], OpCode::Data(kind), last);
+            node.send(Message::Frame(frame)).await?;
+        }
+        assert!(matches!(socket.next().await, Some(Err(Error::Capacity(_)))));
+        assert_eq!(socket.get_config().max_frame_size, Some(4096));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invite_port_refuses_tls12() -> AnyResult<()> {
+        use tokio_rustls::rustls::{self, ClientConfig, RootCertStore, crypto::aws_lc_rs};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let stream = TcpStream::connect(listener.local_addr()?).await?;
+        let tls = Signer::generate()?.acceptor()?;
+        let config = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_protocol_versions(&[&rustls::version::TLS12])?
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let client = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let (server, result) = tokio::join!(
+            accept(listener.accept().await?.0, Some(tls)),
+            client.connect("localhost".try_into()?, stream)
+        );
+        assert!(server.is_err());
+        let error = result.unwrap_err();
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::ProtocolVersion);
+        assert_eq!(error.get_ref().and_then(|e| e.downcast_ref()), Some(&alert));
+        Ok(())
     }
 
     #[tokio::test]
@@ -1266,6 +1317,7 @@ mod tests {
         ).fetch_one(&db_pool).await?;
         let context = context(db_pool.clone());
         let mut node = join(&context, 1, "127.0.0.1:1").await;
+        read_control(&mut node).await;
         let start = DataplaneToController::UserFlowStart {
             flows: vec![nextmini_messages::UserFlowStart {
                 controller_id: id,
@@ -1382,6 +1434,7 @@ mod tests {
         let mut one = join(&context, 1, "192.0.2.1:1").await;
         let mut two = join(&context, 2, "192.0.2.2:2").await;
         for (node_id, socket) in [(1, &mut one), (2, &mut two)] {
+            assert!(matches!(read_control(socket).await, StartUp { .. }));
             let ready = DataplaneToController::NodeTopologyReady { node_id };
             socket
                 .send(Message::binary(rmp_serde::to_vec(&ready)?))
@@ -1567,13 +1620,7 @@ mod tests {
 
     #[tokio::test]
     async fn reading_the_next_frame_flushes_the_automatic_pong() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let (node, controller) = tokio::join!(connect_async(url), async {
-            accept_async(listener.accept().await.unwrap().0).await
-        });
-        let (mut node, _) = node.unwrap();
-        let mut controller = controller.unwrap();
+        let (mut node, mut controller) = sockets().await;
         let counter = 19u64.to_be_bytes().to_vec();
         node.send(Message::Ping(counter.clone().into()))
             .await
@@ -1659,7 +1706,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_blocked_socket_write_cannot_hold_the_node_id() {
-        use tokio_tungstenite::tungstenite::protocol::Role;
         let (stream, _stalled) = tokio::io::duplex(1);
         let mut socket = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
         let (tx, mut rx) = mpsc::channel(1);
