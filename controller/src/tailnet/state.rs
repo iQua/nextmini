@@ -251,10 +251,12 @@ async fn run(
     let mut counts = HashMap::new();
     let mut busy = HashSet::new();
     let mut writes = FuturesUnordered::new();
+    let mut owner_checks = FuturesUnordered::new();
     let mut ended = FuturesUnordered::new();
     let mut closed = false;
     let mut reload = false;
     let listen = listener.is_some();
+    let mut database_offline = false;
     let mut snapshot = std::pin::pin!(reload_nodes(&pool));
     let mut removal = std::pin::pin!(next_removal(&pool, listener));
     loop {
@@ -264,15 +266,19 @@ async fn run(
                     // Reload after LISTEN resumes too, to cover missed notifications.
                     reload = true;
                     snapshot.set(reload_nodes(&pool));
+                } else {
+                    database_offline = true;
                 }
                 removal.set(next_removal(&pool, listener));
                 continue;
             }
+            Some(_) = owner_checks.next() => continue,
             // A broken COMMIT can have succeeded. Drain writes, then keep serving
             // the current list while the same reload progresses across requests.
             nodes = &mut snapshot, if !closed && reload && writes.is_empty() => {
                 maps.reconcile(nodes);
                 reload = false;
+                database_offline = false;
                 snapshot.set(reload_nodes(&pool));
                 continue;
             }
@@ -330,6 +336,32 @@ async fn run(
         if job.cancelled() {
             continue;
         }
+        if let Operation::Register(req) = &job.op
+            && !busy.contains(&job.machine)
+            && let Some(node) = maps.find(req.node_key)
+            && node.machine_key == job.machine
+            && let Some(host) = &req.hostinfo
+            && host.hostname == node.reported.hostinfo.hostname
+        {
+            if store::check_host(host).is_err() {
+                job.answer(Answer::Invalid);
+                continue;
+            }
+            // A presented join key cannot change ownership. Bound the optional
+            // mismatch checks and never wait for one to answer a login.
+            if !database_offline
+                && owner_checks.len() < 4
+                && let Some(hash) = store::auth_hash(req)
+            {
+                let node = node.clone();
+                let pool = &pool;
+                owner_checks.push(async move {
+                    store::warn_if_user_changed(pool, &node, Some(hash)).await
+                });
+            }
+            job.answer(Answer::Registered(node.user_name.clone()));
+            continue;
+        }
         if let Operation::Map(req) = &job.op {
             let Some(node) = maps
                 .find(req.node_key)
@@ -354,6 +386,19 @@ async fn run(
                 continue;
             }
             match node.reported.updated(job.cap, req) {
+                // A restart can send new endpoints and a disco key before opening
+                // its stream. Share those now, but ask for a retry until durable.
+                Ok(report) if database_offline => {
+                    if report.hostinfo.hostname == node.reported.hostinfo.hostname
+                        && report != node.reported
+                    {
+                        let mut node = node.clone();
+                        node.reported = report;
+                        maps.insert(node);
+                    }
+                    job.answer(Answer::Busy);
+                    continue;
+                }
                 Ok(report) if report == node.reported => {
                     job.answer(Answer::Reported);
                     continue;

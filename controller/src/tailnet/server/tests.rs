@@ -608,6 +608,58 @@ async fn losing_the_listener_reloads_missed_offline_removals(pool: PgPool) -> Re
 }
 
 #[sqlx::test]
+async fn only_an_unchanged_identity_can_restart_without_postgres(pool: PgPool) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    drop(join(&pool, endpoint, 1, "alice").await);
+    pool.close().await;
+    let c = client(endpoint, 1).await;
+    let answer = register(&c, request(1, "spent"), StatusCode::OK).await;
+    assert_eq!(answer["Login"]["LoginName"], "alice");
+    assert_eq!(read_map(&mut maps(&c, 1).await).await["Node"]["ID"], 1);
+    let mut invalid = request(1, "");
+    invalid["Hostinfo"]["OS"] = json!("x".repeat(65));
+    register(&c, invalid, StatusCode::BAD_REQUEST).await;
+    let mut renamed = request(1, "");
+    renamed["Hostinfo"]["Hostname"] = json!("different");
+    let mut rotated = request(2, "");
+    rotated["OldNodeKey"] = json!(NodeKey([1; 32]));
+    let mut logout = request(1, "");
+    logout["Expiry"] = json!("1970-01-01T00:00:01Z");
+    for change in [renamed, rotated, logout] {
+        register(&c, change, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+    let other = client(endpoint, 2).await;
+    for n in [1, 2] {
+        register(&other, request(n, ""), StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+async fn a_restarting_client_can_advertise_a_new_endpoint_while_postgres_is_away(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let b = join(&pool, endpoint, 2, "bob").await;
+    let mut observer = maps(&a, 1).await;
+    read_map(&mut observer).await;
+    pool.close().await;
+    let report = json!({"NodeKey":NodeKey([2;32]), "DiscoKey":DiscoKey([3;32]),
+                        "OmitPeers":true, "Endpoints":["192.0.2.2:1234"]});
+    // Even the repeat needs a retry until PostgreSQL can save it.
+    for _ in 0..2 {
+        let answer = send(&b, MAP, serde_json::to_vec(&report)?).await;
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let map = timeout(Duration::from_secs(5), read_map(&mut observer)).await?;
+    let peer = &map["PeersChanged"][0];
+    assert_eq!(peer["Endpoints"][0], "192.0.2.2:1234");
+    assert!(peer["DiscoKey"] == report["DiscoKey"]);
+    Ok(())
+}
+
+#[sqlx::test]
 async fn a_pending_reload_serves_maps_and_relay_admission_but_refuses_writes(
     pool: PgPool,
 ) -> Result<()> {

@@ -170,7 +170,7 @@ impl fmt::Debug for StoreError {
     }
 }
 
-fn check_host(host: &Hostinfo) -> Result<(), StoreError> {
+pub(super) fn check_host(host: &Hostinfo) -> Result<(), StoreError> {
     let valid = |s: &str, max| s.len() <= max && !s.contains(char::is_control);
     if valid(&host.hostname, 255)
         && valid(&host.os, 64)
@@ -305,6 +305,13 @@ pub enum Registration {
     WrongMachine,
 }
 
+pub(super) fn auth_hash(req: &RegisterRequest) -> Option<[u8; 32]> {
+    req.auth
+        .as_ref()
+        .filter(|auth| auth.auth_key.len() == KEY_PREFIX.len() + 64)
+        .map(|auth| Sha256::digest(&auth.auth_key).into())
+}
+
 /// Leave COMMIT to the tailnet task so it can abandon a disconnected request.
 pub async fn prepare_registration(
     pool: &PgPool,
@@ -316,11 +323,7 @@ pub async fn prepare_registration(
     if let Some(host) = &req.hostinfo {
         check_host(host)?;
     }
-    let hash = req
-        .auth
-        .as_ref()
-        .filter(|auth| auth.auth_key.len() == KEY_PREFIX.len() + 64)
-        .map(|auth| <[u8; 32]>::from(Sha256::digest(&auth.auth_key)));
+    let hash = auth_hash(req);
     loop {
         let mut tx = pool.begin().await?;
         if req.node_key == NodeKey::default() {
@@ -339,7 +342,7 @@ pub async fn prepare_registration(
                     continue;
                 }
             }
-            warn_if_user_changed(&mut tx, &node, hash).await?;
+            warn_if_user_changed(&mut *tx, &node, hash).await?;
             return Ok((Known(node), tx));
         }
         if req.old_node_key != NodeKey::default() {
@@ -357,7 +360,7 @@ pub async fn prepare_registration(
             }
             if let Some(row) = renewal? {
                 let node = device(row)?;
-                warn_if_user_changed(&mut tx, &node, hash).await?;
+                warn_if_user_changed(&mut *tx, &node, hash).await?;
                 return Ok((Renewed(node), tx));
             }
         }
@@ -404,8 +407,8 @@ pub async fn prepare_registration(
 }
 
 // A presented key can explain an operator mistake, but never changes a known owner.
-async fn warn_if_user_changed(
-    db: &mut PgConnection,
+pub(super) async fn warn_if_user_changed(
+    db: impl PgExecutor<'_>,
     node: &Device,
     hash: Option<[u8; 32]>,
 ) -> sqlx::Result<()> {

@@ -325,6 +325,14 @@ def test_nextmini_lists_and_removes_machines_by_name():
         assert control.query("SELECT count(*) FROM tailnet_nodes") == "0"
 
 
+def test_nextmini_restarts_a_known_client_without_postgres():
+    with tailscale.Tailscale(server=Nextmini) as network:
+        a, b = network.clients
+        network.net.control.stop_database()
+        a.restart()
+        a.wait_direct(b, "192.0.2.2")
+
+
 def test_nextmini_requires_tailnet_before_issuing_keys():
     with Lab() as lab:
         net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
