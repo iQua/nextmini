@@ -134,7 +134,7 @@ fn endpoints<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Erro
     d.deserialize_any(Endpoints)
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Hostinfo {
     #[serde(rename = "IPNVersion", skip_serializing_if = "String::is_empty")]
@@ -147,7 +147,7 @@ pub struct Hostinfo {
     pub net_info: Option<NetInfo>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct NetInfo {
     #[serde(rename = "PreferredDERP", default, skip_serializing_if = "no_relay")]
     pub preferred_derp: i64,
@@ -213,8 +213,9 @@ pub struct Node {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DerpMap {
-    #[serde(rename = "Regions")]
+    #[serde(rename = "Regions", deserialize_with = "regions")]
     pub regions: BTreeMap<i64, DerpRegion>,
     #[serde(
         rename = "omitDefaultRegions",
@@ -224,8 +225,43 @@ pub struct DerpMap {
     pub omit_default_regions: bool,
 }
 
+impl Default for DerpMap {
+    fn default() -> Self {
+        Self {
+            regions: BTreeMap::new(),
+            omit_default_regions: true,
+        }
+    }
+}
+
+// A plain BTreeMap silently replaces earlier entries with the same ID.
+fn regions<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<i64, DerpRegion>, D::Error> {
+    struct Regions;
+    impl<'de> Visitor<'de> for Regions {
+        type Value = BTreeMap<i64, DerpRegion>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of unique DERP region IDs")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut regions = BTreeMap::new();
+            while let Some((id, region)) = map.next_entry()? {
+                if regions.insert(id, region).is_some() {
+                    return Err(A::Error::custom("duplicate DERP region ID"));
+                }
+            }
+            Ok(regions)
+        }
+    }
+    d.deserialize_map(Regions)
+}
+
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct DerpRegion {
     #[serde(rename = "RegionID")]
     pub region_id: i64,
@@ -235,7 +271,7 @@ pub struct DerpRegion {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct DerpNode {
     pub name: String,
     #[serde(rename = "RegionID")]
@@ -261,6 +297,21 @@ pub struct FilterRule {
     pub src_ips: Vec<String>,
     #[serde(rename = "DstPorts")]
     pub dst_ports: Vec<NetPortRange>,
+}
+
+impl FilterRule {
+    pub(super) fn allow_all() -> Self {
+        Self {
+            src_ips: vec!["*".into()],
+            dst_ports: vec![NetPortRange {
+                ip: "*".into(),
+                ports: PortRange {
+                    first: 0,
+                    last: u16::MAX,
+                },
+            }],
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -301,29 +352,10 @@ mod tests {
     use super::*;
     use serde_json::{from_str, to_string};
 
-    // Hand-written from Tailscale v1.104.7 control/controlclient/direct.go:704-813
-    // and tailcfg/tailcfg.go:890-958,1304-1369. Unsigned first registration.
-    const REGISTER: &str = r#"{
-        "Version":148,
-        "NodeKey":"nodekey:1111111111111111111111111111111111111111111111111111111111111111",
-        "OldNodeKey":"nodekey:0000000000000000000000000000000000000000000000000000000000000000",
-        "NLKey":"nlpub:2222222222222222222222222222222222222222222222222222222222222222",
-        "Auth":{"AuthKey":"fixture"},
-        "Expiry":"0001-01-01T00:00:00Z","Followup":"",
-        "Hostinfo":{"IPNVersion":"1.104.7","BackendLogID":"test","OS":"linux","Hostname":"alpha"},
-        "Ephemeral":true,"NodeKeySignature":null
-    }"#;
-
-    // v1.104.7 control/controlclient/direct.go:1043-1059,1092-1141 and
-    // tailcfg/tailcfg.go:1128-1135,1389-1398,1436-1548.
-    const MAP: &str = r#"{
-        "Version":148,"Compress":"zstd","KeepAlive":true,
-        "NodeKey":"nodekey:1111111111111111111111111111111111111111111111111111111111111111",
-        "DiscoKey":"discokey:3333333333333333333333333333333333333333333333333333333333333333",
-        "Stream":true,
-        "Hostinfo":{"IPNVersion":"1.104.7","BackendLogID":"test","OS":"linux","Hostname":"alpha","NetInfo":{"PreferredDERP":7}},
-        "Endpoints":["192.0.2.1:41641","[2001:db8::1]:41641"],"EndpointTypes":[1,2]
-    }"#;
+    // Stock Linux 1.104.7 requests after Noise decryption in the isolated lab.
+    // The capture replaced all keys and client identifiers before writing JSON.
+    const REGISTER: &str = include_str!("fixtures/register-1.104.7.json");
+    const MAP: &str = include_str!("fixtures/map-1.104.7.json");
 
     #[test]
     fn reads_registration_and_distinguishes_zero_expiry_from_logout() {
@@ -331,14 +363,16 @@ mod tests {
         assert_eq!(req.node_key, NodeKey([0x11; 32]));
         assert_eq!(req.old_node_key, NodeKey::default());
         assert_eq!(req.auth.unwrap().auth_key, "fixture");
-        assert_eq!(req.hostinfo.unwrap().hostname, "alpha");
-        assert!(req.ephemeral && req.expiry.is_none());
-        let logout = REGISTER
-            .replace("0001-01-01T00:00:00Z", "1970-01-01T00:02:03Z")
-            .replace(r#""Auth":{"AuthKey":"fixture"},"#, "")
-            .replace("null", r#""AQID""#);
+        assert_eq!(req.hostinfo.unwrap().hostname, "node1");
+        assert!(!req.ephemeral && req.expiry.is_none());
+        let mut logout: serde_json::Value = from_str(REGISTER).unwrap();
+        logout.as_object_mut().unwrap().remove("Auth");
+        logout["Ephemeral"] = true.into();
+        logout["Expiry"] = "1970-01-01T00:02:03Z".into();
+        logout["NodeKeySignature"] = "AQID".into();
+        let logout = to_string(&logout).unwrap();
         let req: RegisterRequest = from_str(&logout).unwrap();
-        assert!(req.auth.is_none());
+        assert!(req.ephemeral && req.auth.is_none());
         assert_eq!(req.expiry.as_deref(), Some("1970-01-01T00:02:03Z"));
         let local = logout.replace("1970-01-01T00:02:03Z", "1969-12-31T19:02:03-05:00");
         let req: RegisterRequest = from_str(&local).unwrap();
@@ -354,8 +388,11 @@ mod tests {
 
     #[test]
     fn malformed_auth_is_never_echoed_in_registration_errors() {
-        let malformed = REGISTER.replace(r#"{"AuthKey":"fixture"}"#, r#""fixture""#);
-        let error = from_str::<RegisterRequest>(&malformed).err().unwrap();
+        let mut malformed: serde_json::Value = from_str(REGISTER).unwrap();
+        malformed["Auth"] = "fixture".into();
+        let error = serde_json::from_value::<RegisterRequest>(malformed)
+            .err()
+            .unwrap();
         assert!(!error.to_string().contains("fixture"));
     }
 
@@ -367,10 +404,14 @@ mod tests {
         assert_eq!(req.disco_key, DiscoKey([0x33; 32]));
         let host = req.hostinfo.unwrap();
         assert_eq!(host.os, "linux");
-        assert_eq!(host.net_info.unwrap().preferred_derp, 7);
+        assert!(host.ipn_version.starts_with("1.104.7"));
+        let short = serde_json::json!({
+            "NodeKey":req.node_key, "OmitPeers":true, "Hostinfo":{"NetInfo":{"PreferredDERP":7}},
+            "Endpoints":["192.0.2.1:41641","[2001:db8::1]:41641"],"EndpointTypes":[1,2]
+        });
+        let req: MapRequest = serde_json::from_str(&short.to_string()).unwrap();
+        assert_eq!(req.hostinfo.unwrap().net_info.unwrap().preferred_derp, 7);
         assert_eq!(req.endpoints[1].to_string(), "[2001:db8::1]:41641");
-        let short = MAP.replace(r#""Stream":true"#, r#""OmitPeers":true"#);
-        let req: MapRequest = from_str(&short).unwrap();
         assert!(!req.stream && req.omit_peers);
     }
 
@@ -526,19 +567,7 @@ mod tests {
             derp_map: Some(from_str(relay).unwrap()),
             peers: vec![peer()],
             domain: "example".into(),
-            packet_filters: BTreeMap::from([(
-                "base".into(),
-                vec![FilterRule {
-                    src_ips: vec!["*".into()],
-                    dst_ports: vec![NetPortRange {
-                        ip: "*".into(),
-                        ports: PortRange {
-                            first: 0,
-                            last: 65535,
-                        },
-                    }],
-                }],
-            )]),
+            packet_filters: BTreeMap::from([("base".into(), vec![FilterRule::allow_all()])]),
             user_profiles: vec![UserProfile {
                 id: 9,
                 login_name: "pat".into(),

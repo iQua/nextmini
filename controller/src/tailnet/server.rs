@@ -10,8 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use data_encoding::BASE64;
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Body, Incoming};
+use futures_util::stream::unfold;
+use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{CONNECTION, CONTENT_TYPE, HeaderValue, RETRY_AFTER, UPGRADE};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
@@ -29,8 +30,11 @@ use tracing::{error, info};
 
 use super::TailnetConfig;
 use super::address::user_id;
-use super::keys::{MachineKey, ServerKey};
-use super::messages::{KeyResponse, Login, RegisterRequest, RegisterResponse, User};
+use super::frame;
+use super::keys::{MachineKey, NodeKey, ServerKey};
+use super::messages::{
+    DerpMap, KeyResponse, Login, MapRequest, RegisterRequest, RegisterResponse, User,
+};
 use super::noise::{Handshake, handshake};
 use super::state::{Answer, Tailnet};
 use super::stream::NoiseStream;
@@ -40,19 +44,25 @@ const MAX_UNREGISTERED: usize = 200;
 const HEADERS: usize = 8 * 1024;
 const BODY: usize = 64 * 1024;
 const PROTOCOL: &str = "tailscale-control-protocol";
-type Reply = Response<Full<Bytes>>;
-type Call = (RegisterRequest, oneshot::Sender<Reply>);
+type Reply = Response<UnsyncBoxBody<Bytes, Infallible>>;
+enum Action {
+    Register(RegisterRequest),
+    InvalidRegistration,
+    Map(MapRequest),
+}
+type Call = (Action, oneshot::Sender<Reply>);
 type Session = (NoiseStream<TokioIo<Upgraded>>, MachineKey, u16);
 
 pub struct Server {
     listener: TcpListener,
     key: Arc<ServerKey>,
     tls: Option<TlsAcceptor>,
+    relays: DerpMap,
 }
 
 struct Client {
     network: IpAddr,
-    registered: bool,
+    machine: Option<MachineKey>,
     task: AbortHandle,
 }
 
@@ -79,7 +89,10 @@ impl Clients {
     }
 
     fn unregistered(&self) -> impl Iterator<Item = (usize, &Client)> {
-        self.open.iter().enumerate().filter(|(_, c)| !c.registered)
+        self.open
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.machine.is_none())
     }
 
     fn displace(&mut self) -> bool {
@@ -106,14 +119,22 @@ impl Clients {
         }
         self.open.push(Client {
             network: network(ip),
-            registered: false,
+            machine: None,
             task: self.tasks.spawn(connection),
         });
     }
 
-    fn set_registered(&mut self, id: Id, registered: bool) {
+    fn set_registered(&mut self, id: Id, machine: MachineKey, registered: bool) {
         if let Some(client) = self.open.iter_mut().find(|c| c.task.id() == id) {
-            client.registered = registered;
+            client.machine = registered.then_some(machine);
+            // Replacing a stream alone leaves buffered frames on the old connection.
+            self.open.retain(|c| {
+                if c.task.id() != id && c.machine == Some(machine) {
+                    c.task.abort();
+                    return false;
+                }
+                true
+            });
             // Logout can fill the unregistered list without a new accept.
             if !registered && self.unregistered().count() > MAX_UNREGISTERED {
                 self.displace();
@@ -125,15 +146,21 @@ impl Clients {
 impl Server {
     pub async fn bind(config: &TailnetConfig) -> Result<Self> {
         let tls = config.tls()?;
+        let relays = config.relays()?;
         let key = Arc::new(ServerKey::load_or_create(&config.key_file)?);
         let listener = TcpListener::bind(config.listen)
             .await
             .with_context(|| format!("Cannot bind tailnet.listen at {}", config.listen))?;
-        Ok(Self { listener, key, tls })
+        Ok(Self {
+            listener,
+            key,
+            tls,
+            relays,
+        })
     }
 
-    pub async fn start(self, pool: PgPool) -> Result<()> {
-        let state = Tailnet::start(pool).await?;
+    pub async fn start(mut self, pool: PgPool) -> Result<()> {
+        let state = Tailnet::start(pool, std::mem::take(&mut self.relays)).await?;
         info!(address = %self.listener.local_addr()?, "Listening for Tailscale clients");
         tokio::spawn(self.run(state, MAX_CONNECTIONS));
         Ok(())
@@ -145,7 +172,7 @@ impl Server {
         loop {
             tokio::select! {
                 biased;
-                Some((id, registered)) = updates.recv() => clients.set_registered(id, registered),
+                Some((id, machine, registered)) = updates.recv() => clients.set_registered(id, machine, registered),
                 Some(done) = clients.tasks.join_next_with_id() => {
                     let id = match done { Ok((id, ())) => id, Err(e) => e.id() };
                     clients.open.retain(|c| c.task.id() != id);
@@ -162,7 +189,7 @@ impl Server {
                     let (key, tls) = (self.key.clone(), self.tls.clone());
                     let (state, changes) = (state.clone(), changes.clone());
                     clients.admit(peer.ip(), async move {
-                        if let Ok(Some(session)) = accept(socket, tls, &key).await {
+                        if let Ok(Some(session)) = accept(socket, tls, &key, &state).await {
                             serve(session, state, changes).await;
                         }
                     });
@@ -176,12 +203,13 @@ async fn accept(
     socket: TcpStream,
     tls: Option<TlsAcceptor>,
     key: &ServerKey,
+    state: &Tailnet,
 ) -> Result<Option<Session>> {
     timeout(Duration::from_secs(10), async {
         socket.set_nodelay(true)?;
         match tls {
-            Some(tls) => upgrade(tls.accept(socket).await?, key).await,
-            None => upgrade(socket, key).await,
+            Some(tls) => upgrade(tls.accept(socket).await?, key, state).await,
+            None => upgrade(socket, key, state).await,
         }
     })
     .await?
@@ -190,9 +218,11 @@ async fn accept(
 async fn upgrade(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     key: &ServerKey,
+    state: &Tailnet,
 ) -> Result<Option<Session>> {
     let (tx, mut rx) = mpsc::channel(1);
-    let service = service_fn(|req| std::future::ready(Ok::<_, Infallible>(outer(req, key, &tx))));
+    let service =
+        service_fn(|req| async { Ok::<_, Infallible>(outer(req, key, &tx, state).await) });
     http1::Builder::new()
         .keep_alive(false)
         .max_header_size(HEADERS)
@@ -211,11 +241,28 @@ async fn upgrade(
     Ok(Some((stream, handshake.machine, handshake.version)))
 }
 
-fn outer(
-    req: Request<Incoming>,
+async fn outer(
+    mut req: Request<Incoming>,
     key: &ServerKey,
     tx: &mpsc::Sender<(OnUpgrade, Handshake)>,
+    state: &Tailnet,
 ) -> Reply {
+    if req.method() == Method::POST && req.uri().path() == "/verify" {
+        #[derive(serde::Deserialize)]
+        struct Admission {
+            #[serde(rename = "NodePublic")]
+            node: NodeKey,
+        }
+        let body = match read_body(req.body_mut()).await {
+            Ok(body) => body,
+            Err(code) => return response(code, ""),
+        };
+        let allow = match serde_json::from_slice::<Admission>(&body) {
+            Ok(request) => state.known(request.node, None).await,
+            Err(_) => false,
+        };
+        return json(&serde_json::json!({"Allow":allow}));
+    }
     if !req.body().is_end_stream() {
         return response(StatusCode::PAYLOAD_TOO_LARGE, "");
     }
@@ -258,26 +305,48 @@ fn outer(
     reply
 }
 
-async fn serve((stream, machine, cap): Session, state: Tailnet, changes: mpsc::Sender<(Id, bool)>) {
+async fn serve(
+    (stream, machine, cap): Session,
+    state: Tailnet,
+    changes: mpsc::Sender<(Id, MachineKey, bool)>,
+) {
     let (tx, mut calls) = mpsc::channel::<Call>(1);
     // Keep driving HTTP/2 while serializing registration attempts on this connection.
-    let registrations = async {
+    let requests = async {
+        let id = tokio::task::id();
+        let mut registered = false;
         while let Some((req, mut reply)) = calls.recv().await {
+            // Returning clients can skip registration. Protect them immediately,
+            // even if saving their first endpoint report has to wait for a row lock.
+            if !registered && let Action::Map(map) = &req {
+                if !state.known(map.node_key, Some(machine)).await {
+                    let _ = reply.send(answer_for(Answer::NotFound, &state).await);
+                    continue;
+                }
+                registered = true;
+                let _ = changes.send((id, machine, true)).await;
+            }
             let answer = tokio::select! {
                 _ = reply.closed() => {
                     sleep(Duration::from_secs(1)).await;
                     continue;
                 }
-                answer = state.register(machine, cap, req) => answer,
+                answer = async {
+                    match req {
+                        Action::Register(req) => state.register(machine, cap, req).await,
+                        Action::InvalidRegistration => Answer::Invalid,
+                        Action::Map(req) => state.map(machine, cap, req).await,
+                    }
+                } => answer,
             };
             if matches!(answer, Answer::Registered(_) | Answer::LoggedOut) {
-                let registered = matches!(answer, Answer::Registered(_));
-                let _ = changes.send((tokio::task::id(), registered)).await;
+                registered = matches!(answer, Answer::Registered(_));
+                let _ = changes.send((id, machine, registered)).await;
             }
-            let _ = reply.send(registration(answer).await);
+            let _ = reply.send(answer_for(answer, &state).await);
         }
     };
-    tokio::select! { _ = serve_http2(stream, tx) => {}, _ = registrations => {} }
+    tokio::select! { _ = serve_http2(stream, tx) => {}, _ = requests => {} }
 }
 
 async fn serve_http2(stream: impl AsyncRead + AsyncWrite + Unpin, tx: mpsc::Sender<Call>) {
@@ -317,18 +386,17 @@ async fn inner(req: Request<Incoming>, tx: mpsc::Sender<Call>) -> Reply {
         Ok(body) => body,
         Err(code) => return response(code, ""),
     };
-    match (&head.method, head.uri.path()) {
-        (&Method::POST, "/machine/register") => {}
-        (&Method::POST, "/machine/map") => {
-            return response(
-                StatusCode::NOT_IMPLEMENTED,
-                "Peer maps are not available yet",
-            );
-        }
+    let req = match (&head.method, head.uri.path()) {
+        (&Method::POST, "/machine/register") => match serde_json::from_slice(&body) {
+            Ok(req) => Action::Register(req),
+            Err(_) => Action::InvalidRegistration,
+        },
+        (&Method::POST, "/machine/map") => match serde_json::from_slice::<MapRequest>(&body) {
+            Ok(req) if req.stream || req.omit_peers => Action::Map(req),
+            Ok(_) => return response(StatusCode::NOT_IMPLEMENTED, ""),
+            Err(_) => return response(StatusCode::BAD_REQUEST, "Invalid map request"),
+        },
         _ => return response(StatusCode::NOT_IMPLEMENTED, ""),
-    }
-    let Ok(req) = serde_json::from_slice(&body) else {
-        return response(StatusCode::BAD_REQUEST, "Invalid registration");
     };
     let (reply, rx) = oneshot::channel();
     if tx.send((req, reply)).await.is_err() {
@@ -337,14 +405,24 @@ async fn inner(req: Request<Incoming>, tx: mpsc::Sender<Call>) -> Reply {
     rx.await.unwrap_or_else(|_| unavailable())
 }
 
-async fn registration(answer: Answer) -> Reply {
+async fn answer_for(answer: Answer, state: &Tailnet) -> Reply {
     if matches!(
         answer,
-        Answer::Refused | Answer::MissingKey | Answer::NotFound | Answer::Failed
+        Answer::Refused | Answer::MissingKey | Answer::NotFound | Answer::Invalid | Answer::Failed
     ) {
         sleep(Duration::from_secs(1)).await;
     }
     match answer {
+        Answer::Reported => response(StatusCode::OK, ""),
+        Answer::Stream(stream) => {
+            let frames = unfold((stream, state.clone()), |(mut stream, state)| async move {
+                let map = stream.next(&state).await?;
+                let json = serde_json::to_vec(&map).ok()?;
+                let bytes = frame::encode(&json).ok()?;
+                Some((Ok(Frame::data(Bytes::from(bytes))), (stream, state)))
+            });
+            Response::new(StreamBody::new(frames).boxed_unsync())
+        }
         Answer::Registered(name) => {
             let id = user_id(&name);
             json(&RegisterResponse::Registered {
@@ -376,7 +454,7 @@ async fn registration(answer: Answer) -> Reply {
 }
 
 fn response(status: StatusCode, body: impl Into<Bytes>) -> Reply {
-    let mut response = Response::new(Full::new(body.into()));
+    let mut response = Response::new(Full::new(body.into()).boxed_unsync());
     *response.status_mut() = status;
     response
 }
@@ -407,6 +485,11 @@ mod handshake_tests {
     use tokio::io::AsyncReadExt;
     use tokio::time::Instant;
 
+    fn empty_state() -> Tailnet {
+        let pool = PgPool::connect_lazy_with(Default::default());
+        Tailnet::spawn(pool, Default::default()).0
+    }
+
     #[tokio::test(start_paused = true)]
     async fn missing_keys_wrong_machines_and_failures_wait_like_refused_keys() {
         let mut delays = Vec::new();
@@ -414,16 +497,17 @@ mod handshake_tests {
             (Answer::MissingKey, StatusCode::OK),
             (Answer::NotFound, StatusCode::NOT_FOUND),
             (Answer::Refused, StatusCode::OK),
+            (Answer::Invalid, StatusCode::BAD_REQUEST),
             (Answer::Failed, StatusCode::INTERNAL_SERVER_ERROR),
         ] {
             let start = Instant::now();
-            let reply = registration(answer).await;
+            let reply = answer_for(answer, &empty_state()).await;
             assert_eq!(reply.status(), status);
             delays.push(start.elapsed());
         }
-        assert_eq!(delays, [Duration::from_secs(1); 4]);
+        assert_eq!(delays, [Duration::from_secs(1); 5]);
         let start = Instant::now();
-        let busy = registration(Answer::Busy).await;
+        let busy = answer_for(Answer::Busy, &empty_state()).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(busy.headers()[RETRY_AFTER], "1");
@@ -508,11 +592,13 @@ mod handshake_tests {
         for i in 0..600 {
             clients.admit(ip, std::future::pending());
             let id = clients.open[i].task.id();
-            clients.set_registered(id, true);
+            let mut machine = MachineKey::default();
+            machine.0[..2].copy_from_slice(&(i as u16).to_le_bytes());
+            clients.set_registered(id, machine, true);
         }
         clients.admit(ip, std::future::pending());
         assert_eq!(clients.open.len(), 600);
-        assert!(clients.open.iter().all(|c| c.registered));
+        assert!(clients.open.iter().all(|c| c.machine.is_some()));
     }
 
     #[tokio::test]
@@ -550,14 +636,33 @@ mod handshake_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unfinished_relay_admission_shares_the_handshake_deadline() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        client
+            .write_all(b"POST /verify HTTP/1.1\r\nHost: local\r\nContent-Length: 12\r\n\r\n{")
+            .await?;
+        let start = Instant::now();
+        assert!(
+            accept(socket, None, &ServerKey::generate()?, &empty_state())
+                .await
+                .is_err()
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn silence_during_upgrade_and_noise_shares_one_deadline() -> anyhow::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let key = ServerKey::generate()?;
+        let state = empty_state();
         for initiate in [false, true] {
             let mut client = TcpStream::connect(listener.local_addr()?).await?;
             let (socket, _) = listener.accept().await?;
             let start = Instant::now();
-            let session = accept(socket, None, &key);
+            let session = accept(socket, None, &key, &state);
             tokio::pin!(session);
             assert!(futures_util::poll!(&mut session).is_pending());
             if initiate {
@@ -592,10 +697,15 @@ mod handshake_tests {
         let tls = TlsAcceptor::from(Arc::new(tls));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let key = ServerKey::generate()?;
+        let state = empty_state();
         let _silent = TcpStream::connect(listener.local_addr()?).await?;
         let (socket, _) = listener.accept().await?;
         let start = Instant::now();
-        assert!(accept(socket, Some(tls.clone()), &key).await.is_err());
+        assert!(
+            accept(socket, Some(tls.clone()), &key, &state)
+                .await
+                .is_err()
+        );
         assert_eq!(start.elapsed(), Duration::from_secs(10));
 
         tokio::time::resume();
@@ -603,7 +713,7 @@ mod handshake_tests {
         let (socket, _) = listener.accept().await?;
         client.write_all(&[22, 3, 1, 0]).await?;
         client.shutdown().await?;
-        let cut = accept(socket, Some(tls), &key);
+        let cut = accept(socket, Some(tls), &key, &state);
         assert!(timeout(Duration::from_secs(2), cut).await?.is_err());
         Ok(())
     }

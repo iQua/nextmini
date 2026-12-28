@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -5,6 +7,9 @@ use anyhow::{Context, Result, bail, ensure};
 use hyper::Uri;
 use serde::{Deserialize, Serialize};
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::pki_types::ServerName;
+
+use super::messages::{DerpMap, DerpNode};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +19,7 @@ pub struct TailnetConfig {
     pub key_file: PathBuf,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub relays: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for TailnetConfig {
@@ -25,6 +31,57 @@ impl std::fmt::Debug for TailnetConfig {
 }
 
 impl TailnetConfig {
+    pub(super) fn relays(&self) -> Result<DerpMap> {
+        let Some(path) = &self.relays else {
+            tracing::info!("No tailnet.relays configured. Clients have no relay or STUN");
+            return Ok(DerpMap::default());
+        };
+        // The controller sends this file to every connecting machine.
+        const LIMIT: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .context("Cannot open tailnet.relays")?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .context("Cannot read tailnet.relays")?;
+        ensure!(bytes.len() as u64 <= LIMIT, "tailnet.relays exceeds 1 MiB");
+        let mut map: DerpMap = serde_json::from_slice(&bytes).map_err(|e| {
+            anyhow::anyhow!(
+                "Invalid tailnet.relays at line {}, column {}",
+                e.line(),
+                e.column()
+            )
+        })?;
+        let label = |s: &str| !s.trim().is_empty() && !s.contains(char::is_control);
+        let mut names = HashSet::new();
+        ensure!(
+            !map.regions.is_empty(),
+            "Expected regions in tailnet.relays"
+        );
+        for (&id, region) in &map.regions {
+            // The client encodes HomeDERP as a port on its synthetic relay address.
+            ensure!(
+                (1..=65535).contains(&id)
+                    && region.region_id == id
+                    && label(&region.region_code)
+                    && label(&region.region_name)
+                    && !region.nodes.is_empty(),
+                "Invalid tailnet.relays region {id}"
+            );
+            for (index, node) in region.nodes.iter().enumerate() {
+                ensure!(
+                    node.region_id == id
+                        && label(&node.name)
+                        && names.insert(&node.name)
+                        && valid_relay(node),
+                    "Invalid tailnet.relays node at Regions.{id}.Nodes[{index}]"
+                );
+            }
+        }
+        map.omit_default_regions = true;
+        Ok(map)
+    }
+
     pub(super) fn tls(&self) -> Result<Option<TlsAcceptor>> {
         let invalid = "Set tailnet.server_url to an http:// or https:// origin";
         let url: Uri = self.server_url.parse().context(invalid)?;
@@ -63,6 +120,33 @@ impl TailnetConfig {
     }
 }
 
+fn valid_relay(node: &DerpNode) -> bool {
+    let stun = node.stun_port.unwrap_or(0);
+    if !(-1..=65535).contains(&stun)
+        || (node.stun_only && stun == -1)
+        || ServerName::try_from(node.host_name.as_str()).is_err()
+    {
+        return false;
+    }
+    let host_ip = node.host_name.parse::<IpAddr>().ok();
+    let mut enabled = false;
+    for (address, v4) in [(&node.ipv4, true), (&node.ipv6, false)] {
+        match address.as_deref().unwrap_or("") {
+            "none" => continue,
+            "" => enabled |= host_ip.is_none_or(|ip| ip.is_ipv4() == v4),
+            s if s.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv4() == v4) => enabled = true,
+            _ => return false,
+        }
+    }
+    let cert = node.cert_name.as_deref().unwrap_or("");
+    enabled
+        && match cert.strip_prefix("sha256-raw:") {
+            // The client compares pins to the lowercase hex string verbatim.
+            Some(pin) => pin.len() == 64 && data_encoding::HEXLOWER.decode(pin.as_bytes()).is_ok(),
+            None => cert.is_empty() || ServerName::try_from(cert).is_ok(),
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +166,77 @@ mod tests {
         .unwrap()
         .tailnet
         .unwrap()
+    }
+
+    #[test]
+    fn missing_relay_setting_disables_derp_and_stun() -> Result<()> {
+        let map = settings("http://localhost").relays()?;
+        assert!(map.regions.is_empty() && map.omit_default_regions);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_only_configured_relays_and_checks_every_node() -> Result<()> {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("nextmini-relays-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("relays.json");
+        let mut config = settings("http://localhost");
+        config.relays = Some(path.clone());
+        assert!(config.relays().is_err());
+        let valid = json!({"Regions":{"999":{
+            "RegionID":999, "RegionCode":"lab", "RegionName":"Testbed",
+            "Nodes":[
+                {"Name":"999a", "RegionID":999, "HostName":"relay.example"},
+                {"Name":"999b", "RegionID":999, "HostName":"192.0.2.1", "IPv4":"192.0.2.1",
+                 "IPv6":"none", "STUNPort":-1, "CertName":format!("sha256-raw:{}", "ab".repeat(32))}
+            ]
+        }}});
+        fs::write(&path, valid.to_string())?;
+        let map = config.relays()?;
+        assert!(map.omit_default_regions);
+        assert_eq!(map.regions[&999].nodes.len(), 2);
+        let region = &valid["Regions"]["999"];
+        let duplicate = format!(r#"{{"Regions":{{"999":{region},"999":{region}}}}}"#);
+        let oversized = valid.to_string().replace("999", "65536");
+        let rejected = [duplicate, oversized].map(|text| {
+            fs::write(&path, text).unwrap();
+            config.relays().is_err()
+        });
+        for (field, value) in [
+            ("Name", json!("999a")),
+            ("RegionID", json!(998)),
+            ("HostName", json!("https://relay.example")),
+            ("CertName", json!("sha256-raw:abc")),
+            ("IPv4", json!("::1")),
+            ("IPv6", json!("192.0.2.1")),
+            ("IPv4", json!("none")),
+            ("STUNPort", json!(-2)),
+            ("STUNPort", json!(65536)),
+            ("DERPPort", json!("example-password")),
+            ("DERPPort", json!(65536)),
+            ("STUNOnly", json!(true)),
+            ("InsecureForTests", json!(true)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["Regions"]["999"]["Nodes"][1][field] = value;
+            fs::write(&path, invalid.to_string())?;
+            let error = config.relays().err().expect(field);
+            assert!(!format!("{error:?}").contains("example-password"));
+        }
+        for (field, value) in [
+            ("RegionID", json!(1)),
+            ("RegionCode", json!("")),
+            ("Nodes", json!([])),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["Regions"]["999"][field] = value;
+            fs::write(&path, invalid.to_string())?;
+            assert!(config.relays().is_err(), "{field}");
+        }
+        fs::remove_dir_all(dir)?;
+        assert_eq!(rejected, [true, true], "duplicate and oversized region IDs");
+        Ok(())
     }
 
     #[test]

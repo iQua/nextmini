@@ -13,10 +13,15 @@ from testbed.lab import Lab, until
 EPHEMERAL_LIMIT = 120
 
 
+@pytest.fixture(scope="module", params=[Headscale, Nextmini])
+def server(request):
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def net():
+def net(server):
     with Lab() as lab:
-        yield tailscale.Tailnet(lab, lab.segment("lan"))
+        yield tailscale.Tailnet(lab, lab.segment("lan"), server=server)
 
 
 def host(net, number, nat=None):
@@ -105,7 +110,7 @@ def test_peers_notice_join_and_logout(net, pair):
 
     until(lambda: all(logged_out(c.peer(third)) for c in pair), "both peers see logout", timeout=5)
     a, b = pair
-    assert a.peer(b) and b.peer(a)
+    assert all(c.peer(peer) for c, peer in [(a, b), (b, a)])
 
 
 def test_restart_with_used_key_keeps_address(pair):
@@ -120,7 +125,8 @@ def wait_for_refusal(client):
     def refused():
         if client.sock.is_socket():
             status = client.status()
-            assert not status.get("TailscaleIPs"), "a used key admitted a new node"
+            if status.get("TailscaleIPs"):
+                pytest.fail("a used key admitted a new node")
             return any(client.net.control.used_key_error in issue for issue in status["Health"] or [])
 
     client.daemon.wait_for(refused, "key refusal")
@@ -153,9 +159,9 @@ def test_stranger_is_refused_by_relay(pair):
     check_relay_denial(pair[0], "not allowed")
 
 
-def test_control_restart_preserves_ping_and_announces_new_peer():
+def test_control_restart_preserves_ping_and_announces_new_peer(server):
     # Restarting the shared server would reset its ephemeral node timer.
-    with tailscale.Tailscale() as network:
+    with tailscale.Tailscale(server=server) as network:
         net = network.net
         a, b = network.clients
         ping = a.host.start("ping", "ping", "-n", "-i", "0.1", "-w", "60", b.ip)
@@ -201,52 +207,20 @@ def test_stopped_ephemeral_client_disappears(members):
     )
     # Losing the whole map must not count as removal.
     a, b = clients
-    assert a.peer(b) and b.peer(a)
+    assert all(c.peer(peer) for c, peer in [(a, b), (b, a)])
 
 
-def wait_for_registration(client):
-    client.daemon.wait_for(
-        lambda: "machineAuthorized=true" in client.daemon.logs()
-        and "initial fetch failed 501" in client.daemon.logs(),
-        "successful registration followed by unsupported map",
-    )
-    assert client.net.control.query(
-        "SELECT id, name, user_name FROM tailnet_nodes ORDER BY id"
-    ) == "1|node1|testbed"
-
-
-def test_nextmini_registers_a_fresh_client_without_a_map():
+def test_nextmini_keeps_the_same_row_until_logout():
     with Lab() as lab:
         net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
-        client = net.client(host(net, 1), "node1")
-        wait_for_registration(client)
-        # Without a first map, 1.104.7 generates a different node key on restart.
-        client.stop()
-        client.start()
-        wait_for_refusal(client)
-        assert "Generating a new nodekey." in client.daemon.logs()
-        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
-
-
-def test_nextmini_reconnect_with_spent_key_and_logout():
-    with Lab() as lab:
-        # Only the stock client writes its state. Give it a first map so it can save
-        # its identity, then switch the same HTTPS endpoint to an empty controller.
-        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Headscale)
+        identity = "SELECT id, name, user_name FROM tailnet_nodes"
         client = net.client(host(net, 1), "node1", locked=False)
         client.wait_ready()
-        client.stop()
-        net.control.stop()
-        net.start(Nextmini)
-        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "0"
-        net.control.join_key(net.user).replace(client.key)
-        client.start()
-        wait_for_registration(client)
+        assert net.control.query(identity) == "1|node1|testbed"
         assert net.control.query("SELECT used_at IS NOT NULL FROM tailnet_auth_keys") == "t"
 
-        client.stop()
-        client.start()
-        wait_for_registration(client)
+        client.restart()
+        assert net.control.query(identity) == "1|node1|testbed"
         second = net.client(host(net, 2), "node2", key=client.key)
         wait_for_refusal(second)
         assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"

@@ -125,7 +125,14 @@ class Nextmini(Control):
     def start(self, relay):
         if self.db is None:
             self.db = Postgres(self.host)
-        (self.host.lab.path / "config.toml").write_text(f"""port = 0
+        path = self.host.lab.path
+        node = {
+            "Name": "999a", "RegionID": 999, "HostName": relay.ip, "IPv4": relay.ip,
+            "CertName": relay.cert_name, "DERPPort": relay.port, "STUNPort": relay.stun,
+        }
+        region = {"RegionID": 999, "RegionCode": "lab", "RegionName": "Testbed", "Nodes": [node]}
+        (path / "relays.json").write_text(json.dumps({"Regions": {"999": region}}))
+        (path / "config.toml").write_text(f"""port = 0
 {self.db.config}
 [tailnet]
 listen = "{self.endpoint.ip}:{self.endpoint.port}"
@@ -133,8 +140,9 @@ server_url = "{self.endpoint.url}"
 key_file = "tailnet.key"
 tls_cert = "{self.endpoint.cert}"
 tls_key = "tls.key"
+relays = "relays.json"
 """)
-        self.server = self.host.start("controller", "controller")
+        self.server = self.host.start("controller", "controller", NEXTMINI_TEST_SHORT_EPHEMERAL="1")
         self.server.wait_for(
             lambda: "Listening for Tailscale clients" in self.server.logs(), "tailnet listener"
         )

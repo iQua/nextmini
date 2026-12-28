@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
+use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use sqlx::PgPool;
@@ -9,16 +10,19 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
 
-use super::keys::MachineKey;
-use super::messages::RegisterRequest;
-use super::store::{self, Device, Registration, StoreError};
+use super::keys::{MachineKey, NodeKey};
+use super::map::{Maps, StreamKey, Subscription};
+use super::messages::{DerpMap, MapRequest, MapResponse, RegisterRequest};
+use super::store::{self, Device, Registration, ReusableKey, StoreError};
 
 #[derive(Clone)]
-pub(super) struct Tailnet(mpsc::Sender<Join>);
+pub(super) struct Tailnet(mpsc::Sender<Command>);
 
 pub(super) enum Answer {
     Registered(String),
     LoggedOut,
+    Stream(Subscription),
+    Reported,
     MissingKey,
     Refused,
     NotFound,
@@ -27,30 +31,96 @@ pub(super) enum Answer {
     Failed,
 }
 
-struct Join {
+enum Command {
+    Request(Box<Job>),
+    Verify(NodeKey, Option<MachineKey>, oneshot::Sender<bool>),
+    Changes(StreamKey, Option<u64>, oneshot::Sender<(u64, MapResponse)>),
+}
+
+enum Operation {
+    Register(RegisterRequest),
+    Logout(NodeKey),
+    Map(MapRequest),
+    Expire(i64),
+}
+
+struct Job {
     machine: MachineKey,
     cap: u16,
-    req: RegisterRequest,
-    logout: bool,
-    reply: oneshot::Sender<Answer>,
+    op: Operation,
+    reply: Option<oneshot::Sender<Answer>>,
+}
+
+impl Job {
+    fn cancelled(&self) -> bool {
+        self.reply.as_ref().is_some_and(oneshot::Sender::is_closed)
+    }
+
+    fn committed(
+        &self,
+        change: Registration,
+        maps: &mut Maps,
+        counts: &mut HashMap<ReusableKey, u64>,
+    ) -> Answer {
+        use Registration::*;
+        let node = match change {
+            LoggedOut(id) => {
+                maps.remove(id);
+                info!(node_id = id, "Removed tailnet node");
+                return Answer::LoggedOut;
+            }
+            Refused if matches!(&self.op, Operation::Register(r) if r.auth.is_none()) => {
+                return Answer::MissingKey;
+            }
+            Refused => return Answer::Refused,
+            WrongMachine => return Answer::NotFound,
+            Known(node) | Renewed(node) => node,
+            Created(node, key) => {
+                if let Some(key) = key {
+                    let count = counts.entry(key).or_default();
+                    *count += 1;
+                    info!(
+                        node_id = node.id,
+                        count = *count,
+                        "Registered tailnet node with reusable key"
+                    );
+                } else {
+                    info!(
+                        node_id = node.id,
+                        "Registered tailnet node with single-use key"
+                    );
+                }
+                node
+            }
+        };
+        let answer = if matches!(self.op, Operation::Map(_)) {
+            Answer::Reported
+        } else {
+            Answer::Registered(node.user_name.clone())
+        };
+        maps.insert(node);
+        answer
+    }
+
+    fn answer(self, answer: Answer) {
+        if let Some(reply) = self.reply {
+            let _ = reply.send(answer);
+        }
+    }
 }
 
 impl Tailnet {
-    pub async fn start(pool: PgPool) -> Result<Self, StoreError> {
-        let nodes = store::load_nodes(&pool)
-            .await?
-            .into_iter()
-            .map(|n| (n.id, n))
-            .collect();
-        Ok(Self::spawn(pool, nodes).0)
+    pub async fn start(pool: PgPool, relays: DerpMap) -> Result<Self, StoreError> {
+        let nodes = store::load_nodes(&pool).await?;
+        Ok(Self::spawn(pool, Maps::new(nodes, relays)).0)
     }
 
     pub(super) fn spawn(
         pool: PgPool,
-        nodes: BTreeMap<i64, Device>,
+        maps: Maps,
     ) -> (Self, tokio::task::JoinHandle<BTreeMap<i64, Device>>) {
         let (tx, rx) = mpsc::channel(128);
-        (Self(tx), tokio::spawn(run(pool, rx, nodes)))
+        (Self(tx), tokio::spawn(run(pool, rx, maps)))
     }
 
     pub async fn register(&self, machine: MachineKey, cap: u16, req: RegisterRequest) -> Answer {
@@ -62,111 +132,206 @@ impl Tailnet {
             },
             Some(_) => return Answer::Invalid,
         };
+        let op = if logout {
+            Operation::Logout(req.node_key)
+        } else {
+            Operation::Register(req)
+        };
+        self.request(machine, cap, op).await
+    }
+
+    pub async fn map(&self, machine: MachineKey, cap: u16, req: MapRequest) -> Answer {
+        self.request(machine, cap, Operation::Map(req)).await
+    }
+
+    async fn request(&self, machine: MachineKey, cap: u16, op: Operation) -> Answer {
         let (reply, result) = oneshot::channel();
-        if self
-            .0
-            .try_send(Join {
-                machine,
-                cap,
-                req,
-                logout,
-                reply,
-            })
-            .is_err()
-        {
+        let job = Job {
+            machine,
+            cap,
+            op,
+            reply: Some(reply),
+        };
+        if self.0.try_send(Command::Request(Box::new(job))).is_err() {
             return Answer::Busy;
         }
         result.await.unwrap_or(Answer::Failed)
     }
+
+    pub async fn known(&self, key: NodeKey, machine: Option<MachineKey>) -> bool {
+        let (tx, rx) = oneshot::channel();
+        self.0.send(Command::Verify(key, machine, tx)).await.is_ok() && rx.await.unwrap_or(false)
+    }
+
+    pub async fn changes(&self, key: StreamKey, since: Option<u64>) -> Option<(u64, MapResponse)> {
+        let (tx, rx) = oneshot::channel();
+        self.0.send(Command::Changes(key, since, tx)).await.ok()?;
+        rx.await.ok()
+    }
 }
 
-async fn save(pool: &PgPool, job: &Join) -> Result<Option<Registration>, StoreError> {
-    let (result, tx) = if job.logout {
-        let mut tx = pool.begin().await?;
-        let id = store::delete_node(&mut *tx, job.machine, job.req.node_key).await?;
-        (
-            id.map_or(Registration::WrongMachine, Registration::LoggedOut),
-            tx,
-        )
-    } else {
-        store::prepare_registration(pool, job.machine, job.cap, &job.req).await?
+async fn save(pool: &PgPool, job: &Job) -> Result<Option<Registration>, StoreError> {
+    use Registration::*;
+    let (result, tx) = match &job.op {
+        Operation::Register(req) => {
+            store::prepare_registration(pool, job.machine, job.cap, req).await?
+        }
+        Operation::Logout(key) => {
+            let mut tx = pool.begin().await?;
+            let id = store::delete_node(&mut *tx, job.machine, *key).await?;
+            (id.map_or(WrongMachine, LoggedOut), tx)
+        }
+        Operation::Expire(id) => {
+            let mut tx = pool.begin().await?;
+            store::delete_ephemeral(&mut *tx, &[*id]).await?;
+            (LoggedOut(*id), tx)
+        }
+        Operation::Map(req) => {
+            let updated = store::update_reported(pool, job.machine, job.cap, req).await?;
+            return Ok(Some(updated.map_or(WrongMachine, Known)));
+        }
     };
     // After this point only the registry can cancel COMMIT, never the socket.
-    if job.reply.is_closed() {
+    if job.cancelled() {
         return Ok(None);
     }
-    tx.commit().await?;
+    tx.commit().await.map_err(StoreError::Commit)?;
     Ok(Some(result))
+}
+
+async fn reload_nodes(pool: &PgPool) -> Vec<Device> {
+    loop {
+        match store::load_nodes(pool).await {
+            Ok(nodes) => return nodes,
+            Err(e) => error!(error = %e, cause = e.source(), "Could not reload tailnet nodes"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn run(
     pool: PgPool,
-    mut joins: mpsc::Receiver<Join>,
-    mut nodes: BTreeMap<i64, Device>,
+    mut commands: mpsc::Receiver<Command>,
+    mut maps: Maps,
 ) -> BTreeMap<i64, Device> {
-    use Registration::*;
     let mut counts = HashMap::new();
     let mut busy = HashSet::new();
     let mut writes = FuturesUnordered::new();
+    let mut ended = FuturesUnordered::new();
     let mut closed = false;
+    let mut reload = false;
+    let mut snapshot = std::pin::pin!(reload_nodes(&pool));
     loop {
-        tokio::select! {
-            job = joins.recv(), if !closed => {
-                let Some(job) = job else { closed = true; continue };
-                if job.reply.is_closed() { continue; }
-                // Do not let two commits from the same machine reach us out of order.
-                if busy.len() >= 64 || !busy.insert(job.machine) {
-                    let _ = job.reply.send(Answer::Busy);
-                    continue;
-                }
-                let pool = &pool;
-                writes.push(async move {
-                    let result = save(pool, &job).await;
-                    (job, result)
-                });
+        let command = tokio::select! {
+            // A broken COMMIT can have succeeded. Drain writes, then keep serving
+            // the current list while the same reload progresses across requests.
+            nodes = &mut snapshot, if !closed && reload && writes.is_empty() => {
+                maps.reconcile(nodes);
+                reload = false;
+                snapshot.set(reload_nodes(&pool));
+                continue;
+            }
+            command = commands.recv(), if !closed => {
+                let Some(command) = command else { closed = true; continue };
+                command
+            }
+            Some(key) = ended.next(), if !closed => {
+                maps.close(key);
+                continue;
+            }
+            (id, machine) = maps.expired(&busy), if !closed && !reload && busy.len() < 64 => {
+                Command::Request(Box::new(Job { machine, cap: 0, op: Operation::Expire(id), reply: None }))
             }
             Some((job, result)) = writes.next() => {
+                let job: Job = job;
                 busy.remove(&job.machine);
                 let answer = match result {
                     Ok(None) => continue,
-                    Ok(Some(LoggedOut(id))) => {
-                        nodes.remove(&id);
-                        info!(node_id = id, "Logged out tailnet node");
-                        Answer::LoggedOut
-                    }
-                    Ok(Some(Refused)) if job.req.auth.is_none() => Answer::MissingKey,
-                    Ok(Some(Refused)) => Answer::Refused,
-                    Ok(Some(WrongMachine)) => Answer::NotFound,
-                    Ok(Some(Known(node) | Renewed(node))) => {
-                        let user = node.user_name.clone();
-                        nodes.insert(node.id, node);
-                        Answer::Registered(user)
-                    }
-                    Ok(Some(Created(node, key))) => {
-                        if let Some(key) = key {
-                            let count = counts.entry(key).or_insert(0u64);
-                            *count += 1;
-                            info!(node_id = node.id, count = *count, "Registered tailnet node with reusable key");
-                        } else {
-                            info!(node_id = node.id, "Registered tailnet node with single-use key");
-                        }
-                        let user = node.user_name.clone();
-                        nodes.insert(node.id, node);
-                        Answer::Registered(user)
-                    }
+                    Ok(Some(change)) => job.committed(change, &mut maps, &mut counts),
                     Err(StoreError::InvalidHost) => Answer::Invalid,
                     Err(e) => {
+                        reload |= matches!(e, StoreError::Commit(_));
+                        if let Operation::Expire(id) = job.op {
+                            maps.retry_expiry(id);
+                        }
                         // Display omits PostgreSQL's DETAIL, which can contain a whole row.
-                        error!(error = %e, cause = e.source(), "Could not store tailnet registration");
+                        error!(error = %e, cause = e.source(), "Could not store tailnet change");
                         Answer::Failed
                     }
                 };
-                let _ = job.reply.send(answer);
+                job.answer(answer);
+                continue;
             }
             else => break,
+        };
+        let job = match command {
+            Command::Verify(key, machine, reply) => {
+                let _ = reply.send(
+                    maps.find(key)
+                        .is_some_and(|node| machine.is_none_or(|owner| node.machine_key == owner)),
+                );
+                continue;
+            }
+            Command::Changes(key, since, reply) => {
+                if !reply.is_closed()
+                    && let Some(update) = maps.changes(key, since)
+                {
+                    let _ = reply.send(update);
+                }
+                continue;
+            }
+            Command::Request(job) => *job,
+        };
+        if job.cancelled() {
+            continue;
         }
+        if let Operation::Map(req) = &job.op {
+            let Some(node) = maps
+                .find(req.node_key)
+                .filter(|n| n.machine_key == job.machine)
+            else {
+                job.answer(Answer::NotFound);
+                continue;
+            };
+            if !reload && busy.contains(&job.machine) {
+                job.answer(Answer::Busy);
+                continue;
+            }
+            if req.stream {
+                let (alive, dropped) = oneshot::channel();
+                let stream = maps.open(node.id, alive);
+                let key = stream.key.clone();
+                ended.push(async move {
+                    let _ = dropped.await;
+                    key
+                });
+                job.answer(Answer::Stream(stream));
+                continue;
+            }
+            match node.reported.updated(job.cap, req) {
+                Ok(report) if report == node.reported => {
+                    job.answer(Answer::Reported);
+                    continue;
+                }
+                Err(_) => {
+                    job.answer(Answer::Invalid);
+                    continue;
+                }
+                Ok(_) => {}
+            }
+        }
+        // Do not let two commits from the same machine reach us out of order.
+        if reload || busy.len() >= 64 || !busy.insert(job.machine) {
+            job.answer(Answer::Busy);
+            continue;
+        }
+        let pool = &pool;
+        writes.push(async move {
+            let result = save(pool, &job).await;
+            (job, result)
+        });
     }
-    nodes
+    maps.nodes
 }
 
 #[cfg(all(test, feature = "postgres-tests"))]
@@ -188,7 +353,7 @@ mod tests {
         pool: PgPool,
     ) -> anyhow::Result<()> {
         store::create_tables(&pool).await?;
-        let actor = Tailnet::start(pool.clone()).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
         let owner = MachineKey([1; 32]);
         let other = MachineKey([2; 32]);
         let key = store::create_key(&pool, KeyOptions::new("alice"))
@@ -219,6 +384,203 @@ mod tests {
             Answer::LoggedOut
         ));
         assert!(store::load_nodes(&pool).await?.is_empty());
+        Ok(())
+    }
+
+    async fn open(actor: &Tailnet, n: u8) -> Subscription {
+        let req = serde_json::from_value(serde_json::json!({
+            "NodeKey": NodeKey([n;32]), "Stream":true
+        }))
+        .unwrap();
+        let Answer::Stream(stream) = actor.map(MachineKey([n; 32]), 148, req).await else {
+            panic!("stream refused")
+        };
+        stream
+    }
+
+    async fn report(actor: &Tailnet, n: u8, port: u16) {
+        let req = serde_json::from_value(serde_json::json!({
+            "NodeKey": NodeKey([n;32]), "OmitPeers":true,
+            "Endpoints":[format!("192.0.2.1:{port}")]
+        }))
+        .unwrap();
+        assert!(matches!(
+            actor.map(MachineKey([n; 32]), 148, req).await,
+            Answer::Reported
+        ));
+    }
+
+    async fn members(pool: &PgPool, total: u8) -> anyhow::Result<Tailnet> {
+        store::create_tables(pool).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
+        let mut options = KeyOptions::new("alice");
+        options.reusable = true;
+        let key = store::create_key(pool, options).await?.into_string();
+        for n in 1..=total {
+            let mut req = request(n, &key, None);
+            req.hostinfo.as_mut().unwrap().hostname = format!("node{n}");
+            req.ephemeral = n == 2;
+            assert!(matches!(
+                actor.register(MachineKey([n; 32]), 148, req).await,
+                Answer::Registered(_)
+            ));
+        }
+        Ok(actor)
+    }
+
+    async fn logout(actor: &Tailnet, n: u8) {
+        assert!(matches!(
+            actor
+                .register(
+                    MachineKey([n; 32]),
+                    148,
+                    request(n, "", Some("1970-01-01T00:00:01Z"))
+                )
+                .await,
+            Answer::LoggedOut
+        ));
+    }
+
+    #[sqlx::test]
+    async fn two_hundred_clients_converge_after_reports_and_logouts(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let actor = members(&pool, 200).await?;
+        let mut clients = Vec::new();
+        for n in 1..=200 {
+            let mut stream = open(&actor, n).await;
+            let map = stream.fetch(&actor).await.unwrap();
+            assert_eq!(map.peers.len(), 199);
+            clients.push((stream, map.peers));
+            report(&actor, n, n.into()).await;
+        }
+        for n in 1..=100 {
+            logout(&actor, n).await;
+        }
+        // Some observers missed more changes than fit in history. Others get deltas.
+        let mut snapshots = 0;
+        for (index, (stream, first)) in clients.iter_mut().enumerate().skip(100) {
+            let mut list: BTreeMap<_, _> = first.drain(..).map(|node| (node.id, node)).collect();
+            let update = stream.fetch(&actor).await.unwrap();
+            if !update.peers.is_empty() {
+                snapshots += 1;
+                list.clear();
+            }
+            for node in update.peers.into_iter().chain(update.peers_changed) {
+                list.insert(node.id, node);
+            }
+            for id in update.peers_removed {
+                list.remove(&id);
+            }
+            assert_eq!(list.len(), 99);
+            for id in (101..=200).filter(|id| *id != index as i64 + 1) {
+                let peer = &list[&id];
+                assert_eq!(peer.online, Some(true));
+                assert_eq!(peer.endpoints[0].port(), id as u16);
+            }
+        }
+        assert!((1..100).contains(&snapshots));
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn duplicate_reports_are_silent_and_lag_cannot_hide_the_final_removal(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let actor = members(&pool, 2).await?;
+        let mut a = open(&actor, 1).await;
+        report(&actor, 2, 1).await;
+        assert_eq!(a.fetch(&actor).await.unwrap().peers.len(), 1);
+        report(&actor, 2, 1).await;
+        assert_eq!(a.wake.len(), 0);
+        for port in 2..=super::super::map::HISTORY as u16 + 2 {
+            report(&actor, 2, port).await;
+        }
+        logout(&actor, 2).await;
+        assert_eq!(a.wake.len(), 1);
+        assert_eq!(a.wake.max_capacity(), 1);
+        let map = a.fetch(&actor).await.unwrap();
+        assert_eq!(map.peers_removed, [2]);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn only_offline_ephemeral_nodes_expire_and_restart_resets_the_clock(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let actor = members(&pool, 2).await?;
+        let mut observer = open(&actor, 1).await;
+        let ephemeral = open(&actor, 2).await;
+        assert_eq!(
+            observer.fetch(&actor).await.unwrap().peers[0].online,
+            Some(true)
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1801)).await;
+        assert!(actor.known(NodeKey([2; 32]), None).await);
+        drop(ephemeral);
+        observer.wake.recv().await.unwrap();
+        tokio::time::advance(Duration::from_secs(1799)).await;
+        assert!(actor.known(NodeKey([2; 32]), None).await);
+        drop((observer, actor));
+        tokio::time::resume();
+
+        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
+        let mut observer = open(&actor, 1).await;
+        assert_eq!(
+            observer.fetch(&actor).await.unwrap().peers[0].online,
+            Some(false)
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1799)).await;
+        assert!(actor.known(NodeKey([2; 32]), None).await);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        observer.wake.recv().await.unwrap();
+        assert_eq!(observer.fetch(&actor).await.unwrap().peers_removed, [2]);
+        assert!(!actor.known(NodeKey([2; 32]), None).await);
+        assert_eq!(store::load_nodes(&pool).await?.len(), 1);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn a_failed_commit_reconciles_the_registry_with_postgres(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let actor = members(&pool, 2).await?;
+        let mut observer = open(&actor, 1).await;
+        assert_eq!(observer.fetch(&actor).await.unwrap().peers[0].id, 2);
+        // Model a committed delete and rejoin under a new ID missed by the actor.
+        sqlx::raw_sql(
+            r#"
+            UPDATE tailnet_nodes SET id=DEFAULT WHERE id=2;
+            CREATE FUNCTION reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'commit failed'; END $$;
+            CREATE CONSTRAINT TRIGGER reject AFTER DELETE ON tailnet_nodes
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_commit();
+        "#,
+        )
+        .execute(&pool)
+        .await?;
+        assert!(matches!(
+            actor
+                .register(
+                    MachineKey([1; 32]),
+                    148,
+                    request(1, "", Some("1970-01-01T00:00:01Z"))
+                )
+                .await,
+            Answer::Failed
+        ));
+        observer.wake.recv().await.unwrap();
+        assert!(
+            actor
+                .known(NodeKey([2; 32]), Some(MachineKey([2; 32])))
+                .await
+        );
+        let changes = observer.fetch(&actor).await.unwrap();
+        assert_eq!(changes.peers_removed, [2]);
+        assert_eq!(changes.peers_changed[0].id, 3);
         Ok(())
     }
 
