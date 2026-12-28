@@ -182,6 +182,8 @@ The controller rejects max mode on non-TCP links and split TCP on non-QUIC links
 
 ## Database Configuration
 
+The controller logs flow reports at `INFO` and failures to store a report at `ERROR`. It doesn't log successful metrics inserts.
+
 You can override individual `[db]` fields. Omitted fields use the defaults shown below. The port accepts an unsigned 16-bit integer or a quoted decimal string.
 
 ```toml

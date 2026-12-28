@@ -269,6 +269,7 @@ enum UserStage {
 #[derive(Debug, Default)]
 struct FlowStore {
     entries: AHashMap<FlowId, FlowEntry>,
+    replaced: FlushOutput,
 }
 
 #[derive(Debug)]
@@ -345,13 +346,35 @@ impl AppFlowEntry {
         FlowFinishStatus::Accepted
     }
 
-    fn finished_snapshot(&self) -> Option<FlowFinishedInfo> {
-        self.finish_time.map(|finish_time| FlowFinishedInfo {
-            flow_id: self.flow_id.to_be_bytes(),
-            controller_id: self.controller_id,
-            start_time: self.start_time,
-            finish_time,
-        })
+    fn flush_into(&mut self, output: &mut FlushOutput) {
+        let flow_id = self.flow_id.to_be_bytes();
+        if self.pending.send_start {
+            output.app_flows.push(AppFlow {
+                flow_id,
+                src_node_id: self.src_node_id,
+                dst_node_id: self.dst_node_id,
+                start_time: self.start_time,
+            });
+            self.pending.send_start = false;
+        }
+        for route_id in self.pending.route_updates.drain() {
+            output.assignments.push(RouteAssignment {
+                flow_id,
+                route_id,
+                time: self.start_time,
+            });
+        }
+        if self.pending.send_finish
+            && let Some(finish_time) = self.finish_time
+        {
+            output.finishes.push(FlowFinishedInfo {
+                flow_id,
+                controller_id: self.controller_id,
+                start_time: self.start_time,
+                finish_time,
+            });
+            self.pending.send_finish = false;
+        }
     }
 }
 
@@ -407,18 +430,15 @@ impl FlowStore {
     fn handle_app_flow_start(&mut self, app_flow: AppFlowStart) {
         let flow_id = app_flow.flow_id;
 
-        if let Some(entry) = self.entries.get(&flow_id)
-            && let FlowEntry::App(app_entry) = entry
-            && matches!(app_entry.stage, AppStage::Active)
-        {
-            return;
-        }
-
-        let pending_route = match self.entries.remove(&flow_id) {
+        let pending_route = match self.entries.get_mut(&flow_id) {
             Some(FlowEntry::Pending(pending)) => pending.route_id,
-            Some(FlowEntry::App(_)) => None,
-            Some(FlowEntry::User(_)) => None,
-            None => None,
+            Some(FlowEntry::App(entry)) if entry.stage == AppStage::Active => return,
+            Some(FlowEntry::App(entry)) => {
+                // A short connection can end and reuse its ports between two flushes.
+                entry.flush_into(&mut self.replaced);
+                None
+            }
+            _ => None,
         };
 
         let mut entry = AppFlowEntry::new(app_flow, pending_route);
@@ -570,35 +590,12 @@ impl FlowStore {
 
     fn flush(&mut self, now_ms: i64) -> FlushOutput {
         const TTL_MS: i64 = 30_000;
-        let mut output = FlushOutput::default();
+        let mut output = std::mem::take(&mut self.replaced);
 
         self.entries.retain(|_flow_id, entry| match entry {
             FlowEntry::Pending(_) => true,
             FlowEntry::App(app_entry) => {
-                if app_entry.pending.send_start {
-                    output.app_flows.push(AppFlow {
-                        flow_id: app_entry.flow_id.to_be_bytes(),
-                        src_node_id: app_entry.src_node_id,
-                        dst_node_id: app_entry.dst_node_id,
-                        start_time: app_entry.start_time,
-                    });
-                    app_entry.pending.send_start = false;
-                }
-
-                for route_id in app_entry.pending.route_updates.drain() {
-                    output.assignments.push(RouteAssignment {
-                        flow_id: app_entry.flow_id.to_be_bytes(),
-                        route_id,
-                        time: app_entry.start_time,
-                    });
-                }
-
-                if app_entry.pending.send_finish {
-                    if let Some(finished) = app_entry.finished_snapshot() {
-                        output.finishes.push(finished);
-                    }
-                    app_entry.pending.send_finish = false;
-                }
+                app_entry.flush_into(&mut output);
 
                 if matches!(app_entry.stage, AppStage::Finished)
                     && let Some(finish_time) = app_entry.finish_time
@@ -965,6 +962,53 @@ mod tests {
         } else {
             panic!("second message should be RouteAssigned");
         }
+    }
+
+    #[test]
+    fn port_reuse_keeps_each_unsent_finish_until_the_next_flush() {
+        let mut store = FlowStore::default();
+        let start = |start_time| AppFlowStart {
+            flow_id: 42,
+            src_node_id: 1,
+            dst_node_id: 2,
+            start_time,
+        };
+        store.handle_app_flow_start(start(900));
+        assert_eq!(store.flush(1000).app_flows.len(), 1);
+
+        // The second connection starts and ends entirely between flushes.
+        for time in [1100, 1300] {
+            store.handle_route_assigned(RouteAssigned {
+                flow_id: 42,
+                assignment_time: time,
+                route_id: 7,
+            });
+            store.handle_flow_finished(FlowFinished {
+                flow_id: 42,
+                finish_time: time,
+                controller_id: None,
+            });
+            store.handle_app_flow_start(start(time + 100));
+        }
+        let next = store.flush(2000);
+        let finishes: Vec<_> = next
+            .finishes
+            .iter()
+            .map(|f| (f.start_time, f.finish_time))
+            .collect();
+        assert_eq!(finishes, [(900, 1100), (1200, 1300)]);
+        let starts: Vec<_> = next.app_flows.iter().map(|f| f.start_time).collect();
+        assert_eq!(starts, [1200, 1400]);
+        let routes: Vec<_> = next
+            .assignments
+            .iter()
+            .map(|a| (a.time, a.route_id))
+            .collect();
+        assert_eq!(routes, [(900, 7), (1200, 7)]);
+        let later = store.flush(3000);
+        assert!(
+            later.finishes.is_empty() && later.app_flows.is_empty() && later.assignments.is_empty()
+        );
     }
 
     #[tokio::test]

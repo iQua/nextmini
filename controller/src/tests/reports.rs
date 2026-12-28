@@ -61,6 +61,60 @@ fn finish(controller_id: Option<i32>, start_time: i64) -> FlowFinishedInfo {
 }
 
 #[sqlx::test]
+async fn repeated_finishes_report_every_missing_position_only(pool: PgPool) -> AnyResult<()> {
+    db::apply_schema(&mut *pool.acquire().await?).await?;
+    sqlx::query(
+        "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes)
+         VALUES (1, 2, 'bytes', 100)",
+    )
+    .execute(&pool)
+    .await?;
+    db::reports::insert_app_flows(&pool, &[app(10)]).await?;
+    let flows = [
+        finish(Some(1), 10),
+        finish(None, 10),
+        finish(Some(2), 10),
+        finish(None, 20),
+        finish(Some(1), 30),
+        FlowFinishedInfo {
+            finish_time: 99,
+            ..finish(None, 10)
+        },
+        finish(None, 20),
+        finish(Some(2), 30),
+    ];
+    for _ in 0..2 {
+        let mut missing = db::reports::finish_flows(&pool, &flows).await?;
+        missing.sort_unstable();
+        assert_eq!(missing, [3, 4, 7, 8]);
+        let times: (i64, i64, i64) = sqlx::query_as(
+            "SELECT start_time, finish_time, (SELECT finish_time FROM app_flows) FROM flows",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(times, (10, 130, 99));
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+async fn a_metrics_primary_key_conflict_is_reported(pool: PgPool) -> AnyResult<()> {
+    db::apply_schema(&mut *pool.acquire().await?).await?;
+    // A restored table can have a serial sequence behind its data.
+    sqlx::query(
+        "INSERT INTO metrics (id, flow_id, local_node_id, remote_node_id, bytes, time_read)
+         VALUES (1, 'sample', 1, 2, 42, now())",
+    )
+    .execute(&pool)
+    .await?;
+    let error = db::reports::insert_metrics(&pool, &[metric(42)])
+        .await
+        .unwrap_err();
+    assert!(error.as_database_error().unwrap().is_unique_violation());
+    Ok(())
+}
+
+#[sqlx::test]
 async fn each_report_executes_one_statement_regardless_of_row_count(pool: PgPool) -> AnyResult<()> {
     db::apply_schema(&mut *pool.acquire().await?).await?;
     sqlx::query(

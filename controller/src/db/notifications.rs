@@ -29,16 +29,13 @@ pub async fn setup_notifications(pool: &PgPool, sender: mpsc::Sender<DbEvent>) {
     let mut listener = subscribe(pool).await;
     let pool = pool.clone();
     tokio::spawn(async move {
-        while !pool.is_closed() && !sender.is_closed() {
+        while !pool.is_closed() {
             match listener {
-                Ok(active) => tokio::select! {
-                    _ = sender.closed() => return,
-                    result = forward(active, &sender) => {
-                        if let Err(e) = result {
-                            warn!(error = %e, "Lost the database notification listener");
-                        }
+                Ok(active) => {
+                    if let Err(e) = forward(active, &sender).await {
+                        warn!(error = %e, "Lost the database notification listener");
                     }
-                },
+                }
                 Err(e) => {
                     warn!(error = %e, "Could not subscribe to database notifications");
                     sleep(Duration::from_secs(1)).await;
