@@ -73,6 +73,7 @@ pub enum FlowStatsMessage {
     ForgetUserFlow(FlowId),
     RouteAssigned(RouteAssigned),
     FlowFinished(FlowFinished),
+    FlowFinishedWithData(AppFlowStart),
 }
 
 // Bound each reader's memory. Collisions cause extra reports, never a missed start.
@@ -107,6 +108,9 @@ impl TunReports {
         if finished {
             if slot.is_some_and(|(flow, _)| flow == id) {
                 *slot = None;
+            }
+            if packet.is_tcp_data() {
+                return reporter.report_data(id, FlowStatsMessage::FlowFinishedWithData);
             }
             reporter.report_flow_finished(id, None);
         } else if slot.is_none_or(|(flow, since)| {
@@ -157,6 +161,9 @@ impl FlowStatsReporterHandle {
 
     /// Report app flow start for a flow.
     pub fn report_app_flow(&self, flow_id: FlowId) {
+        self.report_data(flow_id, FlowStatsMessage::AppFlowStart);
+    }
+    fn report_data(&self, flow_id: FlowId, app_message: fn(AppFlowStart) -> FlowStatsMessage) {
         let Some((src_node_id, dst_node_id)) = self.config.try_extract_node_ids_from_flow(flow_id)
         else {
             warn!(
@@ -171,7 +178,8 @@ impl FlowStatsReporterHandle {
 
         if let Err(e) = self
             .sender
-            .send(FlowStatsMessage::AppFlowStart(AppFlowStart {
+            // Only the reporter knows if a FIN with data also starts the flow.
+            .send(app_message(AppFlowStart {
                 flow_id,
                 src_node_id,
                 dst_node_id,
@@ -529,7 +537,8 @@ impl FlowStore {
                         untracked_user_finish = Some(controller_id);
                         occupied.remove();
                     } else {
-                        error!(
+                        // ACK-only directions can get a route without starting an app flow.
+                        debug!(
                             "Removed pending route for flow {:?} because it finished before AppFlowStart.",
                             flow_id
                         );
@@ -723,6 +732,15 @@ impl FlowStatsReporter {
             FlowStatsMessage::RouteAssigned(route_assigned) => {
                 self.flows.handle_route_assigned(route_assigned);
             }
+            FlowStatsMessage::FlowFinishedWithData(start) => {
+                let (id, time) = (start.flow_id, start.start_time);
+                if let Some(FlowEntry::Pending(_)) = self.flows.entries.get(&id) {
+                    self.flows.handle_app_flow_start(start);
+                }
+                if let Some(FlowEntry::App(app)) = self.flows.entries.get_mut(&id) {
+                    app.mark_finished(time, None);
+                }
+            }
             FlowStatsMessage::FlowFinished(flow_finished) => {
                 self.flows.handle_flow_finished(flow_finished);
             }
@@ -801,6 +819,59 @@ mod tests {
         Packet::from_vec(bytes)
     }
 
+    #[tokio::test]
+    async fn ack_only_direction_releases_its_route_at_debug() {
+        let (sender, receiver) = unbounded_channel();
+        let config = LocalConfig {
+            node_id: 2,
+            ..LocalConfig::default()
+        };
+        let mut routes = crate::node::route::RoutingTable::new(config.clone());
+        routes.install_routes(vec![nextmini_messages::RoutingTableEntry {
+            route_id: 7,
+            next_hops: vec![3],
+            src_node_id: 2,
+            dst_node_id: 3,
+            forward_mode: Default::default(),
+        }]);
+        let handle = FlowStatsReporterHandle { sender, config };
+        let mut tun = TunReports::default();
+        let ack = tun_packet(5201, b"", 0x10);
+        let id = ack.flow_id;
+        let now = Instant::now();
+        tun.report(&handle, &ack, now);
+        routes.choose_path(id, None, Some(&handle)).unwrap();
+        tun.report(&handle, &tun_packet(5201, b"", 0x11), now);
+
+        let (controller, reports) = ControllerInterfaceHandle::test_handle();
+        let mut reporter = FlowStatsReporter::new(controller, receiver);
+        let route = reporter.receiver.try_recv().unwrap();
+        reporter.handle_message(route);
+        assert_eq!(reporter.flows.pending_route(id), Some(7));
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let finish = reporter.receiver.try_recv().unwrap();
+            reporter.handle_message(finish);
+            assert!(reporter.flows.entries.is_empty());
+            assert!(reporter.receiver.is_empty());
+        });
+        let log = std::io::read_to_string(reader).unwrap();
+        assert!(log.contains("DEBUG") && !log.contains("ERROR"), "{log}");
+        reporter.flush().await;
+        assert!(reports.is_empty());
+        handle.report_route_assigned(id, 7);
+        (0..2).for_each(|_| tun.report(&handle, &tun_packet(5201, b"x", 0x19), now));
+        while let Ok(msg) = reporter.receiver.try_recv() {
+            reporter.handle_message(msg);
+        }
+        assert_eq!(reporter.flows.flush(0).app_flows.len(), 1);
+    }
+
     #[test]
     fn tun_reader_reports_data_once_per_second_across_reads() {
         let (sender, mut rx) = unbounded_channel();
@@ -854,7 +925,7 @@ mod tests {
             }
             reports.report(&reporter, &finish, now);
             assert!(
-                matches!(rx.try_recv(), Ok(FlowStatsMessage::FlowFinished(f)) if f.flow_id == packet.flow_id)
+                matches!(rx.try_recv(), Ok(FlowStatsMessage::FlowFinished(FlowFinished { flow_id, .. }) | FlowStatsMessage::FlowFinishedWithData(AppFlowStart { flow_id, .. })) if flow_id == packet.flow_id)
             );
             reports.report(&reporter, &packet, now);
             assert!(

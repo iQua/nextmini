@@ -1,3 +1,4 @@
+use std::io::ErrorKind::{ConnectionReset, UnexpectedEof};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -8,7 +9,8 @@ use tokio_rustls::rustls::client::danger::{
 use tokio_rustls::rustls::crypto::{self, WebPkiSupportedAlgorithms, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error, SignatureScheme, version::TLS13,
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, InvalidMessage, SignatureScheme,
+    version::TLS13,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -29,6 +31,7 @@ pub(super) async fn connect(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
+    let hint = "TLS handshake failed. Check that the controller has require_invite = true";
     TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
         .await
@@ -37,6 +40,8 @@ pub(super) async fn connect(
                 Some(Error::InvalidCertificate(
                     CertificateError::ApplicationVerificationFailure,
                 )) => "the controller's certificate doesn't match the invite".into(),
+                Some(Error::InvalidMessage(InvalidMessage::InvalidContentType)) => hint.into(),
+                None if matches!(e.kind(), UnexpectedEof | ConnectionReset) => hint.into(),
                 _ => e.to_string(),
             },
         )
