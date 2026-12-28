@@ -359,9 +359,11 @@ struct Side(Option<Socket>);
 
 impl Side {
     fn tcp(tcp: TcpStream) -> io::Result<Self> {
+        // Process exit can skip Drop. Arm the reset until the transfer ends cleanly.
+        let socket = SockRef::from(&tcp);
+        socket.set_linger(Some(Duration::ZERO))?;
         tcp.set_nodelay(true)?;
         tcp_max::keep_alive(&tcp);
-        let socket = SockRef::from(&tcp);
         socket.set_send_buffer_size(FLOW_WINDOW as usize)?;
         socket.set_recv_buffer_size(FLOW_WINDOW as usize)?;
         Ok(Self(Some(Socket::Tcp(tcp))))
@@ -385,7 +387,9 @@ impl Side {
     }
 
     fn finish(mut self) {
-        self.0.take();
+        if let Some(Socket::Tcp(tcp)) = self.0.take() {
+            let _ = SockRef::from(&tcp).set_linger(None);
+        }
     }
 
     async fn answer(&mut self, code: u8) -> io::Result<()> {
@@ -417,15 +421,9 @@ impl Side {
 
 impl Drop for Side {
     fn drop(&mut self) {
-        match &mut self.0 {
-            Some(Socket::Tcp(tcp)) => {
-                let _ = SockRef::from(&*tcp).set_linger(Some(Duration::ZERO));
-            }
-            Some(Socket::Quic(stream)) => {
-                let _ = stream.write.reset(1u8.into());
-                let _ = stream.read.stop_sending(1u8.into());
-            }
-            None => {}
+        if let Some(Socket::Quic(stream)) = &mut self.0 {
+            let _ = stream.write.reset(1u8.into());
+            let _ = stream.read.stop_sending(1u8.into());
         }
     }
 }
@@ -807,6 +805,18 @@ mod tests {
             .await
             .unwrap();
         (client, listener.accept().await.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn only_a_clean_finish_disarms_the_tcp_reset() {
+        let (mut app, socket) = tcp().await;
+        let probe = SockRef::from(&socket).try_clone().unwrap();
+        let side = Side::tcp(socket).unwrap();
+        assert_eq!(probe.linger().unwrap(), Some(Duration::ZERO));
+        side.finish();
+        assert_eq!(probe.linger().unwrap(), None);
+        drop(probe);
+        assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
     }
 
     async fn stream(link: &watch::Receiver<Option<FlowLink>>) -> BidirectionalStream {

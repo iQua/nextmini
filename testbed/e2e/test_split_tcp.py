@@ -143,6 +143,20 @@ def test_stalled_reader_leaves_other_flows_and_the_tunnel_running(network):
         assert stalled.recv(1) == b""
 
 
+@pytest.mark.parametrize("size", [2, 3])
+@pytest.mark.parametrize("kill", [False, True], ids=["sigterm", "sigkill"])
+@pytest.mark.parametrize("node", [-1, 0], ids=["upload", "download"])
+def test_endpoint_death_resets_the_receiving_application(size, kill, node):
+    with Nextmini("quic", size, split=True) as net, pair(net) as (client, server):
+        sender, receiver = (client, server) if node == -1 else (server, client)
+        prefix = b"incomplete transfer"
+        sender.sendall(prefix)
+        assert read_exact(receiver, len(prefix)) == prefix
+        net.nodes[node].stop(kill=kill)
+        with pytest.raises(ConnectionResetError):
+            receiver.recv(1)
+
+
 def test_relay_death_resets_both_ends_then_a_new_flow_works():
     with Nextmini("quic", 3, split=True) as net:
         with pair(net) as endpoints:
