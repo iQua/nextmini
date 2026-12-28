@@ -2,13 +2,15 @@
 
 import os
 import signal
+import socket
 import time
 
 import pytest
 
 from testbed import tailscale
-from testbed.control import Headscale, Nextmini
+from testbed.control import Endpoint, Headscale, Nextmini
 from testbed.lab import Lab, until
+from testbed.postgres import Postgres
 
 EPHEMERAL_LIMIT = 120
 
@@ -72,6 +74,69 @@ def test_clients_reach_each_other_directly(pair):
     assert a.ip != b.ip
     a.wait_direct(b, "192.0.2.2")
     b.wait_direct(a, "192.0.2.1")
+
+
+def start_resolver(host):
+    # Answer one ordinary name and return NXDOMAIN for everything else, including
+    # the short name that falls back to this resolver after a rename.
+    dns = host.start(f"resolver-{host.ns}", "python3", "-u", "-c", r"""
+import socket
+import struct
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("127.0.0.1", 0))
+print(sock.getsockname()[1])
+answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 0, 4) + socket.inet_aton("192.0.2.42")
+while True:
+    query, src = sock.recvfrom(4096)
+    end = query.find(b"\0", 12)
+    if end < 0 or end + 5 > len(query):
+        continue
+    question = query[12:end + 5]
+    found = question == b"\x03www\x07example\x03org\0\0\x01\0\x01"
+    header = query[:2] + struct.pack("!5H", 0x8180 if found else 0x8183, 1, found, 0, 0)
+    sock.sendto(header + question + (answer if found else b""), src)
+""")
+    port = dns.wait_for(lambda: dns.logs().strip(), "loopback resolver")
+    host.run(
+        "iptables", "-t", "nat", "-I", "OUTPUT", "-p", "udp", "-d", "127.0.0.1",
+        "--dport", "53", "-j", "REDIRECT", "--to-ports", port,
+    )
+
+
+def test_magic_dns_tracks_renames_and_preserves_the_local_resolver(net):
+    a, b = [net.client(host(net, i), f"node{i}", locked=False) for i in (13, 14)]
+    a.wait_ready()
+    b.wait_ready()
+    wait_for_join([a], b)
+    a.wait_direct(b, "192.0.2.14")
+
+    def resolvers():
+        return a.host.run("cat", "/etc/resolv.conf")
+
+    def lookup(name):
+        return a.host.run("getent", "ahostsv4", name).split()[0]
+
+    start_resolver(a.host)
+    original = resolvers()
+    assert original == "nameserver 127.0.0.1"
+    a.cli("set", "--accept-dns=true")
+    until(lambda: "100.100.100.100" in resolvers(), "Tailscale DNS", timeout=5)
+    assert lookup(b.name) == lookup("node14.tailnet.internal") == b.ip
+    assert a.host.ping(b.name) and a.host.ping("node14.tailnet.internal")
+    assert lookup("www.example.org.") == "192.0.2.42"
+    b.cli("set", "--hostname=renamed")
+    name = "renamed.tailnet.internal."
+    until(lambda: a.peer(b)["DNSName"] == b.status()["Self"]["DNSName"] == name, "rename")
+    assert lookup("renamed") == lookup(name) == b.ip
+    for old in (b.name, "node14.tailnet.internal."):
+        with pytest.raises(RuntimeError, match="exited 2"):
+            lookup(old)
+    a.cli("set", "--accept-dns=false")
+    until(lambda: resolvers() == original, "original resolver")
+    assert lookup("www.example.org.") == "192.0.2.42"
+    with pytest.raises(RuntimeError, match="exited 2"):
+        lookup(name)
 
 
 def test_blocked_peers_use_relay_for_ping_and_tcp(net):
@@ -210,6 +275,45 @@ def test_stopped_ephemeral_client_disappears(members):
     assert all(c.peer(peer) for c, peer in [(a, b), (b, a)])
 
 
+@pytest.mark.parametrize("relay", [False, True], ids=["direct", "relay"])
+def test_nextmini_only_connects_machines_of_the_same_user(relay):
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
+        clients = {}
+        users = {1: "alice", 2: "alice", 3: "bob", 4: "bob"}
+        for i, user in users.items():
+            node = host(net, i)
+            if relay:
+                # Block all client pairs, leaving the shared relay and STUN reachable.
+                tailscale.block_udp(node, "192.0.2.0/29")
+            start_resolver(node)
+            key = net.control.join_key(user)
+            clients[i] = net.client(node, f"node{i}", key=key, locked=False)
+
+        for client in clients.values():
+            client.wait_ready()
+            client.cli("set", "--accept-dns=true")
+            until(lambda: "100.100.100.100" in client.host.run("cat", "/etc/resolv.conf"), "DNS")
+
+        rows = [line.split() for line in net.control.nodes().splitlines()[2:]]
+        assert {row[0]: row[3] for row in rows} == {f"node{i}": user for i, user in users.items()}
+        for i, j in [(1, 2), (2, 1), (3, 4), (4, 3)]:
+            a, b = clients[i], clients[j]
+            if relay:
+                a.wait_relay(b)
+            else:
+                a.wait_direct(b, f"192.0.2.{j}")
+            assert a.host.ping(b.name)
+            names = [peer["DNSName"] for peer in a.status()["Peer"].values()]
+            assert names == [f"{b.name}.tailnet.internal."]
+            for k, other in clients.items():
+                if users[k] != users[i]:
+                    for name in (other.name, f"{other.name}.tailnet.internal."):
+                        with pytest.raises(RuntimeError, match="exited 2"):
+                            a.host.run("getent", "ahostsv4", name)
+                    assert not a.host.ping(other.ip)
+
+
 def test_nextmini_keeps_the_same_row_until_logout():
     with Lab() as lab:
         net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
@@ -226,3 +330,55 @@ def test_nextmini_keeps_the_same_row_until_logout():
         assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
         client.cli("logout")
         assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "0"
+
+
+def test_nextmini_lists_and_removes_machines_by_name():
+    with tailscale.Tailscale(server=Nextmini) as network:
+        a, b = network.clients
+        control = network.net.control
+        listing = control.nodes()
+        assert "online" in listing.lower()
+        for c in a, b:
+            row = next(line.split() for line in listing.splitlines() if line.startswith(c.name))
+            assert set(row[1:3]) == set(c.status()["TailscaleIPs"])
+            assert row[3:5] == ["testbed", "false"]
+            assert row[5].endswith("Z") and row[6] == "999"
+        with pytest.raises(RuntimeError, match="No tailnet node"):
+            control.nodes("--remove", "unknown")
+        old_ip = b.ip
+        b.stop()
+        until(lambda: not a.peer(b)["Online"], "peer offline")
+        control.nodes("--remove", b.name)
+        until(lambda: not a.peer(b), "offline removal", timeout=5)
+        control.join_key(network.net.user).replace(b.key)
+        b.start()
+        b.wait_ready()
+        assert b.ip != old_ip
+        wait_for_join([a], b)
+        control.nodes("--remove", b.name)
+        until(lambda: not a.peer(b), "online removal", timeout=5)
+        assert b.name not in control.nodes()
+        a.stop()
+        control.stop()
+        assert a.name in control.nodes()
+        control.nodes("--remove", a.name)
+        assert control.query("SELECT count(*) FROM tailnet_nodes") == "0"
+
+
+def test_nextmini_restarts_a_known_client_without_postgres():
+    with tailscale.Tailscale(server=Nextmini) as network:
+        a, b = network.clients
+        network.net.control.stop_database()
+        a.restart()
+        a.wait_direct(b, "192.0.2.2")
+
+
+def test_nextmini_lists_before_first_start_but_requires_tailnet_for_keys():
+    with Lab() as lab:
+        control = Nextmini(Endpoint(lab, lab.segment("lan")))
+        db = Postgres(control.host)
+        (lab.path / "config.toml").write_text(db.config)
+        assert control.nodes().endswith("HOME RELAY")
+        with pytest.raises(RuntimeError, match=r"\[tailnet\]"):
+            control.join_key("testbed")
+        assert db.query("SELECT count(*) FROM tailnet_auth_keys") == "0"

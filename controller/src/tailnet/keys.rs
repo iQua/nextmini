@@ -1,4 +1,4 @@
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -36,6 +36,13 @@ impl ServerKey {
                 file.write_all(key.0.as_bytes())?;
                 file.write_all(&key.public().0)?;
                 file.sync_all()?;
+                let dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                File::open(dir)
+                    .and_then(|dir| dir.sync_all())
+                    .context("Cannot sync the tailnet key_file directory")?;
                 Ok(key)
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -181,6 +188,25 @@ mod tests {
         );
         assert_eq!(format!("{:?}", NodeKey([7; 32])), "NodeKey([redacted])");
         assert_eq!(format!("{:?}", DiscoKey([7; 32])), "DiscoKey([redacted])");
+    }
+
+    #[test]
+    fn creating_an_identity_requires_access_to_sync_its_directory() -> anyhow::Result<()> {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tailnet-key-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300))?;
+        let readable = File::open(&dir).is_ok(); // Root can still open it.
+        let result = ServerKey::load_or_create(&dir.join("identity"));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        fs::remove_dir_all(dir)?;
+        if readable {
+            result?;
+        } else {
+            assert!(result.unwrap_err().to_string().contains("directory"));
+        }
+        Ok(())
     }
 
     #[test]

@@ -90,7 +90,8 @@ node:
   ephemeral:
     inactivity_timeout: 66s
 dns:
-  magic_dns: false
+  magic_dns: true
+  base_domain: tailnet.internal
   override_local_dns: false
 disable_check_updates: true
 auto_update:
@@ -155,3 +156,12 @@ relays = "relays.json"
 
     def query(self, sql):
         return self.db.query(sql)
+
+    def nodes(self, *args):
+        return self.host.run("controller", "tailnet-nodes", *args, cwd=self.host.lab.path)
+
+    def stop_database(self):
+        self.host.run(
+            "setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups",
+            "pg_ctl", "stop", "-D", self.host.lab.path / "db", "-m", "fast",
+        )

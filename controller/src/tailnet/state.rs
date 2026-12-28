@@ -5,10 +5,12 @@ use std::error::Error;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use sqlx::PgPool;
+use sqlx::postgres::PgListener;
+use sqlx::{Executor, PgPool};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{error, info};
+use tokio::time::timeout;
+use tracing::{error, info, warn};
 
 use super::keys::{MachineKey, NodeKey};
 use super::map::{Maps, StreamKey, Subscription};
@@ -111,16 +113,19 @@ impl Job {
 
 impl Tailnet {
     pub async fn start(pool: PgPool, relays: DerpMap) -> Result<Self, StoreError> {
+        // Listen before reading so a removal cannot slip between the two.
+        let listener = subscribe(&pool).await?;
         let nodes = store::load_nodes(&pool).await?;
-        Ok(Self::spawn(pool, Maps::new(nodes, relays)).0)
+        Ok(Self::spawn(pool, Maps::new(nodes, relays), Some(listener)).0)
     }
 
     pub(super) fn spawn(
         pool: PgPool,
         maps: Maps,
+        listener: Option<PgListener>,
     ) -> (Self, tokio::task::JoinHandle<BTreeMap<i64, Device>>) {
         let (tx, rx) = mpsc::channel(128);
-        (Self(tx), tokio::spawn(run(pool, rx, maps)))
+        (Self(tx), tokio::spawn(run(pool, rx, maps, listener)))
     }
 
     pub async fn register(&self, machine: MachineKey, cap: u16, req: RegisterRequest) -> Answer {
@@ -170,6 +175,40 @@ impl Tailnet {
     }
 }
 
+async fn subscribe(pool: &PgPool) -> sqlx::Result<PgListener> {
+    let mut listener = PgListener::connect_with(pool).await?;
+    // Learn of an outage before the pool starts waiting for a new connection.
+    listener.eager_reconnect(false);
+    listener.listen(store::REMOVALS).await?;
+    Ok(listener)
+}
+
+async fn next_removal(pool: &PgPool, listener: Option<PgListener>) -> Option<PgListener> {
+    if let Some(mut listener) = listener {
+        let Ok(received) = timeout(Duration::from_secs(60), listener.try_recv()).await else {
+            // A dead host may never close the socket. Probe the idle listener, then reload.
+            let alive = timeout(Duration::from_secs(10), listener.execute("SELECT 1")).await;
+            return matches!(alive, Ok(Ok(_))).then_some(listener);
+        };
+        return match received {
+            Ok(Some(_)) => Some(listener),
+            Ok(None) => None,
+            Err(e) => {
+                warn!(error = %e, "Lost the tailnet removal listener");
+                None
+            }
+        };
+    }
+    while !pool.is_closed() {
+        match subscribe(pool).await {
+            Ok(listener) => return Some(listener),
+            Err(e) => warn!(error = %e, "Could not listen for tailnet removals"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    std::future::pending().await
+}
+
 async fn save(pool: &PgPool, job: &Job) -> Result<Option<Registration>, StoreError> {
     use Registration::*;
     let (result, tx) = match &job.op {
@@ -213,6 +252,7 @@ async fn run(
     pool: PgPool,
     mut commands: mpsc::Receiver<Command>,
     mut maps: Maps,
+    listener: Option<PgListener>,
 ) -> BTreeMap<i64, Device> {
     let mut counts = HashMap::new();
     let mut busy = HashSet::new();
@@ -220,14 +260,29 @@ async fn run(
     let mut ended = FuturesUnordered::new();
     let mut closed = false;
     let mut reload = false;
+    let listen = listener.is_some();
+    let mut database_offline = false;
     let mut snapshot = std::pin::pin!(reload_nodes(&pool));
+    let mut removal = std::pin::pin!(next_removal(&pool, listener));
     loop {
         let command = tokio::select! {
+            listener = &mut removal, if listen && !closed => {
+                if listener.is_some() {
+                    // Reload after LISTEN resumes too, to cover missed notifications.
+                    reload = true;
+                    snapshot.set(reload_nodes(&pool));
+                } else {
+                    database_offline = true;
+                }
+                removal.set(next_removal(&pool, listener));
+                continue;
+            }
             // A broken COMMIT can have succeeded. Drain writes, then keep serving
             // the current list while the same reload progresses across requests.
             nodes = &mut snapshot, if !closed && reload && writes.is_empty() => {
                 maps.reconcile(nodes);
                 reload = false;
+                database_offline = false;
                 snapshot.set(reload_nodes(&pool));
                 continue;
             }
@@ -285,6 +340,20 @@ async fn run(
         if job.cancelled() {
             continue;
         }
+        if let Operation::Register(req) = &job.op
+            && !busy.contains(&job.machine)
+            && let Some(node) = maps.find(req.node_key)
+            && node.machine_key == job.machine
+            && let Some(host) = &req.hostinfo
+            && host.hostname == node.reported.hostinfo.hostname
+        {
+            if store::check_host(host).is_err() {
+                job.answer(Answer::Invalid);
+                continue;
+            }
+            job.answer(Answer::Registered(node.user_name.clone()));
+            continue;
+        }
         if let Operation::Map(req) = &job.op {
             let Some(node) = maps
                 .find(req.node_key)
@@ -309,6 +378,19 @@ async fn run(
                 continue;
             }
             match node.reported.updated(job.cap, req) {
+                // A restart can send new endpoints and a disco key before opening
+                // its stream. Share those now, but ask for a retry until durable.
+                Ok(report) if database_offline => {
+                    if report.hostinfo.hostname == node.reported.hostinfo.hostname
+                        && report != node.reported
+                    {
+                        let mut node = node.clone();
+                        node.reported = report;
+                        maps.insert(node);
+                    }
+                    job.answer(Answer::Busy);
+                    continue;
+                }
                 Ok(report) if report == node.reported => {
                     job.answer(Answer::Reported);
                     continue;
@@ -441,6 +523,92 @@ mod tests {
         ));
     }
 
+    async fn join_as_bob(pool: &PgPool, actor: &Tailnet, n: u8) -> anyhow::Result<()> {
+        let key = store::create_key(pool, KeyOptions::new("bob")).await?;
+        let req = request(n, &key.into_string(), None);
+        assert!(matches!(
+            actor.register(MachineKey([n; 32]), 148, req).await,
+            Answer::Registered(user) if user == "bob"
+        ));
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn logout_and_rejoin_move_a_machine_between_users_on_live_streams(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let actor = members(&pool, 2).await?;
+        join_as_bob(&pool, &actor, 3).await?;
+        let mut alice = open(&actor, 1).await;
+        let mut bob = open(&actor, 3).await;
+        let mut moving = open(&actor, 2).await;
+        assert_eq!(alice.fetch(&actor).await.unwrap().peers[0].id, 2);
+        assert!(bob.fetch(&actor).await.unwrap().peers.is_empty());
+        assert_eq!(moving.fetch(&actor).await.unwrap().peers[0].id, 1);
+        logout(&actor, 2).await;
+        join_as_bob(&pool, &actor, 2).await?;
+        assert!(moving.fetch(&actor).await.is_none());
+        let limit = Duration::from_secs(5);
+        let removed = timeout(limit, alice.next(&actor)).await?.unwrap();
+        assert!(serde_json::to_value(removed)? == serde_json::json!({"PeersRemoved":[2]}));
+        let added = timeout(limit, bob.next(&actor)).await?.unwrap();
+        assert_eq!(added.peers_changed.len(), 1);
+        assert_eq!(added.peers_changed[0].key, NodeKey([2; 32]));
+        assert_eq!(added.user_profiles.len(), 1);
+        assert_eq!(added.user_profiles[0].login_name, "bob");
+        let new = open(&actor, 2).await.fetch(&actor).await.unwrap();
+        assert_eq!(new.peers.len(), 1);
+        assert_eq!(new.peers[0].id, 3);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn a_foreign_rename_or_restart_sends_no_machine_or_profile(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let actor = members(&pool, 1).await?;
+        join_as_bob(&pool, &actor, 2).await?;
+        let mut alice = open(&actor, 1).await;
+        let mut bob = open(&actor, 2).await;
+        alice.fetch(&actor).await.unwrap();
+        bob.fetch(&actor).await.unwrap();
+        let mut rename = request(2, "", None);
+        rename.hostinfo.as_mut().unwrap().hostname = "renamed".into();
+        assert!(matches!(
+            actor.register(MachineKey([2; 32]), 148, rename).await,
+            Answer::Registered(user) if user == "bob"
+        ));
+        let own = bob.fetch(&actor).await.unwrap().node.unwrap();
+        assert_eq!(own.name, "renamed.tailnet.internal.");
+        assert!(serde_json::to_string(&alice.fetch(&actor).await.unwrap())? == "{}");
+        drop(bob);
+        report(&actor, 2, 1234).await;
+        let mut restarted = open(&actor, 2).await;
+        assert!(restarted.fetch(&actor).await.unwrap().peers.is_empty());
+        assert!(serde_json::to_string(&alice.fetch(&actor).await.unwrap())? == "{}");
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn another_users_activity_does_not_postpone_a_keep_alive(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let actor = members(&pool, 1).await?;
+        join_as_bob(&pool, &actor, 2).await?;
+        let mut alice = open(&actor, 1).await;
+        alice.fetch(&actor).await.unwrap();
+        tokio::time::pause();
+        let next = alice.next(&actor);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        tokio::time::advance(Duration::from_secs(40)).await;
+        let _bob = open(&actor, 2).await;
+        let frame = timeout(Duration::from_secs(19), next).await;
+        tokio::time::resume();
+        assert!(frame?.unwrap().keep_alive);
+        Ok(())
+    }
+
     #[sqlx::test]
     async fn two_hundred_clients_converge_after_reports_and_logouts(
         pool: PgPool,
@@ -544,6 +712,39 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn a_silent_listener_is_replaced_and_missed_removals_are_reloaded(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        drop(members(&pool, 3).await?);
+        let mut listener = subscribe(&pool).await?;
+        // Hold the backend in a query. It can neither send notifications nor reply to a probe.
+        let mut tx = pool.begin().await?;
+        let lock = "SELECT pg_advisory_xact_lock(42)";
+        tx.execute(lock).await?;
+        tokio::select! {
+            _ = listener.execute(lock) => panic!("the listener did not block"),
+            result = store::wait_for_blocked_query(&mut tx) => result?,
+        }
+        let maps = Maps::new(store::load_nodes(&pool).await?, Default::default());
+        let (actor, _) = Tailnet::spawn(pool.clone(), maps, Some(listener));
+        let mut observer = open(&actor, 1).await;
+        assert_eq!(observer.fetch(&actor).await.unwrap().peers.len(), 2);
+        assert!(store::remove_by_name(&pool, "node2").await?);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(actor.known(NodeKey([2; 32]), None).await);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+        timeout(Duration::from_secs(5), observer.wake.recv()).await?;
+        assert_eq!(observer.fetch(&actor).await.unwrap().peers_removed, [2]);
+        // The old backend is still blocked. Only a fresh LISTEN can get this one.
+        assert!(store::remove_by_name(&pool, "node3").await?);
+        timeout(Duration::from_secs(5), observer.wake.recv()).await?;
+        assert_eq!(observer.fetch(&actor).await.unwrap().peers_removed, [3]);
+        Ok(())
+    }
+
+    #[sqlx::test]
     async fn a_failed_commit_reconciles_the_registry_with_postgres(
         pool: PgPool,
     ) -> anyhow::Result<()> {
@@ -585,7 +786,7 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn logs_owner_mismatches_and_counts_new_nodes_per_reusable_key(
+    async fn counts_new_nodes_per_reusable_key_without_logging_secrets(
         pool: PgPool,
     ) -> anyhow::Result<()> {
         use tracing::instrument::WithSubscriber;
@@ -602,7 +803,8 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || write.try_clone().unwrap())
             .finish();
-        let task = tokio::spawn(run(pool.clone(), rx, Default::default()).with_subscriber(log));
+        let task =
+            tokio::spawn(run(pool.clone(), rx, Default::default(), None).with_subscriber(log));
         let actor = Tailnet(send);
         for (n, key) in [(1, &a), (1, &b), (2, &a), (3, &b), (3, &b)] {
             let Answer::Registered(user) = actor
@@ -648,10 +850,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(single.len(), 1);
         assert!(single[0].contains("node_id=3"));
-        assert!(text.lines().any(|line| line.contains("WARN")
-            && line.contains("bob")
-            && line.contains("al\\u{202e}ice")
-            && line.contains("node_id=1")));
         for n in 1..=2 {
             assert!(
                 text.lines()

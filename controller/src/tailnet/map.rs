@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until};
 
 use super::address::user_id;
 use super::keys::{MachineKey, NodeKey};
-use super::messages::{DerpMap, FilterRule, MapDebug, MapResponse, Node, UserProfile};
+use super::messages::{DerpMap, DnsConfig, FilterRule, MapDebug, MapResponse, Node, UserProfile};
 use super::state::Tailnet;
 use super::store::Device;
 
@@ -36,7 +36,8 @@ impl Subscription {
         let _ = self.wake.try_recv();
         let (version, mut map) = state.changes(self.key.clone(), self.revision).await?;
         self.revision = Some(version);
-        if map.node.is_some() {
+        // A rename also sends Node, but only a full snapshot includes the relay map.
+        if map.derp_map.is_some() {
             // An empty full list means "unchanged" on the wire. Even when history
             // rolled over, explicitly remove the last peers this stream saw.
             if map.peers.is_empty() {
@@ -53,19 +54,19 @@ impl Subscription {
     }
 
     pub async fn next(&mut self, state: &Tailnet) -> Option<MapResponse> {
-        let keep_alive = Duration::from_secs(50 + self.key.0.unsigned_abs() % 9);
+        // Changes for other users can wake this stream without producing a frame.
+        let deadline = Instant::now() + Duration::from_secs(50 + self.key.0.unsigned_abs() % 9);
         loop {
             if self.revision.is_some() {
-                match timeout(keep_alive, self.wake.recv()).await {
-                    Ok(None) => return None,
-                    Ok(Some(())) => sleep(BATCH).await,
-                    Err(_) => {
-                        return Some(MapResponse {
-                            keep_alive: true,
-                            ..Default::default()
-                        });
-                    }
+                tokio::select! {
+                    biased;
+                    _ = sleep_until(deadline) => return Some(MapResponse {
+                        keep_alive: true,
+                        ..Default::default()
+                    }),
+                    changed = self.wake.recv() => changed?,
                 }
+                sleep(BATCH).await;
             }
             let map = self.fetch(state).await?;
             if map.node.is_some() || !map.peers_changed.is_empty() || !map.peers_removed.is_empty()
@@ -128,6 +129,10 @@ impl Maps {
             if old.node_key != node.node_key {
                 self.keys.remove(&old.node_key);
                 self.online.remove(&id);
+            } else if old.name != node.name
+                && let Some(wake) = self.online.get(&id)
+            {
+                let _ = wake.try_send(());
             }
         }
         self.keys.insert(node.node_key, id);
@@ -224,20 +229,23 @@ impl Maps {
         since: Option<u64>,
     ) -> Option<(u64, MapResponse)> {
         sender.upgrade()?;
-        let mut profiles = BTreeMap::new();
+        let me = self.nodes.get(&id)?;
+        // Only peers receive each other's WireGuard keys. Compare the stored
+        // user names directly, before building a node or its profile.
+        let is_peer = |node: &Device| node.id != id && node.user_name == me.user_name;
+        let mut profile = None;
         let mut describe = |device: &Device| {
-            let user = user_id(&device.user_name);
-            profiles.entry(user).or_insert_with(|| UserProfile {
-                id: user,
-                login_name: device.user_name.clone(),
-                display_name: device.user_name.clone(),
+            let owner = profile.get_or_insert_with(|| UserProfile {
+                id: user_id(&me.user_name),
+                login_name: me.user_name.clone(),
+                display_name: me.user_name.clone(),
             });
             let report = &device.reported;
             Node {
                 id: device.id,
                 stable_id: format!("n{}", device.id),
                 name: format!("{}.{DOMAIN}.", device.name),
-                user,
+                user: owner.id,
                 key: device.node_key,
                 machine: device.machine_key,
                 disco_key: report.disco_key,
@@ -267,23 +275,33 @@ impl Maps {
                 .copied()
                 .collect();
             for peer in ids {
-                if peer == id {
-                    continue;
-                }
                 match self.nodes.get(&peer) {
-                    Some(node) => map.peers_changed.push(describe(node)),
+                    Some(_) if peer == id => map.node = Some(describe(me)),
+                    Some(node) if is_peer(node) => map.peers_changed.push(describe(node)),
+                    Some(_) => {}
                     None => map.peers_removed.push(peer),
                 }
             }
         } else {
-            map.node = Some(describe(self.nodes.get(&id)?));
+            map.node = Some(describe(me));
             map.peers = self
                 .nodes
                 .values()
-                .filter(|peer| peer.id != id)
+                .filter(|peer| is_peer(peer))
                 .map(describe)
                 .collect();
             map.domain = DOMAIN.into();
+            // Headscale 0.29.7 routes reverse DNS for 100.64/10 and fd7a:115c:a1e0::/48
+            // to the client and leaves ordinary lookups with its existing resolvers.
+            let mut routes: BTreeMap<_, _> = (64..128)
+                .map(|i| (format!("{i}.100.in-addr.arpa"), []))
+                .collect();
+            routes.insert("0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".into(), []);
+            map.dns_config = Some(DnsConfig {
+                proxied: true,
+                domains: vec![DOMAIN.into()],
+                routes,
+            });
             map.derp_map = Some(self.relays.clone());
             map.debug = Some(MapDebug {
                 disable_log_tail: true,
@@ -291,7 +309,7 @@ impl Maps {
             map.packet_filters
                 .insert("base".into(), vec![FilterRule::allow_all()]);
         }
-        map.user_profiles = profiles.into_values().collect();
+        map.user_profiles.extend(profile);
         Some((self.revision, map))
     }
 }
@@ -306,6 +324,45 @@ impl Default for Maps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_and_changes_only_describe_the_requesting_user_and_their_peers() {
+        let mut maps = Maps::default();
+        for (id, user) in [(1, "alice"), (2, "alice"), (3, "bob"), (4, "bob")] {
+            maps.insert(Device {
+                id,
+                addresses: super::super::address::addresses(id).unwrap(),
+                machine_key: MachineKey([id as u8; 32]),
+                node_key: NodeKey([id as u8; 32]),
+                user_name: user.into(),
+                name: format!("node{id}"),
+                ephemeral: false,
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                reported: Default::default(),
+            });
+        }
+        let a = maps.open(1, oneshot::channel().0);
+        let b = maps.open(3, oneshot::channel().0);
+        let before = maps.revision;
+        let _alice_peer = maps.open(2, oneshot::channel().0);
+        let _bob_peer = maps.open(4, oneshot::channel().0);
+        for (stream, user, peer) in [(a, "alice", 2), (b, "bob", 4)] {
+            let (_, full) = maps.changes(stream.key.clone(), None).unwrap();
+            let (_, delta) = maps.changes(stream.key, Some(before)).unwrap();
+            for map in [&full, &delta] {
+                assert_eq!(map.user_profiles.len(), 1);
+                let profile = &map.user_profiles[0];
+                assert_eq!(profile.id, user_id(user));
+                assert_eq!(profile.login_name, user);
+                assert_eq!(profile.display_name, user);
+            }
+            for peers in [full.peers, delta.peers_changed] {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].id, peer);
+                assert_eq!(peers[0].user, user_id(user));
+            }
+        }
+    }
 
     #[test]
     fn a_late_failure_cannot_restart_expiry_for_a_removed_row() {

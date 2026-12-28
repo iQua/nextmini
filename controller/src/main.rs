@@ -37,8 +37,7 @@ use crate::addr::normalize_private_network_name;
 use crate::config::{Config, get_config};
 use crate::db::{
     add_group_member, create_group, init_db, load_group_directory, load_group_members,
-    remove_group_member, reports, setup_flow_notification, setup_group_notification,
-    setup_probe_notification, setup_route_notification,
+    remove_group_member, reports, setup_notifications,
 };
 use crate::db_sync::spawn_db_sync;
 use crate::models::{DbFlow, DbFlowRoute, DbGroupRoute, Group, Node};
@@ -74,7 +73,7 @@ fn reset_requested(args: &[std::ffi::OsString], env: Option<&str>) -> AnyResult<
         [] => Ok(matches!(env, Some("1" | "true" | "yes"))),
         [flag] if flag == "--reset-db" => Ok(true),
         _ => anyhow::bail!(
-            "Usage: controller [--reset-db] | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h]"
+            "Usage: controller [--reset-db] | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h] | controller tailnet-nodes [--remove NAME]"
         ),
     }
 }
@@ -84,6 +83,9 @@ async fn main() -> AnyResult<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|arg| arg == "tailnet-key") {
         return tailnet_key::issue(&args).await;
+    }
+    if args.first().is_some_and(|arg| arg == "tailnet-nodes") {
+        return tailnet_key::nodes(&args).await;
     }
     tracing_subscriber::fmt().init();
     let reset = reset_requested(&args, std::env::var("CONTROLLER_RESET_DB").ok().as_deref())?;
@@ -123,11 +125,7 @@ async fn main() -> AnyResult<()> {
         context.config.flow_transport,
     );
 
-    // Set up database notifications.
-    setup_route_notification(db_pool.clone(), db_event_sender.clone()).await;
-    setup_flow_notification(db_pool.clone(), db_event_sender.clone()).await;
-    setup_group_notification(db_pool.clone(), db_event_sender.clone()).await;
-    setup_probe_notification(db_pool.clone(), db_event_sender.clone()).await;
+    setup_notifications(&db_pool, db_event_sender).await;
 
     loop {
         let (stream, _) = match listener.accept().await {
@@ -1280,7 +1278,7 @@ mod tests {
             .await?;
         let context = context(pool.clone());
         let (tx, rx) = mpsc::channel(16);
-        setup_route_notification(context.db_pool.clone(), tx).await;
+        setup_notifications(&context.db_pool, tx).await;
         spawn_db_sync(
             context.db_pool.clone(),
             context.nodes.clone(),

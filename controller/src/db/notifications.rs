@@ -1,230 +1,227 @@
-use std::sync::Arc;
+use std::time::Duration;
 
-use futures_util::StreamExt;
+use anyhow::Context;
 use sqlx::postgres::PgListener;
-use sqlx::{Pool, Postgres};
+use sqlx::{Executor, PgPool};
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tokio::time::{sleep, timeout};
+use tracing::{info, warn};
 
 use super::events::DbEvent;
 
-pub async fn setup_route_notification(db_pool: Arc<Pool<Postgres>>, sender: mpsc::Sender<DbEvent>) {
-    let mut listener = match PgListener::connect_with(&db_pool).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("Failed to connect route listener: {}", e);
-            return;
-        }
-    };
-    if let Err(e) = listener.listen("auto_sync_routes").await {
-        error!("Failed to listen to auto_sync_routes: {}", e);
-        return;
-    }
-    if let Err(e) = listener.listen("sync_routes").await {
-        error!("Failed to listen to sync_routes: {}", e);
-        return;
-    }
-
-    tokio::spawn(async move {
-        let mut stream = listener.into_stream();
-        while let Some(notification) = stream.next().await {
-            match notification {
-                Ok(notif) => {
-                    let channel = notif.channel();
-                    if channel != "auto_sync_routes" && channel != "sync_routes" {
-                        continue;
-                    }
-                    info!("Received route notification on channel {}.", channel);
-                    if let Err(e) = sender.send(DbEvent::RoutesChanged).await {
-                        warn!("Dropping route event (receiver closed): {}", e);
-                        return;
-                    }
-                }
-                Err(e) => error!("Error receiving route notification: {}", e),
-            }
-        }
-    });
+async fn subscribe(pool: &PgPool) -> sqlx::Result<PgListener> {
+    let mut listener = PgListener::connect_with(pool).await?;
+    listener.eager_reconnect(false);
+    listener
+        .listen_all([
+            "auto_sync_routes",
+            "sync_routes",
+            "sync_group_routes",
+            "auto_sync_flows",
+            "probe_requested",
+        ])
+        .await?;
+    Ok(listener)
 }
 
-pub async fn setup_group_notification(db_pool: Arc<Pool<Postgres>>, sender: mpsc::Sender<DbEvent>) {
-    let mut listener = match PgListener::connect_with(&db_pool).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("Failed to connect listener for multicast groups: {}", e);
-            return;
-        }
-    };
-
-    if let Err(e) = listener.listen("sync_group_routes").await {
-        error!("Failed to listen to sync_group_routes: {}", e);
-        return;
-    }
-
+pub async fn setup_notifications(pool: &PgPool, sender: mpsc::Sender<DbEvent>) {
+    // Finish the initial LISTEN before the controller starts accepting clients.
+    let mut listener = subscribe(pool).await;
+    let pool = pool.clone();
     tokio::spawn(async move {
-        let mut stream = listener.into_stream();
-        while let Some(notification) = stream.next().await {
-            match notification {
-                Ok(notif) => {
-                    let payload = notif.payload();
-                    let group_sync = parse_group_sync_payload(payload);
-                    if let Some((group_id, prior_member_node_id)) = group_sync {
-                        if let Err(e) = sender
-                            .send(DbEvent::GroupRoutesSync {
-                                group_id,
-                                prior_member_node_id,
-                            })
-                            .await
-                        {
-                            warn!("Dropping group event (receiver closed): {}", e);
-                            return;
+        while !pool.is_closed() && !sender.is_closed() {
+            match listener {
+                Ok(active) => tokio::select! {
+                    _ = sender.closed() => return,
+                    result = forward(active, &sender) => {
+                        if let Err(e) = result {
+                            warn!(error = %e, "Lost the database notification listener");
                         }
-                    } else {
-                        warn!("Ignored malformed sync_group_routes payload: {}", payload);
                     }
+                },
+                Err(e) => {
+                    warn!(error = %e, "Could not subscribe to database notifications");
+                    sleep(Duration::from_secs(1)).await;
                 }
-                Err(e) => error!("Error receiving group notification: {}", e),
+            }
+            listener = subscribe(&pool).await;
+            // Only routes can be refreshed without a payload. Flow, group and
+            // probe notifications sent during the gap are lost.
+            if listener.is_ok() && sender.send(DbEvent::RoutesChanged).await.is_err() {
+                return;
             }
         }
     });
 }
 
-pub async fn setup_flow_notification(db_pool: Arc<Pool<Postgres>>, sender: mpsc::Sender<DbEvent>) {
-    let mut listener = match PgListener::connect_with(&db_pool).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("Failed to connect flow listener: {}", e);
-            return;
-        }
-    };
-    if let Err(e) = listener.listen("auto_sync_flows").await {
-        error!("Failed to listen to auto_sync_flows: {}", e);
-        return;
+async fn forward(mut listener: PgListener, sender: &mpsc::Sender<DbEvent>) -> anyhow::Result<()> {
+    loop {
+        let Ok(received) = timeout(Duration::from_secs(60), listener.try_recv()).await else {
+            // A dead host can leave an idle socket open indefinitely.
+            timeout(Duration::from_secs(10), listener.execute("SELECT 1")).await??;
+            continue;
+        };
+        let notification = received?.context("connection closed")?;
+        let channel = notification.channel();
+        let Some(event) = parse_event(channel, notification.payload()) else {
+            warn!(channel, "Ignored malformed database notification");
+            continue;
+        };
+        info!(channel, ?event, "Received database notification");
+        sender.send(event).await?;
     }
-
-    tokio::spawn(async move {
-        let mut stream = listener.into_stream();
-        while let Some(notification) = stream.next().await {
-            match notification {
-                Ok(notif) => {
-                    if notif.channel() != "auto_sync_flows" {
-                        continue;
-                    }
-                    let payload = notif.payload();
-                    info!("Received flow notification: {}", payload);
-                    let Some(flow_id) = parse_new_flow_id(payload) else {
-                        warn!("Ignored malformed auto_sync_flows payload: {}", payload);
-                        continue;
-                    };
-                    if let Err(e) = sender.send(DbEvent::FlowInserted { flow_id }).await {
-                        warn!("Dropping flow event (receiver closed): {}", e);
-                        return;
-                    }
-                }
-                Err(e) => error!("Error receiving flow notification: {}", e),
-            }
-        }
-    });
 }
 
-pub async fn setup_probe_notification(db_pool: Arc<Pool<Postgres>>, sender: mpsc::Sender<DbEvent>) {
-    let mut listener = match PgListener::connect_with(&db_pool).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("Failed to connect probe request listener: {}", e);
-            return;
-        }
-    };
-    if let Err(e) = listener.listen("probe_requested").await {
-        error!("Failed to listen to probe_requested: {}", e);
-        return;
+fn parse_event(channel: &str, payload: &str) -> Option<DbEvent> {
+    if matches!(channel, "auto_sync_routes" | "sync_routes") {
+        return Some(DbEvent::RoutesChanged);
     }
-
-    tokio::spawn(async move {
-        let mut stream = listener.into_stream();
-        while let Some(notification) = stream.next().await {
-            match notification {
-                Ok(notif) => {
-                    let payload = notif.payload();
-                    let Some((id, from_node_id, to_node_id, probe_bytes)) =
-                        parse_probe_request_payload(payload)
-                    else {
-                        warn!("Ignored malformed probe_requested payload: {}", payload);
-                        continue;
-                    };
-                    info!(
-                        "Probe request {}: node {} → node {} ({} bytes)",
-                        id, from_node_id, to_node_id, probe_bytes
-                    );
-                    if let Err(e) = sender
-                        .send(DbEvent::ProbeRequested {
-                            id,
-                            from_node_id,
-                            to_node_id,
-                            probe_bytes,
-                        })
-                        .await
-                    {
-                        warn!("Dropping probe event (receiver closed): {}", e);
-                        return;
-                    }
-                }
-                Err(e) => error!("Error receiving probe notification: {}", e),
-            }
-        }
-    });
-}
-
-fn parse_probe_request_payload(payload: &str) -> Option<(i32, i32, i32, i32)> {
-    let v = serde_json::from_str::<serde_json::Value>(payload).ok()?;
-    let id = v.get("id").and_then(parse_json_i32)?;
-    let from = v.get("from_node_id").and_then(parse_json_i32)?;
-    let to = v.get("to_node_id").and_then(parse_json_i32)?;
-    let bytes = v.get("probe_bytes").and_then(parse_json_i32)?;
-    Some((id, from, to, bytes))
-}
-
-fn parse_group_sync_payload(payload: &str) -> Option<(i32, Option<u32>)> {
-    let parsed = serde_json::from_str::<serde_json::Value>(payload).ok()?;
-
-    let group_id = parsed.get("group_id").and_then(parse_json_i32)?;
-    let prior_member_node_id = parsed
-        .get("node_id")
-        .and_then(parse_json_i32)
-        .and_then(|node_id| u32::try_from(node_id).ok());
-
-    Some((group_id, prior_member_node_id))
-}
-
-fn parse_json_i32(value: &serde_json::Value) -> Option<i32> {
-    match value {
+    let data: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let number = |field: &str| match data.get(field)? {
         serde_json::Value::String(s) => s.parse::<i32>().ok(),
-        serde_json::Value::Number(n) => n.as_i64().and_then(|v| i32::try_from(v).ok()),
+        serde_json::Value::Number(n) => i32::try_from(n.as_i64()?).ok(),
+        _ => None,
+    };
+    match channel {
+        "auto_sync_flows" => Some(DbEvent::FlowInserted {
+            flow_id: data.get("newly_inserted_id")?.as_str()?.parse().ok()?,
+        }),
+        "sync_group_routes" => Some(DbEvent::GroupRoutesSync {
+            group_id: number("group_id")?,
+            prior_member_node_id: number("node_id").and_then(|id| u32::try_from(id).ok()),
+        }),
+        "probe_requested" => Some(DbEvent::ProbeRequested {
+            id: number("id")?,
+            from_node_id: number("from_node_id")?,
+            to_node_id: number("to_node_id")?,
+            probe_bytes: number("probe_bytes")?,
+        }),
         _ => None,
     }
 }
 
-fn parse_new_flow_id(payload: &str) -> Option<i32> {
-    let json = serde_json::from_str::<serde_json::Value>(payload).ok()?;
-    json.get("newly_inserted_id")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<i32>().ok())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::parse_group_sync_payload;
+    use super::*;
 
     #[test]
     fn parse_group_sync_payload_accepts_legacy_payload_without_node_id() {
         let payload = r#"{"group_id":"42"}"#;
-        let parsed = parse_group_sync_payload(payload).expect("legacy payload should parse");
-        assert_eq!(parsed, (42, None));
+        assert!(matches!(
+            parse_event("sync_group_routes", payload),
+            Some(DbEvent::GroupRoutesSync {
+                group_id: 42,
+                prior_member_node_id: None
+            })
+        ));
     }
 
     #[test]
     fn parse_group_sync_payload_extracts_node_id_hint() {
         let payload = r#"{"group_id":"7","node_id":"19"}"#;
-        let parsed = parse_group_sync_payload(payload).expect("payload should parse");
-        assert_eq!(parsed, (7, Some(19)));
+        assert!(matches!(
+            parse_event("sync_group_routes", payload),
+            Some(DbEvent::GroupRoutesSync {
+                group_id: 7,
+                prior_member_node_id: Some(19)
+            })
+        ));
+    }
+}
+
+#[cfg(all(test, feature = "postgres-tests"))]
+mod postgres_tests {
+    use super::DbEvent::*;
+    use super::*;
+    use tokio::time::{advance, pause, resume};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[sqlx::test]
+    async fn probes_the_idle_listening_connection(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        let (tx, mut rx) = mpsc::channel(1);
+        setup_notifications(&pool, tx).await;
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND query LIKE 'LISTEN %'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        pause();
+        advance(Duration::from_secs(60)).await;
+        resume();
+        timeout(WAIT, async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT query = 'SELECT 1' AND state = 'idle' FROM pg_stat_activity WHERE pid = $1",
+            )
+            .bind(pid)
+            .fetch_one(&pool)
+            .await?
+            {}
+            Ok::<_, sqlx::Error>(())
+        })
+        .await??;
+        pool.execute("NOTIFY auto_sync_flows, '{\"newly_inserted_id\":\"4\"}'")
+            .await?;
+        assert!(matches!(
+            timeout(WAIT, rx.recv()).await?,
+            Some(FlowInserted { flow_id: 4 })
+        ));
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn a_lost_listener_resyncs_routes_and_resubscribes_to_all_channels(
+        pool: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let (tx, mut rx) = mpsc::channel(8);
+        setup_notifications(&pool, tx).await;
+        let killed = sqlx::query_scalar::<_, bool>(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname=current_database() AND query LIKE 'LISTEN %'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(killed, [true]);
+        assert!(matches!(
+            timeout(WAIT, rx.recv()).await?,
+            Some(RoutesChanged)
+        ));
+
+        pool.execute(r#"
+            NOTIFY auto_sync_routes;
+            NOTIFY auto_sync_flows, '{"newly_inserted_id":"7"}';
+            NOTIFY auto_sync_flows, 'malformed';
+            NOTIFY auto_sync_flows, '{"newly_inserted_id":"3"}';
+            NOTIFY sync_group_routes, '{"group_id":"9","node_id":"2"}';
+            NOTIFY probe_requested, '{"id":"1","from_node_id":"2","to_node_id":"3","probe_bytes":"4"}';
+            NOTIFY sync_routes;
+        "#).await?;
+        let mut events = Vec::new();
+        for _ in 0..6 {
+            events.push(timeout(WAIT, rx.recv()).await?.unwrap());
+        }
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    RoutesChanged,
+                    FlowInserted { flow_id: 7 },
+                    FlowInserted { flow_id: 3 },
+                    GroupRoutesSync {
+                        group_id: 9,
+                        prior_member_node_id: Some(2)
+                    },
+                    ProbeRequested {
+                        id: 1,
+                        from_node_id: 2,
+                        to_node_id: 3,
+                        probe_bytes: 4
+                    },
+                    RoutesChanged,
+                ]
+            ),
+            "{events:?}"
+        );
+        Ok(())
     }
 }
