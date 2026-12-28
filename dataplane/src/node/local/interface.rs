@@ -31,7 +31,7 @@ pub enum ShutdownMessage {
 #[derive(Debug)]
 pub enum LocalInterfaceMessage {
     WritePacket(Packet), // the processor sends a packet to the application via the local interface
-    /// Empty in the places of the further packets of a run.
+    /// Only the first reserved slot carries the run.
     WriteRun(Option<Run>),
 }
 

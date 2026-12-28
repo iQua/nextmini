@@ -68,9 +68,9 @@ For node ID inference before the controller handshake, the file also accepts `ex
 |-------|------|---------|----------|-------------|
 | `num_tun_queues` | `usize` | `1` | `--num-tun-queues` | Number of TUN queues on Linux. Other platforms use one queue. |
 | `num_packet_processors` | `usize` | `0` | `--num-packet-processors` | Number of packet processors (0 = use CPU count). |
-| `channel_capacity` | `usize` | `1000` | `--channel-capacity` | Capacity of each channel between actors. Packet channels count each packet, including packets sent together. |
+| `channel_capacity` | `usize` | `1000` | `--channel-capacity` | Slots per channel between actors. Each slot holds one individual packet or up to eight packets of a [run](/docs/design/dataplane#packet-runs-and-queue-limits). |
 | `fanout_pending_capacity` | `usize` | `channel_capacity` | `--fanout-pending-capacity` | Pending packets per child when `channel_backpressure` is enabled. Values below 1 become 1. Larger buffers delay backpressure. |
-| `queue_capacity` | `usize` | `1000` | `--queue-capacity` | Base capacity of each scheduler queue in packets. With backpressure off, FIFO with `TailDrop` reserves [256 extra places for small flows](/docs/design/dataplane#packet-runs-and-queue-limits). |
+| `queue_capacity` | `usize` | `1000` | `--queue-capacity` | Base capacity of each scheduler queue in packets. With backpressure off, FIFO with `TailDrop` reserves [256 extra places for small flows](/docs/design/dataplane#packet-runs-and-queue-limits). The channel feeding the scheduler can hold up to eight times as many packets as it has slots when packets travel together. |
 | `channel_backpressure` | `bool` | `false` | `--channel-backpressure true` | Wait for space when a packet channel is full. With the default setting, a full channel can drop packets. |
 
 ## Transport and Scheduling

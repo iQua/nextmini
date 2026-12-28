@@ -22,7 +22,7 @@ use crate::node::scheduler::wrr::WrrQueue;
 #[derive(Debug)]
 pub enum SchedulerReaderMessage {
     InboundPacket(Packet),
-    /// Empty in the places of the further packets of a run.
+    /// Only the first reserved slot carries the run.
     InboundRun(Option<Run>),
 }
 
@@ -388,7 +388,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shared_link_holds_a_thousand_packets_and_keeps_each_senders_order() {
-        let (tx, mut rx) = mpsc::channel(1000);
+        // Each sender sends ten groups of one single packet and a 24-packet run.
+        const SLOTS: usize = 4 * 10 * (1 + 3);
+        let (tx, mut rx) = mpsc::channel(SLOTS);
         let scheduler = SchedulerHandle::new_for_test(tx.clone(), false);
         let mut senders = tokio::task::JoinSet::new();
         for port in 0..4 {
@@ -412,7 +414,7 @@ mod tests {
         }
         senders.join_all().await;
         assert_eq!(tx.capacity(), 0);
-        assert_eq!(rx.len(), 1000);
+        assert_eq!(rx.len(), SLOTS);
         scheduler.send(Packet::from_vec(vec![0xff])).await;
         let mut ids = [const { Vec::new() }; 4];
         let mut record = |p: Packet| {
@@ -430,14 +432,14 @@ mod tests {
         for received in ids {
             assert!(received.into_iter().eq(0..250));
         }
-        assert_eq!(tx.capacity(), 1000);
+        assert_eq!(tx.capacity(), SLOTS);
     }
 
     #[tokio::test]
     async fn a_partially_admitted_run_uses_ordinary_packets_for_the_prefix() {
         let (tx, mut rx) = mpsc::channel(2);
         let link = SchedulerHandle::new_for_test(tx, false);
-        let packets = (0..4).map(|id| Packet::from_vec(vec![id])).collect();
+        let packets = (0..17).map(|id| Packet::from_vec(vec![id])).collect();
         link.send_run(Run::split(packets).next().unwrap());
         for id in 0..2 {
             let SchedulerReaderMessage::InboundPacket(packet) = rx.try_recv().unwrap() else {

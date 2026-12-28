@@ -3,6 +3,9 @@ use tokio::sync::mpsc;
 
 use crate::node::packet::{Packet, PacketPath};
 
+// Reduce channel traffic for long runs while bounding the packets a full channel can hold.
+const PACKETS_PER_SLOT: usize = 8;
+
 /// Consecutive packets with one path. A processor can route the whole run with one lookup.
 #[derive(Debug)]
 pub struct Run {
@@ -45,8 +48,7 @@ impl Run {
         }
     }
 
-    /// Each packet reserves one channel slot. Only the first message carries data.
-    /// Sending it first keeps the full charge until the receiver takes the run.
+    /// Sending the data first keeps all reserved slots charged until the receiver takes the run.
     /// If the run does not fit, send its prefix as ordinary packets and return the drop count.
     pub fn try_send<M>(
         self,
@@ -55,12 +57,13 @@ impl Run {
         single: fn(Packet) -> M,
     ) -> usize {
         let count = self.count();
-        if let Ok(places) = channel.try_reserve_many(count) {
+        let slots = count.div_ceil(PACKETS_PER_SLOT);
+        if let Ok(places) = channel.try_reserve_many(slots) {
             let mut run = Some(self);
             places.for_each(|place| place.send(message(run.take())));
             return 0;
         }
-        if count == 1 || channel.capacity() == 0 {
+        if slots == 1 || channel.capacity() == 0 {
             return count;
         }
         for (sent, packet) in self.into_packets().enumerate() {
@@ -92,7 +95,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_run_takes_a_place_in_a_channel_for_each_packet() {
+    fn runs_reserve_one_channel_slot_per_eight_packets_rounded_up() {
         use crate::node::scheduler::sched::SchedulerReaderMessage::{InboundPacket, InboundRun};
 
         let (sender, mut receiver) = mpsc::channel(4);
@@ -116,15 +119,17 @@ mod tests {
             batches
         };
 
-        assert_eq!(send(&[1, 2, 3]), 0);
+        assert_eq!(send(&[1; 8]), 0);
+        assert_eq!(sender.capacity(), 3);
+        assert_eq!(send(&[2; 9]), 0);
         assert_eq!(sender.capacity(), 1);
-        assert_eq!(send(&[4, 5, 6]), 2);
-        assert_eq!(send(&[7, 8]), 2);
-        assert_eq!(take(2), [vec![1, 2, 3]]);
+        assert_eq!(send(&[3; 9]), 8);
+        assert_eq!(send(&[4; 7]), 7);
+        assert_eq!(take(2), [vec![1; 8], vec![2; 9]]);
         assert_eq!(sender.capacity(), 2);
-        assert_eq!(take(4), [vec![4]]);
-        assert_eq!(send(&[1, 2, 3, 4, 5]), 1);
-        assert_eq!(take(4), [vec![1], vec![2], vec![3], vec![4]]);
+        assert_eq!(take(4), [vec![3]]);
+        assert_eq!(send(&[5; 33]), 29);
+        assert_eq!(take(4), [vec![5], vec![5], vec![5], vec![5]]);
         drop(receiver);
         assert_eq!(send(&[1, 2, 3]), 3);
     }

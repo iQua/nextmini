@@ -23,7 +23,7 @@ When a Linux TUN read yields several packets, they share one buffer. Its size is
 
 The QUIC reader checks lengths before passing on complete packets. It joins a packet split across reads and discards an incomplete packet at the end of the stream. Runs of seven or more complete packets can share the receive buffer. The reader copies runs that arrive with fewer than seven packets, but one packet can still keep the entire 64 KiB buffer alive if the rest of a longer run is dropped.
 
-A run of *n* packets reserves *n* slots in the channel. The first message holds the packets and the remaining messages hold the other slots. A stopped receiver therefore leaves at most `channel_capacity` packets in the channel, 1,000 by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest.
+A run reserves one channel slot per eight packets, rounded up. A run of nine packets takes two slots. The first message holds the whole run and the rest hold its other slots. A full channel can therefore hold up to eight times `channel_capacity`, or 8,000 packets by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest.
 
 With `channel_backpressure` enabled, each packet waits for a place in the processor and scheduler channels. Each remote hop also has a pending queue of `fanout_pending_capacity` packets per transport scope. Other hops can continue while that queue has space. Once it fills, the processor lane waits too. Lossless tree senders observe this delay as their own queue stops draining. With backpressure off, the processor sends directly to the scheduler.
 

@@ -79,7 +79,7 @@ impl SyncTracker {
 #[derive(Debug)]
 pub enum ProcessorPacket {
     ProcessPacket(Packet),
-    /// Empty in the places of the further packets of a run.
+    /// Only the first reserved slot carries the run.
     ProcessRun(Option<Run>),
     SendLinkProbePackets {
         node_id: NodeId,
@@ -1797,8 +1797,8 @@ mod tests {
         let (src, dst) = ([10, 0, 0, 1].into(), [10, 0, 0, 3].into());
         let packet = |id| Packet::build_ipv4_tcp_packet(src, 4000, dst, 5000, &[id]);
         handle.process_packet(packet(0)).await;
-        handle.process_packets(vec![packet(1), packet(2)]).await;
-        handle.process_packet(packet(3)).await;
+        handle.process_packets((1..=9).map(packet).collect()).await;
+        handle.process_packet(packet(10)).await;
 
         let (mut lane, other) = if a.is_empty() { (b, a) } else { (a, b) };
         assert!(other.is_empty());
@@ -1814,7 +1814,7 @@ mod tests {
         let packets = std::iter::once(first)
             .chain(run.into_packets())
             .chain([last]);
-        assert!(packets.map(|p| packet_sequence(&p)).eq(0..4));
+        assert!(packets.map(|p| packet_sequence(&p)).eq(0..=10));
     }
 
     async fn multicast_processor(
@@ -2218,16 +2218,16 @@ mod tests {
             .await;
 
         let mut runs = Vec::new();
-        for _ in sent {
+        for _ in 0..3 {
             let message = timeout(Duration::from_secs(1), scheduler_receiver.recv()).await;
-            let Ok(Some(SchedulerReaderMessage::InboundRun(run))) = message else {
+            let Ok(Some(SchedulerReaderMessage::InboundRun(Some(run)))) = message else {
                 panic!("expected a run");
             };
-            let Some(run) = run else { continue };
             let payload = |packet: Packet| packet.tcp_payload().unwrap()[0] as char;
             runs.push(run.into_packets().map(payload).collect::<String>());
         }
         assert_eq!(runs, ["ab", "c", "d"]);
+        assert!(scheduler_receiver.is_empty());
     }
 
     #[tokio::test]
