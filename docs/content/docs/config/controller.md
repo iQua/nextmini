@@ -164,7 +164,7 @@ operating_mode = "max"  # normal (default) | max
 
 ## Database Configuration
 
-The controller logs successful metrics inserts at `DEBUG` and flow reports at `INFO`. It logs database write failures at `ERROR`.
+The controller logs flow reports at `INFO` and failures to store a report at `ERROR`. It doesn't log successful metrics inserts.
 
 You can override individual `[db]` fields. Omitted fields use the defaults shown below. The port accepts an unsigned 16-bit integer or a quoted decimal string.
 
