@@ -12,7 +12,13 @@ Invalid TOML, unknown keys, incorrect types and invalid presets stop startup bef
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `port` | `u16` | `3000` | Port for the controller WebSocket server. |
-| `max_server_port` | `u16` | `8081` | Port on which nodes accept max-mode connections and SOCKS5 requests. Nodes listen on it only if a node uses max mode or a configured route has ends outside the topology. Routes that are only in the database do not count. The port accepts any client that can reach it. |
+| `max_server_port` | `u16` | `8081` | Port for max mode or [split TCP](#node-specifications). SOCKS5 uses the same port number over TCP. Set it to `0` to disable these listeners. |
+
+With TCP links, every node opens this port to any client if a node uses max mode or a configured route reaches outside the topology. Routes stored only in the database do not count.
+
+With QUIC links, the controller keeps this port only if at least one node sets `split_tcp = "proxy"`. Every node then listens on UDP `0.0.0.0:<max_server_port>` for flow streams. Only nodes set to `proxy` also listen on TCP `127.0.0.1:<max_server_port>` for SOCKS5.
+
+Choose a port distinct from the QUIC link ports. The flow listener does not authenticate clients. Allow UDP in both directions only between trusted neighbors. A node cannot open flows toward a neighbor behind NAT that blocks this port.
 
 The optional [tailnet listener](/docs/config/tailnet) runs on a separate port.
 It lets Tailscale clients join and reach one another directly or through
@@ -152,7 +158,7 @@ flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_we
 
 ## Node Specifications
 
-Per-node configuration overrides:
+For [max mode](/docs/design/dataplane#max-mode), use `protocol = "tcp"` and select the source nodes that need a TCP connection per flow.
 
 ```toml
 [[nodes]]
@@ -160,7 +166,19 @@ node_id = 1
 operating_mode = "max"  # normal (default) | max
 ```
 
-[Max mode](/docs/design/dataplane#max-mode) gives each flow its own TCP connections and needs `protocol = "tcp"`. The controller refuses to start if a node uses max mode with another protocol.
+For [split TCP](/docs/design/dataplane#split-tcp), set `protocol` at the top of the file and enable the proxy on each node where an application will use it. Relays and destinations can keep the default.
+
+```toml
+protocol = "quic"
+
+[[nodes]]
+node_id = 1
+split_tcp = "proxy"  # off (default) | proxy
+```
+
+Set the application's SOCKS5 proxy to `127.0.0.1:8081` if you kept the default port. Use `CONNECT` with the destination node's virtual IPv4 address and the server's TCP port. The proxy rejects hostnames and IPv6 addresses. Any local process can use it without authentication.
+
+The controller rejects max mode on non-TCP links and split TCP on non-QUIC links. Upgrade the controller and all nodes together because the `StartUp` message now includes `split_tcp`.
 
 ## Database Configuration
 

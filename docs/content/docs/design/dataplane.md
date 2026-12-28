@@ -92,7 +92,27 @@ Max mode has these limits:
 - A relay holds two sockets for each flow, and on Linux also two pipes. That is six file descriptors. Raise the limit on open files for thousands of flows.
 - The links must use TCP. The controller refuses a configuration that combines `operating_mode = "max"` with `udp` or `quic`.
 
-Nodes accept max-mode connections on `max_server_port`. The same port serves the SOCKS5 proxy, which carries traffic between a client and a server outside the topology. The port does not authenticate anyone, so a node listens on it only if the experiment has a node in max mode or a configured route whose ends lie outside the topology. Use such experiments on networks where you trust every host.
+With TCP links, nodes accept max-mode connections on `max_server_port`. The same port serves the SOCKS5 proxy, which carries traffic between a client and a server outside the topology. The port does not authenticate anyone, so a node listens on it only if the experiment has a node in max mode or a configured route whose ends lie outside the topology. Use such experiments on networks where you trust every host.
+
+## Split TCP
+
+With QUIC links, an application can use its node's [SOCKS5 proxy](/docs/config/controller#node-specifications) to reach a server at a node's virtual IPv4 address. The proxy accepts unauthenticated `CONNECT` requests on loopback. Other traffic stays on the ordinary links.
+
+The first node terminates the application's TCP connection. At each hop, the connector selects one neighbor. Flows to that neighbor share a separate QUIC connection. Each gets its own bidirectional stream. Replies follow the same streams in reverse. The last node connects only to its own virtual address. **The server sees the last node's address.** Firewall rules on the TUN interface do not see this local connection.
+
+The proxy waits for the result of the last node's TCP connection attempt before replying. The last node has 5 seconds to connect. Each upstream node allows 10 seconds in total to obtain a connection and stream and receive the reply. SOCKS5 reports success as `00`, a refusal as `05`, an unreachable next hop or missing route as `04`, a disallowed destination as `02` and a timeout or other failure as `01`.
+
+Only the dialer opens streams. It can have 128 active flows per connection. A further flow waits for a slot within the same 10-second limit. QUIC batches credit updates, so the receiver allows 144 streams and 36 MiB per connection to keep the last flow moving when the other 127 stall.
+
+Each direction has a 256 KiB send buffer and a 256 KiB receive window per hop. When a reader stalls, its stream stops accepting data once the buffers fill. One flow can send at most 256 KiB per round trip on a hop, about 42 Mbit/s at 50 ms.
+
+Each QUIC flow socket has its own thread. The first node runs the flow on the outgoing socket's thread. Relays and destinations use the incoming socket's thread. Flow sockets never host packet processing lanes. Link rates, weights, packet scheduling, configured drops, hooks and capture do not apply to these streams.
+
+A TCP half-close ends just that direction after the final bytes. A reset aborts the whole flow. If a node dies, both ends see a reset when QUIC's 30-second idle timer expires. The first keep-alive after the last packet can restart the timer once, adding up to 3 seconds.
+
+Running flows keep their path when routes change. When the controller announces a neighbor again, even at the same address, the next flow dials a fresh connection.
+
+The controller records the first node's virtual address as the source and the client's source port. Both endpoints report the start and finish, using the reversed flow ID at the last node. Each hop reports application bytes written to its neighbor in each direction. For reply metrics the node infers the neighbor from the reverse route. An asymmetric route can attribute replies to a different neighbor, and a missing reverse route can leave those metrics out.
 
 ## Route lifecycle and coherence
 
