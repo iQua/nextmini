@@ -424,7 +424,7 @@ async fn warn_if_user_changed(
     Ok(())
 }
 
-/// Only short reports replace the endpoint snapshot. Go omits an empty list.
+/// The registry passes only changed short reports. Go omits an empty endpoint list.
 pub async fn update_reported(
     pool: &PgPool,
     machine: MachineKey,
@@ -439,13 +439,7 @@ pub async fn update_reported(
         if node.machine_key != machine {
             return Ok(None);
         }
-        if req.stream {
-            return Ok(Some(node));
-        }
         let report = node.reported.updated(cap, req)?;
-        if report == node.reported {
-            return Ok(Some(node));
-        }
         if report.hostinfo.hostname != node.reported.hostinfo.hostname {
             node.name = free_name(&mut tx, &report.hostinfo.hostname, node.id).await?;
         }
@@ -534,6 +528,7 @@ mod postgres_tests {
     use super::Registration::*;
     use super::*;
     use crate::tailnet::messages::RegisterAuth;
+    use crate::tailnet::state::{Answer, Tailnet};
 
     async fn issue(pool: &PgPool, user: &str) -> Result<String> {
         Ok(create_key(pool, KeyOptions::new(user)).await?.into_string())
@@ -757,15 +752,17 @@ mod postgres_tests {
         map.disco_key = DiscoKey([8; 32]);
         map.hostinfo.as_mut().unwrap().hostname = "stale".into();
         map.endpoints.clear();
-        let stream = update_reported(&pool, second.machine_key, 149, &map)
-            .await?
-            .unwrap();
-        assert_eq!(stream.name, "new-name-1");
-        assert_eq!(stream.reported.disco_key, saved.reported.disco_key);
-        assert_eq!(stream.reported.endpoints, saved.reported.endpoints);
+        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
+        let Answer::Stream(mut stream) = actor.map(second.machine_key, 149, map).await else {
+            panic!("stream refused")
+        };
+        let node = stream.fetch(&actor).await.unwrap().node.unwrap();
+        assert_eq!(node.name, "new-name-1.tailnet.internal.");
+        assert_eq!(node.disco_key, saved.reported.disco_key);
+        assert_eq!(node.endpoints, saved.reported.endpoints);
         let current = load_nodes(&pool).await?;
-        assert_eq!(current[1].name, stream.name);
-        assert_eq!(current[1].reported.endpoints, stream.reported.endpoints);
+        assert_eq!(current[1].name, other.name);
+        assert_eq!(current[1].reported.endpoints, node.endpoints);
         Ok(())
     }
 
@@ -826,7 +823,11 @@ mod postgres_tests {
             sqlx::query_scalar::<_, String>("SELECT xmin::text FROM tailnet_nodes").fetch_one(&pool)
         };
         let before = revision().await?;
-        update_reported(&pool, node.machine_key, 148, &report).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
+        assert!(matches!(
+            actor.map(node.machine_key, 148, report).await,
+            Answer::Reported
+        ));
         assert_eq!(revision().await?, before);
         Ok(())
     }

@@ -20,7 +20,7 @@
     "Machine": "redacted",
     "NoLogsNoSupport": true,
     "OS": "linux",
-    "OSVersion": "7.2.12-orbstack-00394-gbecdd6130068",
+    "OSVersion": "6.1.0",
     "Package": "container",
     "Services": [
       {
