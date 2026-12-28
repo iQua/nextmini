@@ -161,8 +161,6 @@ edges = {edges}
 [routing]
 protocol = "shortest_path"
 {self.db.config}{modes}""")
-        if self.protocol == "quic":
-            run("cert-gen", cwd=self.lab.path)
         self.start_controller()
         self._start_nodes([None] * self.size)
 

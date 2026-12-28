@@ -1,5 +1,5 @@
 [workspace]
-members = ["messages", "controller", "dataplane", "cert-gen", "python-api", "tcp"]
+members = ["messages", "controller", "dataplane", "python-api", "tcp"]
 resolver = "3"
 
 [workspace.package]

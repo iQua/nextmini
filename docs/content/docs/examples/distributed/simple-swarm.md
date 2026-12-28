@@ -5,7 +5,7 @@ description: "Deploys controller, Postgres, and three dataplane replicas with Do
 
 This example runs a small Nextmini swarm deployment using `examples/simple-swarm/docker-compose.swarm.yml`. The manager hosts `postgres` and `controller`, and dataplane replicas can run on manager or workers.
 
-The multi-host run has not been verified. Use a dedicated test swarm. The controller and nodes use TCP. Switching to QUIC requires compatible certificates on all nodes. Independently built images generate different certificates.
+The multi-host run has not been verified. Use a dedicated test swarm. The controller and nodes use TCP.
 
 ## Prerequisites
 

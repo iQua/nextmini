@@ -26,7 +26,7 @@ sed -n '1,80p' Cargo.toml
 
 ```toml
 [workspace]
-members = ["messages", "controller", "dataplane", "cert-gen", "python-api", "tcp"]
+members = ["messages", "controller", "dataplane", "python-api", "tcp"]
 resolver = "3"
 ```
 
@@ -36,7 +36,6 @@ resolver = "3"
 - `controller` manages the database, topology, routes and groups.
 - `dataplane` runs nodes, processes packets and schedules traffic.
 - `python-api` embeds the dataplane in Python through PyO3.
-- `cert-gen` generates TLS certificates.
 - `tcp` adapts the Netstack3 state machine for user-space flows.
 
 ```bash
@@ -50,6 +49,7 @@ pub enum DataplaneToController {
         private_network_addr: String,
         public_network_addr: String,
         node_id: Option<usize>,
+        tls_key: TlsKey,
     },
     Metrics {
         metrics: Vec<Metric>,
@@ -287,6 +287,7 @@ pub enum ControllerToDataplane {
         protocol: Protocol,
         scheduler_type: SchedulingDiscipline,
         node_spec: NodeSpec,
+        quic: Option<QuicCertificates>,
     },
     AddNode {
         remote_node_id: usize,
@@ -364,7 +365,7 @@ starts the node registry and database listeners, and accepts TCP connections.
 Each connection gets its own task. The task owns the WebSocket for its entire
 lifetime. A slow handshake or write cannot block the accept loop.
 
-The first binary frame must be a `StartUp` with a node ID. In
+The first binary frame must be a `StartUp` with a node ID and a P-256 public key. In
 `controller/src/nodes.rs`, the registry reserves that ID while PostgreSQL
 saves the address. A second registration for the same ID receives a policy
 close with the reason. Other nodes can still join, leave and receive updates.
@@ -395,7 +396,7 @@ for those peers in the same turn. For a pair of neighbors the later join
 receives `AddNode` and dials. The earlier join receives `AddNodeAddress`.
 When the max port is enabled, other peers also learn each other's addresses.
 
-The connection task sends `StartUp` before any other message. It calls
+For QUIC, the controller signs the node certificate after registration. The connection task sends `StartUp` before any other message. It calls
 `node_state` after registration so updates made while it reads PostgreSQL
 are queued behind the snapshot. The same sequence runs on every join.
 
@@ -466,7 +467,7 @@ use tracing::{debug, error, info, warn};
 use nextmini_messages::{
     ControllerToDataplane, Flow, FlowLen, FlowSpec, FlowTransport, GroupId, GroupRouteTree,
     FIRST_TREE_PATH, GroupRoutingTableEntry, INVALID, NodeSpec,
-    OperatingMode, Protocol, RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline,
+    OperatingMode, Protocol, QuicCertificates, RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline, SplitTcp,
 };
 
 use crate::config;
@@ -494,6 +495,7 @@ pub struct StartupResponseParams {
     pub protocol: Protocol,
     pub scheduler_type: SchedulingDiscipline,
     pub node_spec: Option<NodeSpec>,
+    pub quic: Option<QuicCertificates>,
 }
 
 /// Builds a startup message for the dataplane, which includes basic information about the node.
@@ -508,12 +510,14 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         protocol,
         scheduler_type,
         node_spec,
+        quic,
     } = params;
 
     // Set default node specification if None
     let node_spec = node_spec.unwrap_or(NodeSpec {
         node_id,
         operating_mode: OperatingMode::Normal,
+        split_tcp: SplitTcp::Off,
     });
 
     // Building the startup message.
@@ -527,6 +531,7 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         protocol,
         scheduler_type,
         node_spec,
+        quic,
     }
 }
 

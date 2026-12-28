@@ -7,11 +7,10 @@ The controller runs on a Linux host with Docker for PostgreSQL. Each node runs t
 
 ## Prepare the hosts
 
-Run these commands from the repository root on the controller host. Use a fresh checkout for the generated test certificate and the [development toolchain](/docs/devel). Build for the architecture of the target hosts.
+Run these commands from the repository root on the controller host. Use the [development toolchain](/docs/devel). Keep `examples/bare-metal/controller/` across deployments because it holds `signer.pem`. Only the controller needs that file. Build for the architecture of the target hosts.
 
 ```bash
 umask 077
-cargo run --locked -p cert-gen
 cargo build --locked --release -p controller -p nextmini
 ```
 

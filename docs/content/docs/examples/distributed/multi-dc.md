@@ -19,7 +19,7 @@ docker compose -p nextmini-multi-dc -f controller-standalone.yml logs controller
 
 ## Swarm hosts
 
-Build the TCP dataplane image from the repository root on every eligible host. Independently built images generate different test certificates, so this procedure does not establish shared trust for QUIC.
+Build the TCP dataplane image from the repository root on every eligible host.
 
 ```bash
 docker build -t nextmini_datapath -f dataplane/Dockerfile .

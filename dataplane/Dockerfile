@@ -24,15 +24,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY controller /var/nextmini/controller
 COPY messages /var/nextmini/messages
 COPY tcp /var/nextmini/tcp
-COPY cert-gen /var/nextmini/cert-gen
 COPY python-api /var/nextmini/python-api
 COPY dataplane/Cargo.toml /var/nextmini/dataplane/Cargo.toml
 COPY dataplane/src /var/nextmini/dataplane/src
-
-# Run the certificate generator first from the root directory
-# This will generate the certificate files in /var/nextmini/
-WORKDIR /var/nextmini
-RUN cargo run --locked -p cert-gen
 
 # Build the dataplane from source
 RUN cargo build --locked -p nextmini --release
@@ -56,7 +50,5 @@ RUN apk update && \
 ENV RUST_LOG=info
 
 COPY --from=build /var/nextmini/target/release/nextmini /var/nextmini/nextmini
-COPY --from=build /var/nextmini/server_cert.pem /var/nextmini/server_cert.pem
-COPY --from=build /var/nextmini/server_key.pem /var/nextmini/server_key.pem
 
 WORKDIR /var/nextmini

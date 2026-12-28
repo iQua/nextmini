@@ -31,7 +31,7 @@ def environment():
     }
     versions = {key: run(*cmd.split()).splitlines()[0] for key, cmd in commands.items()}
     release = {}
-    for name in ("controller", "nextmini", "cert-gen"):
+    for name in ("controller", "nextmini"):
         with (Path("/target/release") / name).open("rb") as binary:
             release[name] = hashlib.file_digest(binary, "sha256").hexdigest()
     return {

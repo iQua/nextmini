@@ -9,7 +9,7 @@ The Rust workspace contains five crates.
 - `dataplane/` (package `nextmini`) handles network I/O, packet processing, scheduling and lossless sessions. It uses the external `raptorq` crate for forward error correction.
 - `messages/` defines shared MessagePack protocol types.
 - `python-api/` exposes the dataplane to Python through the `nextmini_py` module.
-- `cert-gen/` generates the self-signed certificate used in QUIC experiments.
+- `tcp/` adapts Netstack3 for user-space TCP flows.
 
 ### Control plane (`controller`)
 

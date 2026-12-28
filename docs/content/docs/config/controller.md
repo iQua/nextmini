@@ -50,7 +50,22 @@ Set these fields at the top of the controller file, before any TOML table. The c
 | `flow_transport` | `FlowTransport` | `tcp` | Transport for controller-managed flows: `tcp` or `lossless_unicast`. |
 | `scheduler_type` | `SchedulingDiscipline` | `fifo` | Scheduler discipline: `fifo` or `wrr` (weighted round-robin). |
 
-With `protocol = "quic"`, the controller creates `signer.pem` beside `config.toml` and uses it to sign one certificate per registered node. Keep the file private (mode `0600`) and keep it across restarts. The controller checks it before connecting to PostgreSQL, including with `--reset-db`. If it is missing, the controller creates a new signer and you must restart every node.
+With `protocol = "quic"`, the controller creates `signer.pem` beside `config.toml` and uses it to sign one certificate per registered node. Keep the file private (mode `0600`) and keep it across restarts. The controller checks it before connecting to PostgreSQL, including with `--reset-db`. If it is missing, the controller creates a new signer and you must restart every node. A running node keeps its existing links and retries registration if the signer changes. An empty or damaged file, a mismatched key or access by other users stops startup.
+
+With Compose, mount the controller's working directory and put the configuration inside it. This keeps the signer across container recreation. Removing the volume with `docker compose down -v` also deletes the signer.
+
+```yaml
+services:
+  controller:
+    build: { context: ., dockerfile: controller/Dockerfile }
+    command: ["/var/nextmini/controller"]
+    working_dir: /state
+    volumes:
+      - state:/state
+      - ./config.toml:/state/config.toml:ro
+volumes:
+  state:
+```
 
 ## Topology Configuration
 

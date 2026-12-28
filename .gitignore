@@ -10,8 +10,8 @@ lightning_logs/
 **/.venv
 **/uv.lock
 **/__pycache__
-**/server_cert.pem
-**/server_key.pem
+**/signer.pem
+**/*_key.pem
 .cargo-home/
 
 # Rust build artifacts - match all target directories

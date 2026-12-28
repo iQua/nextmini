@@ -408,7 +408,7 @@
       "locked": false
     },
     {
-      "id": "certgen",
+      "id": "quic_signer",
       "type": "rectangle",
       "x": 499.6448625837053,
       "y": 113.02455357142861,
@@ -1146,13 +1146,13 @@
       "updated": 1771128198310,
       "link": null,
       "locked": false,
-      "text": "cert-gen/\nTLS cert/key tool",
+      "text": "signer.pem\nQUIC signing key",
       "fontSize": 20,
       "fontFamily": 5,
       "textAlign": "center",
       "verticalAlign": "middle",
-      "containerId": "certgen",
-      "originalText": "cert-gen/\nTLS cert/key tool",
+      "containerId": "quic_signer",
+      "originalText": "signer.pem\nQUIC signing key",
       "autoResize": true,
       "lineHeight": 1.25
     },
@@ -2094,7 +2094,7 @@
       "lastCommittedPoint": null,
       "startBinding": {
         "mode": "orbit",
-        "elementId": "certgen",
+        "elementId": "quic_signer",
         "fixedPoint": [
           0.6094843895359707,
           0.6094843895359698

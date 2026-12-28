@@ -18,13 +18,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY controller /var/nextmini/controller
 COPY messages /var/nextmini/messages
 COPY tcp /var/nextmini/tcp
-COPY cert-gen /var/nextmini/cert-gen
 COPY python-api /var/nextmini/python-api
 COPY dataplane/Cargo.toml /var/nextmini/dataplane/Cargo.toml
 COPY dataplane/src /var/nextmini/dataplane/src
-
-# running the certificate generator first
-RUN /bin/bash -c "cargo run --locked -p cert-gen"
 
 # build the dataplane from source
 RUN /bin/bash -c "cargo build --locked -p nextmini --release"
@@ -60,7 +56,5 @@ ENV RUST_LOG=info
 WORKDIR /var/nextmini
 
 COPY --from=build /var/nextmini/target/release/nextmini /var/nextmini/nextmini
-COPY --from=build /var/nextmini/server_cert.pem /var/nextmini/server_cert.pem
-COPY --from=build /var/nextmini/server_key.pem /var/nextmini/server_key.pem
 
 COPY examples/pytorch/config.toml examples/pytorch/pyproject.toml examples/pytorch/*.py examples/pytorch/*.sh ./

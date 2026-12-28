@@ -46,7 +46,7 @@ The first record in each direction on each stream must include a header. The wri
 
 Each UDP datagram starts directly with its own header. The UDP reader always reserves room for a 9,000-byte inner packet and the header. The scheduler and traffic counters use the inner size.
 
-The header uses the Geneve format (RFC 8926) with one critical path option.
+The 28-byte header uses the Geneve format (RFC 8926) with one critical path option.
 
 | Header bytes | Value in network byte order |
 | --- | --- |
