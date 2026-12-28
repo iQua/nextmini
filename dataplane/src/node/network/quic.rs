@@ -61,10 +61,16 @@ fn bind_socket(addr: SocketAddr, minimum: usize) -> Result<std::net::UdpSocket> 
     Ok(socket)
 }
 
-fn socket_io(addr: SocketAddr) -> Result<io::Default> {
-    io::Default::builder()
-        .with_rx_socket(bind_socket(addr, RECEIVE_BUFFER_BYTES)?)?
-        .build()
+pub(super) fn socket_io(addr: SocketAddr) -> Result<impl io::Provider> {
+    let socket = bind_socket(addr, RECEIVE_BUFFER_BYTES)?;
+    #[cfg(target_os = "linux")]
+    {
+        Ok(super::own_io::Io(socket))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        io::Default::builder().with_rx_socket(socket)?.build()
+    }
 }
 
 pub struct QuicServer(Arc<IncomingLinks>);

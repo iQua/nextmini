@@ -26,4 +26,6 @@ quic_congestion_control = "bbr"
 
 To absorb bursts, each QUIC socket requests a 4 MiB receive buffer if the host default is smaller. On Linux, a node with `CAP_NET_ADMIN` can request more than `net.core.rmem_max`. If the socket reports less than 4 MiB, the node logs the available size and keeps using the socket.
 
+On Linux, QUIC can send up to 44 datagrams together using UDP segmentation offload. At 1,472 bytes per datagram, the group fits within the 65,507-byte UDP payload limit. The internal send queue stays at 128 KiB. On macOS, QUIC uses the library's default socket provider.
+
 The QUIC client trusts the certificate in its local `server_cert.pem`. Separate dataplane image builds generate different self-signed certificates. For an isolated experiment, run all nodes from the same image build. If a connection fails, check the dataplane logs for the peer address and TLS error. The client makes up to ten connection attempts.

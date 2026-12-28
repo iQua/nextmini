@@ -14,7 +14,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::interface::{NetworkInterfaceHandle, NetworkStream};
 use super::listener::MAX_PENDING_HANDSHAKES;
-use super::quic::QuicServer;
+use super::quic::{QuicServer, socket_io};
 use super::scope::TransportScope;
 use super::tcp::TcpServer;
 use super::tcp_max::TcpMaxServer;
@@ -278,14 +278,14 @@ fn quic_endpoints() -> (Server, Client) {
     let server = Server::builder()
         .with_tls((cert.as_path(), key.as_path()))
         .unwrap()
-        .with_io("127.0.0.1:0")
+        .with_io(socket_io("127.0.0.1:0".parse().unwrap()).unwrap())
         .unwrap()
         .start()
         .unwrap();
     let client = Client::builder()
         .with_tls(cert.as_path())
         .unwrap()
-        .with_io("127.0.0.1:0")
+        .with_io(socket_io("127.0.0.1:0".parse().unwrap()).unwrap())
         .unwrap()
         .start()
         .unwrap();

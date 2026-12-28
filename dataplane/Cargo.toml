@@ -27,7 +27,8 @@ nextmini-tcp.workspace = true
 rand.workspace = true
 raptorq = "2.0.2"
 rmp-serde.workspace = true
-s2n-quic = "1.94.0"
+# Linux QUIC I/O uses the platform queues directly. Upgrade these three crates together.
+s2n-quic = "=1.94.0"
 serde.workspace = true
 sha2 = { version = "0.11.3", optional = true }
 smallvec = "2.0.0"
@@ -45,6 +46,8 @@ url = "2.5.9"
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32.0", features = ["sched", "hostname", "fs", "mman", "signal", "socket"] }
 rtnetlink = "0.24.0"
+s2n-quic-core = "=0.94.0"
+s2n-quic-platform = "=0.94.0"
 tokio-splice = "0.2.1"
 
 [dev-dependencies]
