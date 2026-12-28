@@ -14,7 +14,7 @@ use crate::node::run::Run;
 use crate::node::scheduler::drop::{CapacityUnit, DropStrategy, PacketDrop, Red, TailDrop};
 use crate::node::scheduler::fifo::FifoQueue;
 use crate::node::scheduler::queue::SchedulerQueue;
-use crate::node::scheduler::reader::SchedulerReader;
+use crate::node::scheduler::reader::{FifoReserve, SchedulerReader};
 use crate::node::scheduler::writer::SchedulerWriter;
 use crate::node::scheduler::wrr::WrrQueue;
 
@@ -58,8 +58,9 @@ impl SchedulerHandle {
             DropStrategy::Red => Box::new(Red::new(capacity, capacity_unit, 0.7, 0.9, 0.8)),
         };
 
+        let (fifo_capacity, reserve) = FifoReserve::for_config(&config);
         let queue_strategy: Arc<dyn SchedulerQueue + Send + Sync> = match config.scheduler_type {
-            SchedulingDiscipline::Fifo => Arc::new(FifoQueue::new(capacity)),
+            SchedulingDiscipline::Fifo => Arc::new(FifoQueue::new(fifo_capacity)),
             SchedulingDiscipline::Wrr => Arc::new(WrrQueue::new(capacity)),
         };
 
@@ -82,6 +83,7 @@ impl SchedulerHandle {
             reader_receiver,
             config.scheduler_type,
         );
+        reader.reserve = reserve;
 
         let mut network_reader = net_interface.take_reader_task();
         let mut writer = SchedulerWriter::new(
