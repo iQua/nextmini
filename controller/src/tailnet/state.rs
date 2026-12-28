@@ -199,6 +199,16 @@ async fn save(pool: &PgPool, job: &Job) -> Result<Option<Registration>, StoreErr
     Ok(Some(result))
 }
 
+async fn reload_nodes(pool: &PgPool) -> Vec<Device> {
+    loop {
+        match store::load_nodes(pool).await {
+            Ok(nodes) => return nodes,
+            Err(e) => error!(error = %e, cause = e.source(), "Could not reload tailnet nodes"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn run(
     pool: PgPool,
     mut commands: mpsc::Receiver<Command>,
@@ -210,27 +220,18 @@ async fn run(
     let mut ended = FuturesUnordered::new();
     let mut closed = false;
     let mut reload = false;
+    let mut snapshot = std::pin::pin!(reload_nodes(&pool));
     loop {
-        // A broken COMMIT can have succeeded. Finish pending writes before reading
-        // the authoritative snapshot and don't admit clients against stale keys.
-        if reload && writes.is_empty() {
-            match store::load_nodes(&pool).await {
-                Ok(nodes) => {
-                    maps.reconcile(nodes);
-                    reload = false;
-                }
-                Err(e) => {
-                    error!(error = %e, cause = e.source(), "Could not reload tailnet nodes");
-                    if commands.is_closed() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            }
-        }
         let command = tokio::select! {
-            command = commands.recv(), if !closed && !reload => {
+            // A broken COMMIT can have succeeded. Drain writes, then keep serving
+            // the current list while the same reload progresses across requests.
+            nodes = &mut snapshot, if !closed && reload && writes.is_empty() => {
+                maps.reconcile(nodes);
+                reload = false;
+                snapshot.set(reload_nodes(&pool));
+                continue;
+            }
+            command = commands.recv(), if !closed => {
                 let Some(command) = command else { closed = true; continue };
                 command
             }
@@ -292,7 +293,7 @@ async fn run(
                 job.answer(Answer::NotFound);
                 continue;
             };
-            if busy.contains(&job.machine) {
+            if !reload && busy.contains(&job.machine) {
                 job.answer(Answer::Busy);
                 continue;
             }
@@ -320,7 +321,7 @@ async fn run(
             }
         }
         // Do not let two commits from the same machine reach us out of order.
-        if busy.len() >= 64 || !busy.insert(job.machine) {
+        if reload || busy.len() >= 64 || !busy.insert(job.machine) {
             job.answer(Answer::Busy);
             continue;
         }
@@ -571,6 +572,7 @@ mod tests {
                 .await,
             Answer::Failed
         ));
+        observer.wake.recv().await.unwrap();
         assert!(
             actor
                 .known(NodeKey([2; 32]), Some(MachineKey([2; 32])))

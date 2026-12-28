@@ -484,22 +484,23 @@ async fn an_idle_map_stream_sends_a_framed_keep_alive(pool: PgPool) -> Result<()
     Ok(())
 }
 
+async fn verify(addr: SocketAddr, body: String, allow: bool) {
+    let req = format!(
+        "POST /verify HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let answer = outer(addr, &req).await;
+    assert!(answer.starts_with("HTTP/1.1 200"));
+    let reply: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(reply == json!({"Allow":allow}));
+}
+
 #[sqlx::test]
 async fn relay_admission_only_confirms_current_node_keys(pool: PgPool) {
     let endpoint = listen(&pool).await;
     let c = join(&pool, endpoint, 1, "alice").await;
     let node = |n| json!({"NodePublic": NodeKey([n; 32]), "Source":"192.0.2.1"}).to_string();
-    let verify = async |body: String, allow: bool| {
-        let req = format!(
-            "POST /verify HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let answer = outer(endpoint.0, &req).await;
-        assert!(answer.starts_with("HTTP/1.1 200"));
-        let reply: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert!(reply == json!({"Allow":allow}));
-    };
-    verify(node(1), true).await;
+    verify(endpoint.0, node(1), true).await;
     let oversized = "POST /verify HTTP/1.1\r\nHost: local\r\nContent-Length: 65537\r\n\r\n";
     assert!(
         outer(endpoint.0, oversized)
@@ -512,11 +513,101 @@ async fn relay_admission_only_confirms_current_node_keys(pool: PgPool) {
         "{".into(),
         r#"{"NodePublic":"bad"}"#.into(),
     ] {
-        verify(wrong, false).await;
+        verify(endpoint.0, wrong, false).await;
     }
     let logout = json!({"NodeKey":NodeKey([1;32]), "Expiry":"1970-01-01T00:00:01Z"});
     register(&c, logout, StatusCode::OK).await;
-    verify(node(1), false).await;
+    verify(endpoint.0, node(1), false).await;
+}
+
+#[sqlx::test]
+async fn a_pending_reload_serves_maps_and_relay_admission_but_refuses_writes(
+    pool: PgPool,
+) -> Result<()> {
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let endpoint = listen(&db).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let b = join(&pool, endpoint, 2, "bob").await;
+    let mut changes = maps(&a, 1).await;
+    assert_eq!(read_map(&mut changes).await["Peers"][0]["Online"], false);
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'commit failed'; END $$;
+         CREATE CONSTRAINT TRIGGER reject AFTER UPDATE ON tailnet_nodes
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_commit()",
+    )
+    .execute(&pool)
+    .await?;
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE tailnet_nodes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let update = serde_json::to_vec(&json!({
+        "NodeKey":NodeKey([2;32]), "OmitPeers":true, "Endpoints":["192.0.2.2:1234"]
+    }))?;
+    let failed = send(&b, MAP, update.clone());
+    tokio::pin!(failed);
+    tokio::select! {
+        result = wait_for_blocked_write(&mut lock) => result?,
+        _ = &mut failed => panic!("report did not reach PostgreSQL"),
+    }
+    // Queue for the registry's only connection before letting COMMIT fail.
+    let (reserved, released) = tokio::join!(biased; db.acquire(), lock.rollback());
+    released?;
+    let reserved = reserved?;
+    assert_eq!(failed.await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let (returning, _stream) = timeout(Duration::from_secs(5), async {
+        verify(
+            endpoint.0,
+            json!({"NodePublic":NodeKey([2;32])}).to_string(),
+            true,
+        )
+        .await;
+        let c = client(endpoint, 2).await;
+        let mut stream = maps(&c, 2).await;
+        let first = read_map(&mut stream).await;
+        assert_eq!(first["Node"]["ID"], 2);
+        assert!(first["Node"].get("Endpoints").is_none());
+        assert_eq!(first["Peers"].as_array().unwrap().len(), 1);
+        assert_eq!(first["Peers"][0]["ID"], 1);
+        assert_eq!(first["Peers"][0]["Online"], true);
+        assert_eq!(
+            read_map(&mut changes).await["PeersChanged"][0]["Online"],
+            true
+        );
+        let busy = send(&c, MAP, update.clone()).await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[RETRY_AFTER], "1");
+        let same = json!({"NodeKey":NodeKey([2;32]), "OmitPeers":true});
+        assert_eq!(
+            post(&c, MAP, same.to_string().into()).await.0,
+            StatusCode::OK
+        );
+        (c, stream)
+    })
+    .await?;
+
+    sqlx::raw_sql(
+        "DROP TRIGGER reject ON tailnet_nodes; UPDATE tailnet_nodes SET name='restored' WHERE id=2",
+    )
+    .execute(&pool)
+    .await?;
+    drop(reserved);
+    let refreshed = timeout(Duration::from_secs(5), read_map(&mut changes)).await?;
+    assert_eq!(
+        refreshed["PeersChanged"][0]["Name"],
+        "restored.tailnet.internal."
+    );
+    assert_eq!(post(&returning, MAP, update).await.0, StatusCode::OK);
+    let changed = timeout(Duration::from_secs(5), read_map(&mut changes)).await?;
+    assert_eq!(changed["PeersChanged"][0]["Endpoints"][0], "192.0.2.2:1234");
+    db.close().await;
+    Ok(())
 }
 
 #[sqlx::test]
