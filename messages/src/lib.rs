@@ -98,25 +98,10 @@ pub struct GroupRouteTree {
     pub edges: Vec<(u32, u32)>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-pub struct TlsKey(pub Vec<u8>);
-
-impl fmt::Debug for TlsKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[redacted]")
-    }
-}
-
-#[derive(Serialize, Deserialize, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct QuicCertificates {
     pub signer: String,
     pub certificate: String,
-}
-
-impl fmt::Debug for QuicCertificates {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[redacted]")
-    }
 }
 
 /// Types of messages used to communicate from the dataplane to the controller.
@@ -128,7 +113,7 @@ pub enum DataplaneToController {
         private_network_addr: String,
         public_network_addr: String,
         node_id: Option<usize>,
-        tls_key: TlsKey,
+        tls_key: Vec<u8>,
     },
     Metrics {
         metrics: Vec<Metric>,

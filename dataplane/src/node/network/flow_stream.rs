@@ -107,7 +107,7 @@ fn dial_with(
                 _ = publish.closed() => return,
                 result = connect => match result {
                     Ok(conn) => conn,
-                    Err(error) => return warn!(%address, %error, "Failed to dial a flow peer"),
+                    Err(error) => return warn!(peer, %address, %error, "Failed to dial a flow peer"),
                 }
             };
             let _ = publish.send(Some(FlowLink {

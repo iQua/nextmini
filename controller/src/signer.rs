@@ -4,7 +4,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use nextmini_messages::{QuicCertificates, TlsKey};
+use nextmini_messages::QuicCertificates;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
     PublicKeyData, SignatureAlgorithm, date_time_ymd,
@@ -17,8 +17,7 @@ const NAME: &str = "Nextmini signer";
 pub struct Point<'a>(&'a [u8]);
 
 impl<'a> Point<'a> {
-    pub fn parse(key: &'a TlsKey) -> Option<Self> {
-        let bytes = &key.0;
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
         (bytes.len() == 65 && bytes[0] == 4).then_some(Self(bytes))
     }
 }
@@ -58,6 +57,7 @@ impl Signer {
 
     pub fn load_or_create() -> Result<Self> {
         let path = Path::new("signer.pem");
+        let signer = Self::generate()?;
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -65,7 +65,6 @@ impl Signer {
             .open(path)
         {
             Ok(mut file) => {
-                let signer = Self::generate()?;
                 file.write_all(signer.issuer.key().serialize_pem().as_bytes())?;
                 file.write_all(signer.certificate.as_bytes())?;
                 file.sync_all()?;
@@ -75,16 +74,17 @@ impl Signer {
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 let file = controller::tls::open_private(path)?;
-                ensure!(file.metadata()?.len() > 0, "signer.pem is empty");
-                let text = std::io::read_to_string(file).context("Cannot read signer.pem")?;
-                Self::parse(&text).context("signer.pem is damaged. Restore it from backup")
+                let hint = "Restore signer.pem from backup, or delete it if no node has joined yet";
+                ensure!(file.metadata()?.len() > 0, "signer.pem is empty. {hint}");
+                Self::read(file).with_context(|| format!("signer.pem is damaged. {hint}"))
             }
             Err(e) => Err(e).context("Cannot create signer.pem"),
         }
     }
 
-    fn parse(text: &str) -> Result<Self> {
-        let key = KeyPair::from_pkcs8_pem_and_sign_algo(text, &PKCS_ECDSA_P256_SHA256)?;
+    fn read(file: File) -> Result<Self> {
+        let text = std::io::read_to_string(file)?;
+        let key = KeyPair::from_pkcs8_pem_and_sign_algo(&text, &PKCS_ECDSA_P256_SHA256)?;
         let certificate = text
             .strip_prefix(&key.serialize_pem())
             .context("Invalid private key")?;

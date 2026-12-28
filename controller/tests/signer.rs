@@ -62,6 +62,9 @@ async fn checks_the_quic_signer_before_resetting_the_database() -> anyhow::Resul
             fs::write(&path, data)?;
             let error = run("quic").await.expect("invalid signer reached database");
             assert!(error.contains("signer.pem") && error.contains(reason));
+            assert!(error.contains(
+                "Restore signer.pem from backup, or delete it if no node has joined yet"
+            ));
         }
         anyhow::Ok(())
     })

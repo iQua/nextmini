@@ -49,7 +49,7 @@ pub enum DataplaneToController {
         private_network_addr: String,
         public_network_addr: String,
         node_id: Option<usize>,
-        tls_key: TlsKey,
+        tls_key: Vec<u8>,
     },
     Metrics {
         metrics: Vec<Metric>,

@@ -90,7 +90,7 @@ async fn reply(socket: &mut Socket, max_server_port: u16) {
 }
 
 #[tokio::test]
-async fn a_failed_quic_dial_leaves_the_controller_connection_alive() {
+async fn an_unparseable_quic_address_leaves_the_controller_connection_alive() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = config(&listener);
     cfg.feature = crate::node::config::Feature::Concurrent;
@@ -118,10 +118,7 @@ async fn reconnect_ignores_reissued_certificates_but_requires_the_same_signer() 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let signer = test_signer();
     let issue = |issuer: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>| {
-        let chain = test_identity(issuer, 1).chain;
-        let response = startup(0, Some(chain));
-        assert!(!format!("{response:?}").contains("BEGIN"));
-        response
+        startup(0, Some(test_identity(issuer, 1).chain))
     };
     let (node, first) = tokio::join!(ControllerInterfaceHandle::new(config(&listener)), async {
         let mut socket = accept(&listener).await;
@@ -522,6 +519,8 @@ async fn reconnect_logs_once_each_time_the_failure_reason_changes() {
     assert_eq!(log.matches("max_server_port").count(), 2, "{log}");
     assert_eq!(log.matches("already in use").count(), 1, "{log}");
     assert_eq!(log.matches("cannot parse StartUp").count(), 1, "{log}");
+    let reason = rmp_serde::from_slice::<Down>(&[0xc1]).unwrap_err();
+    assert!(log.contains(&format!("cannot parse StartUp: {reason}")));
 }
 
 async fn expect_dial(peer: &TcpListener, expected: TransportScope) -> TcpStream {

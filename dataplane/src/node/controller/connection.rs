@@ -3,9 +3,7 @@
 use std::collections::VecDeque;
 
 use futures_util::{SinkExt, StreamExt};
-use nextmini_messages::{
-    ControllerToDataplane, DataplaneToController, Protocol, QuicCertificates, TlsKey,
-};
+use nextmini_messages::{ControllerToDataplane, DataplaneToController, Protocol, QuicCertificates};
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -32,7 +30,7 @@ pub(super) async fn start(
 ) -> Result<(LocalConfig, mpsc::UnboundedReceiver<Event>), String> {
     // The controller selects the link protocol in its reply.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
-    let tls_key = TlsKey(key.public_key_raw().to_vec());
+    let tls_key = key.public_key_raw().to_vec();
     let (socket, frame) = connect(&config, &tls_key, None).await?;
     let (original, chain) = startup_reply(&frame)?;
     validate_subnet(&original)?;
@@ -65,7 +63,8 @@ fn startup_reply(
     let Message::Binary(bytes) = frame else {
         return Err("expected a binary StartUp from the controller".into());
     };
-    let mut reply = rmp_serde::from_slice(bytes).map_err(|_| "cannot parse StartUp")?;
+    let mut reply =
+        rmp_serde::from_slice(bytes).map_err(|e| format!("cannot parse StartUp: {e}"))?;
     let ControllerToDataplane::StartUp { quic, .. } = &mut reply else {
         return Err(format!(
             "expected StartUp from the controller, got {}",
@@ -144,7 +143,7 @@ pub(super) fn changed_setting(config: &LocalConfig, reply: &ControllerToDataplan
     }
 }
 
-async fn attempt(config: &LocalConfig, tls_key: &TlsKey) -> Result<(Socket, Message), String> {
+async fn attempt(config: &LocalConfig, tls_key: &[u8]) -> Result<(Socket, Message), String> {
     let connect_timeout = Duration::from_millis(config.controller_connect_timeout_ms.max(1));
     let (mut socket, _) = timeout(connect_timeout, connect_async(&config.controller_addr))
         .await
@@ -161,7 +160,7 @@ async fn attempt(config: &LocalConfig, tls_key: &TlsKey) -> Result<(Socket, Mess
             config.public_network_addr, config.public_network_port
         ),
         node_id: Some(config.node_id),
-        tls_key: tls_key.clone(),
+        tls_key: tls_key.to_vec(),
     };
     let bytes = rmp_serde::to_vec(&startup).map_err(|e| e.to_string())?;
     let reply = timeout(FRAME_TIMEOUT, async {
@@ -181,7 +180,7 @@ fn jitter() -> Duration {
 
 async fn connect(
     config: &LocalConfig,
-    tls_key: &TlsKey,
+    tls_key: &[u8],
     original: Option<&ControllerToDataplane>,
 ) -> Result<(Socket, Message), String> {
     let node_id = config.node_id;
@@ -223,7 +222,7 @@ async fn connect(
 struct Connection {
     config: LocalConfig,
     original: ControllerToDataplane,
-    tls_key: TlsKey,
+    tls_key: Vec<u8>,
     outgoing: mpsc::UnboundedReceiver<DataplaneToController>,
     state: mpsc::UnboundedSender<Event>,
     outbox: Outbox,

@@ -966,9 +966,8 @@ mod tests {
             private_network_addr: address.into(),
             public_network_addr: address.into(),
             node_id: Some(node_id),
-            tls_key: nextmini_messages::TlsKey(key),
+            tls_key: key,
         };
-        assert!(format!("{request:?}").contains("[redacted]"));
         let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
         node.send(request).await.unwrap();
         node
