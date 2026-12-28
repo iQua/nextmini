@@ -337,7 +337,7 @@ mod tests {
             b"old link",
         );
         packet.envelope.header = Some(crate::node::header::TEST_HEADER);
-        framing::write_records(&mut old_peer, std::slice::from_ref(&packet))
+        framing::write_records(&mut old_peer, std::slice::from_ref(&packet), &mut None)
             .await
             .unwrap();
         let received = timeout(
@@ -345,7 +345,7 @@ mod tests {
             framing::read_record(
                 &mut new_peer,
                 TransportScope::Default,
-                &mut framing::Drops::default(),
+                &mut framing::RecordReader::default(),
             ),
         )
         .await

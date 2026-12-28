@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::header::CONTROL;
+use crate::node::header::{CONTROL, Header};
 use crate::node::network::framing;
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::listener::{IncomingLinks, serve_tcp, startup_failed};
@@ -146,14 +146,14 @@ impl TcpReader {
     }
 
     pub async fn run(mut self) {
-        let mut drops = framing::Drops::default();
+        let mut records = framing::RecordReader::default();
         loop {
             // A buffered frame can skip both socket reads. Keep charging the
             // cooperative budget for the length and body so the processor can run.
             for _ in 0..2 {
                 tokio::task::consume_budget().await;
             }
-            match framing::read_record(&mut self.stream, self.scope, &mut drops).await {
+            match framing::read_record(&mut self.stream, self.scope, &mut records).await {
                 Ok(packet) => {
                     if packet.envelope.header.is_some_and(|h| h.kind == CONTROL) {
                         self.handle_probe(packet);
@@ -233,16 +233,17 @@ impl TcpReader {
 
 pub struct TcpWriter {
     stream: WriteHalf<TcpStream>,
+    last: Option<Header>,
 }
 
 impl TcpWriter {
     pub fn new(stream: WriteHalf<TcpStream>) -> Self {
-        Self { stream }
+        Self { stream, last: None }
     }
 
     /// Writes multiple packets to the TCP network stream.
     pub async fn write_packets(&mut self, packets: Vec<Packet>) -> Result<()> {
-        framing::write_records(&mut self.stream, &packets).await
+        framing::write_records(&mut self.stream, &packets, &mut self.last).await
     }
 }
 
@@ -308,9 +309,13 @@ mod tests {
             packet
         };
         let mut frames = Vec::new();
-        framing::write_records(&mut frames, &[packet(b"first"), packet(b"second")])
-            .await
-            .unwrap();
+        framing::write_records(
+            &mut frames,
+            &[packet(b"first"), packet(b"second")],
+            &mut None,
+        )
+        .await
+        .unwrap();
         // Hold back the last byte until the first packet arrives. Keep the socket open for both.
         let (partial, last) = frames.split_at(frames.len() - 1);
         for (chunk, expected) in [(partial, b"first".as_slice()), (last, b"second".as_slice())] {
@@ -333,6 +338,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_reader_stops_on_oversized_short_and_eof_frames() {
+        assert_reader_stops_after(&[0x80, 0, 0, 20]).await;
         assert_reader_stops_after(&u32::MAX.to_be_bytes()).await;
 
         let mut short_frame = (20u32).to_be_bytes().to_vec();

@@ -10,7 +10,7 @@ The probe tool triggers a bandwidth measurement between two dataplane nodes by i
 1. A row is inserted into the `probe_requests` table.
 2. A PostgreSQL trigger fires `pg_notify('probe_requested', ...)`.
 3. The controller receives the notification and sends a `ProbeLink` message to the sender node over WebSocket.
-4. The sender sends about 1,000 records by default on the existing TCP link. Each has a four-byte length, a [28-byte header](/docs/design/dataplane#link-records) of kind `0x88B6` with path zero, and 1,360 inner bytes.
+4. By default, the sender writes about 1,000 records to the existing TCP link. Each record has a four-byte length and a 1,360-byte payload. The first record of the probe carries a [28-byte header](/docs/design/dataplane#link-records) of kind `0x88B6` with path zero. The remaining records set the high bit of the length to reuse that header.
 5. The receiver reads form 1, a one-byte flag (1 for the last record, otherwise 0), an eight-byte probe ID and an eight-byte sender node ID. The rest is padding. It divides the inner bits received by the elapsed time between the first and last arrivals.
 6. The result is reported back to the controller and persisted in `probe_results`.
 

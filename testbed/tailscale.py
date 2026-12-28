@@ -172,8 +172,17 @@ class Client:
         )
 
     def wait_relay(self, other):
-        self.daemon.wait_for(lambda: self.host.ping(other.ip), "kernel ICMP over DERP")
-        result = self.cli("ping", "--until-direct=false", "--timeout=5s", "-c", "1", other.ip)
+        def ping():
+            if not self.host.ping(other.ip):
+                return None
+            try:
+                return self.cli("ping", "--until-direct=false", "--timeout=5s", "-c", "1", other.ip)
+            except RuntimeError as error:
+                if not str(error).endswith("no reply"):
+                    raise
+                return None
+
+        result = self.daemon.wait_for(ping, "kernel ICMP and Tailscale ping over DERP")
         assert "via DERP(lab)" in result, result
 
 

@@ -22,18 +22,29 @@ A TCP or QUIC link starts with eight bytes in each direction. A UDP dialer sends
 | Bytes | Value |
 | --- | --- |
 | 0 | `07` |
-| 1 | Version `01` |
+| 1 | Version `02` |
 | 2–3 | Zero for the main link or the tree ID plus one |
 | 4 | Zero |
 | 5–7 | Sending node ID |
 
 The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version, node ID or tree closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. The hello identifies a peer by its claim alone. Keep link ports on a trusted network.
 
-The separate QUIC connection for split TCP streams has no link hello.
+Version 2 peers reject version 1 hellos. Upgrade both ends of each link together. The separate QUIC connection for split TCP streams has no link hello.
 
 ### Link records
 
-Each TCP or QUIC record starts with a four-byte length in network byte order. It counts the 28-byte header and inner payload together, from 29 through 65,563 bytes. A UDP datagram starts directly with the header. The UDP reader always reserves room for a 9,000-byte inner packet and the header. The scheduler and traffic counters use the inner size.
+Each TCP or QUIC link record starts with a four-byte length in network byte order. The high bit says whether the record reuses a header. The lower 31 bits count the bytes that follow.
+
+| High bit | Bytes after the length | Count |
+| --- | --- | --- |
+| 0 | A 28-byte header and the payload | 29 through 65,563 |
+| 1 | Just the payload, with the preceding record's header | The payload length allowed for that kind |
+
+The first record in each direction on each stream must include a header. The writer sends another header only when a field changes, even across separate writes. A skipped record or a TCP probe also sets the header for the next record. The reader closes the link if the first record omits the header or if the length is outside the range in the table.
+
+Each UDP datagram starts directly with its own header. The UDP reader always reserves room for a 9,000-byte inner packet and the header. The scheduler and traffic counters use the inner size.
+
+The header uses the Geneve format (RFC 8926) with one critical path option.
 
 | Header bytes | Value in network byte order |
 | --- | --- |
@@ -48,11 +59,11 @@ Each TCP or QUIC record starts with a four-byte length in network byte order. It
 | 17–19 | Destination node or group |
 | 20–27 | Flow label |
 
-Kind `0x0800` carries an IPv4 packet of at least 20 bytes. The source takes the endpoints from the selected path. The link determines the transport scope at the receiver. A link writer counts and drops packets that have no header.
+Kind `0x0800` carries an IPv4 packet of 20 through 65,535 bytes. The source takes the endpoints from the selected path. The link determines the transport scope at the receiver. A link writer counts and drops packets that have no header.
 
-Kind `0x88B5` carries one encoded lossless frame of up to 65,479 bytes. The label is its 64-bit session ID. The session header follows the link header directly. Schedulers and byte counters count the encoded frame, 56 bytes fewer than with the old IPv4 and TCP wrapper. Control frames such as `Manifest` and `SourceDone` use this same kind on the main link.
+Kind `0x88B5` carries one encoded lossless frame of 1 through 65,479 bytes. The label is its 64-bit session ID. The payload begins with the session header. Schedulers and byte counters count the encoded frame, 56 bytes fewer than with the old IPv4 and TCP wrapper. Control frames such as `Manifest` and `SourceDone` use this same kind on the main link.
 
-Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first byte after the header. The other control forms and unsupported kinds are counted and skipped. A bad length, a wrong constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
+Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first payload byte. Control records and unsupported kinds allow 1 through 65,535 payload bytes. The reader counts and skips unsupported forms and kinds. A wrong header constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
 
 ### Flow openings
 
@@ -75,11 +86,15 @@ Namespace nodes, macOS, TCP and UDP links, and concurrent processing with `enfor
 
 ### Packet runs and queue limits
 
-A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. The QUIC reader groups consecutive records with identical 28-byte headers. For IPv4 it reads the first inner packet for the flow ID. For a lossless run the processor builds the ID from the path and label before queueing the run. Each packet retains its own length, header and payload on the wire.
+A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane.
+
+On a QUIC link, each explicit header starts a run. The following records share it until the next explicit header. Each packet has its own length and payload. The reader can pass on a run at the end of a read and use the same header for the next read. For IPv4 it reads the first inner packet of each run for the flow ID. For a lossless run the processor builds the ID from the path and label before queueing the run.
 
 When a Linux TUN read yields several packets, they share one buffer. Its size is the sum of the packet lengths, including the headers repeated on each segment. A single queued packet can keep that whole buffer alive. A read that yields just one packet allocates only that packet's bytes.
 
 The QUIC reader checks lengths before passing on complete packets. It joins a packet split across reads and discards an incomplete packet at the end of the stream. Runs of seven or more complete packets can share the receive buffer. The reader copies runs that arrive with fewer than seven packets, but one packet can still keep the entire 64 KiB buffer alive if the rest of a longer run is dropped.
+
+Before writing a run to TUN, the node checks every packet's source and destination against the path. If any address fails the check, the node counts and drops the entire run.
 
 A run reserves one channel slot per eight packets, rounded up. A run of nine packets takes two slots. The first message holds the whole run and the rest hold its other slots. A full channel can therefore hold up to eight times `channel_capacity`, or 8,000 packets by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest.
 
