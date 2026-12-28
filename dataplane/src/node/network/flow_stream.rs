@@ -3,16 +3,15 @@
 use std::future::poll_fn;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{BufMut, BytesMut};
 use futures_util::FutureExt;
 use nextmini_messages::SplitTcp;
+use s2n_quic::connection;
 use s2n_quic::provider::limits::Limits;
 use s2n_quic::stream::{BidirectionalStream, ReceiveStream, SendStream};
-use s2n_quic::{client::Connect, connection};
 use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,7 +24,7 @@ use super::listener::{serve_tcp, startup_failed};
 use super::quic::{self, StartResult};
 use super::tcp_max::STREAM;
 use super::{socks5, tcp_max};
-use crate::node::config::LocalConfig;
+use crate::node::config::{LocalConfig, QuicIdentity};
 use crate::node::connector::FlowRoute;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
@@ -74,15 +73,20 @@ pub struct FlowLink {
     home: Home,
 }
 
-pub(crate) fn dial(address: String) -> watch::Receiver<Option<FlowLink>> {
-    dial_with(address, FLOW_WINDOW, MAX_FLOWS, ".".into())
+pub(crate) fn dial(
+    address: String,
+    peer: NodeId,
+    identity: Option<Arc<QuicIdentity>>,
+) -> watch::Receiver<Option<FlowLink>> {
+    dial_with(address, FLOW_WINDOW, MAX_FLOWS, peer, identity)
 }
 
 fn dial_with(
     address: String,
     window: u32,
     count: u64,
-    directory: PathBuf,
+    peer: NodeId,
+    identity: Option<Arc<QuicIdentity>>,
 ) -> watch::Receiver<Option<FlowLink>> {
     let (publish, link) = watch::channel(None);
     tokio::spawn(async move {
@@ -94,9 +98,8 @@ fn dial_with(
             let connect = async {
                 let addr = address.parse::<SocketAddr>()?;
                 let limits = limits(window, count, 0)?;
-                let mut conn = quic::client(Some(home.clone()), limits, &directory)?
-                    .connect(Connect::new(addr).with_server_name("Nextmini"))
-                    .await?;
+                let client = quic::client(Some(home.clone()), limits, identity.as_deref())?;
+                let mut conn = quic::dial(&client, addr, peer).await?;
                 conn.keep_alive(true)?;
                 StartResult::Ok(conn)
             };
@@ -164,9 +167,9 @@ impl Flows {
                 None,
                 &self.config.quic_congestion_control,
                 limits(FLOW_WINDOW, 0, MAX_FLOWS)?,
-                Path::new("."),
+                self.config.quic.as_deref(),
             )?;
-            while let Some(mut conn) = server.accept().await {
+            while let Some((mut conn, _)) = quic::accept(&mut server).await {
                 let flows = self.clone();
                 tokio::spawn(async move {
                     while let Ok(Some(stream)) = conn.accept_bidirectional_stream().await {
@@ -621,6 +624,7 @@ mod tests {
     use s2n_quic::provider::limits::{self as provider, Provider};
     use tokio::runtime::Handle;
 
+    use crate::node::config::{test_identity, test_signer};
     use crate::node::controller::interface::ControllerInterfaceHandle;
     use nextmini_messages::{
         DataplaneToController, Protocol, RouteForwardingMode, RoutingTableEntry,
@@ -692,48 +696,21 @@ mod tests {
         }
     }
 
-    // Use a fresh certificate, without changing this process's working directory.
-    struct Credentials(PathBuf);
-
-    impl Credentials {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("nextmini-flow-{}", rand::random::<u64>()));
-            std::fs::create_dir(&dir).unwrap();
-            let credentials = Self(dir);
-            let status = std::process::Command::new("openssl")
-                .current_dir(&credentials.0)
-                .args([
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "ec",
-                    "-pkeyopt",
-                    "ec_paramgen_curve:prime256v1",
-                    "-nodes",
-                    "-keyout",
-                    "server_key.pem",
-                    "-out",
-                    "server_cert.pem",
-                    "-days",
-                    "1",
-                    "-subj",
-                    "/CN=Nextmini",
-                    "-addext",
-                    "subjectAltName=DNS:Nextmini",
-                    "-addext",
-                    "basicConstraints=critical,CA:FALSE",
-                ])
-                .status()
-                .unwrap();
-            assert!(status.success());
-            credentials
-        }
-    }
-
-    impl Drop for Credentials {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
+    #[tokio::test]
+    async fn a_flow_dial_checks_the_next_hop_number() -> StartResult<()> {
+        let signer = test_signer();
+        let mut server = quic::test_server(&test_identity(&signer, 7), None, limits(4096, 0, 2)?);
+        let addr = server.local_addr()?.to_string();
+        let id = Some(Arc::new(test_identity(&signer, 1)));
+        let mut wrong = dial(addr.clone(), 8, id.clone());
+        assert!(timeout(WAIT, wrong.changed()).await?.is_err());
+        let mut right = dial(addr, 7, id);
+        timeout(WAIT, right.changed()).await??;
+        assert_eq!(
+            timeout(WAIT, quic::accept(&mut server)).await?.unwrap().1,
+            1
+        );
+        Ok(())
     }
 
     async fn pair(window: u32, count: u64) -> (watch::Receiver<Option<FlowLink>>, Connection) {
@@ -745,22 +722,20 @@ mod tests {
         count: u64,
         server_limits: Limits,
     ) -> (watch::Receiver<Option<FlowLink>>, Connection) {
-        let dir = Credentials::new();
-        let mut server = quic::server(
-            "127.0.0.1:0".parse().unwrap(),
-            None,
-            &Default::default(),
-            server_limits,
-            &dir.0,
-        )
-        .unwrap();
+        let signer = test_signer();
+        let mut server = quic::test_server(&test_identity(&signer, 1), None, server_limits);
         let mut link = dial_with(
             server.local_addr().unwrap().to_string(),
             window,
             count,
-            dir.0.clone(),
+            1,
+            Some(test_identity(&signer, 2).into()),
         );
-        let peer = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+        let (peer, id) = timeout(WAIT, quic::accept(&mut server))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, 2);
         timeout(WAIT, link.changed()).await.unwrap().unwrap();
         (link, peer)
     }

@@ -109,6 +109,7 @@ impl IncomingLinks {
         self: Arc<Self>,
         mut stream: S,
         wrap: fn(S) -> NetworkStream,
+        certified_node: Option<usize>,
     ) -> io::Result<()> {
         let mut buf = [0; TransportScope::ENCODED_LEN];
         stream.read_exact(&mut buf).await?;
@@ -118,7 +119,8 @@ impl IncomingLinks {
             .write_all(&scope.encode_handshake(self.config.node_id))
             .await?;
         let (remote_node_id, scope) =
-            TransportScope::check_hello(&buf, None).ok_or(io::ErrorKind::InvalidData)?;
+            TransportScope::check_hello(&buf, certified_node.map(|id| (id, scope)))
+                .ok_or(io::ErrorKind::InvalidData)?;
 
         let interface = NetworkInterfaceHandle::new(
             self.config.clone(),

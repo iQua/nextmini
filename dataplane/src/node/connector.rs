@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ahash::AHashMap;
 #[cfg(not(target_os = "linux"))]
 use tokio::io::copy_bidirectional;
@@ -12,7 +14,7 @@ use tracing::{debug, error, info, warn};
 
 use nextmini_messages::RoutingTableEntry;
 
-use crate::node::config::LocalConfig;
+use crate::node::config::{LocalConfig, QuicIdentity};
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::header::Header;
 use crate::node::network::flow_stream::{self, DENIED, FAILED, FlowLink, REFUSED, UNREACHABLE};
@@ -67,6 +69,7 @@ pub struct Connector {
 
     /// One pending or established dial per neighbour, shared by the flows routed there.
     flow_links: AHashMap<NodeId, watch::Receiver<Option<FlowLink>>>,
+    quic: Option<Arc<QuicIdentity>>,
 
     /// the queues of the flows that start or end at this node
     flows: AHashMap<FlowId, mpsc::Sender<Packet>>,
@@ -93,6 +96,7 @@ impl Connector {
             message_receiver,
             tcp_max_client: None,
             backpressure: config.channel_backpressure,
+            quic: config.quic.clone(),
             routing_table: RoutingTable::new(config),
             node_addresses: AHashMap::new(),
             flow_links: AHashMap::new(),
@@ -200,12 +204,10 @@ impl Connector {
         let Some(address) = self.node_addresses.get(&next) else {
             return (FlowRoute::None, None);
         };
-        let link = self
-            .flow_links
-            .entry(next)
-            .or_insert_with(|| flow_stream::dial(address.clone()));
+        let dial = || flow_stream::dial(address.clone(), next, self.quic.clone());
+        let link = self.flow_links.entry(next).or_insert_with(dial);
         if link.has_changed().is_err() {
-            *link = flow_stream::dial(address.clone());
+            *link = dial();
         }
         (FlowRoute::Next(next, header, link.clone()), previous)
     }

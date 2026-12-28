@@ -40,7 +40,7 @@ pub(super) async fn start(
     if config.protocol == Protocol::Quic {
         config.quic = Some(
             QuicIdentity {
-                _key: key.serialize_pem(),
+                key: key.serialize_pem(),
                 chain: chain.ok_or("missing QUIC certificate in StartUp")?,
             }
             .into(),

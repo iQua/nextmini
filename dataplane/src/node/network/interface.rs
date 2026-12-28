@@ -112,15 +112,15 @@ impl NetworkInterfaceHandle {
             let Some(socket) = socket else {
                 let link =
                     Self::new_as_client(config.clone(), peer, addr, scope, processors, reporter)
-                        .await;
-                return SchedulerHandle::new(config, link);
+                        .await?;
+                return Ok(SchedulerHandle::new(config, link));
             };
             let client = QuicClient {
                 config: config.clone(),
             };
             let stream = client
                 .connect_on(peer, &addr, scope, Some(socket.clone()))
-                .await;
+                .await?;
             let stream = NetworkStream::Quic(stream);
             let homes = processors.homes().cloned().unwrap();
             let link = Self::new(
@@ -134,9 +134,9 @@ impl NetworkInterfaceHandle {
             .await;
             let scheduler = SchedulerHandle::new(config, link);
             socket.established(&homes);
-            scheduler
+            Ok(scheduler)
         })
-        .await
+        .await?
     }
 
     /// Creates and runs a new network interface actor as a client.
@@ -147,7 +147,7 @@ impl NetworkInterfaceHandle {
         scope: TransportScope,
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let local_id = config.node_id;
 
         let mut network_interface =
@@ -155,9 +155,9 @@ impl NetworkInterfaceHandle {
 
         let (writer, reader) = network_interface
             .init_as_client(remote_node_id, remote_addr, scope)
-            .await;
+            .await?;
 
-        Self {
+        Ok(Self {
             local_id,
             remote_node_id,
             reporter,
@@ -165,7 +165,7 @@ impl NetworkInterfaceHandle {
             drops: Drops::default(),
             reader: AbortOnDrop::new(reader.abort_handle()),
             reader_task: Some(reader),
-        }
+        })
     }
 
     /// The scheduler waits for EOF while the writer retains the ability to stop a blocked read.
@@ -248,7 +248,7 @@ impl NetworkInterface {
         remote_node_id: NodeId,
         remote_addr: String,
         scope: TransportScope,
-    ) -> (ProtocolWriter, JoinHandle<()>) {
+    ) -> Result<(ProtocolWriter, JoinHandle<()>), Error> {
         let config = self.config.clone();
         let (peer, addr) = (remote_node_id, remote_addr.as_str());
         let stream = match config.protocol {
@@ -256,13 +256,13 @@ impl NetworkInterface {
                 NetworkStream::Tcp(TcpClient { config }.connect(peer, addr, scope).await)
             }
             Protocol::Quic => {
-                NetworkStream::Quic(QuicClient { config }.connect(peer, addr, scope).await)
+                NetworkStream::Quic(QuicClient { config }.connect(peer, addr, scope).await?)
             }
             Protocol::Udp => {
                 NetworkStream::Udp(UdpClient { config }.connect(peer, addr, scope).await)
             }
         };
-        self.init(stream, Some(peer), scope)
+        Ok(self.init(stream, Some(peer), scope))
     }
 
     pub fn init(

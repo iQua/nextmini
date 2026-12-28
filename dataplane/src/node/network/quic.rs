@@ -1,21 +1,21 @@
-use bytes::Bytes;
+use std::io::Error;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use tokio::io::Result;
 
-use s2n_quic::provider::{congestion_controller, io, limits::Limits};
+use s2n_quic::provider::event::{ConnectionInfo, ConnectionMeta, Subscriber, events};
+use s2n_quic::provider::{congestion_controller, io, limits::Limits, tls::default as tls};
 use s2n_quic::stream::BidirectionalStream;
 use s2n_quic::stream::{ReceiveStream, SendStream};
-use s2n_quic::{Client, Server, client};
+use s2n_quic::{Client, Connection, Server, client};
 use socket2::SockRef;
 use tracing::{debug, info, warn};
 
-use crate::node::config::CongestionControl;
-use crate::node::config::LocalConfig;
+use crate::node::config::{CongestionControl, LocalConfig, QuicIdentity};
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::Header;
 use crate::node::home::{self, Home};
@@ -63,7 +63,7 @@ fn bind_socket(addr: SocketAddr, minimum: usize) -> Result<std::net::UdpSocket> 
     Ok(socket)
 }
 
-pub(super) fn socket_io(addr: SocketAddr, home: Option<Home>) -> Result<impl io::Provider> {
+fn socket_io(addr: SocketAddr, home: Option<Home>) -> Result<impl io::Provider> {
     let socket = bind_socket(addr, RECEIVE_BUFFER_BYTES)?;
     #[cfg(target_os = "linux")]
     {
@@ -78,17 +78,89 @@ pub(super) fn socket_io(addr: SocketAddr, home: Option<Home>) -> Result<impl io:
 
 pub(super) type StartResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+struct NodeNames;
+
+impl tls::callbacks::VerifyHostNameCallback for NodeNames {
+    fn verify_host_name(&self, _: &str) -> bool {
+        // The listener has no expected name yet. Check the entire list after TLS.
+        true
+    }
+}
+
+impl Subscriber for NodeNames {
+    type ConnectionContext = Option<usize>;
+
+    fn create_connection_context(
+        &mut self,
+        _: &ConnectionMeta,
+        _: &ConnectionInfo,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn on_tls_exporter_ready(
+        &mut self,
+        id: &mut Option<usize>,
+        _: &ConnectionMeta,
+        event: &events::TlsExporterReady,
+    ) {
+        *id = event.session.peer_cert_chain_der().ok().and_then(|chain| {
+            let der = chain.first()?.as_slice().into();
+            let cert = webpki::EndEntityCert::try_from(&der).ok()?;
+            let mut names = cert.valid_dns_names();
+            let name = names.next()?;
+            let number = name.strip_prefix("node-")?.parse::<usize>().ok()?;
+            (names.next().is_none()
+                && number <= nextmini_messages::MAX_WIRE_ID
+                && name == format!("node-{number}"))
+            .then_some(number)
+        });
+    }
+}
+
+fn peer_id(conn: &Connection) -> Option<usize> {
+    conn.query_event_context(|id: &Option<usize>| *id)
+        .ok()
+        .flatten()
+}
+
+pub(super) async fn accept(server: &mut Server) -> Option<(Connection, usize)> {
+    while let Some(conn) = server.accept().await {
+        if let Some(id) = peer_id(&conn) {
+            return Some((conn, id));
+        }
+        conn.close(1u8.into());
+    }
+    None
+}
+
+pub(super) async fn dial(client: &Client, addr: SocketAddr, peer: usize) -> Result<Connection> {
+    let request = client::Connect::new(addr).with_server_name(format!("node-{peer}"));
+    let conn = client.connect(request).await.map_err(Error::other)?;
+    if peer_id(&conn) != Some(peer) {
+        return Err(Error::other("expected a single matching QUIC node name"));
+    }
+    Ok(conn)
+}
+
 pub(super) fn server(
     addr: SocketAddr,
     socket: Option<Home>,
     congestion: &CongestionControl,
     limits: Limits,
-    directory: &Path,
+    identity: Option<&QuicIdentity>,
 ) -> StartResult<Server> {
-    let cert = directory.join("server_cert.pem");
-    let key = directory.join("server_key.pem");
+    let id = identity.ok_or("missing QUIC identity")?;
+    let tls = tls::Server::builder()
+        .with_empty_trust_store()?
+        .with_client_authentication()?
+        .with_verify_host_name_callback(NodeNames)?
+        .with_trusted_certificate(&id.chain.signer)?
+        .with_certificate(&id.chain.certificate, &id.key)?
+        .build()?;
     let builder = Server::builder()
-        .with_tls((cert.as_path(), key.as_path()))?
+        .with_tls(tls)?
+        .with_event(NodeNames)?
         .with_io(socket_io(addr, socket)?)?
         .with_limits(limits)?;
     Ok(match congestion {
@@ -104,10 +176,17 @@ pub(super) fn server(
 pub(super) fn client(
     socket: Option<Home>,
     limits: Limits,
-    directory: &Path,
+    identity: Option<&QuicIdentity>,
 ) -> StartResult<Client> {
+    let id = identity.ok_or("missing QUIC identity")?;
+    let tls = tls::Client::builder()
+        .with_empty_trust_store()?
+        .with_certificate(&id.chain.signer)?
+        .with_client_identity(&id.chain.certificate, &id.key)?
+        .build()?;
     Ok(Client::builder()
-        .with_tls(directory.join("server_cert.pem").as_path())?
+        .with_tls(tls)?
+        .with_event(NodeNames)?
         .with_io(socket_io(SocketAddr::from(([0, 0, 0, 0], 0)), socket)?)?
         .with_limits(limits)?
         .start()?)
@@ -146,13 +225,13 @@ impl QuicServer {
             self.1.clone(),
             &self.0.config.quic_congestion_control,
             Limits::default(),
-            Path::new("."),
+            self.0.config.quic.as_deref(),
         )
     }
 
     pub(super) async fn serve(&self, mut server: Server) {
         let mut pending = Handshakes::default();
-        while let Some(mut connection) = server.accept().await {
+        while let Some((mut connection, id)) = accept(&mut server).await {
             let Ok(peer) = connection.remote_addr() else {
                 continue;
             };
@@ -167,7 +246,10 @@ impl QuicServer {
                     .ok_or_else(|| {
                         std::io::Error::other("connection closed before first stream")
                     })?;
-                links.clone().handshake(stream, NetworkStream::Quic).await?;
+                links
+                    .clone()
+                    .handshake(stream, NetworkStream::Quic, Some(id))
+                    .await?;
                 if let Some(socket) = socket {
                     socket.established(links.processors.homes().unwrap());
                 }
@@ -188,7 +270,7 @@ impl QuicClient {
         remote_node_id: usize,
         remote_addr: &str,
         scope: TransportScope,
-    ) -> BidirectionalStream {
+    ) -> Result<BidirectionalStream> {
         self.connect_on(remote_node_id, remote_addr, scope, None)
             .await
     }
@@ -199,63 +281,47 @@ impl QuicClient {
         remote_addr: &str,
         scope: TransportScope,
         socket: Option<Home>,
-    ) -> BidirectionalStream {
+    ) -> Result<BidirectionalStream> {
+        let addr = remote_addr.parse().map_err(Error::other)?;
         let client =
-            client(socket, Limits::default(), Path::new(".")).expect("Failed to start QUIC client");
-
-        let mut retry_count = 0;
-        const MAX_RETRY: usize = 10;
-
-        let mut connection = loop {
-            let addr: SocketAddr = remote_addr.parse().unwrap();
-            let connect = client::Connect::new(addr).with_server_name("Nextmini");
-
-            match client.connect(connect).await {
-                Ok(mut connection) => {
-                    connection
-                        .keep_alive(true)
-                        .expect("Unable to keep the connection alive");
-                    break connection;
-                }
-                Err(e) => {
-                    info!(
-                        "Failed to initiate quic connection to {addr}, error: {e} retrying in 1 second"
-                    );
+            client(socket, Limits::default(), self.config.quic.as_deref()).map_err(Error::other)?;
+        let mut attempt = 1;
+        let connection = loop {
+            match dial(&client, addr, remote_node_id).await {
+                Ok(conn) => break conn,
+                Err(error) if attempt < 10 => {
+                    info!(remote_node_id, %addr, %error, attempt, "QUIC dial failed, retrying in 1 second");
+                    attempt += 1;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-            }
-
-            retry_count += 1;
-
-            if retry_count >= MAX_RETRY {
-                panic!(
-                    "Maximum retry reached to establish a QUIC connection to {}. Aborting.",
-                    addr
-                );
+                Err(error) => return Err(error),
             }
         };
-
-        let mut stream = connection
-            .open_bidirectional_stream()
-            .await
-            .expect("Failed to establish handshake stream");
-
-        info!("Connecting to node {} with QUIC...", remote_node_id);
-
-        stream
-            .send(Bytes::copy_from_slice(
-                &scope.encode_handshake(self.config.node_id),
-            ))
-            .await
-            .expect("Failed to send scoped transport handshake to the node");
-
+        let stream = open_link(connection, scope, self.config.node_id).await?;
         info!(
             "Connected to node {} with QUIC {:?}.",
             remote_node_id, scope
         );
-
-        stream
+        Ok(stream)
     }
+}
+
+// A listener can refuse our certificate between connect and the first write.
+async fn open_link(
+    mut connection: Connection,
+    scope: TransportScope,
+    local: usize,
+) -> Result<BidirectionalStream> {
+    connection.keep_alive(true).map_err(Error::other)?;
+    let mut stream = connection
+        .open_bidirectional_stream()
+        .await
+        .map_err(Error::other)?;
+    stream
+        .send(Bytes::copy_from_slice(&scope.encode_handshake(local)))
+        .await
+        .map_err(Error::other)?;
+    Ok(stream)
 }
 
 /// An actor that reads packets from a QUIC stream.
@@ -321,11 +387,148 @@ impl QuicWriter {
 }
 
 #[cfg(test)]
+pub(super) fn test_server(id: &QuicIdentity, socket: Option<Home>, limits: Limits) -> Server {
+    server(
+        "127.0.0.1:0".parse().unwrap(),
+        socket,
+        &Default::default(),
+        limits,
+        Some(id),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use futures_util::stream;
     use tokio::time::timeout;
 
     use super::*;
+    use crate::node::config::{test_identity, test_signer};
+
+    const WAIT: Duration = Duration::from_secs(3);
+
+    #[tokio::test]
+    async fn the_number_is_available_immediately_on_accept() -> StartResult<()> {
+        let signer = test_signer();
+        let identity = test_identity(&signer, 7);
+        let homes = home::channel(&LocalConfig {
+            protocol: nextmini_messages::Protocol::Quic,
+            ..Default::default()
+        });
+        let mut server = home::on_socket(homes.as_ref(), move |socket| async move {
+            test_server(&identity, socket, Limits::default())
+        })
+        .await?;
+        let addr = server.local_addr()?;
+        let other = Home::flow()?;
+        for id in 1..=200 {
+            let client = client(None, Limits::default(), Some(&test_identity(&signer, id)))?;
+            let pending = other
+                .runtime
+                .spawn(async move { dial(&client, addr, 7).await });
+            let conn = timeout(WAIT, server.accept()).await?.unwrap();
+            assert_eq!(peer_id(&conn), Some(id));
+            pending.await??;
+        }
+        Ok(())
+    }
+
+    struct Epoch;
+    impl tls::callbacks::WallClock for Epoch {
+        fn get_time_since_epoch(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+    }
+
+    #[tokio::test]
+    async fn both_peers_require_one_node_name_and_the_same_signer() -> StartResult<()> {
+        use rcgen::{CertificateParams, Issuer, KeyPair};
+        let signer = test_signer();
+        let seven = test_identity(&signer, 7);
+        let mut server = test_server(&seven, None, Limits::default());
+        let addr = server.local_addr()?;
+        let eight = test_identity(&signer, 8);
+        let tls = || {
+            tls::Client::builder()
+                .with_empty_trust_store()?
+                .with_certificate(signer.pem())
+        };
+        let mut clock = tls()?.with_client_identity(&eight.chain.certificate, &eight.key)?;
+        clock.config_mut().set_wall_clock(Epoch)?;
+        let good = Client::builder()
+            .with_io("127.0.0.1:0")?
+            .with_event(NodeNames)?
+            .with_tls(clock.build()?)?
+            .start()?;
+        let check = async |server: &mut Server| -> StartResult<()> {
+            let _connection = dial(&good, addr, 7).await?;
+            assert_eq!(timeout(WAIT, accept(server)).await?.unwrap().1, 8);
+            Ok(())
+        };
+        assert!(dial(&good, addr, 8).await.is_err());
+        check(&mut server).await?;
+
+        let anonymous = Client::builder()
+            .with_io("127.0.0.1:0")?
+            .with_tls(tls()?.build()?)?
+            .start()?;
+        let mut foreign = test_identity(&test_signer(), 7);
+        foreign.chain.signer = signer.pem();
+        let parent = test_identity(&signer, 9);
+        let issuer = Issuer::new(
+            CertificateParams::default(),
+            KeyPair::from_pem(&parent.key)?,
+        );
+        let make = |names: &[&str], issuer: &Issuer<'_, KeyPair>| -> StartResult<QuicIdentity> {
+            let mut id = test_identity(&signer, 7);
+            let mut params =
+                CertificateParams::new(names.iter().map(|s| s.to_string()).collect::<Vec<_>>())?;
+            params.not_before = rcgen::date_time_ymd(1970, 1, 1);
+            id.chain.certificate = params
+                .signed_by(&KeyPair::from_pem(&id.key)?, issuer)?
+                .pem();
+            Ok(id)
+        };
+        let mut child = make(&["node-7"], &issuer)?;
+        child.chain.certificate.push_str(&parent.chain.certificate);
+        for bad in [
+            None,
+            Some(foreign),
+            Some(child),
+            Some(make(&["node-07"], &signer)?),
+            Some(make(&["node-"], &signer)?),
+            Some(make(&["node-7", "node-8"], &signer)?),
+        ] {
+            let has_certificate = bad.is_some();
+            let bad_client = if let Some(id) = bad {
+                let wrong = test_server(&id, None, Limits::default());
+                assert!(dial(&good, wrong.local_addr()?, 7).await.is_err());
+                check(&mut server).await?;
+                client(None, Limits::default(), Some(&id))?
+            } else {
+                anonymous.clone()
+            };
+            // The listener can reject the certificate after connect has returned.
+            tokio::select! {
+                _ = tokio::time::sleep(WAIT) => panic!("refused peer was not closed"),
+                _ = accept(&mut server) => panic!("accepted an invalid client"),
+                _ = async {
+                    let result = bad_client.connect(client::Connect::new(addr).with_server_name("node-7")).await;
+                    if has_certificate { assert!(result.is_ok()); }
+                    if let Ok(conn) = result {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let scope = TransportScope::Default;
+                        if let Ok(mut stream) = open_link(conn, scope, 7).await {
+                            assert!(scope.read_answer(&mut stream, 7).await.is_err());
+                        }
+                    }
+                } => {},
+            }
+            check(&mut server).await?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn quic_keeps_a_larger_host_receive_buffer() {

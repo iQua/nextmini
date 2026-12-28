@@ -104,11 +104,13 @@ impl TransportScope {
             let result = if let Ok(result) = timeout(Duration::from_secs(5), &mut read).await {
                 result
             } else {
-                warn!("node {node} hasn't answered, it may run an older version");
+                warn!(
+                    "node {node} hasn't answered, it may run an older version or trust another signer"
+                );
                 read.await
             };
             result.inspect_err(|error| {
-                warn!(scope = ?self, %error, "No hello from node {node}, it closed the link before answering; it may run an older version");
+                warn!(scope = ?self, %error, "No hello from node {node}, it closed the link before answering. It may run an older version or trust another signer");
             })?;
         }
         Self::check_hello(&buf, Some((node, self)))

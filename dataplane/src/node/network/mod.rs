@@ -1,5 +1,5 @@
-//! Link ports belong on a trusted network. QUIC encrypts a stream, but the
-//! scoped handshake trusts the node ID supplied by the peer on every transport.
+//! QUIC verifies the peer certificate and binds the hello to its node ID.
+//! TCP and UDP trust the ID supplied by the peer. Keep their ports private.
 //! With TCP links, the max port also accepts unauthenticated SOCKS5 requests.
 //! With split TCP, every node listens on that port over UDP for a separate QUIC
 //! connection between neighbors. Only nodes set to `proxy` serve SOCKS5 over TCP

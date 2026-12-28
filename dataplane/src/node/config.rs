@@ -109,7 +109,7 @@ pub struct Args {
 }
 
 pub struct QuicIdentity {
-    pub _key: String,
+    pub key: String,
     pub chain: nextmini_messages::QuicCertificates,
 }
 
@@ -991,7 +991,7 @@ pub(crate) fn test_identity(
     let mut params = CertificateParams::new(vec![format!("node-{id}")]).unwrap();
     params.not_before = date_time_ymd(1970, 1, 1);
     QuicIdentity {
-        _key: key.serialize_pem(),
+        key: key.serialize_pem(),
         chain: nextmini_messages::QuicCertificates {
             signer: signer.pem(),
             certificate: params.signed_by(&key, signer).unwrap().pem(),

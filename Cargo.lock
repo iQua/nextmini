@@ -1743,6 +1743,7 @@ dependencies = [
  "rcgen",
  "rmp-serde",
  "rtnetlink",
+ "rustls-webpki",
  "s2n-quic",
  "s2n-quic-core",
  "s2n-quic-platform",

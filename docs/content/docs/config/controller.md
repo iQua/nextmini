@@ -18,7 +18,7 @@ With TCP links, every node opens this port to any client if a node uses max mode
 
 With QUIC links, the controller keeps this port only if at least one node sets `split_tcp = "proxy"`. Every node then listens on UDP `0.0.0.0:<max_server_port>` for flow streams. Only nodes set to `proxy` also listen on TCP `127.0.0.1:<max_server_port>` for SOCKS5.
 
-Choose a port distinct from the QUIC link ports. The flow listener does not authenticate clients. Allow UDP in both directions only between trusted neighbors. A node cannot open flows toward a neighbor behind NAT that blocks this port.
+Choose a port distinct from the QUIC link ports. The flow listener accepts only clients with a node certificate from the same signer. Allow UDP in both directions only between trusted neighbors. A node cannot open flows toward a neighbor behind NAT that blocks this port.
 
 The optional [tailnet listener](/docs/config/tailnet) runs on a separate port.
 It lets Tailscale clients join and reach one another directly or through
