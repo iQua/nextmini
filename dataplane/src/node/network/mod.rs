@@ -24,6 +24,7 @@ pub(crate) mod socks5;
 pub mod tcp;
 pub mod tcp_max;
 pub mod udp;
+include!("../transfer/module.rs");
 
 #[cfg(test)]
 mod tests;

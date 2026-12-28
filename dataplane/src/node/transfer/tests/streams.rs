@@ -1,0 +1,463 @@
+use std::collections::BTreeSet;
+use std::io;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex, sink};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout};
+
+use super::super::actor::Actor;
+use super::super::{Options, Outcome, relay, source, synthetic};
+use super::{Answer, Opening, Record, SECOND, opening};
+
+type Pair = (DuplexStream, DuplexStream);
+type Socket = (OwnedReadHalf, OwnedWriteHalf);
+
+fn pipe(cap: usize) -> (Pair, Pair) {
+    let (down, read) = duplex(cap);
+    let (up, answers) = duplex(cap);
+    ((answers, down), (read, up))
+}
+
+async fn tcp() -> (Socket, Socket) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (client, server) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    let (client, server) = (client.unwrap(), server.unwrap().0);
+    client.set_nodelay(true).unwrap();
+    server.set_nodelay(true).unwrap();
+    (client.into_split(), server.into_split())
+}
+
+fn outcome(done: &[u32], lost: &[u32]) -> Outcome {
+    Outcome {
+        done: BTreeSet::from_iter(done.iter().copied()),
+        lost: BTreeSet::from_iter(lost.iter().copied()),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
+    let open = opening(64 * 1024, 1024);
+    for depth in [1, 4, 16] {
+        let opts = Options {
+            queue_records: depth,
+            ..Default::default()
+        };
+        let (link, (mut read, mut write)) = pipe(256);
+        let (tx, mut produced) = mpsc::unbounded_channel();
+        let blocks = synthetic(open).inspect(move |b| tx.send(b.len()).unwrap());
+        let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, blocks));
+        assert_eq!(Opening::read(&mut read, SECOND).await.unwrap(), open);
+        Answer::Ready(2).write(&mut write).await.unwrap();
+        // The writer holds one record, the source is trying to enqueue one more.
+        for _ in 0..depth + 2 {
+            assert_eq!(produced.recv().await, Some(1024));
+        }
+        assert!(timeout(SECOND, produced.recv()).await.is_err());
+        for block in 0..64 {
+            let record = Record::read(&mut read, open).await.unwrap();
+            assert_eq!(record.block, block);
+            assert_eq!(record.bytes.as_ref(), &[0xaa; 1024]);
+        }
+        Answer::Done(2).write(&mut write).await.unwrap();
+        assert_eq!(sender.await.unwrap().unwrap(), outcome(&[2], &[]));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_registration_keeps_the_same_opening_and_reports_its_number() {
+    let open = opening(175, 32);
+    let opts = Options::default();
+    let actor = Actor::new(2);
+    let (link, mut prev) = pipe(32);
+    let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    let incoming = Opening::read(&mut prev.0, SECOND).await.unwrap();
+    let receiver = tokio::spawn(actor.clone().receive(incoming, prev, opts));
+    let (target, mut data) = duplex(256);
+    // Model registration after the upstream silence limit, inside the grace period.
+    tokio::time::sleep(12 * SECOND).await;
+    let end = actor.register(open.key, open.total, target).await.unwrap();
+    assert_eq!(sender.await.unwrap().unwrap(), outcome(&[2], &[]));
+    assert_eq!(end.await.unwrap().unwrap(), open.header.label);
+    receiver.await.unwrap().unwrap();
+    let mut bytes = vec![];
+    data.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, vec![0xaa; 175]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_registration_lasts_fifteen_seconds_and_releases_the_opening() {
+    let open = opening(100, 20);
+    let opts = Options::default();
+    let actor = Actor::new(2);
+    let (link, mut prev) = pipe(128);
+    let start = Instant::now();
+    let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    Opening::read(&mut prev.0, SECOND).await.unwrap();
+    let receiver = tokio::spawn(actor.clone().receive(open, prev, opts));
+    assert_eq!(sender.await.unwrap().unwrap(), outcome(&[], &[2]));
+    assert_eq!(start.elapsed(), 15 * SECOND);
+    assert!(receiver.await.unwrap().is_err());
+    let end = actor.register(open.key, open.total, sink()).await.unwrap();
+    let mut next = open;
+    next.header.label += 1;
+    let (link, mut prev) = pipe(256);
+    let sender = tokio::spawn(source(next, &[2], vec![(2, link)], opts, synthetic(next)));
+    Opening::read(&mut prev.0, SECOND).await.unwrap();
+    actor.receive(next, prev, opts).await.unwrap();
+    assert_eq!(end.await.unwrap().unwrap(), next.header.label);
+    assert_eq!(sender.await.unwrap().unwrap(), outcome(&[2], &[]));
+}
+
+#[tokio::test]
+async fn pending_openings_are_bounded_and_closed_ones_release_their_places() {
+    let actor = Actor::new(2);
+    let mut pending = vec![];
+    for key in 0..1024 {
+        pending.push(actor.offer(key, 1).await.unwrap());
+    }
+    assert!(actor.offer(1024, 1).await.unwrap().await.is_err());
+    drop(pending.pop());
+    let last = actor.offer(1024, 1).await.unwrap();
+    let _end = actor.register(1024, 1, sink()).await.unwrap();
+    assert!(last.await.is_ok());
+    for mut held in pending {
+        assert!(matches!(
+            held.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_silent_hop_loses_every_receiver_it_reported_ready() {
+    let open = opening(1 << 18, 1024);
+    let (link, (mut read, mut write)) = pipe(128);
+    let sender = tokio::spawn(source(
+        open,
+        &[8, 9],
+        vec![(2, link)],
+        Options::default(),
+        synthetic(open),
+    ));
+    Opening::read(&mut read, SECOND).await.unwrap();
+    for node in [8, 9] {
+        Answer::Ready(node).write(&mut write).await.unwrap();
+    }
+    let start = Instant::now();
+    assert_eq!(sender.await.unwrap().unwrap(), outcome(&[], &[8, 9]));
+    assert_eq!(start.elapsed(), 10 * SECOND);
+    let mut bytes = vec![];
+    read.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes.len(), 128);
+}
+
+async fn exchange<R, W>(from: Actor, open: Opening, (link, mut prev): ((R, W), (R, W)))
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let opts = Options::default();
+    let end = from.register(open.key, open.total, sink()).await.unwrap();
+    let node = open.header.destination;
+    let send = async {
+        source(open, &[node], vec![(node, link)], opts, synthetic(open))
+            .await
+            .unwrap()
+    };
+    let recv = async {
+        let incoming = Opening::read(&mut prev.0, opts.handshake).await.unwrap();
+        from.receive(incoming, prev, opts).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(send, recv);
+    assert_eq!(result, outcome(&[node], &[]));
+    assert_eq!(end.await.unwrap().unwrap(), open.header.label);
+}
+
+#[tokio::test]
+async fn sixty_four_openings_each_way_can_progress_at_once_on_tcp_and_pipes() {
+    for sockets in [false, true] {
+        let nodes = [Actor::new(1), Actor::new(2)];
+        let mut jobs = JoinSet::new();
+        let start = tokio::sync::watch::channel(false);
+        for key in 0..64 {
+            for dst in [1, 2] {
+                let mut open = opening(12345, 1024);
+                open.header.source = 3 - dst;
+                open.header.destination = dst;
+                open.key = key;
+                open.header.label = key * 2 + u64::from(dst);
+                let actor = nodes[dst as usize - 1].clone();
+                let mut ready = start.1.clone();
+                let tcp_link = if sockets { Some(tcp().await) } else { None };
+                jobs.spawn(async move {
+                    ready.wait_for(|&v| v).await.unwrap();
+                    if let Some(link) = tcp_link {
+                        exchange(actor, open, link).await;
+                    } else {
+                        exchange(actor, open, pipe(73)).await;
+                    }
+                });
+            }
+        }
+        start.0.send(true).unwrap();
+        timeout(10 * SECOND, async {
+            while let Some(result) = jobs.join_next().await {
+                result.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+const BLOCK: u32 = 65536;
+
+async fn forward<R, W>(
+    node: u32,
+    mut prev: (R, W),
+    next: Vec<(u32, (R, W))>,
+    opts: Options,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let open = Opening::read(&mut prev.0, opts.handshake).await?;
+    relay(node, open, prev, next, opts).await
+}
+
+// Limit reads on B's incoming stream, leaving its own answer path untouched.
+async fn pace(
+    mut input: DuplexStream,
+    mut output: DuplexStream,
+    rate: u32,
+    fast_start: bool,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let mut buf = [0; 8192];
+    loop {
+        let n = input.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let speed = if fast_start && start.elapsed() < 2 * SECOND {
+            2 * BLOCK
+        } else {
+            rate
+        };
+        tokio::time::sleep(Duration::from_secs_f64(n as f64 / f64::from(speed))).await;
+        output.write_all(&buf[..n]).await?;
+    }
+}
+
+async fn two_relays(rate: u32, fast_start: bool, stuck: bool) {
+    let opts = Options {
+        queue_records: 1,
+        ..Default::default()
+    };
+    let open = opening(u64::from(BLOCK) * 16 + 17, BLOCK);
+    let (first, r1) = pipe(8192);
+    let (second, r2) = pipe(8192);
+    let (to_a, mut a) = pipe(8192);
+    let (to_b, mut b) = pipe(8192);
+    let first_relay = tokio::spawn(forward(3, r1, vec![(4, second)], opts));
+    let last_relay = tokio::spawn(forward(4, r2, vec![(2, to_a), (5, to_b)], opts));
+    let start = Instant::now();
+    let sender = tokio::spawn(source(
+        open,
+        &[2, 5],
+        vec![(3, first)],
+        opts,
+        synthetic(open),
+    ));
+    let (actor_a, actor_b) = (Actor::new(2), Actor::new(5));
+    let end_a = actor_a
+        .register(open.key, open.total, sink())
+        .await
+        .unwrap();
+    let open_a = Opening::read(&mut a.0, SECOND).await.unwrap();
+    let open_b = Opening::read(&mut b.0, SECOND).await.unwrap();
+    let mut expected = open;
+    assert!(expected.header.advance() && expected.header.advance());
+    assert_eq!(open_a, expected);
+    assert_eq!(open_b, expected);
+    let recv_a = tokio::spawn(actor_a.receive(open_a, a, opts));
+    // Two blocks fit in the file. A third write will never complete.
+    let capacity = if stuck {
+        2 * BLOCK as usize
+    } else {
+        open.total as usize
+    };
+    let (file, _held) = duplex(capacity);
+    let end_b = actor_b.register(open.key, open.total, file).await.unwrap();
+    let (writer, reader) = duplex(8192);
+    let throttle = tokio::spawn(pace(b.0, writer, rate, fast_start));
+    let recv_b = tokio::spawn(actor_b.receive(open_b, (reader, b.1), opts));
+
+    let result = timeout(300 * SECOND, sender)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(start.elapsed() >= 12 * SECOND);
+    assert_eq!(end_a.await.unwrap().unwrap(), open.header.label);
+    recv_a.await.unwrap().unwrap();
+    if stuck {
+        assert_eq!(result, outcome(&[2], &[5]));
+        assert!(start.elapsed() < 14 * SECOND);
+        drop(end_b);
+        assert!(recv_b.await.unwrap().is_err());
+    } else {
+        assert_eq!(result, outcome(&[2, 5], &[]));
+        assert_eq!(end_b.await.unwrap().unwrap(), open.header.label);
+        recv_b.await.unwrap().unwrap();
+    }
+    first_relay.await.unwrap().unwrap();
+    last_relay.await.unwrap().unwrap();
+    let _ = throttle.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_receiver_that_stops_using_records_after_two_seconds_is_lost() {
+    two_relays(BLOCK, false, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receiver_reading_fifty_kilobytes_per_second_keeps_both_relays_alive() {
+    two_relays(50_000, false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn five_kilobytes_per_second_keeps_working_while_a_queue_is_full_for_ten_seconds() {
+    two_relays(5_000, false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fast_receiver_can_slow_to_five_kilobytes_per_second() {
+    two_relays(5_000, true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_opening_is_flushed_even_on_a_buffered_writer() {
+    let open = opening(123, 16);
+    let ((answers, write), mut prev) = pipe(512);
+    let link = (answers, tokio::io::BufWriter::new(write));
+    let opts = Options::default();
+    let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    let actor = Actor::new(2);
+    let end = actor.register(open.key, open.total, sink()).await.unwrap();
+    let received = Opening::read(&mut prev.0, SECOND).await.unwrap();
+    actor.receive(received, prev, opts).await.unwrap();
+    assert_eq!(end.await.unwrap().unwrap(), open.header.label);
+    assert_eq!(sender.await.unwrap().unwrap(), outcome(&[2], &[]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sink_taking_one_record_in_small_writes_over_thirteen_seconds_is_alive() {
+    let open = opening(u64::from(BLOCK), BLOCK);
+    let (link, mut prev) = pipe(4096);
+    let opts = Options::default();
+    let actor = Actor::new(2);
+    let (target, mut file) = duplex(5000);
+    let end = actor.register(open.key, open.total, target).await.unwrap();
+    let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    let incoming = Opening::read(&mut prev.0, SECOND).await.unwrap();
+    let receiver = tokio::spawn(actor.receive(incoming, prev, opts));
+    let mut data = [0; 5000];
+    for _ in 0..13 {
+        tokio::time::sleep(SECOND).await;
+        file.read_exact(&mut data).await.unwrap();
+        assert_eq!(data, [0xaa; 5000]);
+    }
+    assert_eq!(sender.await.unwrap().unwrap(), outcome(&[2], &[]));
+    assert_eq!(end.await.unwrap().unwrap(), open.header.label);
+    receiver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_ready_cannot_cut_off_a_receiver_on_the_same_hop() {
+    let open = opening(100, 100);
+    let opts = Options {
+        ready: SECOND,
+        ..Default::default()
+    };
+    let (link, (mut read, mut write)) = pipe(256);
+    let sender = tokio::spawn(source(
+        open,
+        &[2, 5],
+        vec![(3, link)],
+        opts,
+        synthetic(open),
+    ));
+    Opening::read(&mut read, SECOND).await.unwrap();
+    Answer::Ready(2).write(&mut write).await.unwrap();
+    Record::read(&mut read, open).await.unwrap();
+    // The second admission was still in flight when the grace period ended.
+    for reply in [Answer::Ready(5), Answer::Done(5), Answer::Done(2)] {
+        reply.write(&mut write).await.unwrap();
+    }
+    assert_eq!(sender.await.unwrap().unwrap(), outcome(&[2], &[5]));
+}
+
+#[tokio::test]
+async fn two_tcp_relays_keep_a_slow_sink_and_drop_only_the_hung_one() {
+    let opts = Options {
+        queue_records: 1,
+        here: Duration::from_millis(50),
+        silence: Duration::from_millis(750),
+        ..Default::default()
+    };
+    let open = opening(16 << 20, BLOCK);
+    let (first, r1) = tcp().await;
+    let (second, r2) = tcp().await;
+    let (to_a, mut a) = tcp().await;
+    let (to_b, mut b) = tcp().await;
+    for link in [&first, &second, &to_a, &to_b] {
+        socket2::SockRef::from(link.1.as_ref())
+            .set_send_buffer_size(BLOCK as usize)
+            .unwrap();
+    }
+    let one = tokio::spawn(forward(3, r1, vec![(4, second)], opts));
+    let two = tokio::spawn(forward(4, r2, vec![(2, to_a), (5, to_b)], opts));
+    let (count, sent) = tokio::sync::watch::channel(0);
+    let blocks = synthetic(open).inspect(move |b| count.send_modify(|n| *n += b.len()));
+    let sender = tokio::spawn(source(open, &[2, 5], vec![(3, first)], opts, blocks));
+    let (actor_a, actor_b) = (Actor::new(2), Actor::new(5));
+    let (slow, mut file) = duplex(4096);
+    let (hung, mut blocked) = duplex(1);
+    let end_a = actor_a.register(open.key, open.total, slow).await.unwrap();
+    let end_b = actor_b.register(open.key, open.total, hung).await.unwrap();
+    let open_a = Opening::read(&mut a.0, opts.handshake).await.unwrap();
+    let open_b = Opening::read(&mut b.0, opts.handshake).await.unwrap();
+    let recv_a = tokio::spawn(actor_a.receive(open_a, a, opts));
+    let recv_b = tokio::spawn(actor_b.receive(open_b, b, opts));
+    timeout(15 * SECOND, async {
+        assert_eq!(blocked.read_u8().await.unwrap(), 0xaa);
+        let mut rate = tokio::time::interval(opts.here);
+        let mut data = [0; 4096];
+        for _ in 0..32 {
+            rate.tick().await;
+            file.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, [0xaa; 4096]);
+        }
+        assert!((*sent.borrow() as u64) < open.total);
+        let rest = tokio::io::copy(&mut file, &mut sink()).await.unwrap();
+        assert_eq!(rest + 32 * 4096, open.total);
+        assert_eq!(sender.await.unwrap().unwrap(), outcome(&[2], &[5]));
+        assert_eq!(end_a.await.unwrap().unwrap(), open.header.label);
+        drop(end_b);
+        assert!(recv_b.await.unwrap().is_err());
+        recv_a.await.unwrap().unwrap();
+        one.await.unwrap().unwrap();
+        two.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
