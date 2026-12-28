@@ -36,20 +36,23 @@ impl Drops {
         header: Option<Header>,
         flow_id: Option<crate::node::FlowId>,
     ) {
+        if let Some(drops) = self.record_count(count) {
+            warn!(drops, reason, flow_id, ?header, "Dropped packet");
+        }
+    }
+
+    /// Count every drop and return the running total only when a warning is due.
+    pub(crate) fn record_count(&mut self, count: usize) -> Option<u64> {
         self.count = self.count.saturating_add(count as u64);
+        let now = Instant::now();
         if self
             .last_log
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500))
         {
-            warn!(
-                drops = self.count,
-                reason,
-                flow_id,
-                ?header,
-                "Dropped packet"
-            );
-            self.last_log = Some(Instant::now());
+            return None;
         }
+        self.last_log = Some(now);
+        Some(self.count)
     }
 }
 

@@ -14,6 +14,7 @@ use nextmini_messages::TokenBucketSpec;
 use nextmini_messages::lossless_session::{self, LosslessSessionControl, LosslessSessionManifest};
 
 use crate::node::config::LosslessConfig;
+use crate::node::network::framing::Drops;
 use crate::node::processor::ProcessorHandle;
 use crate::node::session::api::{
     CompletedReceiverReplay, InboundFrame, LosslessRuntimeMessage, LosslessSessionHandle,
@@ -297,6 +298,7 @@ struct LosslessRuntime {
     config: LosslessConfig,
     sessions: AHashMap<SessionId, SessionEntry>,
     completed_receivers: AHashMap<SessionId, CompletedReceiverReplay>,
+    drops: Drops,
     topology_ready_sender: watch::Sender<bool>,
     topology_ready: bool,
     message_sender: mpsc::Sender<LosslessRuntimeMessage>,
@@ -318,6 +320,7 @@ impl LosslessRuntime {
             config,
             sessions: AHashMap::default(),
             completed_receivers: AHashMap::default(),
+            drops: Drops::default(),
             topology_ready_sender,
             topology_ready: false,
             message_sender,
@@ -371,58 +374,40 @@ impl LosslessRuntime {
             return;
         }
         if header.version != lossless_session::LOSSLESS_SESSION_VERSION {
-            warn!(
-                session_id = session,
-                wire_session_id = header.session_id,
-                observed_version = header.version,
-                expected_version = lossless_session::LOSSLESS_SESSION_VERSION,
-                kind = header.kind,
-                ctrl_kind = header.ctrl_kind,
-                "Lossless runtime: dropping frame with unsupported session version."
-            );
+            if let Some(drops) = self.drops.record_count(1) {
+                warn!(
+                    drops,
+                    session_id = session,
+                    peer_id = frame.peer_id,
+                    observed_version = header.version,
+                    expected_version = lossless_session::LOSSLESS_SESSION_VERSION,
+                    kind = header.kind,
+                    ctrl_kind = header.ctrl_kind,
+                    "Lossless runtime: dropping frame with unsupported session version."
+                );
+            }
             return;
         }
 
         let control = header.kind == lossless_session::LosslessSessionKind::Control as u8;
-        match self.deliver_live_receiver(session, frame, control).await {
-            LiveDeliveryOutcome::Delivered => {}
-            LiveDeliveryOutcome::Closed(frame) => {
-                if self.replay_completed_receiver(session, &frame).await {
-                    return;
-                }
-                if let Some((_, control)) = lossless_session::decode_control(&frame.bytes) {
-                    let control_kind = control_kind_name(&control);
-                    warn!(
-                        session_id = session,
-                        peer_id = frame.peer_id,
-                        control_kind,
-                        "Lossless runtime: live session inbox closed while delivering control frame."
-                    );
-                }
-                warn!(
-                    session_id = session,
-                    "Lossless runtime: session dropped inbound frame."
-                );
-            }
-            LiveDeliveryOutcome::Missing(frame) => {
-                if self.replay_completed_receiver(session, &frame).await {
-                    return;
-                }
-
-                if let Some((_, control)) = lossless_session::decode_control(&frame.bytes) {
-                    let control_kind = control_kind_name(&control);
-                    warn!(
-                        session_id = session,
-                        peer_id = frame.peer_id,
-                        control_kind,
-                        "Lossless runtime: no live session while delivering control frame."
-                    );
-                }
-                warn!(
-                    session_id = session,
-                    "Lossless runtime: no session for inbound frame."
-                );
-            }
+        let (frame, reason) = match self.deliver_live_receiver(session, frame, control).await {
+            LiveDeliveryOutcome::Delivered => return,
+            LiveDeliveryOutcome::Closed(frame) => (frame, "session inbox closed"),
+            LiveDeliveryOutcome::Missing(frame) => (frame, "unknown session"),
+        };
+        if self.replay_completed_receiver(session, &frame).await {
+            return;
+        }
+        if let Some(drops) = self.drops.record_count(1) {
+            warn!(
+                drops,
+                reason,
+                session_id = session,
+                peer_id = frame.peer_id,
+                kind = header.kind,
+                ctrl_kind = header.ctrl_kind,
+                "Lossless runtime: session dropped inbound frame."
+            );
         }
     }
 
@@ -852,15 +837,6 @@ fn cloudcast_used_tree_ids(stripe_tree_ids: &[u16]) -> Vec<u16> {
     tree_ids
 }
 
-fn control_kind_name(control: &LosslessSessionControl) -> &'static str {
-    match control {
-        LosslessSessionControl::Manifest { .. } => "Manifest",
-        LosslessSessionControl::Ready => "Ready",
-        LosslessSessionControl::Need { .. } => "Need",
-        LosslessSessionControl::SourceDone { .. } => "SourceDone",
-    }
-}
-
 enum LiveDeliveryOutcome {
     Delivered,
     Closed(InboundFrame),
@@ -975,6 +951,7 @@ mod tests {
 
         abort_task.abort();
         assert_complete_for_round(&mut packet_rx, 0).await;
+        assert_eq!(runtime.drops.count, 0);
     }
 
     #[tokio::test]
@@ -1020,6 +997,7 @@ mod tests {
             )
             .await;
         assert_complete_for_round(&mut packet_rx, 0).await;
+        assert_eq!(runtime.drops.count, 0);
     }
 
     #[tokio::test]
@@ -1299,6 +1277,41 @@ mod tests {
             lossless_session::decode_control(&delivered.bytes),
             Some((_, LosslessSessionControl::SourceDone { round_id: 0 }))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_sessions_share_one_warning_per_half_second() {
+        let (mut runtime, _packet_rx, _route) = test_runtime().await;
+        let (tx, logs) = mpsc::unbounded_channel();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || {
+                tx.send(()).unwrap();
+                std::io::sink()
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let frame = |bytes: Vec<u8>| InboundFrame {
+            bytes: bytes.into(),
+            peer_id: Some(SOURCE_NODE_ID),
+        };
+        for session in 1..=2_000 {
+            let control = lossless_session::encode_control(session, &LosslessSessionControl::Ready);
+            let block = lossless_session::encode_block_data(session, 1, b"block");
+            runtime.deliver_frame(session, frame(control)).await;
+            runtime.deliver_frame(session, frame(block)).await;
+        }
+        assert_eq!(logs.len(), 1);
+        tokio::time::advance(Duration::from_millis(499)).await;
+        let mut invalid = lossless_session::encode_block_data(1, 1, b"block");
+        invalid[4] = lossless_session::LOSSLESS_SESSION_VERSION - 1;
+        runtime.deliver_frame(1, frame(invalid)).await;
+        assert_eq!(logs.len(), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let block = lossless_session::encode_block_data(2, 1, b"block");
+        runtime.deliver_frame(2, frame(block)).await;
+        assert_eq!(logs.len(), 2);
+        assert_eq!(runtime.drops.count, 4_002);
     }
 
     #[tokio::test]
