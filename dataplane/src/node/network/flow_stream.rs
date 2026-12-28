@@ -37,6 +37,7 @@ const COPY_SIZE: usize = 64 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const FIN_GRACE: Duration = Duration::from_secs(3);
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 const FAILED: u8 = 1;
 const DENIED: u8 = 2;
@@ -88,15 +89,14 @@ fn dial_with(
         home.clone().spawn(async move {
             let connect = async {
                 let addr = address.parse::<SocketAddr>()?;
-                let client =
-                    quic::client(Some(home.clone()), limits(window, count, 0)?, &directory)?;
-                let mut conn = client
+                let limits = limits(window, count, 0)?;
+                let mut conn = quic::client(Some(home.clone()), limits, &directory)?
                     .connect(Connect::new(addr).with_server_name("Nextmini"))
                     .await?;
                 conn.keep_alive(true)?;
-                StartResult::Ok((client, conn))
+                StartResult::Ok(conn)
             };
-            let (mut client, mut conn) = tokio::select! {
+            let mut conn = tokio::select! {
                 _ = publish.closed() => return,
                 result = connect => match result {
                     Ok(conn) => conn,
@@ -113,9 +113,9 @@ fn dial_with(
                 _ = publish.closed() => tokio::time::sleep(FIN_GRACE).await,
                 _ = conn.accept_bidirectional_stream() => {}
             }
-            // Keep the socket runtime alive until the client drains.
             drop((publish, conn));
-            let _ = client.wait_idle().await;
+            // Let the socket send CONNECTION_CLOSE before its runtime exits.
+            tokio::time::sleep(CLOSE_GRACE).await;
         });
     });
     link
@@ -712,12 +712,20 @@ mod tests {
     }
 
     async fn pair(window: u32, count: u64) -> (watch::Receiver<Option<FlowLink>>, Connection) {
+        pair_with_limits(window, count, limits(window, 0, count).unwrap()).await
+    }
+
+    async fn pair_with_limits(
+        window: u32,
+        count: u64,
+        server_limits: Limits,
+    ) -> (watch::Receiver<Option<FlowLink>>, Connection) {
         let dir = Credentials::new();
         let mut server = quic::server(
             "127.0.0.1:0".parse().unwrap(),
             None,
             &Default::default(),
-            limits(window, 0, count).unwrap(),
+            server_limits,
             &dir.0,
         )
         .unwrap();
@@ -758,6 +766,31 @@ mod tests {
         let (mut link, peer) = pair(4096, 2).await;
         peer.close(1u8.into());
         assert!(timeout(WAIT, link.changed()).await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_dial_releases_its_socket_thread_when_the_peer_disappears() {
+        let server = Home::flow().unwrap();
+        let short_idle = limits(4096, 0, 2)
+            .unwrap()
+            .with_max_idle_timeout(Duration::from_secs(1))
+            .unwrap();
+        let (mut link, _peer) = server
+            .runtime
+            .spawn(pair_with_limits(4096, 2, short_idle))
+            .await
+            .unwrap();
+        let dial = link.borrow().as_ref().unwrap().home.runtime.clone();
+        let stopped = dial.spawn(std::future::pending::<()>());
+
+        // Stop the peer's socket without sending a QUIC close.
+        drop(server);
+        assert!(timeout(WAIT * 2, link.changed()).await.unwrap().is_err());
+        drop(link);
+        let end = timeout(WAIT, stopped)
+            .await
+            .expect("dial runtime stayed alive");
+        assert!(end.unwrap_err().is_cancelled());
     }
 
     fn id(port: u16) -> FlowId {
