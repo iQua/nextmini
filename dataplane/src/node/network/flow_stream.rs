@@ -36,6 +36,7 @@ const MAX_FLOWS: u64 = 128;
 const COPY_SIZE: usize = 64 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const FIN_GRACE: Duration = Duration::from_secs(3);
 
 const FAILED: u8 = 1;
 const DENIED: u8 = 2;
@@ -108,12 +109,8 @@ fn dial_with(
             }));
             // Only the client opens streams. Accept therefore wakes on connection loss.
             tokio::select! {
-                _ = publish.closed() => {
-                    // The last flow can receive FIN just before the dial is retired.
-                    // Give s2n its delayed ACK interval before CONNECTION_CLOSE.
-                    let _ = conn.ping();
-                    tokio::time::sleep(Limits::default().ack_settings().max_ack_delay).await;
-                }
+                // A lost ACK for the last FIN must leave time for a retransmission.
+                _ = publish.closed() => tokio::time::sleep(FIN_GRACE).await,
                 _ = conn.accept_bidirectional_stream() => {}
             }
             // Keep the socket runtime alive until the client drains.
@@ -514,7 +511,12 @@ async fn copy(
         tokio::task::consume_budget().await;
     }
     match to {
-        Writer::Tcp(mut writer) => writer.shutdown().await?,
+        Writer::Tcp(mut writer) => {
+            // macOS rejects a linger change after shutdown and can discard the tail.
+            #[cfg(target_os = "macos")]
+            SockRef::from(writer.as_ref()).set_linger(None)?;
+            writer.shutdown().await?;
+        }
         // A FIN alone can lose the tail when this is the connection's last handle.
         Writer::Quic(writer) => writer.close().await?,
     }
@@ -765,10 +767,15 @@ mod tests {
         let other = link.clone();
         drop(link);
         assert!(other.has_changed().is_ok());
+        let forgotten = Instant::now();
         drop(other);
-        let end = timeout(WAIT, peer.accept_bidirectional_stream())
-            .await
-            .expect("dial stayed open");
+        let end = timeout(
+            Duration::from_secs(3) + WAIT,
+            peer.accept_bidirectional_stream(),
+        )
+        .await
+        .expect("dial stayed open");
+        assert!(forgotten.elapsed() >= Duration::from_secs(3));
         assert!(!matches!(end, Ok(Some(_))));
     }
 
@@ -1020,6 +1027,7 @@ mod tests {
         client: TcpStream,
         server: TcpStream,
         task: JoinHandle<()>,
+        peer: Connection,
         link: watch::Receiver<Option<FlowLink>>,
         up: mpsc::UnboundedReceiver<DataplaneToController>,
         down: mpsc::UnboundedReceiver<DataplaneToController>,
@@ -1052,6 +1060,7 @@ mod tests {
             client: app,
             server,
             task,
+            peer: conn,
             link,
             up,
             down,
@@ -1091,6 +1100,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slow_reader_gets_the_entire_upload_after_the_last_dial_is_forgotten() {
+        for step in 1..=60 {
+            let Connected {
+                mut client,
+                mut server,
+                task,
+                peer: _peer,
+                link,
+                ..
+            } = connected_flow().await;
+            SockRef::from(&server).set_recv_buffer_size(65536).unwrap();
+            drop(link);
+            let payload = vec![7; (12 + step) * 32768];
+            let upload = async {
+                client.write_all(&payload).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply, b"ok");
+            };
+            let mut data = Vec::with_capacity(payload.len());
+            let receive = async {
+                server.readable().await.unwrap();
+                // Simulate a slow application that replies before reading its upload.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                server.write_all(b"ok").await.unwrap();
+                server.shutdown().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                server.read_to_end(&mut data).await.unwrap();
+                assert!(
+                    data == payload,
+                    "received {} of {}",
+                    data.len(),
+                    payload.len()
+                );
+            };
+            timeout(WAIT, async { tokio::join!(upload, receive) })
+                .await
+                .unwrap_or_else(|_| panic!("received {} of {}", data.len(), payload.len()));
+            timeout(WAIT, task)
+                .await
+                .expect("missing server FIN ACK")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn tcp_resets_propagate_in_both_directions() {
         for reverse in [false, true] {
             let Connected {
@@ -1120,6 +1176,7 @@ mod tests {
             up,
             down,
             flow_id,
+            ..
         } = connected_flow().await;
         client.write_all(b"abc").await.unwrap();
         let mut data = [0; 3];
@@ -1340,6 +1397,7 @@ mod tests {
             up,
             down,
             flow_id,
+            ..
         } = connected_flow().await;
         client.write_all(b"request").await.unwrap();
         server.write_all(b"answer").await.unwrap();

@@ -186,6 +186,32 @@ def test_restarting_a_relay_at_the_same_address_replaces_the_old_dial():
             exchange(*fresh)
 
 
+def test_forgotten_connection_survives_one_lost_fin_ack(monkeypatch):
+    from testbed.e2e.test_nextmini import reconnected
+
+    monkeypatch.setenv("RUST_LOG", "info,nextmini::node::network::flow_stream=debug")
+    with Nextmini("quic", 2, split=True, delay_ms=25) as net, pair(net) as (client, server):
+        exchange(client, server)
+        net.restart_controller()
+        net.controller.wait_for(lambda: reconnected(net), "reannounced neighbor")
+        client.shutdown(socket.SHUT_WR)
+        assert server.recv(1) == b""
+
+        # Drop the first ACK for the server's FIN, then allow retransmissions.
+        host = net.hosts[0]
+        host.run(
+            "iptables", "-I", "OUTPUT", "-p", "udp", "--dport", str(net.max_port),
+            "-m", "limit", "--limit", "1/minute", "--limit-burst", "1", "-j", "DROP",
+        )
+        server.shutdown(socket.SHUT_WR)
+        assert client.recv(1) == b""
+        last = net.nodes[-1]
+        last.wait_for(lambda: "Split TCP flow ended" in last.logs(), "last node's final ACK")
+        rules = host.run("iptables", "-nvxL", "OUTPUT").splitlines()
+        assert [line.split()[0] for line in rules if "DROP" in line] == ["1"]
+        assert "both directions finished" in last.logs()
+
+
 @pytest.mark.parametrize("size", [2, 3])
 def test_existing_and_new_flows_work_without_the_controller(size):
     with Nextmini("quic", size, split=True) as net, pair(net) as running:
