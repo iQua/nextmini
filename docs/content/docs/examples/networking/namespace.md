@@ -5,7 +5,7 @@ description: "Start a ring of namespace nodes and measure registration time and 
 
 The launcher in `examples/namespace` runs one dataplane process per Linux network namespace. Docker Compose runs the controller and PostgreSQL. This example disables the per-node TUN interface to measure startup and memory use.
 
-Namespace nodes support TCP, QUIC and UDP links, max mode, split TCP through the SOCKS5 proxy, and [lossless transfers](/docs/examples/networking/ns-lossless) over one or more trees. Enable `enable_local_interface` for application traffic through TUN. QUIC uses the same [socket threads](/docs/design/dataplane#quic-threads-on-linux) as a standalone Linux node.
+Namespace nodes support TCP, QUIC and UDP links, max mode, split TCP through the SOCKS5 proxy, and [lossless transfers](/docs/examples/networking/ns-lossless) over one or more trees. Enable `enable_local_interface` for application traffic through TUN. QUIC uses the same [socket threads](/docs/design/dataplane#quic-threads-on-linux) as a standalone Linux node. The [Python API](/docs/python-api) starts one ordinary node and does not create network namespaces.
 
 Use a dedicated Linux test machine with Rust, Docker Compose, `sudo`, `tmux`, `nc` and `free`. The dataplane needs permission to create namespaces, bridges and veth pairs. The controller publishes TCP port `3000` on the host, so run on a trusted network. PostgreSQL is available to the controller as `postgres` on the Compose network only.
 

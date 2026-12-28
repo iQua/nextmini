@@ -151,17 +151,31 @@ def test_lossless_without_default_route(net, protocol, trees):
             assert path.with_suffix(".bin").read_bytes() == payload
 
 
-@pytest.mark.parametrize(("sig", "reason"), [(signal.SIGKILL, "on signal SIGKILL"), (signal.SIGINT, "with code 0")])
-def test_dead_nodes_are_reported_and_reaped(net, sig, reason):
+@pytest.mark.parametrize(("mode", "node", "sig", "reason"), [
+    ("quic", 3, signal.SIGKILL, "on signal SIGKILL"),
+    ("quic", 3, signal.SIGINT, "with code 0"),
+    ("split", 1, signal.SIGINT, "with code 0"),
+])
+def test_dead_nodes_are_reported_and_reaped(net, mode, node, sig, reason):
     before = net.host.run("ip", "-br", "link")
-    net.tun("quic")
-    os.kill(int(net.pids[2]), sig)
-    net.launcher.wait_for(lambda: f"node 3 exited {reason}" in net.launcher.log.read_text(), "death of node 3", 5)
-    assert not Path(f"/proc/{net.pids[2]}").exists()
-    until(lambda: net.hosts[0].ping(net.address(1)), "traffic between surviving nodes")
+    net.tun(mode)
+    endpoints = net.host.lab.enter_context(pair(net)) if mode == "split" else None
+    if endpoints:
+        exchange(*endpoints)
+    pid = net.pids[node - 1]
+    os.kill(int(pid), sig)
+    net.launcher.wait_for(
+        lambda: f"node {node} exited {reason}" in net.launcher.log.read_text(), f"death of node {node}", 5
+    )
+    assert not Path(f"/proc/{pid}").exists()
+    if endpoints:
+        with pytest.raises(ConnectionResetError):
+            endpoints[0].recv(1)
+    src, dst = (i for i, child in enumerate(net.pids) if child != pid)
+    until(lambda: net.hosts[src].ping(net.address(dst)), "traffic between surviving nodes")
     if sig == signal.SIGINT:
-        for pid in net.pids[:2]:
-            os.kill(int(pid), signal.SIGKILL)
+        for i in (src, dst):
+            os.kill(int(net.pids[i]), signal.SIGKILL)
         assert net.launcher.process.wait(timeout=5) > 0
     else:
         net.launcher.stop()

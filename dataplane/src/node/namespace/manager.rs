@@ -401,7 +401,8 @@ fn spawn_child(args: ChildProcessArgs) -> nix::Result<Pid> {
         {
             return 1;
         }
-        child_process(args.take().expect("clone callback runs once"))
+        // Returning from clone ends only this thread. Open QUIC flows can keep others alive.
+        std::process::exit(child_process(args.take().expect("clone callback runs once")) as i32)
     });
     let mut stack = MmapStack::new(STACK_SIZE)?;
     // SAFETY: the supervisor is single-threaded and outside the Tokio runtime.
