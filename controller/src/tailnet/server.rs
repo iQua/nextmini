@@ -487,7 +487,7 @@ mod handshake_tests {
 
     fn empty_state() -> Tailnet {
         let pool = PgPool::connect_lazy_with(Default::default());
-        Tailnet::spawn(pool, Default::default()).0
+        Tailnet::spawn(pool, Default::default(), None).0
     }
 
     #[tokio::test(start_paused = true)]

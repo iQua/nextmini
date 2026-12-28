@@ -156,3 +156,6 @@ relays = "relays.json"
 
     def query(self, sql):
         return self.db.query(sql)
+
+    def nodes(self, *args):
+        return self.host.run("controller", "tailnet-nodes", *args, cwd=self.host.lab.path)

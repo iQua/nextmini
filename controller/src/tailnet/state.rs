@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use sqlx::PgPool;
+use sqlx::postgres::PgListener;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use super::keys::{MachineKey, NodeKey};
 use super::map::{Maps, StreamKey, Subscription};
@@ -111,16 +112,19 @@ impl Job {
 
 impl Tailnet {
     pub async fn start(pool: PgPool, relays: DerpMap) -> Result<Self, StoreError> {
+        // Listen before reading so a removal cannot slip between the two.
+        let listener = subscribe(&pool).await?;
         let nodes = store::load_nodes(&pool).await?;
-        Ok(Self::spawn(pool, Maps::new(nodes, relays)).0)
+        Ok(Self::spawn(pool, Maps::new(nodes, relays), Some(listener)).0)
     }
 
     pub(super) fn spawn(
         pool: PgPool,
         maps: Maps,
+        listener: Option<PgListener>,
     ) -> (Self, tokio::task::JoinHandle<BTreeMap<i64, Device>>) {
         let (tx, rx) = mpsc::channel(128);
-        (Self(tx), tokio::spawn(run(pool, rx, maps)))
+        (Self(tx), tokio::spawn(run(pool, rx, maps, listener)))
     }
 
     pub async fn register(&self, machine: MachineKey, cap: u16, req: RegisterRequest) -> Answer {
@@ -170,6 +174,35 @@ impl Tailnet {
     }
 }
 
+async fn subscribe(pool: &PgPool) -> sqlx::Result<PgListener> {
+    let mut listener = PgListener::connect_with(pool).await?;
+    // Learn of an outage before the pool starts waiting for a new connection.
+    listener.eager_reconnect(false);
+    listener.listen(store::REMOVALS).await?;
+    Ok(listener)
+}
+
+async fn next_removal(pool: &PgPool, listener: Option<PgListener>) -> Option<PgListener> {
+    if let Some(mut listener) = listener {
+        return match listener.try_recv().await {
+            Ok(Some(_)) => Some(listener),
+            Ok(None) => None,
+            Err(e) => {
+                warn!(error = %e, "Lost the tailnet removal listener");
+                None
+            }
+        };
+    }
+    while !pool.is_closed() {
+        match subscribe(pool).await {
+            Ok(listener) => return Some(listener),
+            Err(e) => warn!(error = %e, "Could not listen for tailnet removals"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    std::future::pending().await
+}
+
 async fn save(pool: &PgPool, job: &Job) -> Result<Option<Registration>, StoreError> {
     use Registration::*;
     let (result, tx) = match &job.op {
@@ -213,6 +246,7 @@ async fn run(
     pool: PgPool,
     mut commands: mpsc::Receiver<Command>,
     mut maps: Maps,
+    listener: Option<PgListener>,
 ) -> BTreeMap<i64, Device> {
     let mut counts = HashMap::new();
     let mut busy = HashSet::new();
@@ -220,9 +254,20 @@ async fn run(
     let mut ended = FuturesUnordered::new();
     let mut closed = false;
     let mut reload = false;
+    let listen = listener.is_some();
     let mut snapshot = std::pin::pin!(reload_nodes(&pool));
+    let mut removal = std::pin::pin!(next_removal(&pool, listener));
     loop {
         let command = tokio::select! {
+            listener = &mut removal, if listen && !closed => {
+                if listener.is_some() {
+                    // Reload after LISTEN resumes too, to cover missed notifications.
+                    reload = true;
+                    snapshot.set(reload_nodes(&pool));
+                }
+                removal.set(next_removal(&pool, listener));
+                continue;
+            }
             // A broken COMMIT can have succeeded. Drain writes, then keep serving
             // the current list while the same reload progresses across requests.
             nodes = &mut snapshot, if !closed && reload && writes.is_empty() => {
@@ -602,7 +647,8 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || write.try_clone().unwrap())
             .finish();
-        let task = tokio::spawn(run(pool.clone(), rx, Default::default()).with_subscriber(log));
+        let task =
+            tokio::spawn(run(pool.clone(), rx, Default::default(), None).with_subscriber(log));
         let actor = Tailnet(send);
         for (n, key) in [(1, &a), (1, &b), (2, &a), (3, &b), (3, &b)] {
             let Answer::Registered(user) = actor

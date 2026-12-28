@@ -292,6 +292,39 @@ def test_nextmini_keeps_the_same_row_until_logout():
         assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "0"
 
 
+def test_nextmini_lists_and_removes_machines_by_name():
+    with tailscale.Tailscale(server=Nextmini) as network:
+        a, b = network.clients
+        control = network.net.control
+        listing = control.nodes()
+        assert "online" in listing.lower()
+        for c in a, b:
+            row = next(line.split() for line in listing.splitlines() if line.startswith(c.name))
+            assert set(row[1:3]) == set(c.status()["TailscaleIPs"])
+            assert row[3:5] == ["testbed", "false"]
+            assert row[5].endswith("Z") and row[6] == "999"
+        with pytest.raises(RuntimeError, match="No tailnet node"):
+            control.nodes("--remove", "unknown")
+        old_ip = b.ip
+        b.stop()
+        until(lambda: not a.peer(b)["Online"], "peer offline")
+        control.nodes("--remove", b.name)
+        until(lambda: not a.peer(b), "offline removal", timeout=5)
+        control.join_key(network.net.user).replace(b.key)
+        b.start()
+        b.wait_ready()
+        assert b.ip != old_ip
+        wait_for_join([a], b)
+        control.nodes("--remove", b.name)
+        until(lambda: not a.peer(b), "online removal", timeout=5)
+        assert b.name not in control.nodes()
+        a.stop()
+        control.stop()
+        assert a.name in control.nodes()
+        control.nodes("--remove", a.name)
+        assert control.query("SELECT count(*) FROM tailnet_nodes") == "0"
+
+
 def test_nextmini_requires_tailnet_before_issuing_keys():
     with Lab() as lab:
         net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)

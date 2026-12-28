@@ -531,11 +531,88 @@ async fn relay_admission_only_confirms_current_node_keys(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn removal_during_a_pending_report_ends_the_stream_and_revokes_admission(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let b = join(&pool, endpoint, 2, "bob").await;
+    let mut stream = maps(&b, 2).await;
+    let old = read_map(&mut stream).await;
+    let mut observer = maps(&a, 1).await;
+    assert_eq!(read_map(&mut observer).await["Peers"][0]["Online"], true);
+    read_map(&mut stream).await;
+
+    let mut tx = pool.begin().await?;
+    assert!(store::remove_by_name(&mut *tx, "box-1").await?);
+    let body = json!({"NodeKey":NodeKey([2;32]), "OmitPeers":true, "Endpoints":["192.0.2.2:1234"]});
+    let saving = post(&b, MAP, serde_json::to_vec(&body)?);
+    tokio::pin!(saving);
+    tokio::select! {
+        result = wait_for_blocked_write(&mut tx) => result?,
+        _ = &mut saving => panic!("the report did not wait for removal"),
+    }
+    tx.commit().await?;
+    assert_eq!(saving.await.0, StatusCode::NOT_FOUND);
+    let removed = timeout(Duration::from_secs(5), read_map(&mut observer)).await?;
+    assert_eq!(removed["PeersRemoved"], json!([2]));
+    while let Some(chunk) = timeout(Duration::from_secs(5), stream.data()).await? {
+        assert!(chunk?.is_empty());
+    }
+    let req = json!({"NodeKey":NodeKey([2;32]), "Stream":true});
+    assert_eq!(
+        send(&b, MAP, serde_json::to_vec(&req)?).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    verify(
+        endpoint.0,
+        json!({"NodePublic":NodeKey([2;32])}).to_string(),
+        false,
+    )
+    .await;
+
+    let key = store::create_key(&pool, KeyOptions::new("bob"))
+        .await?
+        .into_string();
+    assert_eq!(
+        register(&b, request(3, &key), StatusCode::OK).await["MachineAuthorized"],
+        true
+    );
+    let new = read_map(&mut maps(&b, 3).await).await;
+    assert_eq!(new["Node"]["Name"], old["Node"]["Name"]);
+    assert_ne!(new["Node"]["Addresses"], old["Node"]["Addresses"]);
+    Ok(())
+}
+
+#[sqlx::test]
+async fn losing_the_listener_reloads_missed_offline_removals(pool: PgPool) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    drop(join(&pool, endpoint, 2, "bob").await);
+    let mut observer = maps(&a, 1).await;
+    assert_eq!(read_map(&mut observer).await["Peers"][0]["Online"], false);
+    sqlx::query("DELETE FROM tailnet_nodes WHERE id=2")
+        .execute(&pool)
+        .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname=current_database() AND query LIKE 'LISTEN%tailnet_removed%'"
+        )
+        .fetch_one(&pool)
+        .await?
+    );
+    let removed = timeout(Duration::from_secs(5), read_map(&mut observer)).await?;
+    assert_eq!(removed["PeersRemoved"], json!([2]));
+    Ok(())
+}
+
+#[sqlx::test]
 async fn a_pending_reload_serves_maps_and_relay_admission_but_refuses_writes(
     pool: PgPool,
 ) -> Result<()> {
     let db = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
+        .max_connections(2) // One listener and one connection for writes and reloads.
         .connect_with((*pool.connect_options()).clone())
         .await?;
     let endpoint = listen(&db).await;
@@ -808,7 +885,7 @@ async fn cut(pool: PgPool, during_commit: bool) -> anyhow::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(42)")
         .execute(&mut *tx)
         .await?;
-    let (actor, task) = Tailnet::spawn(pool.clone(), Default::default());
+    let (actor, task) = Tailnet::spawn(pool.clone(), Default::default(), None);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let server = ServerKey::generate()?;
     let endpoint = (listener.local_addr()?, server.public());

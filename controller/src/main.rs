@@ -74,7 +74,7 @@ fn reset_requested(args: &[std::ffi::OsString], env: Option<&str>) -> AnyResult<
         [] => Ok(matches!(env, Some("1" | "true" | "yes"))),
         [flag] if flag == "--reset-db" => Ok(true),
         _ => anyhow::bail!(
-            "Usage: controller [--reset-db] | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h]"
+            "Usage: controller [--reset-db] | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h] | controller tailnet-nodes [--remove NAME]"
         ),
     }
 }
@@ -84,6 +84,9 @@ async fn main() -> AnyResult<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|arg| arg == "tailnet-key") {
         return tailnet_key::issue(&args).await;
+    }
+    if args.first().is_some_and(|arg| arg == "tailnet-nodes") {
+        return tailnet_key::nodes(&args).await;
     }
     tracing_subscriber::fmt().init();
     let reset = reset_requested(&args, std::env::var("CONTROLLER_RESET_DB").ok().as_deref())?;
