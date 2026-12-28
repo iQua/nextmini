@@ -401,6 +401,20 @@ impl Packet {
         BigEndian::read_u16(&buf[6..8]) & 0x3fff != 0
     }
 
+    pub(crate) fn addresses_match(bytes: &[u8], flow_id: FlowId) -> bool {
+        bytes.len() >= Self::IP_HLEN
+            && bytes[0] >> 4 == 4
+            && BigEndian::read_u64(&bytes[12..]) == (flow_id >> 64) as u64
+    }
+
+    /// A framed run gets its flow ID from the first packet. On delivery,
+    /// never let a later packet borrow that packet's addresses.
+    pub(crate) fn check_delivery_flow(&mut self) {
+        if !Self::addresses_match(self.bytes(), self.flow_id) {
+            self.flow_id = Self::get_flow_id_from_buf(self.bytes());
+        }
+    }
+
     fn get_flow_id_from_buf(buf: &[u8]) -> FlowId {
         if buf.len() < 20 || buf[0] >> 4 != 4 {
             return flow::INVALID_FLOW_ID;

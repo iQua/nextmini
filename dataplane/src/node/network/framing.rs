@@ -1,5 +1,5 @@
 use std::io::{ErrorKind, IoSlice};
-use std::time::{Duration, Instant};
+use tokio::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::Result;
@@ -26,12 +26,28 @@ pub(crate) struct Drops {
 
 impl Drops {
     pub fn record(&mut self, reason: &'static str, header: Option<Header>) {
-        self.count = self.count.saturating_add(1);
+        self.add(1, reason, header, None);
+    }
+
+    pub fn add(
+        &mut self,
+        count: usize,
+        reason: &str,
+        header: Option<Header>,
+        flow_id: Option<crate::node::FlowId>,
+    ) {
+        self.count = self.count.saturating_add(count as u64);
         if self
             .last_log
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
         {
-            warn!(drops = self.count, reason, ?header, "Dropped link record");
+            warn!(
+                drops = self.count,
+                reason,
+                flow_id,
+                ?header,
+                "Dropped packet"
+            );
             self.last_log = Some(Instant::now());
         }
     }

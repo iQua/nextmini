@@ -21,6 +21,15 @@ impl Header {
     const BASE: [u8; 2] = [0x05, 0x40];
     const OPTION: [u8; 4] = [0xff, 0x4e, 0x81, 0x04];
 
+    /// The source writes 64. Only a relay consumes a hop.
+    pub fn advance(&mut self) -> bool {
+        if self.hops <= 1 {
+            return false;
+        }
+        self.hops -= 1;
+        true
+    }
+
     pub fn to_bytes(self) -> [u8; Self::LEN] {
         let mut b = [0; Self::LEN];
         b[..2].copy_from_slice(&Self::BASE);

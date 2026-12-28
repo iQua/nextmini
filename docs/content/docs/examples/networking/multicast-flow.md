@@ -101,9 +101,9 @@ InstallGroupRoutes {
 The source application sends packets to `239.255.0.10`.
 
 - The dataplane recognizes the destination IP as a multicast group.
-- `get_next_hops_by_flow` returns all downstream next hops for `(src=1, group_id=7)`.
-- The processor clones packets for each hop using the routing table’s next-hop list.
-- Leaf nodes that are group members see local delivery via their routing entry.
+- Node 1 chooses tree 0 and writes path number `8390400`, source `1` and group `7` in the header.
+- Each relay looks up `8390400`, checks the endpoints and sends one copy to each downstream hop while at least two hops remain.
+- A member also delivers a local copy after checking both inner addresses, even if the packet has no hops left.
 
 ---
 

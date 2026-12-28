@@ -58,6 +58,25 @@ impl Run {
         }
     }
 
+    /// At a TUN exit, check the inner addresses before handing off the whole run.
+    pub(crate) fn addresses_match(&self) -> bool {
+        match &self.packets {
+            #[cfg(any(target_os = "linux", test))]
+            Packets::Loose(_) => true, // Grouped by locally computed flow ID.
+            Packets::Framed { data, .. } => {
+                let mut bytes = data.as_ref();
+                while !bytes.is_empty() {
+                    let len = bytes.get_u32() as usize;
+                    if !Packet::addresses_match(&bytes[Header::LEN..len], self.flow_id) {
+                        return false;
+                    }
+                    bytes.advance(len);
+                }
+                true
+            }
+        }
+    }
+
     pub fn count(&self) -> usize {
         match &self.packets {
             #[cfg(any(target_os = "linux", test))]

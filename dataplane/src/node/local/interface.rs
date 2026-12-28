@@ -43,6 +43,18 @@ pub struct LocalInterfaceHandle {
 }
 
 impl LocalInterfaceHandle {
+    #[cfg(test)]
+    pub(crate) fn test_writer() -> (Self, mpsc::Receiver<LocalInterfaceMessage>) {
+        let (sender, receiver) = mpsc::channel(8);
+        (
+            Self {
+                shutdown_sender: broadcast::channel(1).0,
+                write_senders: vec![sender],
+            },
+            receiver,
+        )
+    }
+
     pub fn new(
         config: LocalConfig,
         processor: ProcessorHandle,

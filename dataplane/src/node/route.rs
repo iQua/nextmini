@@ -60,13 +60,17 @@ struct Selection {
     label: u64,
 }
 
+fn flow_label(flow_id: FlowId) -> u64 {
+    let mut hash = DefaultHasher::new();
+    hash.write(&flow_id.to_be_bytes());
+    hash.finish()
+}
+
 impl Selection {
     fn new(number: usize, flow_id: FlowId) -> Self {
-        let mut hash = DefaultHasher::new();
-        hash.write(&flow_id.to_be_bytes());
         Self {
             number,
-            label: hash.finish(),
+            label: flow_label(flow_id),
         }
     }
 }
@@ -288,6 +292,35 @@ impl RoutingTable {
         Ok((header, path.for_label(choice.number, choice.label)?))
     }
 
+    /// Incoming traffic has already been assigned a path. Never consult the
+    /// local flow cache here, even if the controller has replaced that path.
+    pub(crate) fn follow(&self, header: Header) -> Result<HopBuffer, &'static str> {
+        if header.path == 0 || header.kind != IPV4 {
+            return Err("invalid packet path");
+        }
+        let number = header.path as usize;
+        let path = self.paths.get(&number).ok_or("unknown path")?;
+        if path.key.endpoints() != (header.source as usize, header.destination as usize) {
+            return Err("wrong path endpoints");
+        }
+        if path.nodes.is_empty() {
+            return Err("empty path");
+        }
+        path.for_label(number, header.label)
+            .map_err(|_| "invalid next hop")
+    }
+
+    pub(crate) fn matches_inner(&self, header: Header, flow_id: FlowId) -> bool {
+        let Some(path) = self.paths.get(&(header.path as usize)) else {
+            return false;
+        };
+        let tree = match path.key {
+            RouteKey::Unicast(..) => None,
+            RouteKey::Multicast { tree_id, .. } => tree_id,
+        };
+        self.key_for_flow(flow_id, tree) == Some(path.key)
+    }
+
     fn select(
         &mut self,
         flow_id: FlowId,
@@ -322,8 +355,7 @@ impl RoutingTable {
         Ok(choice)
     }
 
-    /// Pins the local choice until the next routing table installation. Transit
-    /// nodes still select by flow hash.
+    /// Pins the source choice until the next table installation. Every relay follows that number.
     pub fn pin_route_for_flow(&mut self, flow_id: FlowId, route_id: usize) -> Result<(), String> {
         // Validate route exists
         let next_hops = self
@@ -345,15 +377,6 @@ impl RoutingTable {
         debug!("Pinned route {} for flow {:032x}", route_id, flow_id);
 
         Ok(())
-    }
-
-    /// Picks a single next hop from a candidate list (random when multiple options exist).
-    fn pick_single_hop(next_hops: &[NodeId]) -> Result<NodeId, String> {
-        match next_hops.len() {
-            0 => Err("No next hop(s) available.".to_string()),
-            1 => Ok(next_hops[0]),
-            len => Ok(next_hops[rand::random_range(0..len)]),
-        }
     }
 
     /// Emits a route-assignment notification to the controller when appropriate.
@@ -391,14 +414,24 @@ impl RoutingTable {
         }
     }
 
-    /// Pick a single next hop (random if > 1) in TCP max mode, used by the Connector.
+    /// A connection has one next hop even on a route with several sinks.
     pub fn get_next_hop_by_flow(
         &mut self,
         flow_id: FlowId,
         flowstats_reporter: Option<&FlowStatsReporterHandle>,
     ) -> Result<NodeId, String> {
         let hops = self.get_next_hops_by_flow(flow_id, flowstats_reporter)?;
-        Self::pick_single_hop(&hops)
+        match hops.as_slice() {
+            [] => Err("No next hop(s) available.".into()),
+            [hop] => Ok(*hop),
+            _ => {
+                let label = self
+                    .cache
+                    .get(&flow_id)
+                    .map_or_else(|| flow_label(flow_id), |s| s.label);
+                Ok(hops[(label % hops.len() as u64) as usize])
+            }
+        }
     }
 }
 
@@ -1293,19 +1326,17 @@ mod tests {
         }
 
         #[test]
-        fn pick_single_hop_chooses_from_multiple() {
-            let hops = vec![10, 20, 30, 40, 50];
-
-            // Sample multiple times to verify randomness works
-            let mut seen = std::collections::HashSet::new();
-            for _ in 0..100 {
-                let hop = RoutingTable::pick_single_hop(&hops).unwrap();
-                assert!(hops.contains(&hop));
-                seen.insert(hop);
+        fn max_relay_single_hop_uses_the_flow_label() {
+            let mut table = RoutingTable::new(make_config(1));
+            let mut route = unicast_route(1, vec![3, 4, 5]);
+            route.forward_mode = RouteForwardingMode::Multicast;
+            table.install_routes(vec![route]);
+            for port in 4000..4032 {
+                let flow = unicast_flow(port);
+                let (header, hops) = table.choose_path(flow, None, None).unwrap();
+                let expected = hops[(header.label % 3) as usize];
+                assert_eq!(table.get_next_hop_by_flow(flow, None).unwrap(), expected);
             }
-
-            // With 100 samples, should see at least 3 different values
-            assert!(seen.len() >= 3, "Random selection should vary");
         }
     }
 }

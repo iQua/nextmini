@@ -256,6 +256,7 @@ async fn receive(
     report: watch::Sender<Direction>,
 ) {
     let mut read = BufReader::with_capacity(32 * 1024, read);
+    let mut drops = framing::Drops::default();
     let mut received = Direction::Unused;
     let mut reported = Instant::now();
     loop {
@@ -266,6 +267,15 @@ async fn receive(
         }
         match framing::read_packet(&mut read).await {
             Ok(packet) => {
+                if !processors.is_local(packet.flow_id) {
+                    drops.add(
+                        1,
+                        "nonlocal packet on max connection",
+                        None,
+                        Some(packet.flow_id),
+                    );
+                    continue;
+                }
                 let before = received;
                 received = received.after(&packet);
                 if received != before || reported.elapsed() >= TICK {

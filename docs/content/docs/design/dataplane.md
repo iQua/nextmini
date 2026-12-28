@@ -98,9 +98,15 @@ An ordinary path uses its database `route_id`, from 1 to 8,388,607. The controll
 
 The controller computes a group path as `8388608 + group_id * 256 + tree_id`. Group IDs run from 1 to 32,767 and tree IDs from 0 to 255. A tree keeps its number when its edges change. Nodes use the supplied number and tree ID directly.
 
-For unicast, the table selects among routes for the source and destination using rendezvous hashing. It caches the path number and a 64-bit hash of the flow ID as the flow label. A unicast path with several next hops uses the label modulo the hop count. A path to multiple destinations sends a copy to every next hop.
+For unicast, the source selects among routes for the two endpoints using rendezvous hashing. It caches the path number and a 64-bit hash of the flow ID as the flow label. Pinning a flow at its source fixes the path carried on every packet link until the route table changes. At a unicast branch the label modulo the number of next hops selects one of them. A path to multiple destinations sends a copy to every next hop.
 
-For groups, the directory maps the destination address to a group ID. The table looks up the source, group and requested tree. With no tree specified it uses the lowest installed tree. A missing route drops the packet.
+For groups, the directory maps the destination address to a group ID. The source looks up the group and requested tree. With no tree specified it uses the lowest installed tree.
+
+A receiving node looks up the path number and checks both endpoint IDs against the path entry. The relay keeps the label and follows this entry even if it would have chosen a different path itself. Replacing a route with a different number causes nodes that have removed the old entry to drop packets on the old path. TCP and lossless sessions can recover through retransmission.
+
+A packet can cross at most 64 links. The source writes 64. A relay forwards only when at least two hops remain, subtracting one before it sends. Local delivery still works with one or zero left, including at a group member that also has downstream neighbors.
+
+Before local delivery, the node checks each inner address pair against the path's endpoints, including every packet in a run. It counts drops and limits warnings to twice per second per worker. A packet created here for this node needs no path. A packet read from a max-mode flow connection must also be for this node, so a reply on that connection needs no route back.
 
 ## Max mode
 
@@ -154,8 +160,6 @@ Replies travel back along the original streams. For reporting, each node looks u
 
 ## Route lifecycle and coherence
 
-Controller updates are applied incrementally but treated as authoritative. Route installs clear relevant caches for affected `(src, dst)` or `(src, group)` keys before insertion, and pinned routes are refreshed only through explicit control updates.
+Each processor and the connector install controller messages independently. A changed unicast table replaces the previous paths and clears cached flow choices. Replaying an identical table on reconnect preserves the cache. A group update replaces the paths for that source and group.
 
-Connector and processor tables are updated independently because they are different actors, but both consume the same route sources from the controller stream.
-
-Pinned route updates flow through `ProcessorMessage::PinRouteForFlow` and are just cached pre-seeds for specific flows. They still follow the same invalidation model when controller routes refresh.
+`ProcessorMessage::PinRouteForFlow` sets the source's cached path number and label. The next packet carries that choice over the packet links. Relays use their installed entry for that number even when their own flow cache contains a different choice.

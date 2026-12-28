@@ -51,7 +51,7 @@ The controller assigns path number `8388608 + group_id * 256 + tree_id`. Groups 
 
 ## Control-frame routing in the absence of `tree_id`
 
-Lossless control frames do not always carry `tree_id`. For those cases, the dataplane uses a deterministic policy: prefer tree `0` when available for that `(src_node_id, group_id)`, otherwise choose the smallest available tree. If no tree exists for the pair, forwarding drops with the same missing-route path used for unicast miss behavior.
+When a lossless control frame has no `tree_id`, the source chooses the smallest installed tree ID for that source and group, including zero if available. Without a tree the source drops the packet. Each relay follows the path number in the header and keeps the incoming link scope. A control frame on the main link continues over the main link even when the selected path belongs to a tree.
 
 In the [lossless session protocol](/docs/config/lossless), the sender sends `Manifest` and `SourceDone` to the group without a tree ID. These packets follow the selected control tree. Receivers send `Ready` and `Need` back to the source by unicast.
 
