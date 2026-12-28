@@ -118,7 +118,7 @@ def test_reset_only_breaks_its_own_stream(network, reverse):
 
 
 def test_cancelled_downloads_release_their_stream_slots(network):
-    # More than all buffers on the way hold, so the sending node still has data to send.
+    # More than one send can hand over, so data is still queued when the client cancels.
     payload = b"x" * (4 * 1024 * 1024)
     for _ in range(512):
         with pair(network) as (client, server):
