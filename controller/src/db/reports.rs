@@ -21,8 +21,7 @@ pub(crate) async fn insert_metrics(pool: &PgPool, metrics: &[Metric]) -> Result<
         "INSERT INTO metrics (flow_id, local_node_id, remote_node_id, bytes, time_read)
          SELECT * FROM UNNEST($1::bytea[], $2::int[], $3::int[], $4::bigint[], $5::timestamptz[])
              AS m(flow_id, local_node_id, remote_node_id, bytes, time_read)
-         WHERE local_node_id IS NOT NULL AND remote_node_id IS NOT NULL AND bytes > 0
-         ON CONFLICT DO NOTHING",
+         WHERE local_node_id IS NOT NULL AND remote_node_id IS NOT NULL AND bytes > 0",
     )
     .bind(ids)
     .bind(local)
@@ -133,8 +132,8 @@ pub(crate) async fn finish_flows(pool: &PgPool, flows: &[FlowFinishedInfo]) -> R
             )
         })
         .collect();
-    // A frame can mix controller and application flows. Preserve the first start if it
-    // was missing, and the last finish, exactly as successive updates would.
+    // Update each flow once, using the first start if missing and the last finish.
+    // A match covers every occurrence, including earlier finishes in the same frame.
     sqlx::query_scalar(
         "WITH report AS (
              SELECT * FROM UNNEST($1::int[], $2::bytea[], $3::bigint[], $4::bigint[])
@@ -143,23 +142,24 @@ pub(crate) async fn finish_flows(pool: &PgPool, flows: &[FlowFinishedInfo]) -> R
              UPDATE flows f SET is_finished = TRUE, finish_time = r.finish_time,
                  start_time = COALESCE(f.start_time, r.start_time)
              FROM (
-                 SELECT DISTINCT ON (id) id, finish_time,
-                     first_value(start_time) OVER (PARTITION BY id ORDER BY ord) AS start_time
-                 FROM report WHERE id IS NOT NULL ORDER BY id, ord DESC
+                 SELECT id, array_agg(ord) AS ords,
+                     (array_agg(start_time ORDER BY ord))[1] AS start_time,
+                     (array_agg(finish_time ORDER BY ord DESC))[1] AS finish_time
+                 FROM report WHERE id IS NOT NULL GROUP BY id
              ) r WHERE f.id = r.id
-             RETURNING f.id
+             RETURNING r.ords
          ), apps AS (
              UPDATE app_flows a SET is_finished = TRUE, finish_time = r.finish_time
              FROM (
-                 SELECT DISTINCT ON (flow_id, start_time) flow_id, start_time, finish_time
-                 FROM report WHERE id IS NULL ORDER BY flow_id, start_time, ord DESC
+                 SELECT flow_id, start_time, array_agg(ord) AS ords,
+                     (array_agg(finish_time ORDER BY ord DESC))[1] AS finish_time
+                 FROM report WHERE id IS NULL GROUP BY flow_id, start_time
              ) r WHERE a.flow_id = r.flow_id AND a.start_time = r.start_time
-             RETURNING a.flow_id, a.start_time
+             RETURNING r.ords
          )
-         SELECT r.ord FROM report r
-         LEFT JOIN users u ON u.id = r.id
-         LEFT JOIN apps a ON r.id IS NULL AND a.flow_id = r.flow_id AND a.start_time = r.start_time
-         WHERE u.id IS NULL AND a.flow_id IS NULL",
+         SELECT ord FROM report
+         EXCEPT SELECT unnest(ords) FROM users
+         EXCEPT SELECT unnest(ords) FROM apps",
     )
     .bind(controllers)
     .bind(ids)

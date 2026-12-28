@@ -731,7 +731,7 @@ mod tests {
         assert_eq!(observer.fetch(&actor).await.unwrap().peers.len(), 2);
         assert!(store::remove_by_name(&pool, "node2").await?);
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::advance(Duration::from_secs(61)).await;
         assert!(actor.known(NodeKey([2; 32]), None).await);
         tokio::time::advance(Duration::from_secs(10)).await;
         tokio::time::resume();
