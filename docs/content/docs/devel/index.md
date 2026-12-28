@@ -24,6 +24,8 @@ cargo check --locked -p nextmini
 cargo build --locked --workspace
 ```
 
+Release builds use full link-time optimization and one code generation unit per crate. This lets the compiler optimize the packet path across crates and increases build time.
+
 ## Run the checks
 
 ```bash
