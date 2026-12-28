@@ -1,9 +1,8 @@
 use std::io::{self, Error, ErrorKind};
-use std::net::IpAddr;
 use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -15,6 +14,7 @@ use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::network::framing;
 use crate::node::network::listener::{serve_tcp, startup_failed};
+use crate::node::network::socks5;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 use crate::node::{FlowId, NodeId};
@@ -53,15 +53,14 @@ impl TcpMaxServer {
             let processors = self.processors.clone();
             async move {
                 keep_alive(&stream);
-                let flow_id = match stream.read_u8().await? {
-                    0x05 => Self::handle_socks5_request(&mut stream).await?,
-                    0x06 => stream.read_u128().await?,
-                    _ => {
-                        return Err(Error::new(
-                            ErrorKind::InvalidData,
-                            "unsupported max protocol",
-                        ));
-                    }
+                let mut version = [0];
+                let flow_id = if stream.peek(&mut version).await? == 1 && version == [5] {
+                    let id = socks5::request(&mut stream).await?;
+                    // Max mode has no answer from the destination.
+                    socks5::reply(&mut stream, 0).await?;
+                    id
+                } else {
+                    read_opening(&mut stream).await?
                 };
                 processors.inbound_max_request(flow_id, stream).await;
                 Ok(())
@@ -69,85 +68,28 @@ impl TcpMaxServer {
         })
         .await;
     }
+}
 
-    /// Handles connection request from an external client using the SOCKS5 protocol.
-    async fn handle_socks5_request(stream: &mut TcpStream) -> io::Result<FlowId> {
-        // reads the number of verfication methods supported
-        let mut nmethods = [0u8; 1];
-        stream.read_exact(&mut nmethods).await?;
+const OPENING_VERSION: u8 = 6;
 
-        // only supports no authentication for now
-        let mut methods = vec![0u8; nmethods[0] as usize];
-        stream.read_exact(&mut methods).await?;
-
-        if !methods.contains(&0) {
-            stream.write_all(&[0x05, 0xff]).await?;
-            return Err(Error::new(
-                ErrorKind::NotFound,
-                "No supported authentication method",
-            ));
-        }
-        stream.write_all(&[0x05, 0x00]).await?;
-
-        // reads the request header
-        let mut request_header = [0u8; 4];
-        stream.read_exact(&mut request_header).await?;
-
-        if request_header[0] != 0x05 {
-            stream.write_all(&[0x05, 0xff]).await?;
-            return Err(Error::new(ErrorKind::NotFound, "Not a SOCKS5 request"));
-        }
-
-        // only supports connect requests
-        if request_header[1] != 0x01 {
-            let response = [0x05, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-            stream.write_all(&response).await?;
-            return Err(Error::new(ErrorKind::NotFound, "Unsupported request type"));
-        }
-
-        // only supports TCP requests
-        match request_header[3] {
-            // ipv4 protocol
-            0x01 => {
-                // reads the server address and port number
-                let mut server_address_buf = [0u8; 4];
-                stream.read_exact(&mut server_address_buf).await?;
-                let mut server_port_buf = [0u8; 2];
-                stream.read_exact(&mut server_port_buf).await?;
-
-                let server_ip = u32::from_be_bytes(server_address_buf);
-                let server_port = u16::from_be_bytes(server_port_buf);
-
-                // obtains the client address and port number
-                let client_addr = stream.peer_addr()?;
-                let client_port = client_addr.port();
-
-                let client_ip = match client_addr.ip() {
-                    IpAddr::V4(ipv4) => u32::from(ipv4),
-                    IpAddr::V6(_) => {
-                        return Err(Error::new(ErrorKind::Unsupported, "IPv6 not supported"));
-                    }
-                };
-
-                // obtains the flow ID from the client address and port number
-                let flow_id = ((client_ip as u128) << 96)
-                    | ((server_ip as u128) << 64)
-                    | ((client_port as u128) << 48)
-                    | ((server_port as u128) << 32);
-
-                // sends a response indicating success
-                let response = [0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-                stream.write_all(&response).await?;
-
-                Ok(flow_id)
-            }
-
-            _ => {
-                stream.write_all(&[0x05, 0xff]).await?;
-                Err(Error::new(ErrorKind::NotFound, "Unsupported request type"))
-            }
-        }
+pub(super) async fn read_opening(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<FlowId> {
+    if stream.read_u8().await? != OPENING_VERSION {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported flow opening",
+        ));
     }
+    stream.read_u128().await
+}
+
+pub(super) async fn write_opening(
+    stream: &mut (impl AsyncWrite + Unpin),
+    flow_id: FlowId,
+) -> io::Result<()> {
+    let mut header = [0; 17];
+    header[0] = OPENING_VERSION;
+    header[1..].copy_from_slice(&flow_id.to_be_bytes());
+    stream.write_all(&header).await
 }
 
 #[derive(Debug, Clone)]
@@ -275,10 +217,7 @@ impl TcpMaxClient {
                 result => break result?,
             }
         };
-        // The first byte tells a max-mode connection from a SOCKS5 request.
-        let mut header = [0x06; 17];
-        header[1..].copy_from_slice(&flow_id.to_be_bytes());
-        stream.write_all(&header).await?;
+        write_opening(&mut stream, flow_id).await?;
         Ok(stream)
     }
 
@@ -300,12 +239,12 @@ async fn connect_before(deadline: Instant, addr: &str) -> io::Result<TcpStream> 
 
 /// Lets the kernel find out that the peer has vanished. An idle or spliced connection has no other
 /// way to notice.
-fn keep_alive(stream: &TcpStream) {
+pub(super) fn keep_alive(stream: &TcpStream) {
     let probes = TcpKeepalive::new()
         .with_time(Duration::from_secs(60))
         .with_interval(Duration::from_secs(10));
     if let Err(error) = SockRef::from(stream).set_tcp_keepalive(&probes) {
-        warn!(%error, "Failed to enable keepalive on a max-mode connection");
+        warn!(%error, "Failed to enable TCP keepalive");
     }
 }
 
@@ -392,6 +331,46 @@ fn allowed_silence(sent: Direction, received: Direction) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tcp_opening_is_version_six_and_the_big_endian_flow_id() {
+        let id = Packet::flow_id_from_parts([10, 0, 0, 1].into(), 1234, [10, 0, 0, 2].into(), 443);
+        let expected = [6, 10, 0, 0, 1, 10, 0, 0, 2, 4, 210, 1, 187, 0, 0, 0, 0];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpMaxClient::connect(id, &listener.local_addr().unwrap().to_string())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut bytes = Vec::new();
+        server.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, expected);
+        server.write_all(&expected).await.unwrap();
+        server.write_u8(42).await.unwrap();
+        assert_eq!(read_opening(&mut client).await.unwrap(), id);
+        assert_eq!(client.read_u8().await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn opening_rejects_unknown_versions_and_truncation_without_panicking() {
+        for version in 0..=u8::MAX {
+            let mut bytes = rand::random::<[u8; 18]>();
+            bytes[0] = version;
+            for len in 0..=bytes.len() {
+                let mut input = &bytes[..len];
+                let result = read_opening(&mut input).await;
+                if version == 6 && len >= 17 {
+                    assert_eq!(result.unwrap().to_be_bytes(), bytes[1..17]);
+                    assert_eq!(input, &bytes[17..len]);
+                } else if version != 6 && len > 0 {
+                    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+                    assert_eq!(input, &bytes[1..len]);
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+                }
+            }
+        }
+    }
 
     fn packet(flags: u8) -> Packet {
         let packet =

@@ -304,6 +304,15 @@ where
     deserializer.deserialize_any(RouteForwardingModeVisitor)
 }
 
+/// Which TCP connections this node sends over dedicated QUIC streams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitTcp {
+    #[default]
+    Off,
+    Proxy,
+}
+
 /// The node specification for a dataplane node.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
@@ -311,6 +320,8 @@ pub struct NodeSpec {
     pub node_id: usize,
     #[serde(default)]
     pub operating_mode: OperatingMode,
+    #[serde(default)]
+    pub split_tcp: SplitTcp,
 }
 
 /// Transport selection for controller-managed flows.

@@ -587,12 +587,16 @@ impl ControllerToDataplaneReceiver {
     /// All nodes use the same max port.
     async fn set_node_address(&mut self, remote_node_id: usize, remote_addr: String) {
         if let Some(previous) = self.neighbor_addrs.get(&remote_node_id) {
-            if previous == &remote_addr {
+            if previous != &remote_addr {
+                self.connected_scopes
+                    .retain(|(peer, _)| *peer != remote_node_id);
+                self.group_routes.clear();
+            } else if self.config.protocol != nextmini_messages::Protocol::Quic
+                || self.config.max_server_port == 0
+            {
                 return;
             }
-            self.connected_scopes
-                .retain(|(peer, _)| *peer != remote_node_id);
-            self.group_routes.clear();
+            // A restarted flow peer can have exactly the same address.
         }
         if let Some((host, _)) = remote_addr.rsplit_once(':') {
             let max_addr = format!("{host}:{}", self.config.max_server_port);
@@ -1077,6 +1081,22 @@ mod tests {
             .await
             .expect("missing tree link")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reannouncing_the_same_address_notifies_the_flow_connector_again() {
+        let mut receiver = state();
+        receiver.config.protocol = nextmini_messages::Protocol::Quic;
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap().to_string();
+        receiver.set_node_address(2, addr.clone()).await;
+        // Both sends complete synchronously on this current-thread runtime.
+        let before = receiver.processors.connector_message_sender().capacity();
+        receiver.set_node_address(2, addr).await;
+        assert_eq!(
+            receiver.processors.connector_message_sender().capacity(),
+            before - 1
+        );
     }
 
     #[tokio::test]

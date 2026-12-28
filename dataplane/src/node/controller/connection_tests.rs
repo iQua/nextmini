@@ -76,6 +76,7 @@ async fn reply(socket: &mut Socket, max_server_port: u16) {
             node_spec: NodeSpec {
                 node_id: 1,
                 operating_mode: OperatingMode::Normal,
+                split_tcp: Default::default(),
             },
         },
     )
@@ -363,6 +364,7 @@ async fn a_changed_startup_setting_is_identified_even_for_an_invalid_new_subnet(
         node_spec: NodeSpec {
             node_id: 1,
             operating_mode: OperatingMode::Normal,
+            split_tcp: Default::default(),
         },
     };
     let changed = startup(Ipv4Addr::BROADCAST);

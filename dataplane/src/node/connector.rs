@@ -2,7 +2,7 @@ use ahash::AHashMap;
 #[cfg(not(target_os = "linux"))]
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 #[cfg(target_os = "linux")]
 use tokio_splice::zero_copy_bidirectional;
@@ -12,6 +12,7 @@ use nextmini_messages::RoutingTableEntry;
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::network::flow_stream::{self, FlowLink};
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorPacket;
@@ -21,11 +22,21 @@ use crate::node::{FlowId, FlowIdExt, NodeId};
 /// How many packets the connector handles before it looks at its messages again.
 const PACKET_BATCH: usize = 64;
 
+pub enum FlowRoute {
+    Here,
+    Next(NodeId, watch::Receiver<Option<FlowLink>>),
+    None,
+}
+
 pub enum ConnectorMessage {
     AddNodeAddress(NodeId, String),
     UpdateRoutingTable(Vec<RoutingTableEntry>),
     ConnectTcpMaxClient(Box<TcpMaxClient>),
     InboundMaxRequest(FlowId, TcpStream),
+    RouteFlow {
+        flow_id: FlowId,
+        reply: oneshot::Sender<(FlowRoute, Option<NodeId>)>,
+    },
     SetFlowStatsReporter(Box<FlowStatsReporterHandle>),
 }
 
@@ -47,6 +58,9 @@ pub struct Connector {
 
     /// the remote node addresses
     node_addresses: AHashMap<NodeId, String>,
+
+    /// One pending or established dial per neighbour, shared by the flows routed there.
+    flow_links: AHashMap<NodeId, watch::Receiver<Option<FlowLink>>>,
 
     /// the queues of the flows that start or end at this node
     flows: AHashMap<FlowId, mpsc::Sender<Packet>>,
@@ -74,6 +88,7 @@ impl Connector {
             backpressure: config.channel_backpressure,
             routing_table: RoutingTable::new(config),
             node_addresses: AHashMap::new(),
+            flow_links: AHashMap::new(),
             flows: AHashMap::new(),
             tasks: JoinSet::new(),
             flowstats_reporter: None,
@@ -116,6 +131,8 @@ impl Connector {
                 self.tcp_max_client = Some(*tcp_max_client);
             }
             ConnectorMessage::AddNodeAddress(node_id, address) => {
+                // Even an unchanged address can be a restart. Old streams keep their handles.
+                self.flow_links.remove(&node_id);
                 self.node_addresses.insert(node_id, address);
             }
             ConnectorMessage::UpdateRoutingTable(routes) => {
@@ -124,10 +141,40 @@ impl Connector {
             ConnectorMessage::InboundMaxRequest(flow_id, stream) => {
                 self.handle_inbound_request(flow_id, stream);
             }
+            ConnectorMessage::RouteFlow { flow_id, reply } => {
+                let _ = reply.send(self.route_flow(flow_id));
+            }
             ConnectorMessage::SetFlowStatsReporter(flowstats_reporter) => {
                 self.flowstats_reporter = Some(*flowstats_reporter);
             }
         }
+    }
+
+    fn route_flow(&mut self, flow_id: FlowId) -> (FlowRoute, Option<NodeId>) {
+        let reporter = self.flowstats_reporter.as_ref();
+        let Ok(next) = self.routing_table.get_next_hop_by_flow(flow_id, reporter) else {
+            return (FlowRoute::None, None);
+        };
+        // Replies use the incoming stream. Look up their route for reporting only.
+        let previous = self
+            .routing_table
+            .get_next_hop_by_flow(flow_id.reverse(), reporter)
+            .ok()
+            .filter(|&id| id != self.routing_table.local_id);
+        if next == self.routing_table.local_id {
+            return (FlowRoute::Here, previous);
+        }
+        let Some(address) = self.node_addresses.get(&next) else {
+            return (FlowRoute::None, None);
+        };
+        let link = self
+            .flow_links
+            .entry(next)
+            .or_insert_with(|| flow_stream::dial(address.clone()));
+        if link.has_changed().is_err() {
+            *link = flow_stream::dial(address.clone());
+        }
+        (FlowRoute::Next(next, link.clone()), previous)
     }
 
     /// Sends a packet of this node on the connection of its flow, or opens one for it.
@@ -454,6 +501,71 @@ mod tests {
 
     async fn write(stream: &mut TcpStream, packet: Packet) {
         framing::write_packets(stream, &[packet]).await.unwrap();
+    }
+
+    fn flow_connector() -> Connector {
+        let config = LocalConfig {
+            node_id: 1,
+            ..Default::default()
+        };
+        let mut connector = Connector::new(mpsc::channel(1).1, mpsc::channel(1).1, config);
+        let route = |src, dst, next| RoutingTableEntry {
+            route_id: src * 10 + dst,
+            src_node_id: src,
+            dst_node_id: dst,
+            next_hops: vec![next],
+            forward_mode: RouteForwardingMode::Unicast,
+        };
+        connector.handle_message(ConnectorMessage::UpdateRoutingTable(vec![
+            route(1, 2, 2),
+            route(2, 1, 1),
+            route(1, 3, 4),
+        ]));
+        connector
+    }
+
+    #[tokio::test]
+    async fn route_flow_shares_a_pending_dial_but_retries_after_failure_or_an_address_message() {
+        let mut connector = flow_connector();
+        // A bad address fails deterministically. Both requests arrive before the task runs.
+        let address = || ConnectorMessage::AddNodeAddress(2, "bad address".into());
+        connector.handle_message(address());
+        let ask = |connector: &mut Connector, port| {
+            let (reply, mut result) = oneshot::channel();
+            let flow_id =
+                Packet::flow_id_from_parts([10, 0, 0, 1].into(), port, [10, 0, 0, 2].into(), 80);
+            connector.handle_message(ConnectorMessage::RouteFlow { flow_id, reply });
+            let (FlowRoute::Next(2, link), _) =
+                result.try_recv().expect("connector waited for a dial")
+            else {
+                panic!("expected a flow to node 2")
+            };
+            link
+        };
+        let mut first = ask(&mut connector, 1000);
+        let second = ask(&mut connector, 1001);
+        assert!(first.same_channel(&second));
+        assert!(timeout(WAIT, first.changed()).await.unwrap().is_err());
+        let retry = ask(&mut connector, 1002);
+        assert!(!first.same_channel(&retry));
+        connector.handle_message(address());
+        let restarted = ask(&mut connector, 1003);
+        assert!(!retry.same_channel(&restarted));
+    }
+
+    #[tokio::test]
+    async fn route_flow_delivers_locally_and_rejects_unknown_or_external_next_hops() {
+        let mut connector = flow_connector();
+        let mut ask = |src, dst| {
+            let flow_id = packet(src, dst, ACK, b"").flow_id;
+            let (reply, mut result) = oneshot::channel();
+            connector.handle_message(ConnectorMessage::RouteFlow { flow_id, reply });
+            result.try_recv().unwrap().0
+        };
+        assert!(matches!(ask(2, 1), FlowRoute::Here));
+        assert!(matches!(ask(1, 2), FlowRoute::None));
+        assert!(matches!(ask(1, 3), FlowRoute::None));
+        assert!(matches!(ask(1, 7), FlowRoute::None));
     }
 
     #[tokio::test]

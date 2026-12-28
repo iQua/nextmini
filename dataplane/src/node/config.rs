@@ -12,8 +12,8 @@ use serde::de::Deserializer;
 use tracing::{error, info, warn};
 
 use nextmini_messages::{
-    ControllerToDataplane, INVALID, OperatingMode, Protocol, SchedulingDiscipline, TokenBucketSpec,
-    config_diagnostic,
+    ControllerToDataplane, INVALID, OperatingMode, Protocol, SchedulingDiscipline, SplitTcp,
+    TokenBucketSpec, config_diagnostic,
 };
 
 use crate::node::scheduler::drop::DropStrategy;
@@ -156,8 +156,7 @@ pub struct LocalConfig {
     #[arg(long)]
     pub public_network_port: String,
 
-    /// The port on which every node accepts max-mode connections and SOCKS5 requests, or 0 if the
-    /// experiment uses neither.
+    /// Port for max mode or split TCP and their SOCKS5 listeners. Zero disables them.
     #[default(8081)]
     #[arg(skip)]
     #[serde(skip)]
@@ -337,6 +336,12 @@ pub struct LocalConfig {
     #[arg(skip)]
     #[serde(skip)]
     pub operating_mode: OperatingMode,
+
+    /// The controller selects which nodes offer the split TCP proxy.
+    #[default(SplitTcp::Off)]
+    #[arg(skip)]
+    #[serde(skip)]
+    pub split_tcp: SplitTcp,
 
     /// If true, dataplane packet channels apply backpressure instead of
     /// dropping when full. When false (default), channels use try_send().
@@ -682,6 +687,11 @@ impl LocalConfig {
                                 "the controller asks for max mode with {protocol:?} links. Max mode needs protocol = \"tcp\"."
                             ));
                         }
+                        if node_spec.split_tcp == SplitTcp::Proxy && protocol != Protocol::Quic {
+                            return Err(format!(
+                                "the controller asks for split TCP with {protocol:?} links. Split TCP needs protocol = \"quic\"."
+                            ));
+                        }
                         self.node_id = node_id;
                         self.protocol = protocol;
                         self.local_netmask = net_mask;
@@ -695,6 +705,7 @@ impl LocalConfig {
                         self.max_server_port = max_server_port;
                         self.scheduler_type = scheduler_type;
                         self.operating_mode = node_spec.operating_mode;
+                        self.split_tcp = node_spec.split_tcp;
                     }
 
                     other => {
@@ -964,34 +975,56 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
+    fn start(
+        protocol: super::Protocol,
+        node_spec: nextmini_messages::NodeSpec,
+    ) -> Result<LocalConfig, String> {
+        use super::*;
+
+        let reply = ControllerToDataplane::StartUp {
+            node_id: 1,
+            net_mask: Ipv4Addr::new(255, 255, 0, 0),
+            virtual_base_addr: Ipv4Addr::new(10, 0, 0, 0),
+            user_space_base_addr: Ipv4Addr::new(192, 168, 0, 0),
+            external_base_addr: Ipv4Addr::new(172, 16, 8, 3),
+            max_server_port: 8081,
+            protocol,
+            scheduler_type: SchedulingDiscipline::Fifo,
+            node_spec,
+        };
+        let reply = Message::binary(rmp_serde::to_vec(&reply).unwrap());
+        let mut config = LocalConfig::default();
+        config.update(Ok(reply))?;
+        Ok(config)
+    }
+
     #[test]
     fn refuses_max_mode_with_links_other_than_tcp() {
         use super::*;
 
-        let start = |protocol, operating_mode| {
-            let reply = ControllerToDataplane::StartUp {
-                node_id: 1,
-                net_mask: Ipv4Addr::new(255, 255, 0, 0),
-                virtual_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-                user_space_base_addr: Ipv4Addr::new(192, 168, 0, 0),
-                external_base_addr: Ipv4Addr::new(172, 16, 8, 3),
-                max_server_port: 8081,
-                protocol,
-                scheduler_type: SchedulingDiscipline::Fifo,
-                node_spec: nextmini_messages::NodeSpec {
-                    node_id: 1,
-                    operating_mode,
-                },
-            };
-            let reply = Message::binary(rmp_serde::to_vec(&reply).unwrap());
-            LocalConfig::default().update(Ok(reply))
-        };
+        let normal = toml::from_str("node_id = 1").unwrap();
+        let max = toml::from_str("node_id = 1\noperating_mode = 'max'").unwrap();
         for protocol in [Protocol::Udp, Protocol::Quic] {
-            assert_eq!(start(protocol.clone(), OperatingMode::Normal), Ok(()));
-            let error = start(protocol, OperatingMode::Max).unwrap_err();
+            start(protocol.clone(), normal).unwrap();
+            let error = start(protocol, max).unwrap_err();
             assert!(error.contains("protocol = \"tcp\""), "{error}");
         }
-        assert_eq!(start(Protocol::Tcp, OperatingMode::Max), Ok(()));
+        start(Protocol::Tcp, max).unwrap();
+    }
+
+    #[test]
+    fn accepts_split_tcp_only_with_quic_in_the_startup_reply() {
+        use super::*;
+
+        let proxy = toml::from_str("node_id = 1\nsplit_tcp = 'proxy'").unwrap();
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let error = start(protocol, proxy).unwrap_err();
+            assert!(error.contains("protocol = \"quic\""), "{error}");
+        }
+        assert_eq!(
+            start(Protocol::Quic, proxy).unwrap().split_tcp,
+            SplitTcp::Proxy
+        );
     }
 
     #[test]
@@ -1017,6 +1050,7 @@ mod tests {
             "scheduler_type = 'wrr'",
             "restart_on_disconnect = true",
             "operating_mode = 'max'",
+            "split_tcp = 'proxy'",
             "max_server_port = 0",
             "flow = []",
             "local_address = '10.0.0.1'",
@@ -1036,6 +1070,7 @@ mod tests {
     fn rejects_ineffective_dataplane_flags() {
         for (flag, value) in [
             ("--protocol", "quic"),
+            ("--split-tcp", "proxy"),
             ("--scheduler-type", "wrr"),
             ("--restart-on-disconnect", "true"),
         ] {

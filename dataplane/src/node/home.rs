@@ -34,6 +34,20 @@ pub(super) fn channel(config: &LocalConfig) -> Option<Homes> {
 
 impl Home {
     pub(super) fn start(name: &str, mut changes: Changes) -> io::Result<Self> {
+        Self::start_until(name, async move {
+            let _ = changes.wait_for(Option::is_none).await;
+        })
+    }
+
+    /// A flow socket lives with its handles and never hosts packet lanes.
+    pub(super) fn flow() -> io::Result<Self> {
+        Self::start_until("quic-flow", std::future::pending())
+    }
+
+    fn start_until(
+        name: &str,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<Self> {
         let (alive, mut done) = mpsc::channel(1);
         // Start the thread first. A spawn failure must not drop a runtime inside Tokio.
         let (start, ready) = oneshot::channel::<Runtime>();
@@ -44,7 +58,7 @@ impl Home {
                     runtime.block_on(async {
                         tokio::select! {
                             _ = done.recv() => {}
-                            _ = changes.wait_for(Option::is_none) => {}
+                            _ = shutdown => {}
                         }
                     });
                 }
