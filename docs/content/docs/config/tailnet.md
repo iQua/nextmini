@@ -49,8 +49,11 @@ The listener allows 600 connections, including at most 200 unregistered
 ones. **At most 600 machines can be online at once.** At either limit a
 new connection displaces the oldest unregistered connection from the IPv4
 address or IPv6 /64 with the most unregistered connections. If all 600
-connections are registered, the listener closes the newcomer. A returning
-client counts as registered from its first valid map request.
+connections are registered, the listener closes the newcomer.
+
+Each machine can hold one registered connection. When a new connection
+registers, the controller closes the previous one for that machine. A
+returning client counts as registered from its first valid map request.
 
 The listener allows 10 seconds through the handshake, 8 KiB of headers,
 64 KiB per request body and 16 simultaneous HTTP/2 streams per connection.
@@ -169,6 +172,12 @@ The controller stores each node's last reported endpoints, discovery key
 and home relay. After a restart the first returning client receives its
 peers with this information, even before those peers reconnect. The map
 shows a node online only while it has an open stream.
+
+If PostgreSQL goes offline, the running controller keeps serving peer maps
+and checking relay admission from its in-memory list. Known clients can
+reconnect by requesting a map. Clients that need to register must wait for
+PostgreSQL. If a commit fails, the controller returns HTTP 503 for new
+writes and pauses ephemeral node removal until it can reload the list.
 
 A client with a saved machine and node identity can reconnect with its
 spent join key. A fresh Tailscale 1.104.7 client needs its first map to save
