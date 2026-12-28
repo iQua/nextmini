@@ -134,7 +134,6 @@ impl LosslessUnicastFlowManager {
                         reason = %err,
                         "LosslessUnicastFlow: sender start rejected by runtime preflight"
                     );
-                    flowstats.report_flow_finished(flow_id, flow.controller_id);
                     return;
                 }
             };
@@ -150,19 +149,12 @@ impl LosslessUnicastFlowManager {
             }
 
             let outcome = session.wait().await;
-
-            flowstats.report_flow_finished(flow_id, flow.controller_id);
-
             match outcome {
                 SessionOutcome::Completed => {
+                    flowstats.report_flow_finished(flow_id, flow.controller_id);
                     debug!(session_id, "LosslessUnicastFlow: sender finished");
                 }
-                SessionOutcome::Aborted => {
-                    warn!(
-                        session_id,
-                        "LosslessUnicastFlow: sender completion reported failure"
-                    );
-                }
+                SessionOutcome::Aborted => flowstats.forget_user_flow(flow_id),
             }
         });
     }
@@ -295,6 +287,27 @@ mod tests {
                 transport: FlowTransport::LosslessUnicast,
             },
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_receiver_reports_a_start_but_no_finish() {
+        use crate::node::controller::interface::ControllerInterfaceHandle;
+        use nextmini_messages::DataplaneToController::UserFlowStart;
+        use tokio::time::{Duration, timeout};
+
+        let (controller, mut reports) = ControllerInterfaceHandle::test_handle();
+        let flow = lossless_flow(FlowLen::Bytes(4096));
+        let mut cfg = controller.config.clone();
+        cfg.node_id = flow.src_node_id;
+        cfg.num_packet_processors = 1;
+        let processors = ProcessorHandle::new(cfg.clone());
+        let runtime = LosslessRuntimeHandle::new(processors.clone(), Default::default());
+        runtime.set_topology_ready(true).await;
+        let stats = FlowStatsReporterHandle::new(controller, cfg.clone());
+        LosslessUnicastFlowManager::new(cfg, processors, stats, runtime).add_flows(vec![flow]);
+        assert!(matches!(reports.recv().await, Some(UserFlowStart { .. })));
+        let next = timeout(Duration::from_secs(17), reports.recv()).await;
+        assert!(next.is_err());
     }
 
     #[test]
