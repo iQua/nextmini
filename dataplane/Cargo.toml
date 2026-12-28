@@ -26,6 +26,7 @@ nextmini-messages.workspace = true
 nextmini-tcp.workspace = true
 rand.workspace = true
 raptorq = "2.0.2"
+rcgen.workspace = true
 rmp-serde.workspace = true
 # Linux QUIC I/O uses the platform queues directly. Upgrade these three crates together.
 s2n-quic = "=1.94.0"

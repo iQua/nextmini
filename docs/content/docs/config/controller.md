@@ -50,6 +50,8 @@ Set these fields at the top of the controller file, before any TOML table. The c
 | `flow_transport` | `FlowTransport` | `tcp` | Transport for controller-managed flows: `tcp` or `lossless_unicast`. |
 | `scheduler_type` | `SchedulingDiscipline` | `fifo` | Scheduler discipline: `fifo` or `wrr` (weighted round-robin). |
 
+With `protocol = "quic"`, the controller creates `signer.pem` beside `config.toml` and uses it to sign one certificate per registered node. Keep the file private (mode `0600`) and keep it across restarts. The controller checks it before connecting to PostgreSQL, including with `--reset-db`. If it is missing, the controller creates a new signer and you must restart every node.
+
 ## Topology Configuration
 
 Choose a preset with `type` (legacy alias `topology`) and supply its matching configuration in the same `[topology]` table. A missing or mismatched preset block stops startup.
@@ -178,7 +180,7 @@ split_tcp = "proxy"  # off (default) | proxy
 
 Set the application's SOCKS5 proxy to `127.0.0.1:8081` if you kept the default port. Use `CONNECT` with the destination node's virtual IPv4 address and the server's TCP port. The proxy rejects hostnames and IPv6 addresses. Any local process can use it without authentication.
 
-The controller rejects max mode on non-TCP links and split TCP on non-QUIC links. Upgrade the controller and all nodes together because the `StartUp` message now includes `split_tcp`.
+The controller rejects max mode on non-TCP links and split TCP on non-QUIC links. Upgrade the controller and all nodes together because the `StartUp` messages include the node’s public key and, for QUIC, certificates.
 
 ## Database Configuration
 

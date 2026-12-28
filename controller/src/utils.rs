@@ -9,7 +9,7 @@ use tracing::{debug, error, info, warn};
 use nextmini_messages::{
     ControllerToDataplane, FIRST_TREE_PATH, Flow, FlowLen, FlowSpec, FlowTransport, GroupId,
     GroupRouteTree, GroupRoutingTableEntry, INVALID, NodeSpec, OperatingMode, Protocol,
-    RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline, SplitTcp,
+    QuicCertificates, RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline, SplitTcp,
 };
 
 use crate::config;
@@ -36,6 +36,7 @@ pub struct StartupResponseParams {
     pub protocol: Protocol,
     pub scheduler_type: SchedulingDiscipline,
     pub node_spec: Option<NodeSpec>,
+    pub quic: Option<QuicCertificates>,
 }
 
 /// Builds a startup message for the dataplane, which includes basic information about the node.
@@ -50,6 +51,7 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         protocol,
         scheduler_type,
         node_spec,
+        quic,
     } = params;
 
     // Set default node specification if None
@@ -70,6 +72,7 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         protocol,
         scheduler_type,
         node_spec,
+        quic,
     }
 }
 
@@ -581,6 +584,7 @@ mod tests {
             max_server_port: 8081,
             protocol: Protocol::Tcp,
             scheduler_type: SchedulingDiscipline::Fifo,
+            quic: None,
             node_spec: None,
         };
 
@@ -614,6 +618,7 @@ mod tests {
             max_server_port: 8081,
             protocol: Protocol::Tcp,
             scheduler_type: SchedulingDiscipline::Fifo,
+            quic: None,
             node_spec: Some(NodeSpec {
                 node_id: 5,
                 operating_mode: OperatingMode::Max,

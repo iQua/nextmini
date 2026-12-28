@@ -3,7 +3,10 @@
 use std::collections::VecDeque;
 
 use futures_util::{SinkExt, StreamExt};
-use nextmini_messages::{ControllerToDataplane, DataplaneToController};
+use nextmini_messages::{
+    ControllerToDataplane, DataplaneToController, Protocol, QuicCertificates, TlsKey,
+};
+use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, interval_at, sleep, sleep_until, timeout, timeout_at};
@@ -11,7 +14,7 @@ use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::{info, warn};
 
-use crate::node::config::LocalConfig;
+use crate::node::config::{LocalConfig, QuicIdentity};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
@@ -27,14 +30,27 @@ pub(super) async fn start(
     mut config: LocalConfig,
     outgoing: mpsc::UnboundedReceiver<DataplaneToController>,
 ) -> Result<(LocalConfig, mpsc::UnboundedReceiver<Event>), String> {
-    let (socket, frame) = connect(&config, None).await?;
-    let original = startup_reply(&frame)?;
+    // The controller selects the link protocol in its reply.
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
+    let tls_key = TlsKey(key.public_key_raw().to_vec());
+    let (socket, frame) = connect(&config, &tls_key, None).await?;
+    let (original, chain) = startup_reply(&frame)?;
     validate_subnet(&original)?;
     config.update(Ok(frame))?;
+    if config.protocol == Protocol::Quic {
+        config.quic = Some(
+            QuicIdentity {
+                _key: key.serialize_pem(),
+                chain: chain.ok_or("missing QUIC certificate in StartUp")?,
+            }
+            .into(),
+        );
+    }
     let (state, events) = mpsc::unbounded_channel();
     let connection = Connection {
         config: config.clone(),
         original,
+        tls_key,
         outgoing,
         state,
         outbox: Outbox::default(),
@@ -43,18 +59,25 @@ pub(super) async fn start(
     Ok((config, events))
 }
 
-fn startup_reply(frame: &Message) -> Result<ControllerToDataplane, String> {
+fn startup_reply(
+    frame: &Message,
+) -> Result<(ControllerToDataplane, Option<QuicCertificates>), String> {
     let Message::Binary(bytes) = frame else {
         return Err("expected a binary StartUp from the controller".into());
     };
-    let reply = rmp_serde::from_slice(bytes).map_err(|e| format!("cannot parse StartUp: {e}"))?;
-    if !matches!(reply, ControllerToDataplane::StartUp { .. }) {
+    let mut reply = rmp_serde::from_slice(bytes).map_err(|_| "cannot parse StartUp")?;
+    let ControllerToDataplane::StartUp { quic, .. } = &mut reply else {
         return Err(format!(
             "expected StartUp from the controller, got {}",
             super::controller_msg_name(&reply)
         ));
-    }
-    Ok(reply)
+    };
+    // Reissuing a certificate changes its signature even for the same public key.
+    let chain = quic.as_mut().map(|q| QuicCertificates {
+        signer: q.signer.clone(),
+        certificate: std::mem::take(&mut q.certificate),
+    });
+    Ok((reply, chain))
 }
 
 fn validate_subnet(reply: &ControllerToDataplane) -> Result<(), String> {
@@ -105,6 +128,12 @@ pub(super) fn changed_setting(config: &LocalConfig, reply: &ControllerToDataplan
             max_server_port, ..
         } if *max_server_port != config.max_server_port => "max_server_port",
         StartUp { protocol, .. } if *protocol != config.protocol => "protocol",
+        StartUp { quic, .. }
+            if quic.as_ref().map(|q| &q.signer)
+                != config.quic.as_ref().map(|q| &q.chain.signer) =>
+        {
+            "signer"
+        }
         StartUp { scheduler_type, .. } if *scheduler_type != config.scheduler_type => {
             "scheduler_type"
         }
@@ -115,7 +144,7 @@ pub(super) fn changed_setting(config: &LocalConfig, reply: &ControllerToDataplan
     }
 }
 
-async fn attempt(config: &LocalConfig) -> Result<(Socket, Message), String> {
+async fn attempt(config: &LocalConfig, tls_key: &TlsKey) -> Result<(Socket, Message), String> {
     let connect_timeout = Duration::from_millis(config.controller_connect_timeout_ms.max(1));
     let (mut socket, _) = timeout(connect_timeout, connect_async(&config.controller_addr))
         .await
@@ -132,6 +161,7 @@ async fn attempt(config: &LocalConfig) -> Result<(Socket, Message), String> {
             config.public_network_addr, config.public_network_port
         ),
         node_id: Some(config.node_id),
+        tls_key: tls_key.clone(),
     };
     let bytes = rmp_serde::to_vec(&startup).map_err(|e| e.to_string())?;
     let reply = timeout(FRAME_TIMEOUT, async {
@@ -151,12 +181,13 @@ fn jitter() -> Duration {
 
 async fn connect(
     config: &LocalConfig,
+    tls_key: &TlsKey,
     original: Option<&ControllerToDataplane>,
 ) -> Result<(Socket, Message), String> {
     let node_id = config.node_id;
     let mut previous_reason = None;
     loop {
-        let reason = match attempt(config).await {
+        let reason = match attempt(config, tls_key).await {
             Ok((_, Message::Close(Some(frame)))) => {
                 if original.is_none() && frame.code == CloseCode::Policy {
                     return Err(frame.reason.to_string());
@@ -169,8 +200,8 @@ async fn connect(
                     return Ok((socket, frame));
                 };
                 let reason = match startup_reply(&frame) {
-                    Ok(reply) if &reply == original => return Ok((socket, frame)),
-                    Ok(reply) => format!(
+                    Ok((reply, _)) if &reply == original => return Ok((socket, frame)),
+                    Ok((reply, _)) => format!(
                         "controller setting {} changed, restart the node to apply it",
                         changed_setting(config, &reply),
                     ),
@@ -192,6 +223,7 @@ async fn connect(
 struct Connection {
     config: LocalConfig,
     original: ControllerToDataplane,
+    tls_key: TlsKey,
     outgoing: mpsc::UnboundedReceiver<DataplaneToController>,
     state: mpsc::UnboundedSender<Event>,
     outbox: Outbox,
@@ -210,7 +242,7 @@ impl Connection {
             self.outbox.sent = 0;
             let reconnect = async {
                 sleep(jitter()).await;
-                connect(&self.config, Some(&self.original)).await
+                connect(&self.config, &self.tls_key, Some(&self.original)).await
             };
             tokio::pin!(reconnect);
             loop {

@@ -6,6 +6,7 @@ mod models;
 mod nodes;
 mod route_ser;
 mod routing;
+mod signer;
 mod tailnet_key;
 mod topology;
 mod utils;
@@ -42,6 +43,7 @@ use crate::db::{
 use crate::db_sync::spawn_db_sync;
 use crate::models::{DbFlow, DbFlowRoute, DbGroupRoute, Group, Node};
 use crate::nodes::{Nodes, Session, encode};
+use crate::signer::{Point, Signer};
 use crate::utils::{
     StartupResponseParams, build_flows_for_node, build_group_routes_for_node_multitree,
     build_startup_response, canonicalize_group_route_trees,
@@ -55,14 +57,16 @@ struct ConnectionContext {
     db_pool: Arc<Pool<Postgres>>,
     config: Arc<Config>,
     nodes: Nodes,
+    signer: Option<Arc<Signer>>,
 }
 
 impl ConnectionContext {
-    fn new(db_pool: Arc<Pool<Postgres>>, config: Config) -> Self {
+    fn new(db_pool: Arc<Pool<Postgres>>, config: Config, signer: Option<Signer>) -> Self {
         let nodes = Nodes::start(db_pool.clone(), &config);
         Self {
             db_pool,
             config: Arc::new(config),
+            signer: signer.map(Arc::new),
             nodes,
         }
     }
@@ -91,6 +95,9 @@ async fn main() -> AnyResult<()> {
     let reset = reset_requested(&args, std::env::var("CONTROLLER_RESET_DB").ok().as_deref())?;
     let config = get_config("config.toml")?;
     // Check both listeners and the server identity before a requested database reset.
+    let signer = (config.protocol == nextmini_messages::Protocol::Quic)
+        .then(Signer::load_or_create)
+        .transpose()?;
     let tailnet_server = match &config.tailnet {
         Some(settings) => Some(tailnet::server::Server::bind(settings).await?),
         None => None,
@@ -116,7 +123,7 @@ async fn main() -> AnyResult<()> {
         config.port, listen_backlog
     );
 
-    let context = ConnectionContext::new(db_pool.clone(), config);
+    let context = ConnectionContext::new(db_pool.clone(), config, signer);
     let (db_event_sender, db_event_receiver) = mpsc::channel(256);
     spawn_db_sync(
         db_pool.clone(),
@@ -165,29 +172,42 @@ async fn main() -> AnyResult<()> {
     }
 }
 
-async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> AnyResult<()> {
-    let Some(Message::Binary(data)) = timeout(FRAME_TIMEOUT, socket.next()).await?.transpose()?
-    else {
-        anyhow::bail!("Expected a binary StartUp message");
+async fn refuse(mut socket: Socket, deadline: Instant, reason: String) -> AnyResult<()> {
+    let refusal = CloseFrame {
+        code: CloseCode::Policy,
+        reason: reason.into(),
     };
+    timeout_at(deadline, socket.send(Message::Close(Some(refusal)))).await??;
+    Ok(())
+}
+
+async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> AnyResult<()> {
+    let frame = timeout(FRAME_TIMEOUT, socket.next()).await?.transpose()?;
     let deadline = Instant::now() + FRAME_TIMEOUT;
-    let DataplaneToController::StartUp {
+    let request = match frame {
+        Some(Message::Binary(data)) => rmp_serde::from_slice(&data).ok(),
+        _ => None,
+    };
+    let Some(DataplaneToController::StartUp {
         node_id: Some(node_id),
         private_network_name,
         private_network_addr,
         public_network_addr,
-    } = rmp_serde::from_slice(&data)?
+        tls_key,
+    }) = request
     else {
-        anyhow::bail!("Expected StartUp with a node ID");
+        let reason =
+            "cannot read StartUp, use the same version for the controller and all nodes".into();
+        return refuse(socket, deadline, reason).await;
     };
     if node_id > MAX_WIRE_ID {
-        let refusal = CloseFrame {
-            code: CloseCode::Policy,
-            reason: format!("node ID {node_id} exceeds {MAX_WIRE_ID}").into(),
-        };
-        timeout_at(deadline, socket.send(Message::Close(Some(refusal)))).await??;
-        return Ok(());
+        let reason = format!("node ID {node_id} exceeds {MAX_WIRE_ID}");
+        return refuse(socket, deadline, reason).await;
     }
+    let Some(point) = Point::parse(&tls_key) else {
+        let reason = "Expected an uncompressed P-256 public key".into();
+        return refuse(socket, deadline, reason).await;
+    };
     let node = Node {
         id: i32::try_from(node_id)?,
         private_network_name: normalize_private_network_name(&private_network_name),
@@ -195,15 +215,11 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         public_network_addr,
     };
     let Some(mut session) = timeout_at(deadline, context.nodes.join(node)).await?? else {
-        let refusal = CloseFrame {
-            code: CloseCode::Policy,
-            reason: format!("node ID {node_id} is already in use").into(),
-        };
-        timeout_at(deadline, socket.send(Message::Close(Some(refusal)))).await??;
-        return Ok(());
+        let reason = format!("node ID {node_id} is already in use");
+        return refuse(socket, deadline, reason).await;
     };
 
-    let result = serve(&mut socket, &context, &mut session, deadline).await;
+    let result = serve(&mut socket, &context, &mut session, deadline, point).await;
     context.nodes.leave(session.key).await;
     info!("Connection closed for node {node_id}.");
     result
@@ -214,8 +230,14 @@ async fn serve(
     context: &ConnectionContext,
     session: &mut Session,
     mut deadline: Instant,
+    point: Point<'_>,
 ) -> AnyResult<()> {
-    timeout_at(deadline, send_initial_state(socket, context, session)).await??;
+    let quic = context
+        .signer
+        .as_ref()
+        .map(|s| s.sign(session.key.id, &point))
+        .transpose()?;
+    timeout_at(deadline, send_initial_state(socket, context, session, quic)).await??;
     while let Some(frame) = next_frame(socket, &mut session.queue, deadline).await? {
         // Only inbound frames extend the deadline. A pong confirms all earlier
         // reports, so finish handling each one before polling for another frame.
@@ -246,6 +268,7 @@ async fn send_initial_state(
     socket: &mut Socket,
     context: &ConnectionContext,
     session: &mut Session,
+    quic: Option<nextmini_messages::QuicCertificates>,
 ) -> AnyResult<()> {
     let config = context.config.as_ref();
     let node_id = session.key.id;
@@ -264,6 +287,7 @@ async fn send_initial_state(
         protocol: config.protocol.clone(),
         scheduler_type: config.scheduler_type,
         node_spec,
+        quic,
     });
     // Registration precedes these writes. Concurrent updates stay queued until
     // the node has received StartUp and its initial state, in that order.
@@ -872,7 +896,7 @@ mod tests {
     use super::*;
 
     fn context(db_pool: Pool<Postgres>) -> ConnectionContext {
-        ConnectionContext::new(Arc::new(db_pool), Config::default())
+        ConnectionContext::new(Arc::new(db_pool), Config::default(), None)
     }
 
     #[test]
@@ -898,28 +922,72 @@ mod tests {
         Ok(())
     }
 
+    async fn open(context: &ConnectionContext) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (node, stream) = tokio::join!(connect_async(url), async {
+            accept_async(listener.accept().await.unwrap().0).await
+        });
+        let (node, _) = node.unwrap();
+        tokio::spawn(handle_connection(stream.unwrap(), context.clone()));
+        node
+    }
+
+    #[tokio::test]
+    async fn unreadable_startup_explains_the_version_requirement() {
+        let context =
+            context(PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new_without_pgpass()));
+        let mut node = open(&context).await;
+        node.send(Message::binary(vec![0xc1])).await.unwrap();
+        let reply = timeout(Duration::from_secs(2), node.next()).await.unwrap();
+        assert!(matches!(reply, Some(Ok(Message::Close(Some(frame))))
+            if frame.code == CloseCode::Policy && frame.reason.as_str() == "cannot read StartUp, use the same version for the controller and all nodes"));
+    }
+
     /// Connects a node and sends its StartUp message.
     async fn join(
         context: &ConnectionContext,
         node_id: usize,
         address: &str,
     ) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let (node, stream) = tokio::join!(connect_async(url), async {
-            accept_async(listener.accept().await.unwrap().0).await
-        });
-        let (mut node, _) = node.unwrap();
-        tokio::spawn(handle_connection(stream.unwrap(), context.clone()));
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        register(context, node_id, address, key.public_key_raw().to_vec()).await
+    }
+
+    async fn register(
+        context: &ConnectionContext,
+        node_id: usize,
+        address: &str,
+        key: Vec<u8>,
+    ) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+        let mut node = open(context).await;
         let request = DataplaneToController::StartUp {
             private_network_name: String::new(),
             private_network_addr: address.into(),
             public_network_addr: address.into(),
             node_id: Some(node_id),
+            tls_key: nextmini_messages::TlsKey(key),
         };
+        assert!(format!("{request:?}").contains("[redacted]"));
         let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
         node.send(request).await.unwrap();
         node
+    }
+
+    #[tokio::test]
+    async fn refuses_an_invalid_tls_key_before_saving_the_node() {
+        let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(database.local_addr().unwrap().port());
+        let context = context(PgPoolOptions::new().connect_lazy_with(options));
+        for bytes in [vec![4; 64], vec![4; 66], vec![0; 65]] {
+            let mut node = register(&context, 1, "", bytes).await;
+            tokio::select! {
+                _ = database.accept() => panic!("invalid key reached database"),
+                reply = node.next() => assert!(matches!(reply, Some(Ok(Message::Close(Some(frame)))) if frame.reason.contains("P-256"))),
+            }
+        }
     }
 
     #[tokio::test]
@@ -1012,12 +1080,17 @@ mod tests {
         db_pool: Pool<Postgres>,
     ) -> AnyResult<()> {
         crate::db::apply_schema(&mut *db_pool.acquire().await?).await?;
-        let context = context(db_pool.clone());
+        let config = Config {
+            protocol: nextmini_messages::Protocol::Quic,
+            ..Config::default()
+        };
+        let context =
+            ConnectionContext::new(Arc::new(db_pool.clone()), config, Some(Signer::generate()?));
         let mut first = join(&context, 3, "192.0.2.3:1").await;
         let reply = first.next().await.unwrap()?.into_data();
         assert!(matches!(
             rmp_serde::from_slice(&reply)?,
-            ControllerToDataplane::StartUp { .. }
+            ControllerToDataplane::StartUp { quic: Some(_), .. }
         ));
         let mut second = join(&context, 3, "192.0.2.3:2").await;
         let reply = tokio::time::timeout(Duration::from_secs(5), second.next()).await?;
@@ -1050,7 +1123,7 @@ mod tests {
             .await?;
         let mut config = Config::default();
         config.topology.edges = vec![(1, 2)];
-        let context = ConnectionContext::new(Arc::new(db_pool), config);
+        let context = ConnectionContext::new(Arc::new(db_pool), config, None);
         let (mut first, mut second) = tokio::join!(
             join(&context, 1, "192.0.2.1:1"),
             join(&context, 2, "192.0.2.2:2"),
@@ -1139,7 +1212,7 @@ mod tests {
         let mut config = Config::default();
         // Nodes 1 and 3 are not neighbors.
         config.topology.edges = vec![(1, 2), (2, 3)];
-        let context = ConnectionContext::new(Arc::new(db_pool), config);
+        let context = ConnectionContext::new(Arc::new(db_pool), config, None);
         assert_ne!(context.config.max_server_port, 0);
 
         let mut first = join(&context, 1, "192.0.2.1:8080").await;
@@ -1218,7 +1291,7 @@ mod tests {
                 bucket_size: 500,
             });
         }
-        let context = ConnectionContext::new(Arc::new(pool.clone()), config);
+        let context = ConnectionContext::new(Arc::new(pool.clone()), config, None);
         let mut one = join(&context, 1, "192.0.2.1:1").await;
         let mut two = join(&context, 2, "192.0.2.2:2").await;
         for (node_id, socket) in [(1, &mut one), (2, &mut two)] {

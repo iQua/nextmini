@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
-pub(crate) fn open_private(path: &Path) -> Result<File> {
+pub fn open_private(path: &Path) -> Result<File> {
     let file =
         File::open(path).with_context(|| format!("Cannot open key file {}", path.display()))?;
     let metadata = file.metadata()?;
