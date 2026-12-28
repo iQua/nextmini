@@ -108,7 +108,7 @@ Each direction has a 256 KiB send buffer and a 256 KiB receive window per hop. W
 
 Each QUIC flow socket has its own thread. The first node runs the flow on the outgoing socket's thread. Relays and destinations use the incoming socket's thread. Flow sockets never host packet processing lanes. Link rates, weights, packet scheduling, configured drops, hooks and capture do not apply to these streams.
 
-A TCP half-close ends just that direction after the final bytes. A reset aborts the whole flow. If the first or last node's process exits during a transfer, the local application gets a TCP reset. Peers detect a dead node when QUIC's 30-second idle timer expires. Only the dialer sends keep-alives. Its first keep-alive after the last packet can restart the timer once, adding up to 3 seconds.
+A TCP half-close ends just that direction after the final bytes. A reset aborts the whole flow. If the first or last node's process exits during a transfer, the local application reading from it gets a TCP reset. On macOS, if the application is still sending after a half-close, its first write after the node exits can succeed and the next can fail with “broken pipe”. Peers detect a dead node when QUIC's 30-second idle timer expires. Only the dialer sends keep-alives. Its first keep-alive after the last packet can restart the timer once, adding up to 3 seconds.
 
 Running flows keep their path when routes change. When the controller announces a neighbor again, even at the same address, the next flow dials a fresh connection.
 
