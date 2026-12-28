@@ -6,9 +6,9 @@ use tokio::io::Result;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::warn;
 
-use crate::node::header::{CONTROL, Header, IPV4, PROBE};
+use crate::node::header::{CONTROL, Header, IPV4, LOSSLESS, PROBE};
 use crate::node::network::scope::TransportScope;
-use crate::node::packet::{MAX_FRAMED_PACKET_SIZE, Packet, PacketBuf};
+use crate::node::packet::{MAX_FRAMED_PACKET_SIZE, MAX_LOSSLESS_FRAME_SIZE, Packet, PacketBuf};
 use crate::node::run::Run;
 
 const FRAME_LEN_BYTES: usize = std::mem::size_of::<u32>();
@@ -61,12 +61,20 @@ fn record_len(prefix: [u8; FRAME_LEN_BYTES]) -> Result<usize> {
     Ok(len)
 }
 
+fn valid_data_size(kind: u16, size: usize) -> bool {
+    match kind {
+        IPV4 => (20..=MAX_FRAMED_PACKET_SIZE).contains(&size),
+        LOSSLESS => (1..=MAX_LOSSLESS_FRAME_SIZE).contains(&size),
+        _ => false,
+    }
+}
+
 /// A malformed header ends a stream. An unsupported kind consumes just this record.
 pub(super) fn accept(record: &[u8], tcp: bool, drops: &mut Drops) -> Result<Option<Header>> {
     let header = Header::parse(record).ok_or(ErrorKind::InvalidData)?;
     let inner = &record[Header::LEN..];
     match header.kind {
-        IPV4 if inner.len() >= 20 => Ok(Some(header)),
+        kind if valid_data_size(kind, inner.len()) => Ok(Some(header)),
         CONTROL
             if tcp
                 && header.path == 0
@@ -135,7 +143,7 @@ impl RunFinder {
                 let start = len + FRAME_LEN_BYTES;
                 let end = start + size;
                 if end > chunk.len()
-                    || size < Header::LEN + 20
+                    || !valid_data_size(header.kind, size - Header::LEN)
                     || chunk[start..start + Header::LEN] != chunk[FRAME_LEN_BYTES..PREFIX]
                 {
                     break;
@@ -252,20 +260,15 @@ mod tests {
     use tokio::io::duplex;
 
     use super::*;
-    use crate::node::packet::LosslessTransportMeta;
 
     #[tokio::test]
-    async fn framing_accepts_large_lossless_packet() {
+    async fn bare_framing_accepts_large_ipv4_packet() {
         let payload = vec![0x5Au8; 16 * 1024];
-        let packet = Packet::build_ipv4_tcp_packet_with_lossless_meta(
+        let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             45000,
             Ipv4Addr::new(10, 0, 0, 2),
             46000,
-            Some(LosslessTransportMeta {
-                session_id: 0xA55A_A55A,
-                tree_id: Some(7),
-            }),
             &payload,
         );
 
@@ -279,7 +282,7 @@ mod tests {
 
         let packet = read_packet(&mut right)
             .await
-            .expect("reader should accept a large lossless packet");
+            .expect("reader should accept a large IPv4 packet");
         assert_eq!(packet.bytes(), expected.as_slice());
         assert_eq!(
             packet.tcp_payload().expect("packet should carry payload"),
@@ -291,15 +294,11 @@ mod tests {
 
     #[tokio::test]
     async fn framing_preserves_packet_boundaries_even_if_inner_ipv4_length_is_wrong() {
-        let first = Packet::build_ipv4_tcp_packet_with_lossless_meta(
+        let first = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             47000,
             Ipv4Addr::new(10, 0, 0, 2),
             48000,
-            Some(LosslessTransportMeta {
-                session_id: 0x1111_2222_3333_4444,
-                tree_id: Some(9),
-            }),
             &[0xAB; 512],
         );
         let mut first_bytes = first.bytes().to_vec();
@@ -307,15 +306,11 @@ mod tests {
         BigEndian::write_u16(&mut first_bytes[2..4], shortened_len as u16);
         let first = Packet::from_vec(first_bytes.clone());
 
-        let second = Packet::build_ipv4_tcp_packet_with_lossless_meta(
+        let second = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             47001,
             Ipv4Addr::new(10, 0, 0, 2),
             48001,
-            Some(LosslessTransportMeta {
-                session_id: 0x5555_6666_7777_8888,
-                tree_id: Some(11),
-            }),
             &[0xCD; 64],
         );
         let second_bytes = second.bytes().to_vec();
@@ -361,30 +356,51 @@ mod tests {
     }
 
     #[test]
+    fn lossless_runs_use_the_link_scope_and_check_each_frame_size() {
+        let mut header = WIRE;
+        header[2..4].copy_from_slice(&0x88b5u16.to_be_bytes());
+        let mut stream = record(header, &[1]);
+        for size in [9, 65_479, 65_480, 2] {
+            stream.extend(record(header, &vec![2; size]));
+        }
+        let mut finder = RunFinder::new(TransportScope::Tree(7));
+        let mut runs = Vec::new();
+        finder.add(stream.into(), &mut runs).unwrap();
+        assert_eq!(finder.drops.count, 1);
+        assert_eq!(runs.iter().map(Run::count).collect::<Vec<_>>(), [3, 1]);
+        for packet in runs.into_iter().flat_map(Run::into_packets) {
+            assert_eq!(packet.lossless_fec_tree_id(), Some(7));
+            assert_eq!(
+                packet.lossless_session_id(),
+                Some(Header::parse(&header).unwrap().label)
+            );
+        }
+    }
+
+    #[test]
     fn packets_of_one_path_form_one_run_wherever_the_chunks_end() {
-        let packet = |port, session: Option<u16>, size| {
-            let meta = session.map(|tree| LosslessTransportMeta {
-                session_id: 1,
-                tree_id: Some(tree),
-            });
+        let ip = |port, size| {
             let (src, dst) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
-            let payload = vec![size as u8; size];
-            Packet::build_ipv4_tcp_packet_with_lossless_meta(src, port, dst, 80, meta, &payload)
+            Packet::build_ipv4_tcp_packet(src, port, dst, 80, &vec![size as u8; size])
+                .bytes()
+                .to_vec()
         };
         let packets = [
-            packet(1, None, 1300),
-            packet(1, None, 0),
-            packet(1, None, 9000),
-            packet(2, None, 5),
-            packet(1, None, 7),
-            packet(1, Some(3), 8),
-            packet(1, Some(3), 9),
-            packet(1, Some(4), 9),
+            ip(1, 1300),
+            ip(1, 0),
+            ip(1, 9000),
+            ip(2, 5),
+            ip(1, 7),
+            vec![8; 8],
+            vec![9; 9],
+            vec![9; 9],
         ];
-        let packets = packets.map(|packet| packet.bytes().to_vec());
         let mut stream = Vec::new();
         for (packet, label) in packets.iter().zip([1, 1, 1, 2, 1, 3, 3, 4]) {
             let mut header = WIRE;
+            if label >= 3 {
+                header[2..4].copy_from_slice(&LOSSLESS.to_be_bytes());
+            }
             header[27] = label;
             stream.extend(record(header, packet));
         }

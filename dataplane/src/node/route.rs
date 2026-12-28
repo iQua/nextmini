@@ -12,7 +12,8 @@ use nextmini_messages::{
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::flow;
-use crate::node::header::{Header, IPV4};
+use crate::node::header::{Header, IPV4, LOSSLESS};
+use crate::node::packet::Packet;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +52,7 @@ pub struct RoutingTable {
 
     paths: AHashMap<usize, RouteHops>,
     group_dir: AHashMap<Ipv4Addr, GroupId>,
+    group_addresses: AHashMap<GroupId, Ipv4Addr>,
     cache: AHashMap<FlowId, Selection>,
 }
 
@@ -106,6 +108,7 @@ impl RoutingTable {
             available_routes: AHashMap::default(),
             paths: AHashMap::default(),
             group_dir: AHashMap::default(),
+            group_addresses: AHashMap::default(),
             local_id: config.node_id,
             config,
             cache: AHashMap::default(),
@@ -151,8 +154,10 @@ impl RoutingTable {
     /// Installs or refreshes the multicast group directory.
     pub fn install_group_directory(&mut self, groups: Vec<GroupDirectoryEntry>) {
         self.group_dir.clear();
+        self.group_addresses.clear();
         for entry in groups {
             self.group_dir.insert(entry.group_ip, entry.group_id);
+            self.group_addresses.insert(entry.group_id, entry.group_ip);
         }
     }
 
@@ -260,13 +265,62 @@ impl RoutingTable {
             .map(|(_, hops)| hops)
     }
 
+    /// The caller can supply a TUN address. Metrics and controller flow pins
+    /// always use the user-space addresses of the installed endpoints.
+    fn lossless_flow_id(&self, key: RouteKey, session: u64) -> Result<FlowId, &'static str> {
+        let addr = |node: NodeId| {
+            let base = u32::from(self.config.user_space_base_addr);
+            u32::try_from(node)
+                .ok()
+                .and_then(|n| base.checked_add(n))
+                .filter(|ip| (ip ^ base) & u32::from(self.config.local_netmask) == 0)
+                .map(Ipv4Addr::from)
+                .ok_or("node outside user-space subnet")
+        };
+        let (src, dst) = match key {
+            RouteKey::Unicast(src, dst) => (src, addr(dst)?),
+            RouteKey::Multicast {
+                src_node_id,
+                group_id,
+                ..
+            } => (
+                src_node_id,
+                *self.group_addresses.get(&group_id).ok_or("unknown group")?,
+            ),
+        };
+        Ok(Packet::lossless_flow_id(addr(src)?, dst, session))
+    }
+
     pub(crate) fn choose_path(
         &mut self,
         flow_id: FlowId,
         tree_id: Option<u16>,
         flowstats_reporter: Option<&FlowStatsReporterHandle>,
     ) -> Result<(Header, HopBuffer), String> {
-        let choice = self.select(flow_id, tree_id, flowstats_reporter)?;
+        let key = self
+            .key_for_flow(flow_id, tree_id)
+            .ok_or("Unable to build route key for flow")?;
+        let choice = self.select(flow_id, key, flowstats_reporter)?;
+        self.source_hops(choice, IPV4)
+    }
+
+    pub(crate) fn choose_lossless_path(
+        &mut self,
+        flow_id: &mut FlowId,
+        tree_id: Option<u16>,
+    ) -> Result<(Header, HopBuffer), String> {
+        let key = self
+            .key_for_flow(*flow_id, tree_id)
+            .ok_or("unknown session endpoints")?;
+        let session = *flow_id as u64;
+        *flow_id = self.lossless_flow_id(key, session)?;
+        // Session IDs are opaque. Their high bits are never TCP port numbers.
+        let mut choice = self.select(*flow_id, key, None)?;
+        choice.label = session;
+        self.source_hops(choice, LOSSLESS)
+    }
+
+    fn source_hops(&self, choice: Selection, kind: u16) -> Result<(Header, HopBuffer), String> {
         let path = self
             .paths
             .get(&choice.number)
@@ -282,7 +336,7 @@ impl RoutingTable {
             ));
         }
         let header = Header {
-            kind: IPV4,
+            kind,
             path: choice.number as u32,
             hops: 64,
             source: source as u32,
@@ -294,8 +348,12 @@ impl RoutingTable {
 
     /// Incoming traffic has already been assigned a path. Never consult the
     /// local flow cache here, even if the controller has replaced that path.
-    pub(crate) fn follow(&self, header: Header) -> Result<HopBuffer, &'static str> {
-        if header.path == 0 || header.kind != IPV4 {
+    pub(crate) fn follow(
+        &self,
+        header: Header,
+        flow_id: &mut FlowId,
+    ) -> Result<HopBuffer, &'static str> {
+        if header.path == 0 || !matches!(header.kind, IPV4 | LOSSLESS) {
             return Err("invalid packet path");
         }
         let number = header.path as usize;
@@ -305,6 +363,9 @@ impl RoutingTable {
         }
         if path.nodes.is_empty() {
             return Err("empty path");
+        }
+        if header.kind == LOSSLESS {
+            *flow_id = self.lossless_flow_id(path.key, header.label)?;
         }
         path.for_label(number, header.label)
             .map_err(|_| "invalid next hop")
@@ -324,15 +385,9 @@ impl RoutingTable {
     fn select(
         &mut self,
         flow_id: FlowId,
-        tree_id: Option<u16>,
+        key: RouteKey,
         flowstats_reporter: Option<&FlowStatsReporterHandle>,
     ) -> Result<Selection, String> {
-        if flow_id == flow::INVALID_FLOW_ID {
-            return Err("No route can be selected.".to_string());
-        }
-        let key = self
-            .key_for_flow(flow_id, tree_id)
-            .ok_or_else(|| "Unable to build route key for flow".to_string())?;
         if matches!(key, RouteKey::Unicast(_, _))
             && let Some(&choice) = self.cache.get(&flow_id)
         {
@@ -535,7 +590,7 @@ mod tests {
             .expect("initial multicast hop");
         assert_eq!(&first[..], &[5]);
         assert_eq!(
-            table.select(flow_id, None, None).unwrap().number,
+            table.choose_path(flow_id, None, None).unwrap().0.path,
             10_000_101
         );
 
@@ -570,7 +625,7 @@ mod tests {
             .expect("updated multicast hop");
         assert_eq!(&updated[..], &[6]);
         assert_eq!(
-            table.select(flow_id, None, None).unwrap().number,
+            table.choose_path(flow_id, None, None).unwrap().0.path,
             10_000_103
         );
     }
@@ -626,7 +681,7 @@ mod tests {
             .expect("multicast control-tree lookup should resolve");
         assert_eq!(&hops[..], &[10]);
         assert_eq!(
-            table.select(flow_id, None, None).unwrap().number,
+            table.choose_path(flow_id, None, None).unwrap().0.path,
             10_000_105
         );
     }
@@ -675,7 +730,7 @@ mod tests {
             .expect("default tree should resolve");
         assert_eq!(&default_tree_hops[..], &[5]);
         assert_eq!(
-            table.select(flow_id, None, None).unwrap().number,
+            table.choose_path(flow_id, None, None).unwrap().0.path,
             10_000_107
         );
 

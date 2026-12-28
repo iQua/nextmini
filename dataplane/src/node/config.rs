@@ -838,10 +838,6 @@ pub struct IntegrationTestConfig {
     #[serde(default = "default_integration_poll_interval_ms")]
     #[allow(dead_code)]
     pub poll_interval_ms: u64,
-    #[serde(default = "default_integration_src_port")]
-    pub src_port: u16,
-    #[serde(default = "default_integration_dst_port")]
-    pub dst_port: u16,
     #[serde(default)]
     pub block_size: usize,
     #[serde(default)]
@@ -889,14 +885,6 @@ fn default_integration_receive_timeout_ms() -> u64 {
 
 fn default_integration_poll_interval_ms() -> u64 {
     200
-}
-
-fn default_integration_src_port() -> u16 {
-    45_000
-}
-
-fn default_integration_dst_port() -> u16 {
-    46_000
 }
 
 fn deserialize_edge_pairs<'de, D>(deserializer: D) -> Result<Vec<(u32, u32)>, D::Error>
@@ -1122,6 +1110,15 @@ mod tests {
             error.contains(file) && error.contains("line 3") && error.contains("fec_enable"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn integration_test_rejects_removed_session_ports() {
+        for key in ["src_port", "dst_port"] {
+            let error =
+                toml::from_str::<IntegrationTestConfig>(&format!("{key} = 1234")).unwrap_err();
+            assert!(error.to_string().contains(key));
+        }
     }
 
     #[test]

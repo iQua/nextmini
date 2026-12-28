@@ -3,6 +3,8 @@ title: "Lossless Session Configuration"
 description: "Configure block transfers, forward error correction and Cloudcast striping."
 ---
 
+Use normal mode for lossless transfers. A max-mode node rejects both sender and receiver startup.
+
 Set these options in the dataplane's `[lossless_runtime_config]` table. Fields that you leave out, or the whole table, use the defaults below.
 
 ## Fields
@@ -28,7 +30,7 @@ The sender checks the configured block size at session start, even if the entire
 - Plain and Cloudcast send one block per packet. The limit is 65,451 bytes per block.
 - FEC sends one symbol per packet. Each symbol can carry up to 65,443 bytes, so the maximum block size is 65,443 times `fec_default_symbols_per_block`. With two source symbols, the limit is 130,886 bytes.
 
-These limits come from the packet headers and length field. The dataplane does not reduce the block size to fit the TUN MTU. The link transport can impose a lower limit.
+The encoded frame limit is 65,479 bytes, including 28 bytes for a plain block header or 36 bytes for a symbol header. The [link header](/docs/design/dataplane#link-records) is separate. On UDP, keep the entire frame within 9,000 bytes. The dataplane does not reduce the block size to fit a link.
 
 ## Example
 

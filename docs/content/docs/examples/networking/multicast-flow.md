@@ -103,7 +103,8 @@ The source application sends packets to `239.255.0.10`.
 - The dataplane recognizes the destination IP as a multicast group.
 - Node 1 chooses tree 0 and writes path number `8390400`, source `1` and group `7` in the header.
 - Each relay looks up `8390400`, checks the endpoints and sends one copy to each downstream hop while at least two hops remain.
-- A member also delivers a local copy after checking both inner addresses, even if the packet has no hops left.
+- An IPv4 receiver checks both inner addresses before local delivery, even if the packet has no hops left.
+- For a lossless transfer, the same path carries `0x88B5` frames. The processor delivers them directly to the session runtime using the 64-bit label. The flow ID combines the source user-space address, `239.255.0.10` and the session ID.
 
 ---
 

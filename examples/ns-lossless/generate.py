@@ -305,8 +305,6 @@ payload_size = {args.payload_size}
 group_timeout_ms = 30000
 receive_timeout_ms = {args.receive_timeout_ms}
 poll_interval_ms = 200
-src_port = 45000
-dst_port = 46000
 block_size = {args.block_size}
 
 {render_tree_blocks(args)}

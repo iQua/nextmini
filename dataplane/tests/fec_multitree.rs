@@ -16,7 +16,7 @@ use nextmini_messages::lossless_session::{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_stripes_symbols_across_configured_trees() {
-    let mut harness = common::packet_capture(1, 2, 4110, 5220, 1, 2048).await;
+    let mut harness = common::packet_capture(1, 2, 1, 2048).await;
 
     let session_id = 0xBAD5_EED0;
     let tree_ids = vec![1u16, 3, 5];
@@ -55,9 +55,7 @@ async fn sender_stripes_symbols_across_configured_trees() {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
         assert_eq!(packet.lossless_session_id(), Some(session_id));
 
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include TCP payload");
+        let payload = packet.bytes();
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
                 LosslessSessionControl::Manifest { .. } => {}

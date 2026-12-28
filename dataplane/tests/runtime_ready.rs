@@ -15,20 +15,10 @@ use nextmini_messages::lossless_session::{
 const SOURCE_NODE_ID: usize = 41;
 const RECEIVER_NODE_ID: usize = 42;
 const RECEIVER_B_NODE_ID: usize = 43;
-const SRC_PORT: u16 = 4730;
-const DST_PORT: u16 = 5730;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_waits_for_topology_ready_before_starting_handshake() {
-    let mut capture = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_NODE_ID,
-        SRC_PORT,
-        DST_PORT,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(SOURCE_NODE_ID, RECEIVER_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.fec_enabled = false;
     runtime_cfg.ready_grace_ms = 300;
@@ -60,9 +50,7 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
     runtime.set_topology_ready(true).await;
 
     let manifest_packet = common::recv_packet(&mut capture.packet_rx).await;
-    let manifest_payload = manifest_packet
-        .tcp_payload()
-        .expect("manifest packet should include payload");
+    let manifest_payload = manifest_packet.bytes();
     assert!(matches!(
         lossless_session::decode_control(manifest_payload),
         Some((_, LosslessSessionControl::Manifest { .. }))
@@ -79,9 +67,7 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
     let mut saw_source_done = false;
     while !saw_block_data || !saw_source_done {
         let packet = common::recv_packet(&mut capture.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include payload");
+        let payload = packet.bytes();
         if lossless_session::decode_block_data(payload).is_some() {
             saw_block_data = true;
             continue;
@@ -110,15 +96,7 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
 
 #[tokio::test(start_paused = true)]
 async fn sender_opens_data_gate_after_ready_grace_without_ready() {
-    let mut capture = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_NODE_ID,
-        SRC_PORT + 1,
-        DST_PORT + 1,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(SOURCE_NODE_ID, RECEIVER_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.fec_enabled = false;
     runtime_cfg.ready_grace_ms = 120;
@@ -142,9 +120,7 @@ async fn sender_opens_data_gate_after_ready_grace_without_ready() {
         .expect("sender should start");
 
     let first_packet = common::recv_packet(&mut capture.packet_rx).await;
-    let first_payload = first_packet
-        .tcp_payload()
-        .expect("first packet should include payload");
+    let first_payload = first_packet.bytes();
     assert!(matches!(
         lossless_session::decode_control(first_payload),
         Some((_, LosslessSessionControl::Manifest { .. }))
@@ -153,14 +129,13 @@ async fn sender_opens_data_gate_after_ready_grace_without_ready() {
     let first_manifest = tokio::time::Instant::now();
     let packet = common::recv_packet(&mut capture.packet_rx).await;
     assert_eq!(first_manifest.elapsed(), Duration::from_millis(120));
-    let (_, block, bytes) =
-        lossless_session::decode_block_data(packet.tcp_payload().unwrap()).unwrap();
+    let (_, block, bytes) = lossless_session::decode_block_data(packet.bytes()).unwrap();
     assert_eq!(block.block_id, 0);
     assert_eq!(bytes, b"qrstuvwxyzabcdef");
 
     let done = common::recv_packet(&mut capture.packet_rx).await;
     assert!(matches!(
-        lossless_session::decode_control(done.tcp_payload().unwrap()),
+        lossless_session::decode_control(done.bytes()),
         Some((_, LosslessSessionControl::SourceDone { round_id: 0 }))
     ));
     assert_eq!(
@@ -174,15 +149,7 @@ async fn sender_opens_data_gate_after_ready_grace_without_ready() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_receiver_rejects_duplicate_active_session_ids() {
-    let capture = common::packet_capture(
-        RECEIVER_NODE_ID,
-        SOURCE_NODE_ID,
-        SRC_PORT + 2,
-        DST_PORT + 2,
-        1,
-        2048,
-    )
-    .await;
+    let capture = common::packet_capture(RECEIVER_NODE_ID, SOURCE_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
     let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
@@ -227,15 +194,7 @@ async fn start_receiver_rejects_duplicate_active_session_ids() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_receiver_replays_complete_on_late_eot() {
-    let mut capture = common::packet_capture(
-        RECEIVER_NODE_ID,
-        SOURCE_NODE_ID,
-        SRC_PORT + 3,
-        DST_PORT + 3,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(RECEIVER_NODE_ID, SOURCE_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
     let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
@@ -288,15 +247,7 @@ async fn completed_receiver_replays_complete_on_late_eot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn passive_complete_receiver_answers_later_round_before_handoff_then_runtime_replays_only_the_cached_round_after_finish()
  {
-    let mut capture = common::packet_capture(
-        RECEIVER_NODE_ID,
-        SOURCE_NODE_ID,
-        SRC_PORT + 6,
-        DST_PORT + 6,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(RECEIVER_NODE_ID, SOURCE_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
     let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
@@ -395,15 +346,7 @@ async fn passive_complete_receiver_answers_later_round_before_handoff_then_runti
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_receiver_does_not_replay_complete_on_late_duplicate_block_data() {
-    let mut capture = common::packet_capture(
-        RECEIVER_NODE_ID,
-        SOURCE_NODE_ID,
-        SRC_PORT + 4,
-        DST_PORT + 4,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(RECEIVER_NODE_ID, SOURCE_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
     let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
@@ -460,15 +403,7 @@ async fn completed_receiver_does_not_replay_complete_on_late_duplicate_block_dat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn passive_complete_receiver_ignores_duplicate_payload_after_later_round_begins() {
-    let mut capture = common::packet_capture(
-        RECEIVER_NODE_ID,
-        SOURCE_NODE_ID,
-        SRC_PORT + 7,
-        DST_PORT + 7,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(RECEIVER_NODE_ID, SOURCE_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.peer_report_timeout_ms = 200;
     let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
@@ -540,15 +475,7 @@ async fn passive_complete_receiver_ignores_duplicate_payload_after_later_round_b
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "covered by multi_receiver.rs; runtime-ready scope stays on topology and replay"]
 async fn sender_converges_across_plain_multireceiver_retransmit_round() {
-    let mut capture = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_NODE_ID,
-        SRC_PORT + 5,
-        DST_PORT + 5,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(SOURCE_NODE_ID, RECEIVER_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.fec_enabled = false;
     runtime_cfg.ready_grace_ms = 300;
@@ -572,9 +499,7 @@ async fn sender_converges_across_plain_multireceiver_retransmit_round() {
         .expect("sender should start");
 
     let manifest_packet = common::recv_packet(&mut capture.packet_rx).await;
-    let manifest_payload = manifest_packet
-        .tcp_payload()
-        .expect("manifest packet should include payload");
+    let manifest_payload = manifest_packet.bytes();
     assert!(matches!(
         lossless_session::decode_control(manifest_payload),
         Some((_, LosslessSessionControl::Manifest { .. }))
@@ -597,9 +522,7 @@ async fn sender_converges_across_plain_multireceiver_retransmit_round() {
     let mut saw_first_round_source_done = false;
     while saw_first_round_blocks < 2 || !saw_first_round_source_done {
         let packet = common::recv_packet(&mut capture.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include payload");
+        let payload = packet.bytes();
         if lossless_session::decode_block_data(payload).is_some() {
             saw_first_round_blocks += 1;
             continue;
@@ -638,9 +561,7 @@ async fn sender_converges_across_plain_multireceiver_retransmit_round() {
     let mut saw_second_source_done = false;
     while !saw_retransmit_block || !saw_second_source_done {
         let packet = common::recv_packet(&mut capture.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include payload");
+        let payload = packet.bytes();
         if let Some((_, data, _)) = lossless_session::decode_block_data(payload) {
             assert_eq!(
                 data.block_id, 1,
@@ -694,9 +615,7 @@ async fn sender_converges_across_plain_multireceiver_retransmit_round() {
 
 async fn assert_ready(capture: &mut common::PacketCaptureHarness) {
     let ready_packet = common::recv_packet(&mut capture.packet_rx).await;
-    let ready_payload = ready_packet
-        .tcp_payload()
-        .expect("ready packet should include payload");
+    let ready_payload = ready_packet.bytes();
     let (hdr, control) =
         lossless_session::decode_control(ready_payload).expect("ready control should decode");
     assert_eq!(
@@ -715,9 +634,7 @@ async fn assert_plain_complete_round(
     expected_round_id: u32,
 ) {
     let packet = common::recv_packet(&mut capture.packet_rx).await;
-    let payload = packet
-        .tcp_payload()
-        .expect("plain status packet should include payload");
+    let payload = packet.bytes();
     let (_, control) =
         lossless_session::decode_control(payload).expect("plain status should decode");
     assert_eq!(

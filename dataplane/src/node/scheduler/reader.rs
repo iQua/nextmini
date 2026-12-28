@@ -190,7 +190,7 @@ impl SchedulerReader {
             }
         }
 
-        let is_tcp_data = packet.is_tcp_data();
+        let can_batch = packet.envelope.lossless || packet.is_tcp_data();
 
         if self.queue.enqueue(packet).is_err() {
             self.packets_dropped += 1;
@@ -212,21 +212,9 @@ impl SchedulerReader {
                 self.drops_since_last_log = 0;
                 self.last_drop_log = now;
             }
-        } else {
-            // notifies the writer task if it is not a TCP data packet (e.g., if it is SYN, FIN, RST, or pure ACK)
-            // if it is a TCP data packet, it is stored in the queue for a while before being consumed by the
-            // writer task
-            if !is_tcp_data {
-                self.queues_not_empty.notify_one();
-            } else {
-                let updated_queue_len = queue_len + 1;
-
-                // if the queue length exceeds over a threshold or when we just transitioned from an empty
-                // queue, notify the consumer task that a packet has arrived and the queue becomes 'non-empty' now
-                if queue_len == 0 || updated_queue_len > 2 {
-                    self.queues_not_empty.notify_one();
-                }
-            }
+        } else if !can_batch || queue_len != 1 {
+            // Only a second TCP data packet or lossless frame may wait for a batch.
+            self.queues_not_empty.notify_one();
         }
     }
 }
@@ -634,6 +622,29 @@ mod tests {
 
         assert_eq!(queue.enqueued_flows(), vec![3]);
         notify.notified().await;
+    }
+
+    #[tokio::test]
+    async fn lossless_frames_below_threshold_do_not_wake_the_writer() {
+        use crate::node::header::{Header, TEST_HEADER};
+        use crate::node::network::scope::TransportScope;
+        let queue = Arc::new(MockQueue::new());
+        queue.set_queue_len(1);
+        let notify = Arc::new(Notify::new());
+        let (dropper, _) = RecordingDrop::new(false);
+        let mut reader = build_reader(queue.clone(), Box::new(dropper), notify.clone());
+        let packet = Packet::from_link(
+            Header {
+                kind: 0x88b5,
+                ..TEST_HEADER
+            },
+            TransportScope::Default,
+            vec![0; 32].into(),
+        );
+        let id = packet.flow_id;
+        reader.enqueue(packet).await;
+        assert_eq!(queue.enqueued_flows(), [id]);
+        assert!(timeout(Duration::ZERO, notify.notified()).await.is_err());
     }
 
     #[tokio::test]

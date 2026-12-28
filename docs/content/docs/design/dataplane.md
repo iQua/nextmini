@@ -11,9 +11,9 @@ The `Conductor` owns one control-plane interface, one or more processor actors, 
 
 A packet never jumps directly into forwarding logic. It is first accepted by a `ProcessorHandle` and then either sent to processor lanes or to the connector path.
 
-If the destination is the local node, routing stays inside the processor path. If the destination is remote and `OperatingMode::Max` is enabled, routing moves to the connector path. In all other cases, including normal mode, remote packets stay on the processor path.
+In max mode the connector handles remote IPv4 traffic. Local traffic and all lossless frames stay with the processors. In normal mode the processors also handle remote IPv4 traffic.
 
-In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
+In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. Lossless frames on the main link hash the session label across those same lanes. A reader learns the endpoint addresses only after the path lookup. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
 
 ### Link hello
 
@@ -50,6 +50,8 @@ Each TCP or QUIC record starts with a four-byte length in network byte order. It
 
 Kind `0x0800` carries an IPv4 packet of at least 20 bytes. The source takes the endpoints from the selected path. The link determines the transport scope at the receiver. A link writer counts and drops packets that have no header.
 
+Kind `0x88B5` carries one encoded lossless frame of up to 65,479 bytes. The label is its 64-bit session ID. The session header follows the link header directly. Schedulers and byte counters count the encoded frame, 56 bytes fewer than with the old IPv4 and TCP wrapper. Control frames such as `Manifest` and `SourceDone` use this same kind on the main link.
+
 Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first byte after the header. The other control forms and unsupported kinds are counted and skipped. A bad length, a wrong constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
 
 ### QUIC threads on Linux
@@ -64,7 +66,7 @@ Namespace nodes, macOS, TCP and UDP links, and concurrent processing with `enfor
 
 ### Packet runs and queue limits
 
-A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. The QUIC reader groups consecutive records with identical 28-byte headers. It reads the first inner packet for the flow ID. Each packet retains its own length, header and payload on the wire.
+A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. The QUIC reader groups consecutive records with identical 28-byte headers. For IPv4 it reads the first inner packet for the flow ID. For a lossless run the processor builds the ID from the path and label before queueing the run. Each packet retains its own length, header and payload on the wire.
 
 When a Linux TUN read yields several packets, they share one buffer. Its size is the sum of the packet lengths, including the headers repeated on each segment. A single queued packet can keep that whole buffer alive. A read that yields just one packet allocates only that packet's bytes.
 
@@ -80,13 +82,13 @@ A rate-limited writer takes up to 32 packets per turn. An unlimited writer takes
 
 ### Local delivery and max mode
 
-Each TUN queue has separate Tokio tasks for reading and writing packets. A local processor first checks for lossless delivery, then sends ordinary traffic for `local_address` to the TUN writer. Other local traffic can go to the Python interface or user-space TCP.
+Each TUN queue has separate Tokio tasks for reading and writing packets. The processor delivers local lossless frames only to the session runtime. Without a runtime it counts and drops them. It sends IPv4 traffic for `local_address` to the TUN writer. Other local IPv4 traffic can go to the Python interface or user-space TCP.
 
 Each TUN reader reports a TCP flow to the statistics task when it first sees data. It reports the flow again on the first data packet at least one second after the previous report. The reader keeps 32 entries. Two flows that hash to the same entry can cause extra reports. The reader reports every FIN and RST immediately and forgets that flow, so a new connection using the same ports can be reported at once. Pure ACKs do not start a flow.
 
 The statistics task sends flow reports to the controller once a second. If a connection reuses the same ports before the next report, the task keeps the previous connection's pending start, route assignments and finish. The controller uses the flow ID and start time to distinguish connections.
 
-IPv4 fragments share a flow for each address pair. The node forwards them without interpreting their payload as TCP flags, data or lossless options. The destination kernel reassembles the datagram.
+IPv4 fragments share a flow for each address pair. The node forwards them without interpreting their payload as TCP flags or data. The destination kernel reassembles the datagram.
 
 Processor lanes receive route and group updates over a broadcast channel. The [max-mode connector](#max-mode) has its own routing table. It receives individual packets in order and hands them to the task that owns each flow's TCP connection. If there is no route, it logs the failure and drops the packet.
 
@@ -98,7 +100,7 @@ An ordinary path uses its database `route_id`, from 1 to 8,388,607. The controll
 
 The controller computes a group path as `8388608 + group_id * 256 + tree_id`. Group IDs run from 1 to 32,767 and tree IDs from 0 to 255. A tree keeps its number when its edges change. Nodes use the supplied number and tree ID directly.
 
-For unicast, the source selects among routes for the two endpoints using rendezvous hashing. It caches the path number and a 64-bit hash of the flow ID as the flow label. Pinning a flow at its source fixes the path carried on every packet link until the route table changes. At a unicast branch the label modulo the number of next hops selects one of them. A path to multiple destinations sends a copy to every next hop.
+For unicast, the source selects among routes for the two endpoints using rendezvous hashing. It caches the path number. IPv4 packets carry a 64-bit hash of the flow ID as their label. Lossless frames carry the session ID. Pinning a flow at its source fixes the path carried on every packet link until the route table changes. At a unicast branch the label modulo the number of next hops selects one of them. A path to multiple destinations sends a copy to every next hop.
 
 For groups, the directory maps the destination address to a group ID. The source looks up the group and requested tree. With no tree specified it uses the lowest installed tree.
 
@@ -106,7 +108,9 @@ A receiving node looks up the path number and checks both endpoint IDs against t
 
 A packet can cross at most 64 links. The source writes 64. A relay forwards only when at least two hops remain, subtracting one before it sends. Local delivery still works with one or zero left, including at a group member that also has downstream neighbors.
 
-Before local delivery, the node checks each inner address pair against the path's endpoints, including every packet in a run. It counts drops and limits warnings to twice per second per worker. A packet created here for this node needs no path. A packet read from a max-mode flow connection must also be for this node, so a reply on that connection needs no route back.
+At every hop, including the source, the lossless flow ID consists of the four-byte source address, four-byte destination address and eight-byte session ID in network byte order. The path identifies the nodes in the user-space subnet or the destination group in the group directory. All hops report the same ID in `metrics.flow_id` even if the sender supplied a TUN address. The monitor decodes this field and `app_flows.flow_id` the same way. The monitor displays a session ID when the last four bytes are nonzero. A session ending in four zero bytes displays as ports.
+
+Before local IPv4 delivery, the node checks each inner address pair against the path's endpoints, including every packet in a run. It counts drops and limits warnings to twice per second per worker. A packet created here for this node needs no path. A packet read from a max-mode flow connection must also be for this node, so a reply on that connection needs no route back.
 
 ## Max mode
 
@@ -130,6 +134,7 @@ Once TCP reports a broken connection, both ends forget it. The next packet of th
 
 Max mode has these limits:
 
+- A max-mode node refuses to start a lossless sender or receiver. Use normal mode for transfers. Lossless frames in transit stay on packet links.
 - Relays do not see packets. Scheduling, packet dropping and link rates do not apply to spliced traffic, and neither do flow statistics on the relay or any hook or capture that works on packets. The source does not apply a scheduling discipline either.
 - A relay holds two sockets for each flow, and on Linux also two pipes. That is six file descriptors. Raise the limit on open files for thousands of flows.
 - The links must use TCP. The controller refuses a configuration that combines `operating_mode = "max"` with `udp` or `quic`.

@@ -280,8 +280,6 @@ impl Dataplane {
         handle: &LosslessRuntimeHandle,
         sid: u64,
         source_node_id: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
         file: Option<std::fs::File>,
     ) -> impl Future<Output = PyResult<u64>> + use<> {
         let handle = handle.clone();
@@ -293,8 +291,6 @@ impl Dataplane {
                 .node_id
                 .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
             dst_ip: source_node_id.ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-            src_port: src_port.unwrap_or(self.cfg.user_space_client_port),
-            dst_port: dst_port.unwrap_or(self.cfg.user_space_server_port),
         };
         let buffer = file.is_none().then(|| Arc::new(Mutex::new(Vec::new())));
         let cfg = session::runtime::ReceiverRequest {
@@ -319,7 +315,6 @@ impl Dataplane {
     }
 
     /// Shared body of `send_data` and `send_data_from_file`.
-    #[allow(clippy::too_many_arguments)]
     fn send_source(
         &self,
         py: Python<'_>,
@@ -328,8 +323,6 @@ impl Dataplane {
         receiver_ids: Vec<usize>,
         source: Bytes,
         block_size: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
     ) -> PyResult<u64> {
         #[allow(unused_variables)]
         let dest_ip_addr = parse_ipv4(dest_ip)?;
@@ -357,8 +350,6 @@ impl Dataplane {
         {
             if let Some(handle) = &self.lossless_runtime {
                 let runtime_config = &self.cfg.lossless_runtime_config;
-                let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-                let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
                 let session_cfg = session::runtime::SessionConfig {
                     session_id: sid,
                     block_size,
@@ -369,8 +360,6 @@ impl Dataplane {
                         .node_id
                         .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
                     dst_ip: dest_ip_addr,
-                    src_port: sp,
-                    dst_port: dp,
                 };
                 let cfg = session::runtime::SenderRequest {
                     session: session_cfg,
@@ -425,8 +414,7 @@ fn map_file_bytes(path: &std::path::Path) -> PyResult<Bytes> {
 impl Dataplane {
     /// Plain and Cloudcast sessions accept blocks up to 65,451 bytes. For FEC,
     /// each encoded symbol must fit in 65,443 bytes.
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, dest_ip, receiver_ids, buffer, *, block_size=8500, src_port=None, dst_port=None))]
+    #[pyo3(signature = (group_id, dest_ip, receiver_ids, buffer, *, block_size=8500))]
     fn send_data(
         &self,
         py: Python<'_>,
@@ -435,8 +423,6 @@ impl Dataplane {
         receiver_ids: Vec<usize>,
         buffer: PacketView,
         block_size: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
     ) -> PyResult<u64> {
         self.send_source(
             py,
@@ -445,8 +431,6 @@ impl Dataplane {
             receiver_ids,
             buffer.inner.clone(),
             block_size,
-            src_port,
-            dst_port,
         )
     }
 
@@ -454,8 +438,7 @@ impl Dataplane {
     ///
     /// The file is memory-mapped read-only and handed to the sender as the source buffer, so it
     /// must not be modified or truncated while the session is running.
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, dest_ip, receiver_ids, path, *, block_size=8500, src_port=None, dst_port=None))]
+    #[pyo3(signature = (group_id, dest_ip, receiver_ids, path, *, block_size=8500))]
     fn send_data_from_file(
         &self,
         py: Python<'_>,
@@ -464,64 +447,48 @@ impl Dataplane {
         receiver_ids: Vec<usize>,
         path: std::path::PathBuf,
         block_size: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
     ) -> PyResult<u64> {
+        #[cfg(feature = "python-extension")]
+        if let Some(handle) = &self.lossless_runtime {
+            handle
+                .check_mode()
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+        }
         let source = file_io(py, move || map_file_bytes(&path))?;
-        self.send_source(
-            py,
-            group_id,
-            dest_ip,
-            receiver_ids,
-            source,
-            block_size,
-            src_port,
-            dst_port,
-        )
+        self.send_source(py, group_id, dest_ip, receiver_ids, source, block_size)
     }
 
-    #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None))]
-    fn receive_data(
-        &self,
-        py: Python<'_>,
-        group_id: u64,
-        source_node_id: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
-    ) -> PyResult<u64> {
+    #[pyo3(signature = (group_id, source_node_id))]
+    fn receive_data(&self, py: Python<'_>, group_id: u64, source_node_id: usize) -> PyResult<u64> {
         // Compute deterministic session_id from group_id and source_node_id
         #[allow(unused_variables)]
         let sid = multicast_session_id(group_id, source_node_id);
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
-                return block_on(
-                    py,
-                    self.start_receiver(handle, sid, source_node_id, src_port, dst_port, None),
-                )?;
+                return block_on(py, self.start_receiver(handle, sid, source_node_id, None))?;
             }
         }
-
-        #[cfg(not(feature = "python-extension"))]
-        let _ = (src_port, dst_port);
 
         Ok(sid)
     }
 
-    #[pyo3(signature = (group_id, source_node_id, output_path, *, src_port=None, dst_port=None))]
+    #[pyo3(signature = (group_id, source_node_id, output_path))]
     fn receive_data_to_file(
         &self,
         py: Python<'_>,
         group_id: u64,
         source_node_id: usize,
         output_path: &str,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
     ) -> PyResult<u64> {
         let sid = multicast_session_id(group_id, source_node_id);
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
+                // Reject max mode before creating or truncating the output.
+                handle
+                    .check_mode()
+                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
                 let output_path = output_path.to_owned();
                 let file = file_io(py, move || {
                     let path = std::path::Path::new(&output_path);
@@ -547,32 +514,23 @@ impl Dataplane {
                 })?;
                 return block_on(
                     py,
-                    self.start_receiver(
-                        handle,
-                        sid,
-                        source_node_id,
-                        src_port,
-                        dst_port,
-                        Some(file),
-                    ),
+                    self.start_receiver(handle, sid, source_node_id, Some(file)),
                 )?;
             }
         }
 
         #[cfg(not(feature = "python-extension"))]
-        let _ = (src_port, dst_port, output_path);
+        let _ = output_path;
 
         Ok(sid)
     }
 
-    #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None))]
+    #[pyo3(signature = (group_id, source_node_id))]
     fn receive_data_async<'py>(
         &self,
         py: Python<'py>,
         group_id: u64,
         source_node_id: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // Compute deterministic session_id from group_id and source_node_id
         let sid = multicast_session_id(group_id, source_node_id);
@@ -580,15 +538,13 @@ impl Dataplane {
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
-                return future_into_py(
-                    py,
-                    self.start_receiver(handle, sid, source_node_id, src_port, dst_port, None),
-                );
+                // Reject max mode before looking up an event loop or spawning a future.
+                handle
+                    .check_mode()
+                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                return future_into_py(py, self.start_receiver(handle, sid, source_node_id, None));
             }
         }
-
-        #[cfg(not(feature = "python-extension"))]
-        let _ = (src_port, dst_port);
 
         // Fallback if feature disabled (immediate return)
         future_into_py(py, async move {

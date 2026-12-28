@@ -191,7 +191,7 @@ impl Connector {
     async fn process_packet(&mut self, mut packet: Packet) {
         let flow_id = packet.flow_id;
         let route = if let Some(header) = &mut packet.envelope.header {
-            let hops = match self.routing_table.follow(*header) {
+            let hops = match self.routing_table.follow(*header, &mut packet.flow_id) {
                 Ok(hops) => hops,
                 Err(reason) => {
                     self.drops.add(1, reason, Some(*header), Some(flow_id));

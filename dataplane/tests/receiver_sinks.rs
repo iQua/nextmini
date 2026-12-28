@@ -35,7 +35,7 @@ async fn file_sizing_failure_aborts_before_ready() {
 }
 
 async fn check_file_failure(mode: LosslessRuntimeSessionMode, fail_sizing: bool) {
-    let mut capture = common::packet_capture(2, 3, 0, 0, 1, 16).await;
+    let mut capture = common::packet_capture(2, 3, 1, 16).await;
     let mut config = capture.cfg.lossless_runtime_config.clone();
     config.session_mode = mode;
     config.fec_enabled = mode == LosslessRuntimeSessionMode::Fec;
@@ -95,7 +95,7 @@ async fn check_file_failure(mode: LosslessRuntimeSessionMode, fail_sizing: bool)
     if !fail_sizing {
         let ready = common::recv_packet(&mut capture.packet_rx).await;
         assert!(matches!(
-            lossless_session::decode_control(ready.tcp_payload().unwrap()),
+            lossless_session::decode_control(ready.bytes()),
             Some((_, LosslessSessionControl::Ready))
         ));
         // Force a real write error after the file was successfully sized.

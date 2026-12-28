@@ -20,7 +20,7 @@ After that, `Conductor::run` is spawned in the same process. Startup handshake, 
 
 Python traffic has two paths. For sending, both synchronous and asynchronous payload APIs end up as `Packet` objects and call the processor with `process_packet_blocking`.
 
-For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and register a receiver slot in `PythonInterfaceHandle`. When a packet targets that flow and resolves to the local node, `Processor::send_packet` calls `python_interface.deliver` first; if a listener exists, payload bytes are stripped and delivered directly as `PayloadDelivery`. If no listener is ready, normal forwarding continues to user-space sender/local socket.
+For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and register a receiver slot in `PythonInterfaceHandle`. For local IPv4 packets, `python_interface.deliver` sends the payload to a matching listener as `PayloadDelivery`. If no listener is ready, normal forwarding continues to the user-space sender or local socket. Lossless frames bypass these packet receivers even when the session runtime is unavailable.
 
 That boundary is channel based, so `channel_backpressure` controls whether full queues block or drop at that edge.
 
@@ -46,9 +46,9 @@ Group and multicast calls (`create_group`, `join_group`, `leave_group`, `set_gro
 Lossless methods also run inside existing runtime state. `Dataplane` captures the shared `LosslessRuntimeHandle` from `Conductor` and delegates sender/receiver setup to it.
 
 `send_data` validates the request (`receiver_ids`, `block_size`, non-empty buffer) and starts a sender session.
-`send_data` and `receive_data` compute the same session id format from `(group_id, source_node_id)`; the sender uses its local node id as source, while the receiver passes explicit `source_node_id`.
+Both ends derive a 64-bit session ID from `(group_id, source_node_id)`. The sender uses its local node ID. The receiver supplies `source_node_id`. The tunnel carries the session ID in the flow label of each `0x88B5` frame. Lossless frames have no IP or TCP header and use no ports.
 
-`receive_data` and `receive_data_async` register receive requests keyed by `(group_id, source_node_id)`, allocate an empty sink buffer, and keep that buffer in a local registry keyed by session id until explicitly consumed. This was an intentional breaking change to the Python receive API: session geometry now comes from the first manifest emitted by the sender, so receivers do not pass `expected_bytes` or a receiver-local `block_size`.
+`receive_data` and `receive_data_async` register an empty buffer under the session ID. The first manifest supplies the byte count and block size. `receive_data_to_file` writes to a file instead. The file methods check for max mode before opening the source or truncating the destination.
 
 `lossless_wait` and `lossless_wait_async` poll runtime completion and then stop the session so handle state is cleaned up.
 

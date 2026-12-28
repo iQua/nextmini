@@ -692,9 +692,7 @@ impl ReceiverShared {
                 session_id: self.session_id,
                 tree_id: None,
                 src_ip: self.route.src_ip,
-                src_port: self.route.src_port,
                 dst_ip: self.route.dst_ip,
-                dst_port: self.route.dst_port,
             },
             &LosslessSessionControl::Ready,
         )
@@ -708,9 +706,7 @@ impl ReceiverShared {
                 session_id: self.session_id,
                 tree_id: None,
                 src_ip: self.route.src_ip,
-                src_port: self.route.src_port,
                 dst_ip: self.route.dst_ip,
-                dst_port: self.route.dst_port,
             },
             &LosslessSessionControl::Need {
                 round_id,
@@ -762,9 +758,7 @@ impl ReceiverShared {
                 session_id: self.session_id,
                 tree_id: None,
                 src_ip: self.route.src_ip,
-                src_port: self.route.src_port,
                 dst_ip: self.route.dst_ip,
-                dst_port: self.route.dst_port,
             },
             &LosslessSessionControl::Need {
                 round_id,
@@ -800,7 +794,6 @@ mod tests {
     }
 
     use std::collections::{BTreeMap, BTreeSet};
-    use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -808,14 +801,11 @@ mod tests {
     use tokio::time::timeout;
 
     use nextmini_messages::lossless_session::NeedBlock;
-    use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
 
     use super::*;
-    use crate::node::NodeIdExt;
-    use crate::node::config::LocalConfig;
-    use crate::node::packet::Packet;
-    use crate::node::processor::ProcessorHandle;
     use crate::node::session::receiver::fec::{FecBlockState, FecReceiver};
+
+    use crate::node::session::test_link::{self, Feedback};
 
     const SOURCE_NODE_ID: usize = 51;
     const RECEIVER_NODE_ID: usize = 52;
@@ -845,7 +835,7 @@ mod tests {
         };
 
         receiver.handle_frame(source_done.clone()).await.unwrap();
-        assert_eq!(recv_fec_need(&mut packet_rx).await, expected.clone());
+        assert_eq!(recv_need(&mut packet_rx).await, expected.clone());
         assert!(!receiver.is_complete());
 
         receiver
@@ -864,7 +854,7 @@ mod tests {
             .unwrap();
 
         receiver.handle_frame(source_done).await.unwrap();
-        assert_eq!(recv_fec_need(&mut packet_rx).await, expected);
+        assert_eq!(recv_need(&mut packet_rx).await, expected);
         assert!(!receiver.is_complete());
     }
 
@@ -875,8 +865,6 @@ mod tests {
             route: crate::node::session::runtime::TransportRoute {
                 src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                 dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                src_port: 1,
-                dst_port: 2,
             },
             local_node_id: 1,
             cfg: ReceiverConfig {
@@ -884,8 +872,6 @@ mod tests {
                 route: crate::node::session::runtime::TransportRoute {
                     src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                     dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                    src_port: 1,
-                    dst_port: 2,
                 },
                 local_node_id: 1,
                 sink_buffer: None,
@@ -945,8 +931,6 @@ mod tests {
             route: crate::node::session::runtime::TransportRoute {
                 src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                 dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                src_port: 1,
-                dst_port: 2,
             },
             local_node_id: 1,
             cfg: ReceiverConfig {
@@ -954,8 +938,6 @@ mod tests {
                 route: crate::node::session::runtime::TransportRoute {
                     src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                     dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                    src_port: 1,
-                    dst_port: 2,
                 },
                 local_node_id: 1,
                 sink_buffer: None,
@@ -1017,8 +999,6 @@ mod tests {
                 route: crate::node::session::runtime::TransportRoute {
                     src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                     dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                    src_port: 1,
-                    dst_port: 2,
                 },
                 local_node_id: 1,
                 cfg: ReceiverConfig {
@@ -1026,8 +1006,6 @@ mod tests {
                     route: crate::node::session::runtime::TransportRoute {
                         src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                         dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                        src_port: 1,
-                        dst_port: 2,
                     },
                     local_node_id: 1,
                     sink_buffer: None,
@@ -1274,7 +1252,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
+        assert_eq!(recv_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
         assert_eq!(receiver.shared.plain_need(), Some(NeedReport::Complete));
     }
@@ -1318,7 +1296,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let report = recv_plain_need(&mut packets).await;
+            let report = recv_need(&mut packets).await;
             if missing.is_empty() {
                 assert_eq!(report, NeedReport::Complete);
                 assert!(receiver.is_complete());
@@ -1383,7 +1361,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(recv_plain_need(&mut packet_rx).await, expected);
+        assert_eq!(recv_need(&mut packet_rx).await, expected);
         assert!(!receiver.is_complete());
     }
 
@@ -1407,7 +1385,7 @@ mod tests {
         };
 
         receiver.handle_frame(source_done.clone()).await.unwrap();
-        assert_eq!(recv_plain_need(&mut packet_rx).await, expected.clone());
+        assert_eq!(recv_need(&mut packet_rx).await, expected.clone());
         assert!(!receiver.is_complete());
         assert_eq!(receiver.shared.plain_need(), Some(expected.clone()));
 
@@ -1425,7 +1403,7 @@ mod tests {
             .unwrap();
 
         receiver.handle_frame(source_done).await.unwrap();
-        assert_eq!(recv_plain_need(&mut packet_rx).await, expected.clone());
+        assert_eq!(recv_need(&mut packet_rx).await, expected.clone());
         assert!(!receiver.is_complete());
     }
 
@@ -1449,7 +1427,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
+        assert_eq!(recv_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
     }
 
@@ -1493,7 +1471,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
+        assert_eq!(recv_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
     }
 
@@ -1513,7 +1491,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            recv_plain_need(&mut packet_rx).await,
+            recv_need(&mut packet_rx).await,
             NeedReport::Plain {
                 ranges: vec![MissingBlockRange {
                     start_block_id: 1,
@@ -1562,7 +1540,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            recv_fec_need(&mut packet_rx).await,
+            recv_need(&mut packet_rx).await,
             NeedReport::Fec {
                 blocks: vec![NeedBlock {
                     block_id: 0,
@@ -1636,7 +1614,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
+        assert_eq!(recv_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
     }
 
@@ -1657,7 +1635,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(recv_fec_need(&mut packet_rx).await, NeedReport::Complete);
+        assert_eq!(recv_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(receiver.is_complete());
     }
 
@@ -1669,8 +1647,6 @@ mod tests {
             route: crate::node::session::runtime::TransportRoute {
                 src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                 dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                src_port: 1,
-                dst_port: 2,
             },
             local_node_id: 1,
             cfg: ReceiverConfig {
@@ -1678,8 +1654,6 @@ mod tests {
                 route: crate::node::session::runtime::TransportRoute {
                     src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                     dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                    src_port: 1,
-                    dst_port: 2,
                 },
                 local_node_id: 1,
                 sink_buffer: None,
@@ -1713,8 +1687,6 @@ mod tests {
             route: crate::node::session::runtime::TransportRoute {
                 src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                 dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                src_port: 1,
-                dst_port: 2,
             },
             local_node_id: 1,
             cfg: ReceiverConfig {
@@ -1722,8 +1694,6 @@ mod tests {
                 route: crate::node::session::runtime::TransportRoute {
                     src_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                     dst_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
-                    src_port: 1,
-                    dst_port: 2,
                 },
                 local_node_id: 1,
                 sink_buffer: None,
@@ -1751,37 +1721,8 @@ mod tests {
 
     #[tokio::test]
     async fn completed_fec_receiver_registers_complete_replay_before_teardown() {
-        let cfg = LocalConfig {
-            node_id: RECEIVER_NODE_ID,
-            n_nodes: SOURCE_NODE_ID.max(RECEIVER_NODE_ID) + 1,
-            num_packet_processors: 1,
-            channel_capacity: 2048,
-            user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-            local_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            ..Default::default()
-        };
-        let processors = ProcessorHandle::new(cfg.clone());
-        processors
-            .update_routing_table(vec![RoutingTableEntry {
-                route_id: 1,
-                next_hops: vec![cfg.node_id],
-                src_node_id: cfg.node_id,
-                dst_node_id: SOURCE_NODE_ID,
-                forward_mode: RouteForwardingMode::Unicast,
-            }])
-            .await;
-
-        let route = crate::node::session::runtime::TransportRoute {
-            src_ip: RECEIVER_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            dst_ip: SOURCE_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            src_port: 4751,
-            dst_port: 5751,
-        };
-        let flow_id =
-            Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
-        let (packet_tx, mut packet_rx) = mpsc::channel(8);
-        processors.connect_user_space_sender(flow_id, packet_tx);
-        processors.sync_workers().await;
+        let (processors, route, mut packet_rx) =
+            test_link::capture(RECEIVER_NODE_ID, SOURCE_NODE_ID).await;
 
         let geometry = BlockPlan::new(8, 8)
             .ok()
@@ -1837,7 +1778,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            recv_fec_need(&mut packet_rx).await,
+            recv_need(&mut packet_rx).await,
             NeedReport::Complete,
             "completed FEC receivers should report complete at the round boundary"
         );
@@ -1878,37 +1819,8 @@ mod tests {
 
     #[tokio::test]
     async fn passive_complete_receiver_defers_replay_registration_until_session_finish() {
-        let cfg = LocalConfig {
-            node_id: RECEIVER_NODE_ID,
-            n_nodes: SOURCE_NODE_ID.max(RECEIVER_NODE_ID) + 1,
-            num_packet_processors: 1,
-            channel_capacity: 2048,
-            user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-            local_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            ..Default::default()
-        };
-        let processors = ProcessorHandle::new(cfg.clone());
-        processors
-            .update_routing_table(vec![RoutingTableEntry {
-                route_id: 1,
-                next_hops: vec![cfg.node_id],
-                src_node_id: cfg.node_id,
-                dst_node_id: SOURCE_NODE_ID,
-                forward_mode: RouteForwardingMode::Unicast,
-            }])
-            .await;
-
-        let route = crate::node::session::runtime::TransportRoute {
-            src_ip: RECEIVER_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            dst_ip: SOURCE_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            src_port: 4753,
-            dst_port: 5753,
-        };
-        let flow_id =
-            Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
-        let (packet_tx, mut packet_rx) = mpsc::channel(8);
-        processors.connect_user_space_sender(flow_id, packet_tx);
-        processors.sync_workers().await;
+        let (processors, route, mut packet_rx) =
+            test_link::capture(RECEIVER_NODE_ID, SOURCE_NODE_ID).await;
 
         let (runtime_tx, mut runtime_rx) = mpsc::channel(8);
         let (control_tx, control_rx) = mpsc::channel(8);
@@ -1974,7 +1886,7 @@ mod tests {
             .await
             .expect("first SourceDone should reach receiver");
 
-        assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
+        assert_eq!(recv_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(
             timeout(Duration::from_millis(20), runtime_rx.recv())
                 .await
@@ -1994,7 +1906,7 @@ mod tests {
             .await
             .expect("second SourceDone should reach receiver");
 
-        assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
+        assert_eq!(recv_need(&mut packet_rx).await, NeedReport::Complete);
         assert!(
             timeout(Duration::from_millis(20), runtime_rx.recv())
                 .await
@@ -2035,37 +1947,8 @@ mod tests {
 
     #[tokio::test]
     async fn passive_complete_receiver_survives_past_peer_report_timeout_to_answer_later_round() {
-        let cfg = LocalConfig {
-            node_id: RECEIVER_NODE_ID,
-            n_nodes: SOURCE_NODE_ID.max(RECEIVER_NODE_ID) + 1,
-            num_packet_processors: 1,
-            channel_capacity: 2048,
-            user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-            local_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            ..Default::default()
-        };
-        let processors = ProcessorHandle::new(cfg.clone());
-        processors
-            .update_routing_table(vec![RoutingTableEntry {
-                route_id: 1,
-                next_hops: vec![cfg.node_id],
-                src_node_id: cfg.node_id,
-                dst_node_id: SOURCE_NODE_ID,
-                forward_mode: RouteForwardingMode::Unicast,
-            }])
-            .await;
-
-        let route = crate::node::session::runtime::TransportRoute {
-            src_ip: RECEIVER_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            dst_ip: SOURCE_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            src_port: 4754,
-            dst_port: 5754,
-        };
-        let flow_id =
-            Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
-        let (packet_tx, mut packet_rx) = mpsc::channel(8);
-        processors.connect_user_space_sender(flow_id, packet_tx);
-        processors.sync_workers().await;
+        let (processors, route, mut packet_rx) =
+            test_link::capture(RECEIVER_NODE_ID, SOURCE_NODE_ID).await;
 
         let (runtime_tx, mut runtime_rx) = mpsc::channel(8);
         let (control_tx, control_rx) = mpsc::channel(8);
@@ -2131,7 +2014,7 @@ mod tests {
             .await
             .expect("first SourceDone should reach receiver");
 
-        assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
+        assert_eq!(recv_need(&mut packet_rx).await, NeedReport::Complete);
         tokio::time::sleep(
             crate::node::session::timing::peer_report_timeout() + Duration::from_millis(25),
         )
@@ -2155,7 +2038,7 @@ mod tests {
             })
             .await
             .expect("second SourceDone should reach receiver");
-        assert_eq!(recv_plain_need(&mut packet_rx).await, NeedReport::Complete);
+        assert_eq!(recv_need(&mut packet_rx).await, NeedReport::Complete);
 
         drop(control_tx);
         drop(data_tx);
@@ -2191,38 +2074,9 @@ mod tests {
     async fn plain_test_receiver(
         total_blocks: u64,
         complete_blocks: BTreeSet<u64>,
-    ) -> (SessionReceiver, mpsc::Receiver<Packet>) {
-        let cfg = LocalConfig {
-            node_id: RECEIVER_NODE_ID,
-            n_nodes: SOURCE_NODE_ID.max(RECEIVER_NODE_ID) + 1,
-            num_packet_processors: 1,
-            channel_capacity: 2048,
-            user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-            local_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            ..Default::default()
-        };
-        let processors = ProcessorHandle::new(cfg.clone());
-        processors
-            .update_routing_table(vec![RoutingTableEntry {
-                route_id: 1,
-                next_hops: vec![cfg.node_id],
-                src_node_id: cfg.node_id,
-                dst_node_id: SOURCE_NODE_ID,
-                forward_mode: RouteForwardingMode::Unicast,
-            }])
-            .await;
-
-        let route = crate::node::session::runtime::TransportRoute {
-            src_ip: RECEIVER_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            dst_ip: SOURCE_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            src_port: 4750,
-            dst_port: 5750,
-        };
-        let flow_id =
-            Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
-        let (packet_tx, packet_rx) = mpsc::channel(8);
-        processors.connect_user_space_sender(flow_id, packet_tx);
-        processors.sync_workers().await;
+    ) -> (SessionReceiver, Feedback) {
+        let (processors, route, packet_rx) =
+            test_link::capture(RECEIVER_NODE_ID, SOURCE_NODE_ID).await;
 
         (
             SessionReceiver {
@@ -2265,38 +2119,9 @@ mod tests {
         total_bytes: u64,
         complete_blocks: BTreeSet<u64>,
         blocks: BTreeMap<u64, BTreeMap<u32, Vec<u8>>>,
-    ) -> (SessionReceiver, mpsc::Receiver<Packet>) {
-        let cfg = LocalConfig {
-            node_id: RECEIVER_NODE_ID,
-            n_nodes: SOURCE_NODE_ID.max(RECEIVER_NODE_ID) + 1,
-            num_packet_processors: 1,
-            channel_capacity: 2048,
-            user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-            local_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            ..Default::default()
-        };
-        let processors = ProcessorHandle::new(cfg.clone());
-        processors
-            .update_routing_table(vec![RoutingTableEntry {
-                route_id: 1,
-                next_hops: vec![cfg.node_id],
-                src_node_id: cfg.node_id,
-                dst_node_id: SOURCE_NODE_ID,
-                forward_mode: RouteForwardingMode::Unicast,
-            }])
-            .await;
-
-        let route = crate::node::session::runtime::TransportRoute {
-            src_ip: RECEIVER_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            dst_ip: SOURCE_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            src_port: 4752,
-            dst_port: 5752,
-        };
-        let flow_id =
-            Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
-        let (packet_tx, packet_rx) = mpsc::channel(8);
-        processors.connect_user_space_sender(flow_id, packet_tx);
-        processors.sync_workers().await;
+    ) -> (SessionReceiver, Feedback) {
+        let (processors, route, packet_rx) =
+            test_link::capture(RECEIVER_NODE_ID, SOURCE_NODE_ID).await;
 
         let plan = BlockPlan::new(total_bytes, 8).expect("valid plan");
         let geometry = plan.symbol_geometry(4).expect("valid geometry");
@@ -2349,32 +2174,8 @@ mod tests {
         )
     }
 
-    async fn recv_plain_need(packet_rx: &mut mpsc::Receiver<Packet>) -> NeedReport {
-        let packet = timeout(Duration::from_secs(2), packet_rx.recv())
-            .await
-            .expect("timed out waiting for plain need")
-            .expect("packet capture closed unexpectedly");
-        let payload = packet
-            .tcp_payload()
-            .expect("plain need packet should include payload");
-        let (_, control) =
-            lossless_session::decode_control(payload).expect("plain need should decode");
-        let LosslessSessionControl::Need { report, .. } = control else {
-            panic!("unexpected control frame: {control:?}");
-        };
-        report
-    }
-
-    async fn recv_fec_need(packet_rx: &mut mpsc::Receiver<Packet>) -> NeedReport {
-        let packet = timeout(Duration::from_secs(2), packet_rx.recv())
-            .await
-            .expect("timed out waiting for fec need")
-            .expect("packet capture closed unexpectedly");
-        let payload = packet
-            .tcp_payload()
-            .expect("fec need packet should include payload");
-        let (_, control) =
-            lossless_session::decode_control(payload).expect("fec need should decode");
+    async fn recv_need(packet_rx: &mut Feedback) -> NeedReport {
+        let control = test_link::recv_control(packet_rx).await;
         let LosslessSessionControl::Need { report, .. } = control else {
             panic!("unexpected control frame: {control:?}");
         };

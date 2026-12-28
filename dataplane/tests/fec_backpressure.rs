@@ -20,7 +20,7 @@ use tokio::time::timeout;
 
 #[tokio::test]
 async fn non_fec_flow_not_starved() {
-    let mut capture = common::packet_capture(1, 2, 0, 0, 1, 8).await;
+    let mut capture = common::packet_capture(1, 2, 1, 8).await;
     let sid = 42;
     let route = capture.route();
     let cfg = SenderConfig {
@@ -55,11 +55,12 @@ async fn non_fec_flow_not_starved() {
 
     let manifest = common::recv_packet(&mut capture.packet_rx).await;
     assert!(matches!(
-        lossless_session::decode_control(manifest.tcp_payload().unwrap()),
+        lossless_session::decode_control(manifest.bytes()),
         Some((_, LosslessSessionControl::Manifest { .. }))
     ));
     let queue = WrrQueue::new(4);
-    let fec_flow = Packet::flow_id_from_parts(route.src_ip, 0, route.dst_ip, 0);
+    let fec_flow = Packet::flow_id_from_parts(route.src_ip, 0, route.dst_ip, 0) | u128::from(sid);
+    assert_eq!(manifest.flow_id, fec_flow);
     let other_flow = other().flow_id;
     queue.set_flow_weight(fec_flow, 2);
     queue.set_flow_weight(other_flow, 1);
@@ -67,8 +68,7 @@ async fn non_fec_flow_not_starved() {
     let mut received = Vec::new();
     for id in 0..8 {
         let packet = common::recv_packet(&mut capture.packet_rx).await;
-        let (_, symbol, bytes) =
-            lossless_session::decode_block_symbol(packet.tcp_payload().unwrap()).unwrap();
+        let (_, symbol, bytes) = lossless_session::decode_block_symbol(packet.bytes()).unwrap();
         assert_eq!((symbol.block_id, symbol.symbol_id), (0, id));
         assert_eq!(packet.lossless_fec_tree_id(), Some(symbol.tree_id));
         received.extend_from_slice(bytes);
@@ -86,7 +86,7 @@ async fn non_fec_flow_not_starved() {
 
     let done = common::recv_packet(&mut capture.packet_rx).await;
     assert!(matches!(
-        lossless_session::decode_control(done.tcp_payload().unwrap()),
+        lossless_session::decode_control(done.bytes()),
         Some((_, LosslessSessionControl::SourceDone { round_id: 0 }))
     ));
     tx.send(common::fec_status_frame(sid, 2, 0, NeedReport::Complete))

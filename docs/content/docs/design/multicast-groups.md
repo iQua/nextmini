@@ -53,7 +53,7 @@ The controller assigns path number `8388608 + group_id * 256 + tree_id`. Groups 
 
 When a lossless control frame has no `tree_id`, the source chooses the smallest installed tree ID for that source and group, including zero if available. Without a tree the source drops the packet. Each relay follows the path number in the header and keeps the incoming link scope. A control frame on the main link continues over the main link even when the selected path belongs to a tree.
 
-In the [lossless session protocol](/docs/config/lossless), the sender sends `Manifest` and `SourceDone` to the group without a tree ID. These packets follow the selected control tree. Receivers send `Ready` and `Need` back to the source by unicast.
+In the [lossless session protocol](/docs/config/lossless), the sender sends `Manifest` and `SourceDone` to the group without a tree ID. These frames use kind `0x88B5` with the session ID as the label. They follow the selected control tree over the main link even if the data link for that tree is stalled. Receivers send `Ready` and `Need` back to the source by unicast.
 
 ## Lifecycle at a glance
 

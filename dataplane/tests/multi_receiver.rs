@@ -19,13 +19,10 @@ const SOURCE_NODE_ID: usize = 31;
 const RECEIVER_A: usize = 32;
 const RECEIVER_B: usize = 33;
 const SESSION_ID: u64 = 0xA11C_E201;
-const SRC_PORT: u16 = 4720;
-const DST_PORT: u16 = 5720;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_completes_only_after_every_receiver_reports_complete() {
-    let mut harness =
-        common::packet_capture(SOURCE_NODE_ID, RECEIVER_A, SRC_PORT, DST_PORT, 1, 2048).await;
+    let mut harness = common::packet_capture(SOURCE_NODE_ID, RECEIVER_A, 1, 2048).await;
 
     let payload = Bytes::from_static(b"abcdefghijklmnopqrstuvwxyz123456");
     let sender_cfg = SenderConfig {
@@ -55,9 +52,7 @@ async fn sender_completes_only_after_every_receiver_reports_complete() {
 
     while block_ids.len() < 2 || !saw_source_done {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -133,9 +128,7 @@ async fn sender_completes_only_after_every_receiver_reports_complete() {
     let mut saw_second_eot = false;
     while retransmit_block_ids.len() < 2 || !saw_second_eot {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -186,15 +179,7 @@ async fn sender_completes_only_after_every_receiver_reports_complete() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_converges_after_staggered_multi_receiver_rounds() {
-    let mut harness = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_A,
-        SRC_PORT + 1,
-        DST_PORT + 1,
-        1,
-        2048,
-    )
-    .await;
+    let mut harness = common::packet_capture(SOURCE_NODE_ID, RECEIVER_A, 1, 2048).await;
 
     let payload = Bytes::from_static(b"abcdefghijklmnopqrstuvwx");
     let sender_cfg = SenderConfig {
@@ -226,9 +211,7 @@ async fn sender_converges_after_staggered_multi_receiver_rounds() {
 
     while initial_block_ids.len() < 3 || !saw_first_eot {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -276,9 +259,7 @@ async fn sender_converges_after_staggered_multi_receiver_rounds() {
     let mut saw_second_eot = false;
     while first_retransmit_block_ids.len() < 3 || !saw_second_eot {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -332,9 +313,7 @@ async fn sender_converges_after_staggered_multi_receiver_rounds() {
     let mut saw_third_eot = false;
     while second_retransmit_block_ids.is_empty() || !saw_third_eot {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -386,15 +365,7 @@ async fn sender_converges_after_staggered_multi_receiver_rounds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_starts_plain_retransmit_after_first_useful_need() {
-    let mut harness = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_A,
-        SRC_PORT + 10,
-        DST_PORT + 10,
-        1,
-        2048,
-    )
-    .await;
+    let mut harness = common::packet_capture(SOURCE_NODE_ID, RECEIVER_A, 1, 2048).await;
 
     let payload = Bytes::from_static(b"abcdefghijklmnopqrstuvwxyz123456");
     let session_id = SESSION_ID + 10;
@@ -424,9 +395,7 @@ async fn sender_starts_plain_retransmit_after_first_useful_need() {
     let mut block_ids = BTreeSet::new();
     while block_ids.len() < 2 || !saw_source_done {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -474,9 +443,7 @@ async fn sender_starts_plain_retransmit_after_first_useful_need() {
         .expect("receiver A missing report should enqueue");
 
     let retransmit_packet = common::recv_packet(&mut harness.packet_rx).await;
-    let retransmit_payload = retransmit_packet
-        .tcp_payload()
-        .expect("captured packet should include a TCP payload");
+    let retransmit_payload = retransmit_packet.bytes();
     let (_, data, _) =
         lossless_session::decode_block_data(retransmit_payload).expect("expected retransmit");
     assert_eq!(
@@ -502,9 +469,7 @@ async fn sender_starts_plain_retransmit_after_first_useful_need() {
         .expect("receiver B complete report should enqueue");
 
     let next_round_packet = common::recv_packet(&mut harness.packet_rx).await;
-    let next_round_payload = next_round_packet
-        .tcp_payload()
-        .expect("captured packet should include a TCP payload");
+    let next_round_payload = next_round_packet.bytes();
     let (_, next_round_control) =
         lossless_session::decode_control(next_round_payload).expect("expected next-round marker");
     assert_eq!(
@@ -533,15 +498,7 @@ async fn sender_starts_plain_retransmit_after_first_useful_need() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_resumes_same_round_plain_retransmit_when_late_need_arrives() {
     let receiver_c = RECEIVER_B + 1;
-    let mut harness = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_A,
-        SRC_PORT + 11,
-        DST_PORT + 11,
-        1,
-        2048,
-    )
-    .await;
+    let mut harness = common::packet_capture(SOURCE_NODE_ID, RECEIVER_A, 1, 2048).await;
 
     let payload = Bytes::from_static(b"abcdefghijklmnopqrstuvwxyz123456");
     let session_id = SESSION_ID + 11;
@@ -570,9 +527,7 @@ async fn sender_resumes_same_round_plain_retransmit_when_late_need_arrives() {
     let mut block_ids = BTreeSet::new();
     while block_ids.len() < 2 || !saw_source_done {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -616,9 +571,7 @@ async fn sender_resumes_same_round_plain_retransmit_when_late_need_arrives() {
         .expect("receiver A missing report should enqueue");
 
     let first_retransmit = common::recv_packet(&mut harness.packet_rx).await;
-    let first_retransmit_payload = first_retransmit
-        .tcp_payload()
-        .expect("captured packet should include a TCP payload");
+    let first_retransmit_payload = first_retransmit.bytes();
     let (_, first_data, _) =
         lossless_session::decode_block_data(first_retransmit_payload).expect("expected retransmit");
     assert_eq!(first_data.block_id, 0);
@@ -659,9 +612,7 @@ async fn sender_resumes_same_round_plain_retransmit_when_late_need_arrives() {
     let mut saw_round_one_source_done = false;
     while !saw_second_retransmit || !saw_round_one_source_done {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -700,15 +651,7 @@ async fn sender_resumes_same_round_plain_retransmit_when_late_need_arrives() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_ignores_future_and_stale_plain_need_rounds() {
-    let mut harness = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_A,
-        SRC_PORT + 12,
-        DST_PORT + 12,
-        1,
-        2048,
-    )
-    .await;
+    let mut harness = common::packet_capture(SOURCE_NODE_ID, RECEIVER_A, 1, 2048).await;
 
     let session_id = SESSION_ID + 12;
     let sender_cfg = SenderConfig {
@@ -736,9 +679,7 @@ async fn sender_ignores_future_and_stale_plain_need_rounds() {
     let mut block_ids = BTreeSet::new();
     while block_ids.len() < 2 || !saw_source_done {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -804,9 +745,7 @@ async fn sender_ignores_future_and_stale_plain_need_rounds() {
         .expect("current-round Need should enqueue");
 
     let retransmit = common::recv_packet(&mut harness.packet_rx).await;
-    let retransmit_payload = retransmit
-        .tcp_payload()
-        .expect("captured packet should include a TCP payload");
+    let retransmit_payload = retransmit.bytes();
     let (_, retransmit_data, _) =
         lossless_session::decode_block_data(retransmit_payload).expect("expected retransmit");
     assert_eq!(retransmit_data.block_id, 1);
@@ -822,9 +761,7 @@ async fn sender_ignores_future_and_stale_plain_need_rounds() {
         .expect("current-round completion should enqueue");
 
     let next_round = common::recv_packet(&mut harness.packet_rx).await;
-    let next_round_payload = next_round
-        .tcp_payload()
-        .expect("captured packet should include a TCP payload");
+    let next_round_payload = next_round.bytes();
     let (_, next_round_control) =
         lossless_session::decode_control(next_round_payload).expect("expected next round marker");
     assert_eq!(
@@ -874,15 +811,7 @@ async fn sender_ignores_future_and_stale_plain_need_rounds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_aborts_on_changed_same_round_plain_need_from_one_peer() {
-    let mut harness = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_A,
-        SRC_PORT + 2,
-        DST_PORT + 2,
-        1,
-        2048,
-    )
-    .await;
+    let mut harness = common::packet_capture(SOURCE_NODE_ID, RECEIVER_A, 1, 2048).await;
 
     let sender_cfg = SenderConfig {
         session: harness.session_config(SESSION_ID + 2, 16),
@@ -911,9 +840,7 @@ async fn sender_aborts_on_changed_same_round_plain_need_from_one_peer() {
     let mut block_ids = BTreeSet::new();
     while block_ids.len() < 2 || !saw_source_done {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include a TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {

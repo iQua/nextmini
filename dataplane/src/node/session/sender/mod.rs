@@ -530,9 +530,7 @@ impl SenderShared {
                 session_id: self.session.session_id,
                 tree_id: None,
                 src_ip: self.route.src_ip,
-                src_port: self.route.src_port,
                 dst_ip: self.route.dst_ip,
-                dst_port: self.route.dst_port,
             },
             &LosslessSessionControl::Manifest {
                 manifest: self.manifest.clone(),
@@ -553,9 +551,7 @@ impl SenderShared {
                 session_id: self.session.session_id,
                 tree_id: None,
                 src_ip: self.route.src_ip,
-                src_port: self.route.src_port,
                 dst_ip: self.route.dst_ip,
-                dst_port: self.route.dst_port,
             },
             &LosslessSessionControl::SourceDone { round_id },
         )
@@ -841,8 +837,6 @@ mod tests {
             route: TransportRoute {
                 src_ip: Ipv4Addr::new(10, 0, 0, 1),
                 dst_ip: Ipv4Addr::new(10, 0, 0, 2),
-                src_port: 1111,
-                dst_port: 2222,
             },
             pacing: None,
             receiver_ids: vec![22, 23],
@@ -877,9 +871,7 @@ mod tests {
             else {
                 panic!("expected a session packet");
             };
-            lossless_session::decode_control(packet.tcp_payload().unwrap())
-                .unwrap()
-                .1
+            lossless_session::decode_control(packet.bytes()).unwrap().1
         };
 
         assert!(matches!(
@@ -946,8 +938,6 @@ mod tests {
             route: TransportRoute {
                 src_ip: Ipv4Addr::new(10, 0, 0, 1),
                 dst_ip: Ipv4Addr::new(10, 0, 0, 2),
-                src_port: 1111,
-                dst_port: 2222,
             },
             pacing: None,
             receiver_ids: vec![22],
@@ -1015,8 +1005,6 @@ mod tests {
             route: TransportRoute {
                 src_ip: Ipv4Addr::new(10, 0, 0, 1),
                 dst_ip: Ipv4Addr::new(10, 0, 0, 2),
-                src_port: 1111,
-                dst_port: 2222,
             },
             processors: ProcessorHandle::new(LocalConfig {
                 node_id: 0,

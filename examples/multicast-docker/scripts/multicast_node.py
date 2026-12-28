@@ -77,8 +77,6 @@ def parse_args() -> argparse.Namespace:
         default=int(os.environ.get("SOURCE_NODE_ID", "1")),
     )
     parser.add_argument("--node-id", type=int, default=None)
-    parser.add_argument("--src-port", type=int, default=None)
-    parser.add_argument("--dst-port", type=int, default=None)
     parser.add_argument(
         "--receiver-ids",
         type=str,
@@ -430,8 +428,6 @@ def run_source(args: argparse.Namespace) -> None:
         receiver_ids,
         view,
         block_size=args.chunk_size,
-        src_port=args.src_port,
-        dst_port=args.dst_port,
     )
     log(f"Started lossless send session (session ID = {sid}).", args.quiet)
 
@@ -478,12 +474,7 @@ def run_receiver(args: argparse.Namespace) -> None:
         log("Starting reception...", args.quiet)
     recv_start_time = time.perf_counter()
 
-    sid = dataplane.receive_data(
-        group_id,
-        args.source_node_id,
-        src_port=args.src_port,
-        dst_port=args.dst_port,
-    )
+    sid = dataplane.receive_data(group_id, args.source_node_id)
 
     write_receiver_ready(args, local_node_id)
     log(f"Receiver ready file written for node {local_node_id}.", args.quiet)

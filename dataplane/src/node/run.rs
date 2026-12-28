@@ -117,6 +117,7 @@ impl Run {
             #[cfg(any(target_os = "linux", test))]
             Packets::Loose(packets) => {
                 let mut packet = packets.next()?;
+                packet.flow_id = self.flow_id;
                 packet.envelope = self.envelope;
                 Some(packet)
             }

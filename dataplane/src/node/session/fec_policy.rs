@@ -8,7 +8,7 @@ use nextmini_messages::lossless_session::{
 };
 
 use crate::node::config::LosslessConfig;
-use crate::node::packet::{LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE};
+use crate::node::packet::MAX_LOSSLESS_FRAME_SIZE;
 use crate::node::session::plan::{PlanError, SymbolGeometry};
 
 /// Errors reported before a sender session is started.
@@ -45,8 +45,7 @@ pub(super) fn validate_block_size(
     };
     match mode {
         LosslessSessionMode::Plain => {
-            let max =
-                MAX_FRAMED_PACKET_SIZE - LOSSLESS_TRANSPORT_OVERHEAD - block_data_frame_len(0);
+            let max = MAX_LOSSLESS_FRAME_SIZE - block_data_frame_len(0);
             if block_size > max {
                 return Err(too_large(max));
             }
@@ -59,10 +58,10 @@ pub(super) fn validate_block_size(
                         value: fec.symbols_per_block,
                     },
                     PlanError::SymbolSizeTooLarge => {
-                        let overhead = block_symbol_packet_len(0, LOSSLESS_TRANSPORT_OVERHEAD)
+                        let overhead = block_symbol_packet_len(0, 0)
                             .expect("fixed symbol headers fit in usize");
                         too_large(
-                            (MAX_FRAMED_PACKET_SIZE - overhead) * fec.symbols_per_block as usize,
+                            (MAX_LOSSLESS_FRAME_SIZE - overhead) * fec.symbols_per_block as usize,
                         )
                     }
                     PlanError::BlockSizeZero => {

@@ -46,23 +46,20 @@ impl LosslessUnicastFlowManager {
     /// Install controller-assigned flows that involve the local node.
     pub fn add_flows(&self, flows: Vec<Flow>) {
         for flow in flows {
-            // Compute deterministic session_id and client_port from Flow fields.
-            // Both sender and receiver compute the same values, enabling proper matching.
             let session_id = session_id_for_flow(&flow);
-            let client_port = client_port_for_flow(&flow, self.cfg.user_space_client_port);
 
             // Spin up whichever side matches the local node.
             if flow.src_node_id == self.cfg.node_id {
-                self.run_sender_flow(flow.clone(), session_id, client_port);
+                self.run_sender_flow(flow.clone(), session_id);
             }
             if flow.dst_node_id == self.cfg.node_id {
-                self.run_receiver_flow(flow.clone(), session_id, client_port);
+                self.run_receiver_flow(flow, session_id);
             }
         }
     }
 
     /// Start the sender side of one controller-assigned lossless flow.
-    fn run_sender_flow(&self, flow: Flow, session_id: SessionId, client_port: u16) {
+    fn run_sender_flow(&self, flow: Flow, session_id: SessionId) {
         // The controller might hand us duration-based flows that do not resolve
         // to a byte count; we skip those early so we do not start half-baked
         // sessions.
@@ -85,11 +82,14 @@ impl LosslessUnicastFlowManager {
                 (cfg.node_id as NodeId).ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
             let dst_ip =
                 (flow.dst_node_id as NodeId).ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
-            let src_port = client_port;
-            let dst_port = cfg.user_space_server_port;
             let data_bucket =
                 bucket_from_flow_rate(flow.flow_spec.flow_rate, &runtime_config.data_bucket);
-            let flow_id = flow_id_for_unicast(&cfg, &flow, src_port, dst_port);
+            let flow_id = flow_id_for_unicast(&cfg, &flow, session_id);
+            if let Err(err) = lossless_runtime.check_mode() {
+                warn!(flow_id, reason = %err, "Lossless sender start rejected");
+                flowstats.report_flow_finished(flow_id, flow.controller_id);
+                return;
+            }
 
             if let Some(route_id) = flow.route_id {
                 processors.pin_route_for_flow(flow_id, route_id);
@@ -111,12 +111,7 @@ impl LosslessUnicastFlowManager {
                 session_id,
                 block_size: runtime_config.default_block_size,
             };
-            let route = TransportRoute {
-                src_ip,
-                dst_ip,
-                src_port,
-                dst_port,
-            };
+            let route = TransportRoute { src_ip, dst_ip };
 
             let sender_cfg = SenderRequest {
                 session,
@@ -178,7 +173,7 @@ impl LosslessUnicastFlowManager {
     }
 
     /// Start the receiver side of one controller-assigned lossless flow.
-    fn run_receiver_flow(&self, flow: Flow, session_id: SessionId, client_port: u16) {
+    fn run_receiver_flow(&self, flow: Flow, session_id: SessionId) {
         let Some(_total_bytes) = flow_bytes(&flow) else {
             return;
         };
@@ -195,14 +190,7 @@ impl LosslessUnicastFlowManager {
                 (cfg.node_id as NodeId).ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
             let dst_ip =
                 (flow.src_node_id as NodeId).ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
-            let src_port = client_port;
-            let dst_port = cfg.user_space_server_port;
-            let route = TransportRoute {
-                src_ip,
-                dst_ip,
-                src_port,
-                dst_port,
-            };
+            let route = TransportRoute { src_ip, dst_ip };
 
             let receiver_cfg = ReceiverRequest {
                 session_id,
@@ -245,16 +233,6 @@ fn session_id_for_flow(flow: &Flow) -> SessionId {
     raw | 0x8000_0000_0000_0000
 }
 
-/// Generates a deterministic client port from Flow fields.
-/// Both sender and receiver compute the same port, ensuring ACKs are routed correctly.
-/// Uses controller_id directly (not hashed) since it's unique per flow.
-fn client_port_for_flow(flow: &Flow, base_port: u16) -> u16 {
-    // controller_id is unique per flow from the controller, use it directly
-    // to guarantee unique ports for concurrent flows.
-    let offset = flow.controller_id.unwrap_or(0) as u16;
-    base_port.wrapping_add(offset)
-}
-
 /// Converts user-visible flow specs into the exact number of bytes the runtime
 /// should push across the wire.
 fn flow_bytes(flow: &Flow) -> Option<u64> {
@@ -292,9 +270,7 @@ fn bucket_from_flow_rate(
     }
 }
 
-/// Encodes the 5-tuple identifying a unicast flow into the 128-bit identifier
-/// expected by the dataplane processor.
-fn flow_id_for_unicast(cfg: &LocalConfig, flow: &Flow, src_port: u16, dst_port: u16) -> FlowId {
+fn flow_id_for_unicast(cfg: &LocalConfig, flow: &Flow, session_id: SessionId) -> FlowId {
     let src_ip = flow
         .src_node_id
         .ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
@@ -302,7 +278,7 @@ fn flow_id_for_unicast(cfg: &LocalConfig, flow: &Flow, src_port: u16, dst_port: 
         .dst_node_id
         .ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
 
-    Packet::flow_id_from_parts(src_ip, src_port, dst_ip, dst_port)
+    Packet::lossless_flow_id(src_ip, dst_ip, session_id)
 }
 
 #[cfg(test)]
@@ -333,9 +309,14 @@ mod tests {
     }
 
     #[test]
-    fn client_port_for_flow_uses_controller_id_offset() {
-        let flow = lossless_flow(FlowLen::Bytes(1));
-        assert_eq!(client_port_for_flow(&flow, 4000), 4017);
+    fn lossless_app_flow_id_contains_both_addresses_and_the_full_session() {
+        let flow = lossless_flow(FlowLen::Bytes(4096));
+        let session = session_id_for_flow(&flow);
+        let cfg = LocalConfig::default();
+        assert_eq!(
+            flow_id_for_unicast(&cfg, &flow, session),
+            0xc0a8_0003_c0a8_0007_0000_0000_0000_0000 | u128::from(session),
+        );
     }
 
     #[test]

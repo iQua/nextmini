@@ -10,8 +10,8 @@ use bytes::Bytes;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use nextmini_messages::TokenBucketSpec;
 use nextmini_messages::lossless_session::{self, LosslessSessionControl, LosslessSessionManifest};
+use nextmini_messages::{OperatingMode, TokenBucketSpec};
 
 use crate::node::config::LosslessConfig;
 use crate::node::processor::ProcessorHandle;
@@ -32,17 +32,11 @@ pub struct SessionConfig {
     pub block_size: usize,
 }
 
-/// Precomputed transport envelope used for outbound lossless session frames.
+/// The processor uses these addresses to select a path for the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransportRoute {
-    /// Local source IP address for the synthetic TCP wrapper.
     pub src_ip: Ipv4Addr,
-    /// Remote destination IP address for the synthetic TCP wrapper.
     pub dst_ip: Ipv4Addr,
-    /// Local TCP source port used for outbound frames.
-    pub src_port: u16,
-    /// Remote TCP destination port used for outbound frames.
-    pub dst_port: u16,
 }
 
 /// Local tree-striping settings for Cloudcast mode.
@@ -209,6 +203,7 @@ pub struct ReceiverConfig {
 /// Handle for interacting with the background lossless runtime actor.
 #[derive(Clone, Debug)]
 pub struct LosslessRuntimeHandle {
+    mode: OperatingMode,
     message_sender: mpsc::Sender<LosslessRuntimeMessage>,
 }
 
@@ -222,6 +217,7 @@ struct SessionEntry {
 impl LosslessRuntimeHandle {
     /// Spawn a new runtime actor bound to the provided processor handle.
     pub fn new(processors: ProcessorHandle, config: LosslessConfig) -> Self {
+        let mode = processors.config().operating_mode;
         let (message_sender, message_receiver) = mpsc::channel(config.runtime_message_capacity);
         let runtime =
             LosslessRuntime::new(processors, config, message_sender.clone(), message_receiver);
@@ -231,7 +227,18 @@ impl LosslessRuntimeHandle {
             runtime.run().await;
         });
 
-        Self { message_sender }
+        Self {
+            mode,
+            message_sender,
+        }
+    }
+
+    /// Check before opening an output file or allocating a transfer buffer.
+    pub fn check_mode(&self) -> Result<(), StartError> {
+        if self.mode == OperatingMode::Max {
+            return Err(StartError::MaxMode);
+        }
+        Ok(())
     }
 
     /// Start a sender task after deriving and validating its manifest.
@@ -239,6 +246,7 @@ impl LosslessRuntimeHandle {
         &self,
         cfg: SenderRequest,
     ) -> Result<LosslessSessionHandle, StartError> {
+        self.check_mode()?;
         let (reply_tx, reply_rx) = oneshot::channel();
 
         if self
@@ -263,6 +271,7 @@ impl LosslessRuntimeHandle {
         &self,
         cfg: ReceiverRequest,
     ) -> Result<LosslessSessionHandle, StartError> {
+        self.check_mode()?;
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .message_sender
@@ -370,9 +379,13 @@ impl LosslessRuntime {
 
     /// Forward one inbound frame to the matching session task.
     async fn deliver_frame(&mut self, session: SessionId, frame: InboundFrame) {
-        if let Some(header) = lossless_session::peek_header(&frame.bytes)
-            && header.version != lossless_session::LOSSLESS_SESSION_VERSION
-        {
+        let Some(header) = lossless_session::peek_header(&frame.bytes) else {
+            return;
+        };
+        if header.session_id != session {
+            return;
+        }
+        if header.version != lossless_session::LOSSLESS_SESSION_VERSION {
             warn!(
                 session_id = session,
                 wire_session_id = header.session_id,
@@ -385,7 +398,8 @@ impl LosslessRuntime {
             return;
         }
 
-        match self.deliver_live_receiver(session, frame).await {
+        let control = header.kind == lossless_session::LosslessSessionKind::Control as u8;
+        match self.deliver_live_receiver(session, frame, control).await {
             LiveDeliveryOutcome::Delivered => {}
             LiveDeliveryOutcome::Closed(frame) => {
                 if self.replay_completed_receiver(session, &frame).await {
@@ -656,9 +670,7 @@ impl LosslessRuntime {
                         session_id: session,
                         tree_id: None,
                         src_ip: route.src_ip,
-                        src_port: route.src_port,
                         dst_ip: route.dst_ip,
-                        dst_port: route.dst_port,
                     },
                     &LosslessSessionControl::Need {
                         round_id,
@@ -689,9 +701,7 @@ impl LosslessRuntime {
                         session_id: session,
                         tree_id: None,
                         src_ip: route.src_ip,
-                        src_port: route.src_port,
                         dst_ip: route.dst_ip,
-                        dst_port: route.dst_port,
                     },
                     &LosslessSessionControl::Need {
                         round_id,
@@ -708,14 +718,13 @@ impl LosslessRuntime {
         &self,
         session: SessionId,
         frame: InboundFrame,
+        control: bool,
     ) -> LiveDeliveryOutcome {
         let Some(entry) = self.sessions.get(&session) else {
             return LiveDeliveryOutcome::Missing(frame);
         };
 
-        let inbox = if lossless_session::peek_header(&frame.bytes).is_some_and(|header| {
-            header.kind == lossless_session::LosslessSessionKind::Control as u8
-        }) {
+        let inbox = if control {
             entry.control_inbox.clone()
         } else if let Some(data_inbox) = &entry.data_inbox {
             data_inbox.clone()
@@ -875,7 +884,6 @@ enum LiveDeliveryOutcome {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
     use std::time::Duration;
 
     use tokio::sync::watch;
@@ -885,12 +893,110 @@ mod tests {
     use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
 
     use super::*;
-    use crate::node::NodeIdExt;
     use crate::node::config::LocalConfig;
     use crate::node::packet::Packet;
+    use crate::node::session::test_link::{self, Feedback};
 
     const SOURCE_NODE_ID: usize = 61;
     const RECEIVER_NODE_ID: usize = 62;
+
+    #[tokio::test]
+    async fn lossless_source_and_relay_preserve_the_frame_for_the_receiver() {
+        use crate::node::header::{Header, TEST_HEADER};
+        use crate::node::network::scope::TransportScope;
+
+        let mut processors = ProcessorHandle::new(LocalConfig {
+            node_id: 2,
+            num_packet_processors: 1,
+            channel_backpressure: false,
+            ..Default::default()
+        });
+        processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 1,
+                src_node_id: 1,
+                dst_node_id: 2,
+                next_hops: vec![2],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        let (message_sender, mut inbox) = mpsc::channel(2);
+        processors.connect_lossless_handle(LosslessRuntimeHandle {
+            mode: OperatingMode::Normal,
+            message_sender,
+        });
+        processors.sync_workers().await;
+        let header = Header {
+            kind: 0x88b5,
+            ..TEST_HEADER
+        };
+        let bytes = Bytes::from(lossless_session::encode_block_data(header.label, 1, b"raw"));
+        let packet = Packet::from_link(header, TransportScope::Default, bytes.clone());
+        processors
+            .process_packets(vec![packet.clone(), packet])
+            .await;
+        for _ in 0..2 {
+            let Some(LosslessRuntimeMessage::Deliver { session, frame }) =
+                timeout(Duration::from_secs(1), inbox.recv()).await.unwrap()
+            else {
+                panic!("expected a lossless frame");
+            };
+            assert_eq!(session, header.label);
+            assert_eq!(frame.peer_id, Some(1));
+            assert_eq!(frame.bytes, bytes);
+            assert_eq!(frame.bytes.as_ptr(), bytes.as_ptr());
+        }
+    }
+
+    #[tokio::test]
+    async fn max_mode_refuses_lossless_senders_and_receivers_at_start() {
+        let cfg = LocalConfig {
+            operating_mode: nextmini_messages::OperatingMode::Max,
+            ..Default::default()
+        };
+        let runtime = LosslessRuntimeHandle::new(
+            ProcessorHandle::new(cfg.clone()),
+            cfg.lossless_runtime_config,
+        );
+        let route = TransportRoute {
+            src_ip: [192, 168, 0, 1].into(),
+            dst_ip: [192, 168, 0, 2].into(),
+        };
+        let sender = runtime
+            .start_sender(SenderRequest {
+                session: SessionConfig {
+                    session_id: 1,
+                    block_size: 8500,
+                },
+                route,
+                pacing: None,
+                receiver_ids: vec![2],
+                total_bytes: 1,
+                source_buffer: Bytes::from_static(b"x"),
+                ready_grace_ms: 100,
+                peer_report_timeout_ms: 100,
+            })
+            .await;
+        let receiver = runtime
+            .start_receiver(ReceiverRequest {
+                session_id: 2,
+                route,
+                local_node_id: 1,
+                sink_buffer: None,
+                sink_file: None,
+                progress: None,
+            })
+            .await;
+        for start in [sender, receiver] {
+            let error = start
+                .expect_err("max mode accepted a lossless session")
+                .to_string();
+            assert!(
+                error.contains("max mode") && error.contains("lossless"),
+                "{error}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn deliver_frame_falls_back_to_completed_plain_receiver_on_source_done() {
@@ -936,7 +1042,7 @@ mod tests {
             .await;
 
         abort_task.abort();
-        assert_plain_complete(&mut packet_rx).await;
+        assert_complete_for_round(&mut packet_rx, 0).await;
     }
 
     #[tokio::test]
@@ -966,7 +1072,7 @@ mod tests {
                 },
             )
             .await;
-        assert_fec_complete(&mut packet_rx).await;
+        assert_complete_for_round(&mut packet_rx, 0).await;
 
         runtime
             .deliver_frame(
@@ -981,7 +1087,7 @@ mod tests {
                 },
             )
             .await;
-        assert_fec_complete(&mut packet_rx).await;
+        assert_complete_for_round(&mut packet_rx, 0).await;
     }
 
     #[tokio::test]
@@ -1011,7 +1117,7 @@ mod tests {
                 },
             )
             .await;
-        assert_fec_complete_for_round(&mut packet_rx, 2).await;
+        assert_complete_for_round(&mut packet_rx, 2).await;
         assert_eq!(
             runtime.completed_receivers.get(&session_id),
             Some(&CompletedReceiverReplay::Fec {
@@ -1063,7 +1169,7 @@ mod tests {
                 },
             )
             .await;
-        assert_fec_complete_for_round(&mut packet_rx, 2).await;
+        assert_complete_for_round(&mut packet_rx, 2).await;
         assert_eq!(
             runtime.completed_receivers.get(&session_id),
             Some(&CompletedReceiverReplay::Fec {
@@ -1122,7 +1228,7 @@ mod tests {
                 },
             )
             .await;
-        assert_plain_complete_for_round(&mut packet_rx, 1).await;
+        assert_complete_for_round(&mut packet_rx, 1).await;
 
         runtime
             .deliver_frame(
@@ -1264,7 +1370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deliver_frame_drops_unsupported_version_before_dispatch() {
+    async fn deliver_frame_drops_unsupported_version_and_mismatched_session_before_dispatch() {
         let (mut runtime, _packet_rx, _route) = test_runtime().await;
         let session_id = 0xA11C_E405;
         let (inbox, mut inbox_rx) = mpsc::channel(1);
@@ -1286,59 +1392,27 @@ mod tests {
         let mut bytes =
             lossless_session::encode_control(session_id, &LosslessSessionControl::Ready);
         bytes[4] = lossless_session::LOSSLESS_SESSION_VERSION - 1;
-
-        runtime
-            .deliver_frame(
-                session_id,
-                InboundFrame {
-                    bytes: bytes.into(),
-                    peer_id: Some(SOURCE_NODE_ID),
-                },
-            )
-            .await;
-
+        let mismatch =
+            lossless_session::encode_control(session_id + 1, &LosslessSessionControl::Ready);
+        for bytes in [bytes, mismatch] {
+            runtime
+                .deliver_frame(
+                    session_id,
+                    InboundFrame {
+                        bytes: bytes.into(),
+                        peer_id: Some(SOURCE_NODE_ID),
+                    },
+                )
+                .await;
+            assert!(inbox_rx.try_recv().is_err());
+        }
         abort_task.abort();
-        assert!(
-            timeout(Duration::from_millis(100), inbox_rx.recv())
-                .await
-                .is_err(),
-            "unsupported-version frames should be dropped before session delivery"
-        );
     }
 
-    async fn test_runtime() -> (LosslessRuntime, mpsc::Receiver<Packet>, TransportRoute) {
-        let cfg = LocalConfig {
-            node_id: RECEIVER_NODE_ID,
-            n_nodes: SOURCE_NODE_ID.max(RECEIVER_NODE_ID) + 1,
-            num_packet_processors: 1,
-            channel_capacity: 2048,
-            user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-            local_netmask: Ipv4Addr::new(255, 255, 255, 0),
-            ..Default::default()
-        };
-        let processors = ProcessorHandle::new(cfg.clone());
-        processors
-            .update_routing_table(vec![RoutingTableEntry {
-                route_id: 1,
-                next_hops: vec![cfg.node_id],
-                src_node_id: cfg.node_id,
-                dst_node_id: SOURCE_NODE_ID,
-                forward_mode: RouteForwardingMode::Unicast,
-            }])
-            .await;
-
-        let route = TransportRoute {
-            src_ip: RECEIVER_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            dst_ip: SOURCE_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-            src_port: 4760,
-            dst_port: 5760,
-        };
-        let flow_id =
-            Packet::flow_id_from_parts(route.src_ip, route.src_port, route.dst_ip, route.dst_port);
-        let (packet_tx, packet_rx) = mpsc::channel(8);
-        processors.connect_user_space_sender(flow_id, packet_tx);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
+    async fn test_runtime() -> (LosslessRuntime, Feedback, TransportRoute) {
+        let (processors, route, packet_rx) =
+            test_link::capture(RECEIVER_NODE_ID, SOURCE_NODE_ID).await;
+        let cfg = LocalConfig::default();
         let (message_sender, message_receiver) =
             mpsc::channel(cfg.lossless_runtime_config.runtime_message_capacity);
         (
@@ -1353,48 +1427,9 @@ mod tests {
         )
     }
 
-    async fn assert_plain_complete(packet_rx: &mut mpsc::Receiver<Packet>) {
-        assert_plain_complete_for_round(packet_rx, 0).await;
-    }
-
-    async fn assert_plain_complete_for_round(
-        packet_rx: &mut mpsc::Receiver<Packet>,
-        round_id: u32,
-    ) {
-        let packet = tokio::time::timeout(Duration::from_secs(2), packet_rx.recv())
-            .await
-            .expect("timed out waiting for replayed plain status")
-            .expect("packet capture closed unexpectedly");
-        let payload = packet
-            .tcp_payload()
-            .expect("plain status packet should include payload");
-        let (_, control) =
-            lossless_session::decode_control(payload).expect("plain status should decode");
+    async fn assert_complete_for_round(packet_rx: &mut Feedback, round_id: u32) {
         assert_eq!(
-            control,
-            LosslessSessionControl::Need {
-                round_id,
-                report: NeedReport::Complete,
-            }
-        );
-    }
-
-    async fn assert_fec_complete(packet_rx: &mut mpsc::Receiver<Packet>) {
-        assert_fec_complete_for_round(packet_rx, 0).await;
-    }
-
-    async fn assert_fec_complete_for_round(packet_rx: &mut mpsc::Receiver<Packet>, round_id: u32) {
-        let packet = tokio::time::timeout(Duration::from_secs(2), packet_rx.recv())
-            .await
-            .expect("timed out waiting for replayed fec status")
-            .expect("packet capture closed unexpectedly");
-        let payload = packet
-            .tcp_payload()
-            .expect("fec status packet should include payload");
-        let (_, control) =
-            lossless_session::decode_control(payload).expect("fec status should decode");
-        assert_eq!(
-            control,
+            test_link::recv_control(packet_rx).await,
             LosslessSessionControl::Need {
                 round_id,
                 report: NeedReport::Complete,

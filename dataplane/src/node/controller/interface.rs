@@ -903,7 +903,7 @@ mod tests {
 
     use super::*;
     use crate::node::network::scope::TransportScope;
-    use crate::node::packet::{LosslessTransportMeta, Packet};
+    use crate::node::packet::Packet;
     use crate::node::scheduler::sched::{SchedulerHandle, SchedulerReaderMessage};
     use crate::node::session::runtime::{SenderRequest, SessionConfig, TransportRoute};
 
@@ -1374,16 +1374,12 @@ mod tests {
         receiver.handle_local_event(initial_ready_event).await;
         assert!(receiver.lossless_topology_ready);
 
-        let parked_packet = Packet::build_ipv4_tcp_packet_with_lossless_meta(
+        let parked_packet = Packet::lossless(
             config.user_space_address,
-            45000,
             group_ip,
-            46000,
-            Some(LosslessTransportMeta {
-                session_id: SESSION_ID,
-                tree_id: Some(0),
-            }),
-            b"park",
+            SESSION_ID,
+            Some(0),
+            b"park".to_vec(),
         );
         for _ in 0..4 {
             processors.process_packet(parked_packet.clone()).await;
@@ -1422,8 +1418,6 @@ mod tests {
                 route: TransportRoute {
                     src_ip: config.user_space_address,
                     dst_ip: group_ip,
-                    src_port: 45000,
-                    dst_port: 46000,
                 },
                 pacing: None,
                 receiver_ids: vec![RECEIVER_NODE_ID],
@@ -1492,9 +1486,7 @@ mod tests {
             panic!("expected a single packet");
         };
         assert!(matches!(
-            manifest
-                .tcp_payload()
-                .and_then(lossless_session::decode_control),
+            lossless_session::decode_control(manifest.bytes()),
             Some((_, LosslessSessionControl::Manifest { .. }))
         ));
 

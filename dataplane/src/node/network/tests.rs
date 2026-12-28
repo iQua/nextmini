@@ -924,10 +924,14 @@ async fn link_writer_counts_and_discards_unrouted_packets() {
 
 #[tokio::test]
 async fn largest_lossless_frame_crosses_tcp_and_quic_links() {
-    use crate::node::packet::LosslessTransportMeta;
     use crate::node::processor::ProcessorPacket;
 
-    for protocol in [Protocol::Tcp, Protocol::Quic] {
+    for protocol in [Protocol::Tcp, Protocol::Quic, Protocol::Udp] {
+        let size = if matches!(protocol, Protocol::Udp) {
+            9_000
+        } else {
+            65_479
+        };
         let (mut a, _) = Node::bind(1, protocol.clone()).await;
         let (mut b, server) = Node::bind(2, protocol).await;
         let _server = AbortOnDropHandle::new(tokio::spawn(server));
@@ -948,29 +952,22 @@ async fn largest_lossless_frame_crosses_tcp_and_quic_links() {
             .await;
         b.processors.sync_workers().await;
 
-        let packet = Packet::build_ipv4_tcp_packet_with_lossless_meta(
-            b.address(),
-            42,
-            a.address(),
-            44,
-            Some(LosslessTransportMeta {
-                session_id: 321,
-                tree_id: None,
-            }),
-            &vec![42; 65_479],
-        );
-        assert_eq!(packet.packet_size, 65535);
+        let frame =
+            nextmini_messages::lossless_session::encode_block_data(321, 0, &vec![42; size - 28]);
+        let packet = Packet::lossless(b.address(), a.address(), 321, None, frame);
+        assert_eq!(packet.packet_size, size);
         b.processors.process_packet(packet.clone()).await;
         let Some(ProcessorPacket::ProcessPacket(got)) =
             timeout(WAIT, packets.recv()).await.unwrap()
         else {
             panic!("missing frame")
         };
-        assert_eq!(got.packet_size, 65535);
+        assert_eq!(got.packet_size, size);
         let h = got.envelope.header.unwrap();
+        assert_eq!(h.label, 321);
         assert_eq!(
             (h.kind, h.path, h.hops, h.source, h.destination),
-            (0x800, 41, 64, 2, 1)
+            (0x88b5, 41, 64, 2, 1)
         );
         assert_eq!(got.envelope.scope, TransportScope::Default);
         assert_eq!(got.bytes(), packet.bytes());

@@ -4,7 +4,7 @@ use nextmini_messages::lossless_session::{
     LosslessSessionBlockSymbol, LosslessSessionMode, NeedBlock, NeedReport, max_fec_need_blocks,
 };
 
-use crate::node::packet::{LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE};
+use crate::node::packet::MAX_LOSSLESS_FRAME_SIZE;
 use crate::node::session::fec as session_fec;
 use crate::node::session::fec::{BlockParams, Decoder};
 use crate::node::session::plan::SymbolGeometry;
@@ -96,7 +96,7 @@ impl FecReceiver {
     /// Build receiver-side FEC state from the negotiated symbol geometry.
     pub(super) fn new(geometry: SymbolGeometry) -> Self {
         assert_eq!(
-            max_fec_need_blocks(MAX_FRAMED_PACKET_SIZE, LOSSLESS_TRANSPORT_OVERHEAD),
+            max_fec_need_blocks(MAX_LOSSLESS_FRAME_SIZE, 0),
             Some(6545),
             "FEC Need sizing must match the lossless packet envelope"
         );
@@ -228,7 +228,7 @@ impl FecReceiver {
             return Some(NeedReport::Complete);
         }
         let mut blocks = Vec::new();
-        let max_blocks = max_fec_need_blocks(MAX_FRAMED_PACKET_SIZE, LOSSLESS_TRANSPORT_OVERHEAD)
+        let max_blocks = max_fec_need_blocks(MAX_LOSSLESS_FRAME_SIZE, 0)
             .expect("lossless transport must fit a FEC Need frame");
         for block_id in 0..plan.total_blocks() {
             if shared.complete_blocks.contains(&block_id) {

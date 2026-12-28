@@ -342,8 +342,6 @@ class Trainer:
             receiver_ids,
             view,
             block_size=config.CHUNK_SIZE,
-            src_port=config.TRAINER_PORT,
-            dst_port=config.WORKER_BASE_PORT # All workers listen on BASE_PORT for multicast
         )
         
         print(f"Waiting for multicast transfer (SID={sid})...")
@@ -521,8 +519,6 @@ class Trainer:
             receiver_ids,
             view,
             block_size=config.CHUNK_SIZE,
-            src_port=config.TRAINER_PORT,
-            dst_port=config.WORKER_BASE_PORT
         )
         
         ok = self.dataplane.lossless_wait(sid, timeout_ms=config.MULTICAST_TIMEOUT_MS)
@@ -579,17 +575,11 @@ class Trainer:
                 rollout_sizes[i] = size
 
                 worker_node_id = self.worker_connections[i]['node_id']
-                worker_port = self.worker_connections[i]['port']
                 rollout_group_id = config.rollout_group_id(worker_node_id)
 
                 try:
                     # IMPORTANT: Register receiver FIRST, before signaling worker
-                    sid = self.dataplane.receive_data(
-                        rollout_group_id,
-                        worker_node_id,
-                        src_port=worker_port,
-                        dst_port=config.TRAINER_PORT,
-                    )
+                    sid = self.dataplane.receive_data(rollout_group_id, worker_node_id)
 
                     # Now signal worker that we're ready to receive
                     self.send_to_worker(i, {"type": "READY_FOR_ROLLOUT_DATA"})

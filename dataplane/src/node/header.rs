@@ -1,6 +1,7 @@
 use byteorder::{BigEndian, ByteOrder};
 
 pub const IPV4: u16 = 0x0800;
+pub const LOSSLESS: u16 = 0x88b5;
 pub const CONTROL: u16 = 0x88b6;
 pub const PROBE: u8 = 1;
 

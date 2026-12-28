@@ -10,7 +10,7 @@ use nextmini_messages::lossless_session::{
     LosslessSessionMode, NeedReport,
 };
 
-use crate::node::packet::{LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE};
+use crate::node::packet::MAX_LOSSLESS_FRAME_SIZE;
 use crate::node::session::fec_policy;
 
 use crate::node::session::runtime::{
@@ -44,7 +44,7 @@ impl InboundFrame {
         &self,
         manifest: Option<&LosslessSessionManifest>,
     ) -> Option<ValidatedFrame<'_>> {
-        if self.bytes.len() > MAX_FRAMED_PACKET_SIZE - LOSSLESS_TRANSPORT_OVERHEAD {
+        if self.bytes.len() > MAX_LOSSLESS_FRAME_SIZE {
             return None;
         }
         if let Some((_, control)) = lossless_session::decode_control(&self.bytes) {
@@ -173,6 +173,7 @@ impl LosslessSessionHandle {
 /// Errors returned when starting a sender or receiver session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartError {
+    MaxMode,
     RuntimeChannelClosed,
     SessionAlreadyActive { session_id: SessionId },
     Preflight(PreflightError),
@@ -187,6 +188,7 @@ impl From<PreflightError> for StartError {
 impl Display for StartError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::MaxMode => f.write_str("max mode does not support lossless transfers"),
             Self::RuntimeChannelClosed => {
                 write!(
                     f,

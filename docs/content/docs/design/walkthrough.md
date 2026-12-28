@@ -156,7 +156,7 @@ pub struct Flow {
     pub flow_spec: FlowSpec,
 }
 
-/// The specification of a user-space TCP flow.
+/// The specification of a controller-managed flow.
 #[derive(Serialize, PartialEq, Debug, Clone, Copy)]
 pub struct FlowSpec {
     pub flow_len: FlowLen,
@@ -1335,11 +1335,11 @@ On standalone Linux nodes, `home.rs` starts one thread per QUIC socket. Dialing 
 In `processor.rs`, a watch channel belongs to one node. The newest established link picks the thread for all its lanes. Losing that link leaves the lanes running there until the next link opens. Each lane moves between messages. In `local/socket.rs`, readers and writers follow the lanes and move independently to the node's one TUN thread at 64 packets in 1 ms. An actor returns to the lanes when it handles fewer than 64 packets in 100 ms. See [QUIC threads on Linux](/docs/design/dataplane#quic-threads-on-linux).
 
 1. **Read from the application.** In `local/interface.rs`, `LocalInterfaceHandle` starts a reader and a writer for each TUN queue. On Linux, `local/reader_tso.rs` can receive several packets in one read. Each reader [remembers recent TCP flow starts](/docs/design/dataplane#local-delivery-and-max-mode) across reads and reports every FIN or RST immediately.
-2. **Select a processor.** In `processor.rs`, `ProcessorHandle` sends consecutive packets on the same path to the same sequential lane. With backpressure off, `run.rs` lets them travel together in a run that reserves one channel slot per eight packets, rounded up. In [max mode](/docs/design/dataplane#max-mode), the connector receives individual packets.
+2. **Select a processor.** In `processor.rs`, `ProcessorHandle` sends consecutive packets on the same path to the same sequential lane. With backpressure off, `run.rs` lets them travel together in a run that reserves one channel slot per eight packets, rounded up. In [max mode](/docs/design/dataplane#max-mode), the connector receives individual remote IPv4 packets. Lossless frames stay on the processor lanes.
 3. **Forward to the next hop.** The source selects a path in `route.rs` and writes its endpoints, label and 64 hops into the header. A relay checks the endpoints against that path number and subtracts one hop before forwarding. A run with one remote next hop can travel intact to its scheduler. For multicast with several next hops, the processor handles each packet separately and sends one copy to each hop.
 4. **Schedule the packets.** In `scheduler/reader.rs`, the reader takes a run apart before applying the drop policy and inserting packets into the FIFO or weighted round-robin queue. In `scheduler/writer.rs`, the writer sends at most 256 packets per turn, or 32 when a rate limit applies.
 5. **Cross the QUIC link.** In `network/quic.rs`, the writer sends a four-byte length, a [28-byte header](/docs/design/dataplane#link-records) and the inner packet. The receiving node uses `RunFinder` in `network/framing.rs` to find complete packets in the stream. A packet can span reads. Equal headers let the reader group packets into a run. A relay uses the path number from the header even if its own choice for that flow differs.
-6. **Deliver to the application.** At the last node the processor checks both inner addresses against the selected path. Packets for the local TUN address go to the writer chosen by the flow hash. On Linux, `local/writer_tso.rs` merges compatible consecutive packets. If the kernel rejects a merged write with `EINVAL`, the writer sends subsequent packets separately on that queue. It cannot tell which packets in the failed write reached the kernel, so it never retries that write.
+6. **Deliver to the application.** At the last node the processor checks both inner IPv4 addresses against the selected path. Packets for the local TUN address go to the writer chosen by the flow hash. On Linux, `local/writer_tso.rs` merges compatible consecutive packets. If the kernel rejects a merged write with `EINVAL`, the writer sends subsequent packets separately on that queue. It cannot tell which packets in the failed write reached the kernel, so it never retries that write.
 
 To find the handoffs in the current checkout, run this from the repository root.
 
@@ -1347,7 +1347,7 @@ To find the handoffs in the current checkout, run this from the repository root.
 rg -n 'process_run|send_run|write_run|RunFinder|try_reserve_many' dataplane/src/node
 ```
 
-### Step 9: covers specialized paths.
+### Step 9. Follow user-space TCP and lossless transfers
 
 - The Max mode connector (`connector.rs`) assigns packets and incoming connections to flows. Each flow has a task that owns its connections, so the connector never waits for a node that is down. A relay's task joins two connections. The rules for closing them are under [Max mode](/docs/design/dataplane#max-mode).
 - Each endpoint of a controller-installed TCP flow runs in its own Tokio task.
@@ -1396,299 +1396,30 @@ virtual-time recovery tests in `tcp/tests/`.
 
 #### Lossless runtime
 
-```bash
-sed -n '1,280p' dataplane/src/node/session/runtime.rs
-```
+Start with `dataplane/src/node/session/runtime.rs`. Both roles call `LosslessRuntimeHandle::check_mode` before requesting a session. Max mode returns `StartError::MaxMode`. The runtime owns the active sessions and delivers control and data to their respective inboxes.
 
 ```rust
-use std::net::Ipv4Addr;
-use std::sync::Arc;
-
-use ahash::AHashMap;
-use bytes::Bytes;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
-use tracing::warn;
-
-use nextmini_messages::TokenBucketSpec;
-use nextmini_messages::lossless_session::{FecCapabilities, FecManifest};
-
-use crate::node::config::LosslessConfig;
-use crate::node::processor::ProcessorHandle;
-use crate::node::session::api::{Command, InboundFrame, SessionId};
-use crate::node::session::{fec_policy, receiver, sender};
-
-pub use crate::node::session::fec_policy::PreflightError;
-
-/// Shared per-session settings.
-#[derive(Clone, Debug)]
-pub struct SessionConfig {
-    pub session_id: SessionId,
-    pub block_size: usize,
-}
-
-/// Precomputed transport envelope used for data/control traffic.
-#[derive(Clone, Debug)]
 pub struct TransportRoute {
     pub src_ip: Ipv4Addr,
     pub dst_ip: Ipv4Addr,
-    pub src_port: u16,
-    pub dst_port: u16,
 }
-
-/// Sender-only configuration (fan-out, source path, pacing, ready grace, etc.).
-#[derive(Clone, Debug)]
-pub struct SenderRequest {
-    pub session: SessionConfig,
-    pub route: TransportRoute,
-    pub pacing: Option<TokenBucketSpec>,
-    pub receiver_ids: Vec<usize>,
-    pub total_bytes: u64,
-    pub source_buffer: Bytes,
-    pub ready_grace_ms: u64,
-}
-
-/// Receiver-only request payload accepted at the runtime API boundary.
-#[derive(Clone, Debug)]
-pub struct ReceiverRequest {
-    pub session_id: SessionId,
-    pub route: TransportRoute,
-    pub local_node_id: usize,
-    pub sink_buffer: Option<Arc<Mutex<Vec<u8>>>>,
-}
-
-/// Sender task configuration after runtime derives internal FEC policy.
-#[derive(Clone, Debug)]
-pub struct SenderConfig {
-    pub session: SessionConfig,
-    pub route: TransportRoute,
-    pub pacing: Option<TokenBucketSpec>,
-    pub receiver_ids: Vec<usize>,
-    pub source_buffer: Bytes,
-    pub manifest: LosslessSessionManifest,
-    pub ready_grace_ms: u64,
-    pub topology_ready: Option<watch::Receiver<bool>>,
-}
-
-/// Receiver task configuration after runtime derives internal FEC policy.
-#[derive(Clone, Debug)]
-pub struct ReceiverConfig {
-    pub session_id: SessionId,
-    pub route: TransportRoute,
-    pub local_node_id: usize,
-    pub sink_buffer: Option<Arc<Mutex<Vec<u8>>>>,
-    pub fec_enabled: bool,
-}
-
-/// Handle for communicating with the lossless runtime actor.
-/// This handle can be cloned and used to manage lossless sessions.
-#[derive(Clone, Debug)]
-pub struct LosslessRuntimeHandle {
-    command_tx: mpsc::UnboundedSender<Command>,
-}
-
-impl LosslessRuntimeHandle {
-    pub fn new(processors: ProcessorHandle, config: LosslessConfig) -> Self {
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
-
-        let runtime = LosslessRuntime::new(processors, config, command_rx);
-
-        // spawns the lossless runtime actor task
-        tokio::spawn(async move {
-            let mut runtime = runtime;
-
-            runtime.run().await;
-        });
-
-        Self { command_tx }
-    }
-
-    /// Requests that the runtime spin up a sender session with the supplied
-    /// configuration and return its session ID.
-    pub async fn start_sender(&self, cfg: SenderRequest) -> Result<SessionId, PreflightError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-
-        if self
-            .command_tx
-            .send(Command::StartSender {
-                cfg,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return Err(PreflightError::RuntimeChannelClosed);
-        }
-
-        reply_rx
-            .await
-            .unwrap_or(Err(PreflightError::RuntimeChannelClosed))
-    }
-
-    /// Request that the runtime spin up a receiver immediately.
-    pub async fn start_receiver(&self, cfg: ReceiverRequest) -> SessionId {
-        let (reply_tx, reply_rx) = oneshot::channel();
-
-        let _ = self.command_tx.send(Command::StartReceiver {
-            cfg,
-            reply: reply_tx,
-        });
-
-        reply_rx.await.expect("The session ID.")
-    }
-
-    /// Cancels a session regardless of whether it is a sender or receiver.
-    pub fn stop(&self, session: SessionId) {
-        let _ = self.command_tx.send(Command::Stop { session });
-    }
-
-    /// Delivers an inbound frame to the owning session's queue.
-    pub fn deliver(&self, session: SessionId, frame: InboundFrame) {
-        let _ = self.command_tx.send(Command::Deliver { session, frame });
-    }
-
-    /// Waits until the runtime observes completion (EOT/ACKs) for a session.
-    pub async fn wait_completion(&self, session: SessionId) -> bool {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let _ = self.command_tx.send(Command::Wait {
-            session,
-            reply: reply_tx,
-        });
-        reply_rx.await.unwrap_or(false)
-    }
-
-    /// Reserves the next session identifier from the runtime's allocator.
-    #[allow(dead_code)]
-    pub async fn allocate_session_id(&self) -> SessionId {
-        let (reply_tx, reply_rx) = oneshot::channel();
-
-        let _ = self
-            .command_tx
-            .send(Command::AllocateSession { reply: reply_tx });
-
-        reply_rx.await.expect("The session ID.")
-    }
-
-    /// Notifies the runtime that the control plane finished setting up the topology.
-    pub fn set_topology_ready(&self, ready: bool) {
-        let _ = self.command_tx.send(Command::SetTopologyReady { ready });
-    }
-}
-
-/// Tracks running lossless sessions along with their inboxes and join handles.
-/// This is the actor that processes commands and manages session lifecycle.
-struct LosslessRuntime {
-    processors: ProcessorHandle,
-    config: LosslessConfig,
-    tasks: AHashMap<SessionId, JoinHandle<()>>,
-    inputs: AHashMap<SessionId, mpsc::Sender<InboundFrame>>,
-    next_session_id: SessionId,
-    topology_ready_tx: watch::Sender<bool>,
-    topology_ready: bool,
-    command_rx: mpsc::UnboundedReceiver<Command>,
-}
-
-impl LosslessRuntime {
-    /// Constructs a runtime that can spawn sender/receiver tasks and track their lifetimes.
-    fn new(
-        processors: ProcessorHandle,
-        config: LosslessConfig,
-        command_rx: mpsc::UnboundedReceiver<Command>,
-    ) -> Self {
-        let (topology_ready_tx, _) = watch::channel(false);
-
-        Self {
-            processors,
-            config,
-            tasks: AHashMap::default(),
-            inputs: AHashMap::default(),
-            next_session_id: 1,
-            topology_ready_tx,
-            topology_ready: false,
-            command_rx,
-        }
-    }
-
-    /// Main event loop for the lossless runtime actor that processes inbound commands.
-    async fn run(&mut self) {
-        while let Some(cmd) = self.command_rx.recv().await {
-            match cmd {
-                Command::StartSender { cfg, reply } => {
-                    let sid = self.spawn_sender(cfg);
-
-                    let _ = reply.send(sid);
-                }
-                Command::StartReceiver { cfg, reply } => {
-                    let sid = self.spawn_receiver(cfg);
-
-                    let _ = reply.send(sid);
-                }
-                Command::Stop { session } => {
-                    self.stop(session).await;
-                }
-                Command::Deliver { session, frame } => {
-                    self.deliver_frame(session, frame).await;
-                }
-                Command::Wait { session, reply } => {
-                    // handles a wait command asynchronously without blocking the main loop
-                    self.handle_wait(session, reply);
-                }
-                Command::AllocateSession { reply } => {
-                    let sid = self.allocate_session_id();
-
-                    let _ = reply.send(sid);
-                }
-                Command::SetTopologyReady { ready } => {
-                    self.set_topology_ready(ready);
-                }
-            }
-        }
-    }
-
-    /// Delivers inbound frames to sessions.
-    async fn deliver_frame(&mut self, session: SessionId, frame: InboundFrame) {
-        if let Some(tx) = self.input_sender(session) {
-            if tx.send(frame).await.is_err() {
-                warn!(
-                    session_id = session,
-                    "Lossless runtime: receiver dropped inbound frame."
-                );
-            }
-        } else {
-            warn!(
-                session_id = session,
-                "Lossless runtime: no receiver for inbound frame."
-            );
-        }
-    }
-
-    /// Handles wait command by spawning a separate task.
-    fn handle_wait(&mut self, session: SessionId, reply: oneshot::Sender<bool>) {
-        // Take ownership of the task handle. Note: we don't remove inputs here
-        // because in-flight frames may still arrive. Cleanup happens in stop()
-        // after wait completes.
-        let handle = self.take_task(session);
-
-        tokio::spawn(async move {
-            if let Some(handle) = handle {
-                let _ = handle.await; // ignore join errors; treat as completion
-                let _ = reply.send(true);
-            } else {
-                let _ = reply.send(false);
-            }
-        });
-    }
 ```
 
-At this point we have the complete dataplane runtime lifecycle from process boot through control-plane synchronization and packet forwarding/transport execution.
-
-### Step 10: adds the Python embedding layer (`python-api`).
-
-The `Dataplane` PyO3 class wraps dataplane runtime startup and exposes methods that map directly to internal packet/session operations.
-
-This keeps Python experiments aligned with the same control/data paths used by the Rust binaries.
+1. In `controller/lossless_unicast.rs`, both endpoints derive the same 64-bit session ID from the controller flow. The sender uses both user-space addresses and that ID to pin the route and set the scheduler weight.
+2. In `session/control.rs`, `FrameRoute` adds the session ID and an optional tree to the addresses. `build_block_packet` encodes the block directly into a frame. `build_control_packet` clears the tree so that control frames take the main link.
+3. In `route.rs`, the source chooses the path and sets the [link header](/docs/design/dataplane#link-records) kind to `0x88B5` and label to the session ID. A relay follows that path over the same link scope. Each processor uses the path endpoints and label to reconstruct the flow ID before scheduling.
+4. At a member, `Processor::send_packet` passes the frame bytes and source node ID to the runtime. The runtime checks the session ID in the frame against the label. If the runtime is absent the processor drops the frame. It never passes it to TUN, a Python packet receiver or user-space TCP.
 
 ```bash
-sed -n '1,220p' python-api/src/lib.rs
+rg -n 'choose_lossless_path|lossless_flow_id|deliver_frame|build_control_packet' dataplane/src/node
+```
+
+### Step 10. Trace the Python bindings
+
+`Dataplane::new` disables TUN, starts the conductor and keeps handles to the controller, processors and lossless runtime. It registers a Python interface for ordinary packet delivery and controller events. Follow the [Python API](/docs/python-api) from `python-api/src/lib.rs`.
+
+```bash
+rg -n 'struct (Dataplane|PyPayloadDelivery|PacketReceiver)|type .*Registry' python-api/src/lib.rs
 ```
 
 ```rust
@@ -1729,7 +1460,7 @@ use nextmini::node::python::interface::{
 #[cfg(feature = "python-extension")]
 use nextmini::node::session;
 #[cfg(feature = "python-extension")]
-use nextmini::node::session::api::LosslessRuntimeHandle;
+use nextmini::node::session::api::{LosslessRuntimeHandle, LosslessSessionHandle};
 use nextmini::node::{NodeId, NodeIdExt};
 #[cfg(feature = "python-extension")]
 use nextmini_messages::DataplaneToController;
@@ -1741,6 +1472,8 @@ static TRACING: OnceCell<()> = OnceCell::new();
 
 #[cfg(feature = "python-extension")]
 type BufferRegistry = Arc<Mutex<HashMap<u64, Arc<Mutex<Vec<u8>>>>>>;
+#[cfg(feature = "python-extension")]
+type SessionRegistry = Arc<Mutex<HashMap<u64, LosslessSessionHandle>>>;
 
 fn rt() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
@@ -1894,435 +1627,31 @@ impl From<RustPayloadDelivery> for PyPayloadDelivery {
         }
     }
 }
-
-#[pyclass]
-struct Dataplane {
-    cfg: LocalConfig,
-    py_if: PythonInterfaceHandle,
-    processor: ProcessorHandle,
-    controller: ControllerInterfaceHandle,
-    _join: tokio::task::JoinHandle<()>,
-    #[cfg(feature = "python-extension")]
-    lossless_runtime: Option<LosslessRuntimeHandle>,
-    #[cfg(feature = "python-extension")]
-    buffer_registry: BufferRegistry,
-    event_stash: Arc<Mutex<VecDeque<PythonEvent>>>,
-}
-
-impl Dataplane {
-    #[cfg(feature = "python-extension")]
-    fn remember_buffer_sink(&self, session_id: u64, buf: Arc<Mutex<Vec<u8>>>) {
 ```
+
+`send_data` and `send_data_from_file` call `send_source`. The caller supplies the group ID, destination IP, receiver IDs and buffer or path. `receive_data`, `receive_data_async` and `receive_data_to_file` call `start_receiver`. Both ends use `multicast_session_id(group_id, source_node_id)`. Remove `src_port` and `dst_port` from all five session calls. The file methods check the operating mode before opening the file.
+
+```python
+# On a receiver that has joined the group
+rx_id = receiver.receive_data(group_id, source_node_id)
+
+# On the source after installation of the group routes
+tx_id = source.send_data(group_id, group_ip, receiver_ids, frozen, block_size=8500)
+```
+
+Use `lossless_wait` or `lossless_wait_async` with the returned ID to check completion. For an in-memory receiver, `get_data_buffer` returns the completed data.
+
+The packet API still uses ports. `send_to_node` builds an IPv4 packet of kind `0x0800`. The two `register_receiver_*` methods build a flow ID from the source and destination addresses and ports. These are also the ports returned in `PyPayloadDelivery` above.
 
 ```bash
-sed -n '220,760p' python-api/src/lib.rs
+rg -n 'fn (send_data|receive_data|register_receiver|send_to_node|lossless_wait|get_data_buffer)' python-api/src/lib.rs
 ```
 
-```rust
-    fn remember_buffer_sink(&self, session_id: u64, buf: Arc<Mutex<Vec<u8>>>) {
-        let mut guard = rt().block_on(self.buffer_registry.lock());
-        guard.insert(session_id, buf);
-    }
-}
+Group operations go through the controller handle. The following excerpt shows the handoff.
 
+```rust
 #[pymethods]
 impl Dataplane {
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, dest_ip, receiver_ids, buffer, *, block_size=8500, src_port=None, dst_port=None))]
-    fn send_data(
-        &self,
-        group_id: u64,
-        dest_ip: &str,
-        receiver_ids: Vec<usize>,
-        buffer: PacketView,
-        block_size: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
-    ) -> PyResult<u64> {
-        #[allow(unused_variables)]
-        let dest_ip_addr = parse_ipv4(dest_ip)?;
-        if receiver_ids.is_empty() {
-            return Err(PyRuntimeError::new_err(
-                "receiver_ids must contain at least one entry.",
-            ));
-        }
-
-        if block_size == 0 {
-            return Err(PyRuntimeError::new_err("block_size must be positive."));
-        }
-
-        let total_bytes = buffer.inner.len() as u64;
-        if total_bytes == 0 {
-            return Err(PyRuntimeError::new_err(
-                "buffer is empty; nothing to transmit.",
-            ));
-        }
-
-        // Compute deterministic session_id from group_id and source_node_id
-        #[allow(unused_variables)]
-        let sid = multicast_session_id(group_id, self.cfg.node_id);
-        #[cfg(feature = "python-extension")]
-        {
-            if let Some(handle) = &self.lossless_runtime {
-                let runtime_config = &self.cfg.lossless_runtime_config;
-                let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-                let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
-                let session_cfg = session::runtime::SessionConfig {
-                    session_id: sid,
-                    block_size,
-                };
-                let route = session::runtime::TransportRoute {
-                    src_ip: self
-                        .cfg
-                        .node_id
-                        .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-                    dst_ip: dest_ip_addr,
-                    src_port: sp,
-                    dst_port: dp,
-                };
-                let cfg = session::runtime::SenderRequest {
-                    session: session_cfg,
-                    route,
-                    pacing: runtime_config.data_bucket.clone(),
-                    receiver_ids,
-                    total_bytes,
-                    source_buffer: buffer.inner.clone(),
-                    ready_grace_ms: runtime_config.ready_grace_ms,
-                };
-                let started_sid = rt().block_on(handle.start_sender(cfg)).map_err(|err| {
-                    PyRuntimeError::new_err(format!(
-                        "lossless sender preflight rejected session {sid}: {err}"
-                    ))
-                })?;
-                return Ok(started_sid);
-            }
-        }
-
-        #[cfg(not(feature = "python-extension"))]
-        let _ = total_bytes;
-
-        Ok(sid)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None))]
-    fn receive_data(
-        &self,
-        group_id: u64,
-        source_node_id: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
-    ) -> PyResult<u64> {
-        // Compute deterministic session_id from group_id and source_node_id
-        #[allow(unused_variables)]
-        let sid = multicast_session_id(group_id, source_node_id);
-        #[cfg(feature = "python-extension")]
-        {
-            if let Some(handle) = &self.lossless_runtime {
-                let sink_buf = Arc::new(Mutex::new(Vec::new()));
-                let cfg = session::runtime::ReceiverRequest {
-                    session_id: sid,
-                    route: session::runtime::TransportRoute {
-                        src_ip: self.cfg.node_id.user_space_ip(
-                            self.cfg.user_space_base_addr,
-                            self.cfg.local_netmask,
-                        ),
-                        dst_ip: source_node_id.user_space_ip(
-                            self.cfg.user_space_base_addr,
-                            self.cfg.local_netmask,
-                        ),
-                        src_port: src_port.unwrap_or(self.cfg.user_space_client_port),
-                        dst_port: dst_port.unwrap_or(self.cfg.user_space_server_port),
-                    },
-                    local_node_id: self.cfg.node_id,
-                    sink_buffer: Some(sink_buf.clone()),
-                };
-                // Direct registration - both sender and receiver compute same session_id
-                let started_sid = rt().block_on(handle.start_receiver(cfg));
-                self.remember_buffer_sink(started_sid, sink_buf);
-                return Ok(started_sid);
-            }
-        }
-
-        #[cfg(not(feature = "python-extension"))]
-        let _ = (src_port, dst_port);
-
-        Ok(sid)
-    }
-
-    // This was an intentional breaking change in the Python receive API:
-    // receivers no longer pass expected_bytes or receiver-local block_size.
-    // The first sender manifest is now authoritative for receive geometry.
-
-    #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (group_id, source_node_id, *, src_port=None, dst_port=None))]
-    fn receive_data_async<'py>(
-        &self,
-        py: Python<'py>,
-        group_id: u64,
-        source_node_id: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        // Compute deterministic session_id from group_id and source_node_id
-        let sid = multicast_session_id(group_id, source_node_id);
-
-        #[cfg(feature = "python-extension")]
-        {
-            if let Some(handle) = &self.lossless_runtime {
-                let handle = handle.clone();
-                let buffer_registry = self.buffer_registry.clone();
-                let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-                let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
-                let local_node_id = self.cfg.node_id;
-                let base_addr = self.cfg.user_space_base_addr;
-                let netmask = self.cfg.local_netmask;
-
-                return future_into_py(py, async move {
-                    let sink_buf = Arc::new(Mutex::new(Vec::new()));
-                    let cfg = session::runtime::ReceiverRequest {
-                        session_id: sid,
-                        route: session::runtime::TransportRoute {
-                            src_ip: local_node_id.user_space_ip(base_addr, netmask),
-                            dst_ip: source_node_id.user_space_ip(base_addr, netmask),
-                            src_port: sp,
-                            dst_port: dp,
-                        },
-                        local_node_id,
-                        sink_buffer: Some(sink_buf.clone()),
-                    };
-
-                    // Direct registration - both sender and receiver compute same session_id
-                    let started_sid = handle.start_receiver(cfg).await;
-
-                    {
-                        let mut guard = buffer_registry.lock().await;
-                        guard.insert(started_sid, sink_buf);
-                    }
-
-                    Ok(started_sid)
-                });
-            }
-        }
-
-        #[cfg(not(feature = "python-extension"))]
-        let _ = (src_port, dst_port);
-
-        // Fallback if feature disabled (immediate return)
-        future_into_py(py, async move {
-            info!("receive_data_async: lossless runtime not available, returning immediate sid");
-            Ok(sid)
-        })
-    }
-
-    #[pyo3(signature = (session_id, timeout_ms=None))]
-    fn lossless_wait(&self, session_id: u64, timeout_ms: Option<u64>) -> PyResult<bool> {
-        #[cfg(feature = "python-extension")]
-        {
-            if let Some(handle) = &self.lossless_runtime {
-                let fut = handle.wait_completion(session_id);
-                let ok = if let Some(ms) = timeout_ms {
-                    rt().block_on(async move {
-                        tokio::time::timeout(std::time::Duration::from_millis(ms), fut)
-                            .await
-                            .unwrap_or(false)
-                    })
-                } else {
-                    rt().block_on(fut)
-                };
-
-                // Proactively stop the session to clean up runtime state (tasks, inputs).
-                // This prevents stale senders/receivers from holding onto session IDs that
-                // may be reused by subsequent lossless transfers (e.g., RL rollouts).
-                handle.stop(session_id);
-
-                return Ok(ok);
-            }
-        }
-        // feature disabled ⇒ nothing to wait for
-        let _ = (session_id, timeout_ms);
-        Ok(false)
-    }
-
-    #[pyo3(signature = (session_id, timeout_ms=None))]
-    fn lossless_wait_async<'py>(
-        &self,
-        py: Python<'py>,
-        session_id: u64,
-        timeout_ms: Option<u64>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        #[cfg(feature = "python-extension")]
-        {
-            if let Some(handle) = &self.lossless_runtime {
-                let handle = handle.clone();
-                return future_into_py(py, async move {
-                    let fut = handle.wait_completion(session_id);
-                    let ok = if let Some(ms) = timeout_ms {
-                        tokio::time::timeout(std::time::Duration::from_millis(ms), fut)
-                            .await
-                            .unwrap_or(false)
-                    } else {
-                        fut.await
-                    };
-
-                    // After completion, stop the session to drop its task and inputs.
-                    // Safe to call even if the session was already cleaned up.
-                    handle.stop(session_id);
-
-                    Ok(ok)
-                });
-            }
-        }
-        // Fallback
-        future_into_py(py, async move {
-            info!("lossless_wait_async: lossless runtime not available, returning false");
-            Ok(false)
-        })
-    }
-
-    #[cfg(feature = "python-extension")]
-    #[pyo3(signature = (session_id, consume=true))]
-    fn get_data_buffer(&self, session_id: u64, consume: bool) -> PyResult<PacketView> {
-        let buf_arc = {
-            let guard = rt().block_on(self.buffer_registry.lock());
-            guard
-                .get(&session_id)
-                .cloned()
-                .ok_or_else(|| PyKeyError::new_err(format!("no buffer for session {session_id}")))?
-        };
-
-        let bytes = {
-            let mut guard = rt().block_on(buf_arc.lock());
-            if consume {
-                Bytes::from(std::mem::take(&mut *guard))
-            } else {
-                Bytes::copy_from_slice(&guard)
-            }
-        };
-
-        if consume {
-            let mut guard = rt().block_on(self.buffer_registry.lock());
-            guard.remove(&session_id);
-        }
-
-        Ok(PacketView::from_bytes(bytes))
-    }
-
-    #[new]
-    fn new(config_path: &str) -> PyResult<Self> {
-        let toml_str = std::fs::read_to_string(config_path)
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to read config: {e}")))?;
-        let mut initial_cfg = LocalConfig::from_toml_str(&toml_str)
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to parse config: {e}")))?;
-        initial_cfg.enable_local_interface = false;
-        initial_cfg.config_path = config_path.to_string();
-        initial_cfg.populate_runtime_defaults();
-
-        let conductor = rt().block_on(async { Conductor::new(initial_cfg.clone()).await });
-        let processor = conductor.processor_handle();
-        let mut cfg = conductor.local_config();
-        cfg.config_path = config_path.to_string();
-        let controller = conductor.controller_handle();
-
-        #[cfg(feature = "python-extension")]
-        let lossless_runtime = conductor.lossless_runtime_handle();
-
-        // enters the bindings runtime so tokio::spawn inside PythonInterfaceHandle::new() succeeds
-        let py_if = {
-            let _rt_guard = rt().enter();
-
-            PythonInterfaceHandle::new(cfg.channel_capacity, cfg.channel_backpressure)
-        };
-
-        processor.connect_python_interface(py_if.clone());
-        rt().block_on(controller.attach_python_interface(py_if.clone()));
-
-        let join = rt().spawn(async move {
-            conductor.run().await;
-        });
-
-        #[cfg(feature = "python-extension")]
-        let buffer_registry = Arc::new(Mutex::new(HashMap::new()));
-
-        Ok(Self {
-            cfg,
-            py_if,
-            processor,
-            controller,
-            _join: join,
-            #[cfg(feature = "python-extension")]
-            lossless_runtime: Some(lossless_runtime),
-            #[cfg(feature = "python-extension")]
-            buffer_registry,
-            event_stash: Arc::new(Mutex::new(VecDeque::new())),
-        })
-    }
-
-    #[pyo3(signature = (src_node_id, src_port=None, dst_port=None))]
-    fn register_receiver_from_node(
-        &self,
-        py: Python<'_>,
-        src_node_id: usize,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
-    ) -> PyResult<Py<PacketReceiver>> {
-        let src_ip =
-            (src_node_id as NodeId).ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask);
-        let dst_ip = self.cfg.user_space_address;
-        let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-        let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
-        let flow_id = Packet::flow_id_from_parts(src_ip, sp, dst_ip, dp);
-        let rx = rt().block_on(self.py_if.register_receiver(flow_id));
-        Py::new(
-            py,
-            PacketReceiver {
-                inner: Arc::new(Mutex::new(rx)),
-            },
-        )
-    }
-
-    #[pyo3(signature = (src_node_id, group_ip, src_port=None, dst_port=None))]
-    fn register_receiver_for_group(
-        &self,
-        py: Python<'_>,
-        src_node_id: usize,
-        group_ip: &str,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
-    ) -> PyResult<Py<PacketReceiver>> {
-        let src_ip =
-            (src_node_id as NodeId).ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask);
-        let dst_ip = parse_ipv4(group_ip)?;
-        let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-        let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
-        let flow_id = Packet::flow_id_from_parts(src_ip, sp, dst_ip, dp);
-        let rx = rt().block_on(self.py_if.register_receiver(flow_id));
-        Py::new(
-            py,
-            PacketReceiver {
-                inner: Arc::new(Mutex::new(rx)),
-            },
-        )
-    }
-
-    #[pyo3(signature = (dst_node_id, frozen, src_port=None, dst_port=None))]
-    fn send_to_node(
-        &self,
-        dst_node_id: usize,
-        frozen: PacketView,
-        src_port: Option<u16>,
-        dst_port: Option<u16>,
-    ) -> PyResult<u64> {
-        let body = frozen.inner.clone();
-
-        let src_ip = self.cfg.user_space_address;
-        let dst_ip =
-            (dst_node_id as NodeId).ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask);
-        let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-        let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
-        self.transmit_python_payload(src_ip, dst_ip, sp, dp, body)
-    }
-
     #[pyo3(signature = (label))]
     fn create_group(&self, label: String) -> PyResult<()> {
         rt().block_on(async {
@@ -2432,7 +1761,7 @@ impl Dataplane {
         Ok(matched.is_some())
     }
 
-    /// Waits for the topology to be ready (all nodes connected and routes installed).
+}
 ```
 
 ```bash

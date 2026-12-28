@@ -19,20 +19,10 @@ use nextmini_messages::lossless_session::{
 
 const SOURCE_NODE_ID: usize = 21;
 const RECEIVER_NODE_ID: usize = 22;
-const SRC_PORT: u16 = 4710;
-const DST_PORT: u16 = 5710;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plain_sender_retransmits_only_missing_blocks_from_plain_status() {
-    let mut capture = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_NODE_ID,
-        SRC_PORT,
-        DST_PORT,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(SOURCE_NODE_ID, RECEIVER_NODE_ID, 1, 2048).await;
     let sender_cfg = SenderConfig {
         session: capture.session_config(0xA11C_E101, 8),
         route: capture.route(),
@@ -55,9 +45,7 @@ async fn plain_sender_retransmits_only_missing_blocks_from_plain_status() {
     let sender_task = tokio::spawn(sender::run(sender_cfg, ctrl_rx, capture.processors.clone()));
 
     let manifest_packet = common::recv_packet(&mut capture.packet_rx).await;
-    let manifest_payload = manifest_packet
-        .tcp_payload()
-        .expect("manifest packet should include payload");
+    let manifest_payload = manifest_packet.bytes();
     assert!(matches!(
         lossless_session::decode_control(manifest_payload),
         Some((_, LosslessSessionControl::Manifest { .. }))
@@ -72,9 +60,7 @@ async fn plain_sender_retransmits_only_missing_blocks_from_plain_status() {
     let mut saw_source_done = false;
     while block_ids.len() < 3 || !saw_source_done {
         let packet = common::recv_packet(&mut capture.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include payload");
+        let payload = packet.bytes();
         if let Some((_, data, _)) = lossless_session::decode_block_data(payload) {
             block_ids.insert(data.block_id);
             continue;
@@ -120,9 +106,7 @@ async fn plain_sender_retransmits_only_missing_blocks_from_plain_status() {
     let mut saw_second_source_done = false;
     while retransmit_block_ids.is_empty() || !saw_second_source_done {
         let packet = common::recv_packet(&mut capture.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include payload");
+        let payload = packet.bytes();
         if let Some((_, data, _)) = lossless_session::decode_block_data(payload) {
             retransmit_block_ids.insert(data.block_id);
             continue;
@@ -153,15 +137,7 @@ async fn plain_sender_retransmits_only_missing_blocks_from_plain_status() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plain_receiver_writes_and_reports_complete_after_source_done() {
-    let mut capture = common::packet_capture(
-        RECEIVER_NODE_ID,
-        SOURCE_NODE_ID,
-        SRC_PORT + 1,
-        DST_PORT + 1,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(RECEIVER_NODE_ID, SOURCE_NODE_ID, 1, 2048).await;
     let sink = Arc::new(Mutex::new(Vec::new()));
     let receiver_cfg = ReceiverConfig {
         session_id: 0xA11C_E102,
@@ -195,9 +171,7 @@ async fn plain_receiver_writes_and_reports_complete_after_source_done() {
     .await
     .expect("manifest should reach receiver");
     let ready_packet = common::recv_packet(&mut capture.packet_rx).await;
-    let ready_payload = ready_packet
-        .tcp_payload()
-        .expect("ready packet should include payload");
+    let ready_payload = ready_packet.bytes();
     assert!(matches!(
         lossless_session::decode_control(ready_payload),
         Some((_, LosslessSessionControl::Ready))
@@ -227,9 +201,7 @@ async fn plain_receiver_writes_and_reports_complete_after_source_done() {
     .expect("source-done should reach receiver");
 
     let status_packet = common::recv_packet(&mut capture.packet_rx).await;
-    let status_payload = status_packet
-        .tcp_payload()
-        .expect("plain status packet should include payload");
+    let status_payload = status_packet.bytes();
     let (_, control) =
         lossless_session::decode_control(status_payload).expect("plain status should decode");
     let LosslessSessionControl::Need { round_id, report } = control else {
@@ -249,15 +221,7 @@ async fn plain_receiver_writes_and_reports_complete_after_source_done() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fec_sender_emits_symbols_for_every_block_before_completion() {
-    let mut capture = common::packet_capture(
-        SOURCE_NODE_ID,
-        RECEIVER_NODE_ID,
-        SRC_PORT + 2,
-        DST_PORT + 2,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(SOURCE_NODE_ID, RECEIVER_NODE_ID, 1, 2048).await;
     let sender_cfg = SenderConfig {
         session: capture.session_config(0xA11C_E103, 8),
         route: capture.route(),
@@ -280,9 +244,7 @@ async fn fec_sender_emits_symbols_for_every_block_before_completion() {
     let sender_task = tokio::spawn(sender::run(sender_cfg, ctrl_rx, capture.processors.clone()));
 
     let manifest_packet = common::recv_packet(&mut capture.packet_rx).await;
-    let manifest_payload = manifest_packet
-        .tcp_payload()
-        .expect("manifest packet should include payload");
+    let manifest_payload = manifest_packet.bytes();
     assert!(matches!(
         lossless_session::decode_control(manifest_payload),
         Some((_, LosslessSessionControl::Manifest { .. }))
@@ -297,9 +259,7 @@ async fn fec_sender_emits_symbols_for_every_block_before_completion() {
     let mut saw_source_done = false;
     while block_ids.len() < 3 || !saw_source_done {
         let packet = common::recv_packet(&mut capture.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include payload");
+        let payload = packet.bytes();
         if let Some((_, symbol, _)) = lossless_session::decode_block_symbol(payload) {
             block_ids.insert(symbol.block_id);
             continue;
@@ -330,15 +290,7 @@ async fn fec_sender_emits_symbols_for_every_block_before_completion() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fec_receiver_decodes_and_reports_complete_after_source_done() {
-    let mut capture = common::packet_capture(
-        RECEIVER_NODE_ID,
-        SOURCE_NODE_ID,
-        SRC_PORT + 3,
-        DST_PORT + 3,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(RECEIVER_NODE_ID, SOURCE_NODE_ID, 1, 2048).await;
     let sink = Arc::new(Mutex::new(Vec::new()));
     let receiver_cfg = ReceiverConfig {
         session_id: 0xA11C_E104,
@@ -375,9 +327,7 @@ async fn fec_receiver_decodes_and_reports_complete_after_source_done() {
     .await
     .expect("manifest should reach receiver");
     let ready_packet = common::recv_packet(&mut capture.packet_rx).await;
-    let ready_payload = ready_packet
-        .tcp_payload()
-        .expect("ready packet should include payload");
+    let ready_payload = ready_packet.bytes();
     assert!(matches!(
         lossless_session::decode_control(ready_payload),
         Some((_, LosslessSessionControl::Ready))
@@ -430,9 +380,7 @@ async fn fec_receiver_decodes_and_reports_complete_after_source_done() {
     .expect("source-done should reach receiver");
 
     let packet = common::recv_packet(&mut capture.packet_rx).await;
-    let payload = packet
-        .tcp_payload()
-        .expect("status packet should include payload");
+    let payload = packet.bytes();
     let (_, control) =
         lossless_session::decode_control(payload).expect("control packet should decode");
     assert_eq!(
