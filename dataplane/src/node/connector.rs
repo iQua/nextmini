@@ -637,6 +637,18 @@ mod tests {
         assert!(matches!(ask(1, 7), FlowRoute::None));
     }
 
+    #[test]
+    fn the_last_node_rejects_openings_with_inner_addresses_outside_the_path() {
+        let mut connector = flow_connector();
+        let id = packet(2, 1, ACK, b"").flow_id;
+        let (header, _) = connector.next_hop(id, None).unwrap();
+        assert_eq!(connector.next_hop(id, Some(header)).unwrap().1, 1);
+        for (src, dst) in [(3, 1), (2, 3)] {
+            let other = packet(src, dst, ACK, b"").flow_id;
+            assert!(connector.next_hop(other, Some(header)).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn a_dead_next_hop_does_not_delay_a_flow_to_another_node() {
         let (alive, address) = listen().await;

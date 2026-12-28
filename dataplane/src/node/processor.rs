@@ -437,7 +437,13 @@ impl ProcessorHandle {
     }
 
     pub async fn process_packet(&self, packet: Packet) {
-        self.enqueue(packet).await;
+        let flow_id = packet.flow_id;
+        if !self.enqueue(packet).await {
+            warn!(
+                flow_id,
+                "Local packet dropped because the processor or connector channel is full or closed"
+            );
+        }
     }
 
     async fn enqueue(&self, packet: Packet) -> bool {
@@ -1748,6 +1754,35 @@ mod tests {
         connector_packet_sender: mpsc::Sender<ProcessorPacket>,
     ) -> SequentialProcHandle {
         make_sequential_handle_with_lanes(config, vec![packet_sender], connector_packet_sender)
+    }
+
+    #[tokio::test]
+    async fn a_local_producer_warns_with_each_flow_id_when_the_queue_is_full() {
+        let mut config = base_config(OperatingMode::Normal);
+        config.channel_backpressure = false;
+        let (producer, queue) = ProcessorHandle::new_sequential_stub_for_test(config);
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        producer
+            .process_packet(make_packet([10, 0, 0, 2].into()))
+            .await;
+        let dropped = [3, 4].map(|dst| make_packet([10, 0, 0, dst].into()));
+        let ids = dropped.each_ref().map(|packet| packet.flow_id);
+        for packet in dropped {
+            producer.process_packet(packet).await;
+        }
+        drop(guard);
+        let log = std::io::read_to_string(reader).unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(log.matches("WARN").count(), 2, "{log}");
+        for id in ids {
+            assert!(log.contains(&format!("flow_id={id}")), "{log}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

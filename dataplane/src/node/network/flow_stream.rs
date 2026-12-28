@@ -1476,7 +1476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_server_returns_five_on_the_same_quic_connection() {
+    async fn a_packet_opening_resets_only_its_stream_and_a_refused_server_still_returns_five() {
         let (exit, _reports) = node(1).await;
         let (link, mut peer) = pair(4096, 3).await;
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1485,16 +1485,20 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        for _ in 0..2 {
+        for form in [tcp_max::PACKETS, STREAM, STREAM] {
             let mut sender = stream(&link).await;
-            tcp_max::write_opening(&mut sender, PATH, STREAM, id(port))
+            tcp_max::write_opening(&mut sender, PATH, form, id(port))
                 .await
                 .unwrap();
             let incoming = peer.accept_bidirectional_stream().await.unwrap().unwrap();
             let task = tokio::spawn(exit.clone().hop(Side::quic(incoming)));
-            assert_eq!(timeout(WAIT, sender.read_u8()).await.unwrap().unwrap(), 5);
-            sender.close().await.unwrap();
-            assert!(sender.receive().await.unwrap().is_none());
+            if form == tcp_max::PACKETS {
+                reset(&mut sender).await;
+            } else {
+                assert_eq!(timeout(WAIT, sender.read_u8()).await.unwrap().unwrap(), 5);
+                sender.close().await.unwrap();
+                assert!(sender.receive().await.unwrap().is_none());
+            }
             task.await.unwrap();
         }
     }
