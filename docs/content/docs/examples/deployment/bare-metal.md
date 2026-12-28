@@ -17,8 +17,17 @@ cargo build --locked --release -p controller -p nextmini
 Configure SSH access to your own machines and verify their host keys first. The scripts use your SSH configuration. Nodes need permission to run the dataplane with `sudo`. Use `-i` on both node scripts if `sudo` needs a terminal.
 
 1. In `examples/bare-metal/dataplane/hosts.txt`, replace all the documentation addresses. Each row is `node_id|user@host|IPv4`. Use node IDs 1 through 4. The last field is the address the other nodes can reach on UDP port 8080.
-2. In `examples/bare-metal/dataplane/node.toml`, set `controller_addr` to the controller's WebSocket address, for example `ws://192.0.2.9:3000`. The nodes must reach TCP port 3000.
-3. In `examples/bare-metal/controller/config.toml`, keep `n_nodes` equal to the number of hosts. Match `[db]` to the disposable local database in the repository's `.env`. The default host is `127.0.0.1`.
+2. In `examples/bare-metal/controller/config.toml`, set `require_invite = true` before the first table. Keep `n_nodes` equal to the number of hosts. Match `[db]` to the disposable local database in the repository's `.env`. The default host is `127.0.0.1`.
+3. Generate the invite from the controller directory in a private terminal. The command prints the signer path separately. Keep `signer.pem` on this host.
+
+   ```bash
+   chmod 600 examples/bare-metal/dataplane/node.toml
+   (cd examples/bare-metal/controller && ../../../target/release/controller invite)
+   ```
+
+4. In `examples/bare-metal/dataplane/node.toml`, set `controller_addr` to the reachable address, for example `wss://192.0.2.9:3000`. Set `invite` to the complete output line in double quotes. Keep these local edits out of Git. The deployment script copies this one file to all four hosts over SSH.
+
+The nodes must reach TCP port 3000. The [invite](/docs/config/controller#node-invites) protects their controller connection. All four nodes trust one another and can claim any free number. If you lose the signer or the line leaks, issue a new line with a new signer, update `node.toml` and redeploy every node.
 
 ## Start and verify
 

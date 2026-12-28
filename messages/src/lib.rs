@@ -40,6 +40,10 @@ pub fn config_diagnostic(
         })
         .last()
         .unwrap_or("configuration");
+    // A misplaced invite can become the unknown field name in both strings.
+    if key.contains("nminvite-") || message.contains("nminvite-") {
+        return format!("line {line}, put the quoted invite in the invite setting");
+    }
     // Serde can quote a rejected value (including an entire URL) in the reason too.
     let has_url = message.split_whitespace().any(|word| {
         word.split_once("://")
