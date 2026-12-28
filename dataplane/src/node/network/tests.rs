@@ -801,6 +801,48 @@ async fn dial_tcp() -> (
 }
 
 #[tokio::test]
+async fn a_max_relay_forwards_on_the_packet_link_with_one_less_hop() {
+    use crate::node::header::{Header, TEST_HEADER};
+    let config = LocalConfig {
+        node_id: 1,
+        num_packet_processors: 2,
+        operating_mode: nextmini_messages::OperatingMode::Max,
+        ..Default::default()
+    };
+    let relay = ProcessorHandle::new(config.clone());
+    let (mut peer, link, _rx) = dial_tcp().await;
+    let scope = TransportScope::Default;
+    peer.write_all(&scope.encode_handshake(3)).await.unwrap();
+    relay
+        .add_node(3, scope, SchedulerHandle::new(config, link))
+        .unwrap();
+    relay
+        .update_routing_table(vec![RoutingTableEntry {
+            route_id: 1,
+            src_node_id: 2,
+            dst_node_id: 3,
+            next_hops: vec![3],
+            forward_mode: RouteForwardingMode::Unicast,
+        }])
+        .await;
+    relay.sync_workers().await;
+    let header = Header {
+        source: 2,
+        destination: 3,
+        ..TEST_HEADER
+    };
+    let mut ip =
+        Packet::build_ipv4_tcp_packet([10, 0, 0, 2].into(), 1, [10, 0, 0, 3].into(), 2, b"data");
+    ip.envelope.header = Some(header);
+    relay.process_packet(ip.clone()).await;
+    let mut drops = Default::default();
+    let read = super::framing::read_record(&mut peer, scope, &mut drops);
+    let got = timeout(WAIT, read).await.unwrap().unwrap();
+    assert_eq!(got.bytes(), ip.bytes());
+    assert_eq!(got.envelope.header, Some(Header { hops: 63, ..header }));
+}
+
+#[tokio::test]
 async fn dialer_logs_wrong_hello_and_closes_the_link() {
     let (_log, mut lines) = capture_logs();
     for reply in [

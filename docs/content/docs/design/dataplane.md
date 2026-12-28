@@ -11,7 +11,7 @@ The `Conductor` owns one control-plane interface, one or more processor actors, 
 
 A packet never jumps directly into forwarding logic. It is first accepted by a `ProcessorHandle` and then either sent to processor lanes or to the connector path.
 
-In max mode the connector handles remote IPv4 traffic. Local traffic and all lossless frames stay with the processors. In normal mode the processors also handle remote IPv4 traffic.
+Max mode applies to IPv4 packets that the node creates for a remote destination. The connector handles those packets. Packets arriving over a shared link stay on shared links at every relay, even in max mode. Local traffic and all lossless frames stay with the processors.
 
 In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. Lossless frames on the main link hash the session label across those same lanes. A reader learns the endpoint addresses only after the path lookup. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
 

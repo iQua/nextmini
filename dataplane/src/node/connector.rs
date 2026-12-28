@@ -12,7 +12,6 @@ use nextmini_messages::RoutingTableEntry;
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
-use crate::node::header::Header;
 use crate::node::network::flow_stream::{self, FlowLink};
 use crate::node::network::framing::Drops;
 use crate::node::network::tcp_max::TcpMaxClient;
@@ -42,12 +41,6 @@ pub enum ConnectorMessage {
     SetFlowStatsReporter(Box<FlowStatsReporterHandle>),
 }
 
-struct FlowQueue {
-    sender: mpsc::Sender<Packet>,
-    // A relayed packet cannot join a connection opened for another path.
-    route: Option<(Header, NodeId)>,
-}
-
 /// Assigns packets and incoming connections to flows in max mode. Each flow has a task that owns
 /// its connection. The connector never waits for the network, except for the queue of a connected
 /// flow when backpressure is on.
@@ -71,7 +64,7 @@ pub struct Connector {
     flow_links: AHashMap<NodeId, watch::Receiver<Option<FlowLink>>>,
 
     /// the queues of the flows that start or end at this node
-    flows: AHashMap<FlowId, FlowQueue>,
+    flows: AHashMap<FlowId, mpsc::Sender<Packet>>,
     drops: Drops,
 
     /// one task for each connection, which returns the flow that it served
@@ -122,7 +115,7 @@ impl Connector {
                 Some(ended) = self.tasks.join_next() => {
                     // A newer connection may carry the same flow by now.
                     if let Ok(flow_id) = ended
-                        && self.flows.get(&flow_id).is_some_and(|queue| queue.sender.is_closed())
+                        && self.flows.get(&flow_id).is_some_and(mpsc::Sender::is_closed)
                     {
                         self.flows.remove(&flow_id);
                     }
@@ -187,43 +180,20 @@ impl Connector {
         (FlowRoute::Next(next, link.clone()), previous)
     }
 
-    /// Validate every arriving packet before it can reach an established flow.
-    async fn process_packet(&mut self, mut packet: Packet) {
+    async fn process_packet(&mut self, packet: Packet) {
         let flow_id = packet.flow_id;
-        let route = if let Some(header) = &mut packet.envelope.header {
-            let hops = match self.routing_table.follow(*header, &mut packet.flow_id) {
-                Ok(hops) => hops,
-                Err(reason) => {
-                    self.drops.add(1, reason, Some(*header), Some(flow_id));
-                    return;
-                }
-            };
-            let next = hops[(header.label % hops.len() as u64) as usize];
-            if next == self.routing_table.local_id || !header.advance() {
-                self.drops
-                    .add(1, "cannot relay max packet", Some(*header), Some(flow_id));
-                return;
-            }
-            Some((*header, next))
-        } else {
-            None
-        };
-        let Some(packet) = self.enqueue(packet, route).await else {
+        let Some(packet) = self.enqueue(packet).await else {
             return;
         };
 
-        let next_hop_id = if let Some((_, next)) = route {
-            next
-        } else {
-            match self
-                .routing_table
-                .get_next_hop_by_flow(flow_id, self.flowstats_reporter.as_ref())
-            {
-                Ok(next) => next,
-                Err(reason) => {
-                    self.drops.add(1, &reason, None, Some(flow_id));
-                    return;
-                }
+        let next_hop_id = match self
+            .routing_table
+            .get_next_hop_by_flow(flow_id, self.flowstats_reporter.as_ref())
+        {
+            Ok(next) => next,
+            Err(reason) => {
+                self.drops.add(1, &reason, None, Some(flow_id));
+                return;
             }
         };
 
@@ -246,11 +216,10 @@ impl Connector {
     }
 
     /// Returns the packet if its flow has no connection, or only one that has ended.
-    async fn enqueue(&self, packet: Packet, route: Option<(Header, NodeId)>) -> Option<Packet> {
-        let Some(flow) = self.flows.get(&packet.flow_id).filter(|f| f.route == route) else {
+    async fn enqueue(&self, packet: Packet) -> Option<Packet> {
+        let Some(queue) = self.flows.get(&packet.flow_id) else {
             return Some(packet);
         };
-        let queue = &flow.sender;
         if self.backpressure {
             return queue.send(packet).await.err().map(|error| error.0);
         }
@@ -281,14 +250,10 @@ impl Connector {
             return;
         };
         let (sender, packets) = client.queue();
-        let route = first
-            .as_ref()
-            .and_then(|p| p.envelope.header)
-            .map(|h| (h, remote_node_id));
         if let Some(packet) = first {
             let _ = sender.try_send(packet);
         }
-        self.flows.insert(flow_id, FlowQueue { sender, route });
+        self.flows.insert(flow_id, sender);
         self.tasks.spawn(async move {
             client
                 .carry(flow_id, remote_node_id, connect, packets)
@@ -749,39 +714,5 @@ mod tests {
         write(&mut peer, incoming.clone()).await;
         assert_eq!(node.delivered().await.bytes(), incoming.bytes());
         assert!(node.delivered.is_empty());
-    }
-
-    #[tokio::test]
-    async fn max_relay_checks_a_path_even_for_an_established_flow() {
-        use crate::node::header::{Header, TEST_HEADER};
-        let (listener, addr) = listen().await;
-        let node = Node::new(LocalConfig::default(), &[(2, addr)]).await;
-        let mut request = packet(9, 2, Packet::TCP_SYN, b"start");
-        let header = Header {
-            path: 21,
-            source: 9,
-            hops: 2,
-            ..TEST_HEADER
-        };
-        request.envelope.header = Some(header);
-        node.send(request.clone()).await;
-        let (_, mut stream) = accept(&listener).await;
-        expect_packet(&mut stream, &request).await;
-        for bad in [
-            Header { path: 0, ..header },
-            Header {
-                source: 8,
-                ..header
-            },
-            Header { hops: 1, ..header },
-        ] {
-            let mut wrong = packet(9, 2, ACK, b"dropped");
-            wrong.envelope.header = Some(bad);
-            node.send(wrong).await;
-        }
-        let mut good = packet(9, 2, ACK, b"kept");
-        good.envelope.header = Some(header);
-        node.send(good.clone()).await;
-        expect_packet(&mut stream, &good).await;
     }
 }

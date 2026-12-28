@@ -110,12 +110,18 @@ class Nextmini(Direct):
     With split TCP, only node 1 offers a SOCKS5 proxy.
     """
 
-    def __init__(self, protocol, size=2, *, mesh=False, delay_ms=0, flow_transport="tcp", split=False):
+    def __init__(
+        self, protocol, size=2, *, mesh=False, delay_ms=0, flow_transport="tcp", split=False, modes=None
+    ):
         self.flow_transport = flow_transport
         self.split = split
         self.max_port = MAX_PORT
-        self.max_mode = protocol == "max"
-        self.protocol = "tcp" if self.max_mode else protocol
+        self.protocol = "tcp" if protocol == "max" else protocol
+        if modes is None:
+            modes = ("max",) * size if protocol == "max" else ()
+        elif len(modes) != size:
+            raise ValueError("Set one operating mode per node")
+        self.modes = modes
         self.size = size
         self.mesh = mesh
         self.delay_ms = delay_ms
@@ -136,7 +142,8 @@ class Nextmini(Direct):
         ids = range(1, self.size + 1)
         edges = [list(edge) for edge in (combinations(ids, 2) if self.mesh else zip(ids, ids[1:]))]
         modes = "".join(
-            f'[[nodes]]\nnode_id = {i}\noperating_mode = "max"\n' for i in ids if self.max_mode
+            f'[[nodes]]\nnode_id = {i}\noperating_mode = "{mode}"\n'
+            for i, mode in enumerate(self.modes, 1)
         )
         if self.split:
             with self.hosts[0].bind("127.0.0.1") as proxy:

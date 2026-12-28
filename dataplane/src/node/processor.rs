@@ -156,10 +156,8 @@ pub enum ProcessorHandle {
 fn uses_connector(config: &LocalConfig, packet: &Packet) -> bool {
     config.operating_mode == OperatingMode::Max
         && !packet.envelope.lossless
-        && match packet.envelope.header {
-            Some(h) => h.destination as NodeId != config.node_id,
-            None => config.ip_to_node_id(packet.flow_id.dst_ip()) != config.node_id,
-        }
+        && packet.envelope.header.is_none()
+        && config.ip_to_node_id(packet.flow_id.dst_ip()) != config.node_id
 }
 
 impl ProcessorHandle {
@@ -3159,15 +3157,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_relay_uses_the_outer_destination_and_keeps_lossless_off_the_connector() {
+    async fn max_relay_keeps_incoming_packets_and_lossless_off_the_connector() {
         let config = base_config(OperatingMode::Max);
         let (tx, mut local) = mpsc::channel(4);
-        let (cx, mut remote) = mpsc::channel(4);
+        let (cx, remote) = mpsc::channel(4);
         let handle = make_sequential_handle(config, tx, cx);
         let mut packet = ip(2, 1);
         packet.envelope.header = Some(TEST_HEADER);
         handle.process_packet(packet).await;
-        assert!(remote.try_recv().is_ok());
+        assert!(local.try_recv().is_ok());
         handle
             .process_packet(make_fec_packet([10, 0, 0, 2].into(), 1))
             .await;
