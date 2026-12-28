@@ -85,11 +85,6 @@ impl LosslessUnicastFlowManager {
             let data_bucket =
                 bucket_from_flow_rate(flow.flow_spec.flow_rate, &runtime_config.data_bucket);
             let flow_id = flow_id_for_unicast(&cfg, &flow, session_id);
-            if let Err(err) = lossless_runtime.check_mode() {
-                warn!(flow_id, reason = %err, "Lossless sender start rejected");
-                flowstats.report_flow_finished(flow_id, flow.controller_id);
-                return;
-            }
 
             if let Some(route_id) = flow.route_id {
                 processors.pin_route_for_flow(flow_id, route_id);

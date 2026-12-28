@@ -10,8 +10,8 @@ use bytes::Bytes;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
+use nextmini_messages::TokenBucketSpec;
 use nextmini_messages::lossless_session::{self, LosslessSessionControl, LosslessSessionManifest};
-use nextmini_messages::{OperatingMode, TokenBucketSpec};
 
 use crate::node::config::LosslessConfig;
 use crate::node::processor::ProcessorHandle;
@@ -203,7 +203,6 @@ pub struct ReceiverConfig {
 /// Handle for interacting with the background lossless runtime actor.
 #[derive(Clone, Debug)]
 pub struct LosslessRuntimeHandle {
-    mode: OperatingMode,
     message_sender: mpsc::Sender<LosslessRuntimeMessage>,
 }
 
@@ -217,7 +216,6 @@ struct SessionEntry {
 impl LosslessRuntimeHandle {
     /// Spawn a new runtime actor bound to the provided processor handle.
     pub fn new(processors: ProcessorHandle, config: LosslessConfig) -> Self {
-        let mode = processors.config().operating_mode;
         let (message_sender, message_receiver) = mpsc::channel(config.runtime_message_capacity);
         let runtime =
             LosslessRuntime::new(processors, config, message_sender.clone(), message_receiver);
@@ -227,18 +225,7 @@ impl LosslessRuntimeHandle {
             runtime.run().await;
         });
 
-        Self {
-            mode,
-            message_sender,
-        }
-    }
-
-    /// Check before opening an output file or allocating a transfer buffer.
-    pub fn check_mode(&self) -> Result<(), StartError> {
-        if self.mode == OperatingMode::Max {
-            return Err(StartError::MaxMode);
-        }
-        Ok(())
+        Self { message_sender }
     }
 
     /// Start a sender task after deriving and validating its manifest.
@@ -246,7 +233,6 @@ impl LosslessRuntimeHandle {
         &self,
         cfg: SenderRequest,
     ) -> Result<LosslessSessionHandle, StartError> {
-        self.check_mode()?;
         let (reply_tx, reply_rx) = oneshot::channel();
 
         if self
@@ -271,7 +257,6 @@ impl LosslessRuntimeHandle {
         &self,
         cfg: ReceiverRequest,
     ) -> Result<LosslessSessionHandle, StartError> {
-        self.check_mode()?;
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .message_sender
@@ -921,10 +906,7 @@ mod tests {
             }])
             .await;
         let (message_sender, mut inbox) = mpsc::channel(2);
-        processors.connect_lossless_handle(LosslessRuntimeHandle {
-            mode: OperatingMode::Normal,
-            message_sender,
-        });
+        processors.connect_lossless_handle(LosslessRuntimeHandle { message_sender });
         processors.sync_workers().await;
         let header = Header {
             kind: 0x88b5,
@@ -945,56 +927,6 @@ mod tests {
             assert_eq!(frame.peer_id, Some(1));
             assert_eq!(frame.bytes, bytes);
             assert_eq!(frame.bytes.as_ptr(), bytes.as_ptr());
-        }
-    }
-
-    #[tokio::test]
-    async fn max_mode_refuses_lossless_senders_and_receivers_at_start() {
-        let cfg = LocalConfig {
-            operating_mode: nextmini_messages::OperatingMode::Max,
-            ..Default::default()
-        };
-        let runtime = LosslessRuntimeHandle::new(
-            ProcessorHandle::new(cfg.clone()),
-            cfg.lossless_runtime_config,
-        );
-        let route = TransportRoute {
-            src_ip: [192, 168, 0, 1].into(),
-            dst_ip: [192, 168, 0, 2].into(),
-        };
-        let sender = runtime
-            .start_sender(SenderRequest {
-                session: SessionConfig {
-                    session_id: 1,
-                    block_size: 8500,
-                },
-                route,
-                pacing: None,
-                receiver_ids: vec![2],
-                total_bytes: 1,
-                source_buffer: Bytes::from_static(b"x"),
-                ready_grace_ms: 100,
-                peer_report_timeout_ms: 100,
-            })
-            .await;
-        let receiver = runtime
-            .start_receiver(ReceiverRequest {
-                session_id: 2,
-                route,
-                local_node_id: 1,
-                sink_buffer: None,
-                sink_file: None,
-                progress: None,
-            })
-            .await;
-        for start in [sender, receiver] {
-            let error = start
-                .expect_err("max mode accepted a lossless session")
-                .to_string();
-            assert!(
-                error.contains("max mode") && error.contains("lossless"),
-                "{error}"
-            );
         }
     }
 

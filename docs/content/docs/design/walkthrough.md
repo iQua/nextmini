@@ -1396,7 +1396,7 @@ virtual-time recovery tests in `tcp/tests/`.
 
 #### Lossless runtime
 
-Start with `dataplane/src/node/session/runtime.rs`. Both roles call `LosslessRuntimeHandle::check_mode` before requesting a session. Max mode returns `StartError::MaxMode`. The runtime owns the active sessions and delivers control and data to their respective inboxes.
+Start with `dataplane/src/node/session/runtime.rs`. The runtime owns the active sessions and delivers control and data to their respective inboxes. In both normal and max mode, lossless frames travel over the shared packet links.
 
 ```rust
 pub struct TransportRoute {
@@ -1629,7 +1629,7 @@ impl From<RustPayloadDelivery> for PyPayloadDelivery {
 }
 ```
 
-`send_data` and `send_data_from_file` call `send_source`. The caller supplies the group ID, destination IP, receiver IDs and buffer or path. `receive_data`, `receive_data_async` and `receive_data_to_file` call `start_receiver`. Both ends use `multicast_session_id(group_id, source_node_id)`. Remove `src_port` and `dst_port` from all five session calls. The file methods check the operating mode before opening the file.
+`send_data` and `send_data_from_file` call `send_source`. The caller supplies the group ID, destination IP, receiver IDs and buffer or path. `receive_data`, `receive_data_async` and `receive_data_to_file` call `start_receiver`. Both ends use `multicast_session_id(group_id, source_node_id)`. Remove `src_port` and `dst_port` from all five session calls. These calls use the shared packet links in either operating mode.
 
 ```python
 # On a receiver that has joined the group

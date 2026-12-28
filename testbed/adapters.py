@@ -111,9 +111,11 @@ class Nextmini(Direct):
     """
 
     def __init__(
-        self, protocol, size=2, *, mesh=False, delay_ms=0, flow_transport="tcp", split=False, modes=None
+        self, protocol, size=2, *, mesh=False, delay_ms=0, flow_transport="tcp", split=False,
+        modes=None, extra_node_config=""
     ):
         self.flow_transport = flow_transport
+        self.extra_node_config = extra_node_config
         self.split = split
         self.max_port = MAX_PORT
         self.protocol = "tcp" if protocol == "max" else protocol
@@ -192,7 +194,7 @@ private_network_port = "{port}"
 public_network_port = "{port}"
 enable_local_interface = true
 tun_interface_name = "nm0"
-""")
+{self.extra_node_config}""")
         child = host.start(f"node{i + 1}", "nextmini", "--config-path", cfg)
         # A UDP handshake sent before the previous node binds its socket is lost.
         child.wait_for(

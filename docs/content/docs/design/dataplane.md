@@ -143,7 +143,7 @@ Once TCP reports a broken connection, both ends forget it. The next packet of th
 
 Max mode has these limits:
 
-- A max-mode node refuses to start a lossless sender or receiver. Use normal mode for transfers. Lossless frames in transit stay on packet links.
+- Lossless transfers use shared packet links in both modes. A max-mode sender, relay or receiver keeps lossless frames on those links.
 - Relays do not see packets. Scheduling, packet dropping and link rates do not apply to spliced traffic, and neither do flow statistics on the relay or any hook or capture that works on packets. The source does not apply a scheduling discipline either.
 - A relay holds two sockets for each flow, and on Linux also two pipes. That is six file descriptors. Raise the limit on open files for thousands of flows.
 - The links must use TCP. The controller refuses a configuration that combines `operating_mode = "max"` with `udp` or `quic`.

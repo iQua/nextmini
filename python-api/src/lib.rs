@@ -448,12 +448,6 @@ impl Dataplane {
         path: std::path::PathBuf,
         block_size: usize,
     ) -> PyResult<u64> {
-        #[cfg(feature = "python-extension")]
-        if let Some(handle) = &self.lossless_runtime {
-            handle
-                .check_mode()
-                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-        }
         let source = file_io(py, move || map_file_bytes(&path))?;
         self.send_source(py, group_id, dest_ip, receiver_ids, source, block_size)
     }
@@ -485,10 +479,6 @@ impl Dataplane {
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
-                // Reject max mode before creating or truncating the output.
-                handle
-                    .check_mode()
-                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
                 let output_path = output_path.to_owned();
                 let file = file_io(py, move || {
                     let path = std::path::Path::new(&output_path);
@@ -538,10 +528,6 @@ impl Dataplane {
         #[cfg(feature = "python-extension")]
         {
             if let Some(handle) = &self.lossless_runtime {
-                // Reject max mode before looking up an event loop or spawning a future.
-                handle
-                    .check_mode()
-                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
                 return future_into_py(py, self.start_receiver(handle, sid, source_node_id, None));
             }
         }

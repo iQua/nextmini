@@ -8,8 +8,13 @@ volume=$name-target:/target
 mode=${1:-e2e}
 if (( $# )); then shift; fi
 mounts=(-v "$PWD/testbed:/src/testbed:ro" -v "$volume:ro")
+build=(cargo build --release -p controller -p nextmini -p cert-gen)
 case $mode in
-    e2e) args=(-m pytest -p no:cacheprovider -ra testbed) ;;
+    e2e)
+        # The two-tree lossless case uses the dataplane's integration harness.
+        build+=(--features nextmini/python-extension)
+        args=(-m pytest -p no:cacheprovider -ra testbed)
+        ;;
     bench)
         out=${TESTBED_OUTPUT:-$PWD/testbed/artifacts}
         mkdir -p "$out"
@@ -22,7 +27,7 @@ esac
 docker build -t "$image" - < testbed/Dockerfile
 # Docker reserves this name during both phases so another build cannot replace live binaries.
 docker run --rm --name "$name" -v "$PWD:/src" -v "$volume" "$image" \
-    cargo build --release -p controller -p nextmini -p cert-gen
+    "${build[@]}"
 
 # Only the build has network access. Never mount a host socket or state directory.
 commit=$(git rev-parse HEAD)

@@ -48,7 +48,7 @@ Lossless methods also run inside existing runtime state. `Dataplane` captures th
 `send_data` validates the request (`receiver_ids`, `block_size`, non-empty buffer) and starts a sender session.
 Both ends derive a 64-bit session ID from `(group_id, source_node_id)`. The sender uses its local node ID. The receiver supplies `source_node_id`. The tunnel carries the session ID in the flow label of each `0x88B5` frame. Lossless frames have no IP or TCP header and use no ports.
 
-`receive_data` and `receive_data_async` register an empty buffer under the session ID. The first manifest supplies the byte count and block size. `receive_data_to_file` writes to a file instead. The file methods check for max mode before opening the source or truncating the destination.
+`receive_data` and `receive_data_async` register an empty buffer under the session ID. The first manifest supplies the byte count and block size. `receive_data_to_file` writes to a file instead. Both buffer and file transfers use the shared packet links in normal and max mode.
 
 `lossless_wait` and `lossless_wait_async` poll runtime completion and then stop the session so handle state is cleaned up.
 
