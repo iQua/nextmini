@@ -1,5 +1,6 @@
 import os
 from datetime import datetime
+from ipaddress import IPv4Address
 from time import sleep
 
 import psycopg2
@@ -13,6 +14,19 @@ DB_PASSWORD = os.environ.get("NEXTMINI_DB_PASSWORD", "pgpwrd")
 DB_HOST = os.environ.get("NEXTMINI_DB_HOST", "localhost")
 DB_PORT = os.environ.get("NEXTMINI_DB_PORT", "5432")
 DB_NAME = os.environ.get("NEXTMINI_DB_NAME", "nextmini")
+
+
+def format_flow_id(flow_id):
+    if flow_id is None or len(flow_id) != 16:
+        return "[dim]N/A[/dim]"
+    raw = bytes(flow_id)
+    src, dst = IPv4Address(raw[:4]), IPv4Address(raw[4:8])
+    # Ordinary flows end in four zero bytes. A session ID can rarely end that way too.
+    if raw[12:] != bytes(4):
+        return f"{src} → {dst} (session {int.from_bytes(raw[8:], 'big')})"
+    src_port = int.from_bytes(raw[8:10], "big")
+    dst_port = int.from_bytes(raw[10:12], "big")
+    return f"{src}:{src_port} → {dst}:{dst_port}"
 
 
 def format_rate(rate_mbps):
@@ -165,12 +179,7 @@ class Database:
         cursor = self.connection.cursor()
 
         query = """
-            SELECT format('%s.%s.%s.%s:%s → %s.%s.%s.%s:%s',
-                          get_byte(flow_id,0), get_byte(flow_id,1), get_byte(flow_id,2), get_byte(flow_id,3),
-                          (get_byte(flow_id,8)::int << 8) + get_byte(flow_id,9),
-                          get_byte(flow_id,4), get_byte(flow_id,5), get_byte(flow_id,6), get_byte(flow_id,7),
-                          (get_byte(flow_id,10)::int << 8) + get_byte(flow_id,11)
-                   ) AS flow_tuple,
+            SELECT flow_id,
                    local_node_id,
                    remote_node_id,
                    SUM(bytes * 8.0 / 5.0) AS total_rate_bps
@@ -191,11 +200,11 @@ class Database:
         self.t_flow.add_column("Local→Remote", justify="center")
         self.t_flow.add_column("Rate (Mbps)", justify="center")
 
-        for flow_tuple, local_node, remote_node, total_rate_bps in metrics:
+        for flow_id, local_node, remote_node, total_rate_bps in metrics:
             rate_mbps = float(total_rate_bps or 0) / 1000000.0
 
             self.t_flow.add_row(
-                flow_tuple or "[dim]N/A[/dim]",
+                format_flow_id(flow_id),
                 f"[cyan]{local_node}[/cyan]→[magenta]{remote_node}[/magenta]",
                 format_rate(rate_mbps),
             )
@@ -206,12 +215,7 @@ class Database:
 
         query = """
             SELECT af.id,
-                   format('%s.%s.%s.%s:%s → %s.%s.%s.%s:%s',
-                          get_byte(af.flow_id,0), get_byte(af.flow_id,1), get_byte(af.flow_id,2), get_byte(af.flow_id,3),
-                          (get_byte(af.flow_id,8)::int << 8) + get_byte(af.flow_id,9),
-                          get_byte(af.flow_id,4), get_byte(af.flow_id,5), get_byte(af.flow_id,6), get_byte(af.flow_id,7),
-                          (get_byte(af.flow_id,10)::int << 8) + get_byte(af.flow_id,11)
-                   ) AS flow_tuple,
+                   af.flow_id,
                    af.src_node_id,
                    af.dst_node_id,
                    af.route_id,
@@ -227,7 +231,7 @@ class Database:
         flows = cursor.fetchall()
 
         self.t_app_flows = Table(
-            title="App Flows (TUN Interface)", show_header=True
+            title="App Flows", show_header=True
         )
         self.t_app_flows.add_column("ID", justify="left", style="bold")
         self.t_app_flows.add_column("Flow ID", overflow="fold", style="dim")
@@ -238,7 +242,7 @@ class Database:
         self.t_app_flows.add_column("Duration (ms)", justify="center")
         self.t_app_flows.add_column("Status", justify="center")
 
-        for flow_id_int, flow_tuple, src, dst, route_id, is_finished, start_time_ms, finish_time_ms in flows:
+        for flow_id_int, flow_id, src, dst, route_id, is_finished, start_time_ms, finish_time_ms in flows:
             src_dst = (
                 f"[cyan]{src}[/cyan]→[magenta]{dst}[/magenta]"
                 if src and dst
@@ -265,7 +269,7 @@ class Database:
 
             self.t_app_flows.add_row(
                 f"[{id_style}]{flow_id_int}[/{id_style}]",
-                flow_tuple or "[dim]N/A[/dim]",
+                format_flow_id(flow_id),
                 src_dst,
                 route_str,
                 start_time_display,

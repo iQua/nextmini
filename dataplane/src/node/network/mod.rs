@@ -20,7 +20,7 @@ mod listener;
 mod own_io;
 pub mod quic;
 pub mod scope;
-mod socks5;
+pub(crate) mod socks5;
 pub mod tcp;
 pub mod tcp_max;
 pub mod udp;

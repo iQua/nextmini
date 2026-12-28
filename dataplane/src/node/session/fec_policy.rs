@@ -8,7 +8,7 @@ use nextmini_messages::lossless_session::{
 };
 
 use crate::node::config::LosslessConfig;
-use crate::node::packet::{LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE};
+use crate::node::packet::MAX_LOSSLESS_FRAME_SIZE;
 use crate::node::session::plan::{PlanError, SymbolGeometry};
 
 /// Errors reported before a sender session is started.
@@ -19,6 +19,7 @@ pub enum PreflightError {
     ZeroSymbolsPerBlock,
     TooManySymbolsPerBlock { value: u32 },
     MissingTreeIds,
+    InvalidTreeId { value: u16 },
     TreeIdsMustBeSortedUnique { tree_ids: Vec<u16> },
     TooManyTreeIds { configured: usize, max: usize },
 }
@@ -44,8 +45,7 @@ pub(super) fn validate_block_size(
     };
     match mode {
         LosslessSessionMode::Plain => {
-            let max =
-                MAX_FRAMED_PACKET_SIZE - LOSSLESS_TRANSPORT_OVERHEAD - block_data_frame_len(0);
+            let max = MAX_LOSSLESS_FRAME_SIZE - block_data_frame_len(0);
             if block_size > max {
                 return Err(too_large(max));
             }
@@ -58,10 +58,10 @@ pub(super) fn validate_block_size(
                         value: fec.symbols_per_block,
                     },
                     PlanError::SymbolSizeTooLarge => {
-                        let overhead = block_symbol_packet_len(0, LOSSLESS_TRANSPORT_OVERHEAD)
+                        let overhead = block_symbol_packet_len(0, 0)
                             .expect("fixed symbol headers fit in usize");
                         too_large(
-                            (MAX_FRAMED_PACKET_SIZE - overhead) * fec.symbols_per_block as usize,
+                            (MAX_LOSSLESS_FRAME_SIZE - overhead) * fec.symbols_per_block as usize,
                         )
                     }
                     PlanError::BlockSizeZero => {
@@ -114,6 +114,12 @@ pub(super) fn derive_sender_tree_ids(
         });
     }
 
+    if let Some(&value) = requested_tree_ids.last()
+        && value > 255
+    {
+        return Err(PreflightError::InvalidTreeId { value });
+    }
+
     let tree_count = requested_tree_ids.len();
     if tree_count > MAX_MANIFEST_TREE_IDS {
         return Err(PreflightError::TooManyTreeIds {
@@ -152,6 +158,9 @@ impl Display for PreflightError {
                     "fec_default_tree_ids must be non-empty for fec sender sessions"
                 )
             }
+            Self::InvalidTreeId { value } => {
+                write!(f, "fec_default_tree_ids must be in 0..=255 (got {value})")
+            }
             Self::TreeIdsMustBeSortedUnique { tree_ids } => write!(
                 f,
                 "fec tree_ids must be sorted ascending and unique (got {tree_ids:?})"
@@ -161,5 +170,22 @@ impl Display for PreflightError {
                 "configured fec tree_ids length {configured} exceeds wire manifest capacity {max}"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sender_rejects_tree_numbers_above_255() {
+        let mut config = LosslessConfig {
+            fec_default_tree_ids: vec![0, 255],
+            ..Default::default()
+        };
+        assert_eq!(derive_sender_tree_ids(&config).unwrap(), [0, 255]);
+        config.fec_default_tree_ids.push(256);
+        let error = derive_sender_tree_ids(&config).unwrap_err().to_string();
+        assert!(error.contains("256") && error.contains("255"), "{error}");
     }
 }

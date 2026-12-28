@@ -43,6 +43,18 @@ pub struct LocalInterfaceHandle {
 }
 
 impl LocalInterfaceHandle {
+    #[cfg(test)]
+    pub(crate) fn test_writer() -> (Self, mpsc::Receiver<LocalInterfaceMessage>) {
+        let (sender, receiver) = mpsc::channel(8);
+        (
+            Self {
+                shutdown_sender: broadcast::channel(1).0,
+                write_senders: vec![sender],
+            },
+            receiver,
+        )
+    }
+
     pub fn new(
         config: LocalConfig,
         processor: ProcessorHandle,
@@ -123,7 +135,7 @@ impl LocalInterfaceHandle {
         if self.write_senders.is_empty() {
             return;
         }
-        let flow_id = run.path.flow_id;
+        let flow_id = run.flow_id;
         let queue = flow_id.hash(self.write_senders.len());
         let packets = run.count();
         let dropped = run.try_send(

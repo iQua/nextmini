@@ -1,9 +1,11 @@
 use ahash::AHashMap;
 #[cfg(not(target_os = "linux"))]
 use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
 #[cfg(target_os = "linux")]
 use tokio_splice::zero_copy_bidirectional;
 use tracing::{debug, error, info, warn};
@@ -12,8 +14,11 @@ use nextmini_messages::RoutingTableEntry;
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
-use crate::node::network::flow_stream::{self, FlowLink};
-use crate::node::network::tcp_max::TcpMaxClient;
+use crate::node::header::Header;
+use crate::node::network::flow_stream::{self, DENIED, FAILED, FlowLink, REFUSED, UNREACHABLE};
+use crate::node::network::framing::Drops;
+use crate::node::network::socks5;
+use crate::node::network::tcp_max::{CONNECT_TIMEOUT, PACKETS, STREAM, TcpMaxClient};
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorPacket;
 use crate::node::route::RoutingTable;
@@ -24,7 +29,7 @@ const PACKET_BATCH: usize = 64;
 
 pub enum FlowRoute {
     Here,
-    Next(NodeId, watch::Receiver<Option<FlowLink>>),
+    Next(NodeId, Header, watch::Receiver<Option<FlowLink>>),
     None,
 }
 
@@ -32,11 +37,12 @@ pub enum ConnectorMessage {
     AddNodeAddress(NodeId, String),
     UpdateRoutingTable(Vec<RoutingTableEntry>),
     ConnectTcpMaxClient(Box<TcpMaxClient>),
-    InboundMaxRequest(FlowId, TcpStream),
-    RouteFlow {
-        flow_id: FlowId,
-        reply: oneshot::Sender<(FlowRoute, Option<NodeId>)>,
-    },
+    InboundMaxRequest(FlowId, Option<(Header, u8)>, TcpStream),
+    RouteFlow(
+        FlowId,
+        Option<Header>,
+        oneshot::Sender<(FlowRoute, Option<NodeId>)>,
+    ),
     SetFlowStatsReporter(Box<FlowStatsReporterHandle>),
 }
 
@@ -64,6 +70,7 @@ pub struct Connector {
 
     /// the queues of the flows that start or end at this node
     flows: AHashMap<FlowId, mpsc::Sender<Packet>>,
+    drops: Drops,
 
     /// one task for each connection, which returns the flow that it served
     tasks: JoinSet<FlowId>,
@@ -90,6 +97,7 @@ impl Connector {
             node_addresses: AHashMap::new(),
             flow_links: AHashMap::new(),
             flows: AHashMap::new(),
+            drops: Drops::default(),
             tasks: JoinSet::new(),
             flowstats_reporter: None,
         }
@@ -112,7 +120,7 @@ impl Connector {
                 Some(ended) = self.tasks.join_next() => {
                     // A newer connection may carry the same flow by now.
                     if let Ok(flow_id) = ended
-                        && self.flows.get(&flow_id).is_some_and(|queue| queue.is_closed())
+                        && self.flows.get(&flow_id).is_some_and(mpsc::Sender::is_closed)
                     {
                         self.flows.remove(&flow_id);
                     }
@@ -138,11 +146,11 @@ impl Connector {
             ConnectorMessage::UpdateRoutingTable(routes) => {
                 self.routing_table.install_routes(routes);
             }
-            ConnectorMessage::InboundMaxRequest(flow_id, stream) => {
-                self.handle_inbound_request(flow_id, stream);
+            ConnectorMessage::InboundMaxRequest(flow_id, opening, stream) => {
+                self.handle_inbound_request(flow_id, opening, stream);
             }
-            ConnectorMessage::RouteFlow { flow_id, reply } => {
-                let _ = reply.send(self.route_flow(flow_id));
+            ConnectorMessage::RouteFlow(flow_id, header, reply) => {
+                let _ = reply.send(self.route_flow(flow_id, header));
             }
             ConnectorMessage::SetFlowStatsReporter(flowstats_reporter) => {
                 self.flowstats_reporter = Some(*flowstats_reporter);
@@ -150,16 +158,41 @@ impl Connector {
         }
     }
 
-    fn route_flow(&mut self, flow_id: FlowId) -> (FlowRoute, Option<NodeId>) {
-        let reporter = self.flowstats_reporter.as_ref();
-        let Ok(next) = self.routing_table.get_next_hop_by_flow(flow_id, reporter) else {
+    fn next_hop(
+        &mut self,
+        id: FlowId,
+        incoming: Option<Header>,
+    ) -> Result<(Header, NodeId), String> {
+        let table = &mut self.routing_table;
+        let (mut header, next) = table.opening(id, incoming, self.flowstats_reporter.as_ref())?;
+        if next == table.local_id {
+            if !table.matches_inner(header, id) {
+                return Err("flow outside path".into());
+            }
+        } else if self.node_addresses.contains_key(&next) {
+            if incoming.is_some() && !header.advance() {
+                return Err("opening hop limit reached".into());
+            }
+        } else if !table.external_server(header, id, next) {
+            return Err(format!("no address for next hop {next}"));
+        }
+        Ok((header, next))
+    }
+
+    fn route_flow(
+        &mut self,
+        flow_id: FlowId,
+        incoming: Option<Header>,
+    ) -> (FlowRoute, Option<NodeId>) {
+        let Ok((header, next)) = self.next_hop(flow_id, incoming) else {
             return (FlowRoute::None, None);
         };
         // Replies use the incoming stream. Look up their route for reporting only.
         let previous = self
             .routing_table
-            .get_next_hop_by_flow(flow_id.reverse(), reporter)
+            .opening(flow_id.reverse(), None, self.flowstats_reporter.as_ref())
             .ok()
+            .map(|(_, id)| id)
             .filter(|&id| id != self.routing_table.local_id);
         if next == self.routing_table.local_id {
             return (FlowRoute::Here, previous);
@@ -174,23 +207,19 @@ impl Connector {
         if link.has_changed().is_err() {
             *link = flow_stream::dial(address.clone());
         }
-        (FlowRoute::Next(next, link.clone()), previous)
+        (FlowRoute::Next(next, header, link.clone()), previous)
     }
 
-    /// Sends a packet of this node on the connection of its flow, or opens one for it.
     async fn process_packet(&mut self, packet: Packet) {
         let flow_id = packet.flow_id;
         let Some(packet) = self.enqueue(packet).await else {
             return;
         };
 
-        let next_hop_id = match self
-            .routing_table
-            .get_next_hop_by_flow(flow_id, self.flowstats_reporter.as_ref())
-        {
-            Ok(next_hop_id) => next_hop_id,
-            Err(e) => {
-                error!("Error getting the next hop: {}", e);
+        let (header, next_hop_id) = match self.next_hop(flow_id, None) {
+            Ok(next) => next,
+            Err(reason) => {
+                self.drops.add(1, &reason, None, Some(flow_id));
                 return;
             }
         };
@@ -209,7 +238,8 @@ impl Connector {
             return;
         };
 
-        let connect = async move { TcpMaxClient::connect(flow_id, &remote_addr).await };
+        let connect =
+            async move { TcpMaxClient::connect(&remote_addr, header, PACKETS, flow_id).await };
         self.start_flow(flow_id, next_hop_id, connect, Some(packet));
     }
 
@@ -247,11 +277,11 @@ impl Connector {
             );
             return;
         };
-        let (queue, packets) = client.queue();
+        let (sender, packets) = client.queue();
         if let Some(packet) = first {
-            let _ = queue.try_send(packet);
+            let _ = sender.try_send(packet);
         }
-        self.flows.insert(flow_id, queue);
+        self.flows.insert(flow_id, sender);
         self.tasks.spawn(async move {
             client
                 .carry(flow_id, remote_node_id, connect, packets)
@@ -260,59 +290,92 @@ impl Connector {
         });
     }
 
-    /// Handles an inbound request as the destination node or as a relay node.
-    fn handle_inbound_request(&mut self, flow_id: FlowId, stream: TcpStream) {
-        let next_hop_id = match self
-            .routing_table
-            .get_next_hop_by_flow(flow_id, self.flowstats_reporter.as_ref())
-        {
-            Ok(next_hop_id) => next_hop_id,
-            Err(e) => {
-                error!("Error getting the next hop: {}", e);
-                return;
+    fn handle_inbound_request(
+        &mut self,
+        id: FlowId,
+        opening: Option<(Header, u8)>,
+        stream: TcpStream,
+    ) {
+        let form = opening.map_or(STREAM, |(_, form)| form);
+        let target = match self.next_hop(id, opening.map(|(header, _)| header)) {
+            Ok((_, next)) if next == self.routing_table.local_id => {
+                if form == PACKETS {
+                    let connected = std::future::ready(Ok(stream));
+                    return self.start_flow(id.reverse(), next, connected, None);
+                }
+                Target::Reject(DENIED)
+            }
+            Ok((header, next)) => match self.node_addresses.get(&next) {
+                Some(addr) => Target::Node(header, addr.clone()),
+                None if form == PACKETS => return,
+                None => Target::Server,
+            },
+            Err(reason) => {
+                self.drops.add(1, &reason, None, Some(id));
+                Target::Reject(UNREACHABLE)
             }
         };
-
-        if next_hop_id == self.routing_table.local_id {
-            // The flow ends here. Response packets have the reversed flow ID and go back on the
-            // same connection.
-            let connected = std::future::ready(Ok(stream));
-            self.start_flow(flow_id.reverse(), next_hop_id, connected, None);
-        } else {
-            // Addresses are stored only for dataplane nodes. Any other next hop is an external
-            // server.
-            let next_hop_addr = self.node_addresses.get(&next_hop_id).cloned();
-            self.tasks.spawn(async move {
-                relay(flow_id, stream, next_hop_addr).await;
-                flow_id
-            });
-        }
+        self.tasks.spawn(async move {
+            relay(id, stream, target, form, opening.is_none()).await;
+            id
+        });
     }
 }
 
-/// Connects to the next hop and joins the two connections until both directions have ended.
-async fn relay(flow_id: FlowId, mut inbound: TcpStream, next_hop_addr: Option<String>) {
-    let (addr, connected) = match next_hop_addr {
-        Some(addr) => {
-            let connected = TcpMaxClient::connect(flow_id, &addr).await;
-            (addr, connected)
-        }
-        None => {
+enum Target {
+    Node(Header, String),
+    Server,
+    Reject(u8),
+}
+
+/// Only the proxy consumes the answer. On intervening hops it passes through the splice.
+async fn relay(flow_id: FlowId, mut inbound: TcpStream, target: Target, form: u8, proxy: bool) {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let forward = matches!(target, Target::Node(..));
+    let mut connected = match target {
+        Target::Node(header, addr) => TcpMaxClient::connect(&addr, header, form, flow_id)
+            .await
+            .map_err(|error| {
+                warn!(flow_id, addr, %error, "Failed to connect a relayed flow");
+                UNREACHABLE
+            }),
+        Target::Server => {
             let addr = format!("{}:{}", flow_id.dst_ip(), flow_id.dst_port());
-            let connected = TcpMaxClient::connect_external(&addr).await;
-            (addr, connected)
+            TcpMaxClient::connect_external(&addr)
+                .await
+                .map_err(|error| {
+                    warn!(flow_id, addr, %error, "Failed to connect to the outside server");
+                    if error.kind() == std::io::ErrorKind::ConnectionRefused {
+                        REFUSED
+                    } else {
+                        FAILED
+                    }
+                })
         }
+        Target::Reject(code) => Err(code),
     };
-    let mut outbound = match connected {
-        Ok(stream) => stream,
-        // Closing the inbound connection tells the previous hop.
-        Err(error) => return warn!(flow_id, addr, %error, "Failed to connect a relayed flow"),
+    let code = match &mut connected {
+        Err(code) => *code,
+        Ok(out) if proxy && forward => match timeout_at(deadline, out.read_u8()).await {
+            Ok(Ok(code @ (0 | FAILED | DENIED | UNREACHABLE | REFUSED))) => code,
+            Ok(Err(_)) => UNREACHABLE,
+            _ => FAILED,
+        },
+        Ok(_) => 0,
     };
+    if proxy {
+        if socks5::reply(&mut inbound, code).await.is_err() || code != 0 {
+            return;
+        }
+    } else if form == STREAM && (!forward || code != 0) && inbound.write_u8(code).await.is_err() {
+        return;
+    }
+    let Ok(mut outbound) = connected else { return };
     match splice_bidirectional(&mut inbound, &mut outbound).await {
         Ok((upstream_bytes, downstream_bytes)) => {
             info!(
-                "Spliced connection for flow {} to {} (upstream: {} bytes, downstream: {} bytes).",
-                flow_id, addr, upstream_bytes, downstream_bytes
+                "Spliced connection for flow {} (upstream: {} bytes, downstream: {} bytes).",
+                flow_id, upstream_bytes, downstream_bytes
             );
         }
         Err(e) => {
@@ -343,14 +406,13 @@ mod tests {
     use std::time::Duration;
 
     use nextmini_messages::RouteForwardingMode;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
     use super::*;
     use crate::node::controller::interface::ControllerInterfaceHandle;
     use crate::node::controller::reporter::ControllerReporterHandle;
-    use crate::node::network::framing;
+    use crate::node::network::{framing, tcp_max};
     use crate::node::processor::ProcessorHandle;
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -360,6 +422,7 @@ mod tests {
 
     /// Node 1 in max mode. The other nodes are sockets of the test.
     struct Node {
+        source: RoutingTable,
         packets: mpsc::Sender<ProcessorPacket>,
         messages: mpsc::Sender<ConnectorMessage>,
         delivered: mpsc::Receiver<ProcessorPacket>,
@@ -381,6 +444,7 @@ mod tests {
                 ProcessorHandle::new_sequential_stub_for_test(config.clone());
             let (controller, _reports) = ControllerInterfaceHandle::test_handle();
             let reporter = ControllerReporterHandle::new(controller, 60);
+            let mut source = RoutingTable::new(config.clone());
             let client = TcpMaxClient::new(config, processors, reporter);
             let mut setup = vec![ConnectorMessage::ConnectTcpMaxClient(Box::new(client))];
             let route = |route_id, src_node_id, dst_node_id, next_hop| RoutingTableEntry {
@@ -390,13 +454,14 @@ mod tests {
                 dst_node_id,
                 forward_mode: RouteForwardingMode::Unicast,
             };
-            let mut routes = Vec::new();
+            let mut routes = vec![route(92, 9, 1, 1)];
             for &(id, address) in neighbours {
                 setup.push(ConnectorMessage::AddNodeAddress(id, address.to_string()));
                 routes.push(route(10 * id, 1, id, id));
                 routes.push(route(10 * id + 1, 9, id, id));
                 routes.push(route(10 * id + 2, id, 1, 1));
             }
+            source.install_routes(routes.clone());
             setup.push(ConnectorMessage::UpdateRoutingTable(routes));
             for message in setup {
                 messages.send(message).await.unwrap();
@@ -406,6 +471,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             Self {
+                source,
                 packets,
                 messages,
                 delivered,
@@ -427,12 +493,12 @@ mod tests {
         }
 
         /// Hands over a connection that a peer opened for this flow, and returns the peer's end.
-        async fn inbound(&self, flow_id: FlowId) -> TcpStream {
+        async fn inbound(&mut self, flow_id: FlowId) -> TcpStream {
             let (peer, stream) = connected().await;
-            self.messages
-                .send(ConnectorMessage::InboundMaxRequest(flow_id, stream))
-                .await
-                .unwrap();
+            let (header, _) = self.source.opening(flow_id, None, None).unwrap();
+            let opening = Some((header, PACKETS));
+            let msg = ConnectorMessage::InboundMaxRequest(flow_id, opening, stream);
+            self.messages.send(msg).await.unwrap();
             peer
         }
     }
@@ -479,8 +545,12 @@ mod tests {
             .await
             .expect("no connection for the flow")
             .unwrap();
-        assert_eq!(timeout(WAIT, stream.read_u8()).await.unwrap().unwrap(), 6);
-        let flow_id = timeout(WAIT, stream.read_u128()).await.unwrap().unwrap();
+        let (header, form, flow_id) = timeout(WAIT, tcp_max::read_opening(&mut stream))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(form, PACKETS);
+        assert_eq!(header.hops, if header.source == 9 { 63 } else { 64 });
         (flow_id, stream)
     }
 
@@ -534,8 +604,8 @@ mod tests {
             let (reply, mut result) = oneshot::channel();
             let flow_id =
                 Packet::flow_id_from_parts([10, 0, 0, 1].into(), port, [10, 0, 0, 2].into(), 80);
-            connector.handle_message(ConnectorMessage::RouteFlow { flow_id, reply });
-            let (FlowRoute::Next(2, link), _) =
+            connector.handle_message(ConnectorMessage::RouteFlow(flow_id, None, reply));
+            let (FlowRoute::Next(2, _, link), _) =
                 result.try_recv().expect("connector waited for a dial")
             else {
                 panic!("expected a flow to node 2")
@@ -559,13 +629,25 @@ mod tests {
         let mut ask = |src, dst| {
             let flow_id = packet(src, dst, ACK, b"").flow_id;
             let (reply, mut result) = oneshot::channel();
-            connector.handle_message(ConnectorMessage::RouteFlow { flow_id, reply });
+            connector.handle_message(ConnectorMessage::RouteFlow(flow_id, None, reply));
             result.try_recv().unwrap().0
         };
         assert!(matches!(ask(2, 1), FlowRoute::Here));
         assert!(matches!(ask(1, 2), FlowRoute::None));
         assert!(matches!(ask(1, 3), FlowRoute::None));
         assert!(matches!(ask(1, 7), FlowRoute::None));
+    }
+
+    #[test]
+    fn the_last_node_rejects_openings_with_inner_addresses_outside_the_path() {
+        let mut connector = flow_connector();
+        let id = packet(2, 1, ACK, b"").flow_id;
+        let (header, _) = connector.next_hop(id, None).unwrap();
+        assert_eq!(connector.next_hop(id, Some(header)).unwrap().1, 1);
+        for (src, dst) in [(3, 1), (2, 3)] {
+            let other = packet(src, dst, ACK, b"").flow_id;
+            assert!(connector.next_hop(other, Some(header)).is_err());
+        }
     }
 
     #[tokio::test]
@@ -606,7 +688,7 @@ mod tests {
     #[tokio::test]
     async fn a_relay_opens_other_flows_while_one_next_hop_is_dead() {
         let (alive, address) = listen().await;
-        let node = Node::new(
+        let mut node = Node::new(
             LocalConfig::default(),
             &[(2, dead_address().await), (3, address)],
         )
@@ -701,5 +783,19 @@ mod tests {
         // The destination lets go of a connection that its peer closed.
         new.shutdown().await.unwrap();
         expect_closed(&mut new).await;
+    }
+
+    #[tokio::test]
+    async fn a_max_flow_only_accepts_local_packets_and_replies_without_a_reverse_route() {
+        let mut node = Node::new(LocalConfig::default(), &[]).await;
+        let incoming = packet(9, 1, ACK, b"here");
+        let mut peer = node.inbound(incoming.flow_id).await;
+        write(&mut peer, packet(9, 3, ACK, b"elsewhere")).await;
+        write(&mut peer, incoming.clone()).await;
+        assert_eq!(node.delivered().await.bytes(), incoming.bytes());
+        assert!(node.delivered.is_empty());
+        let answer = reply(1, 9, ACK);
+        node.send(answer.clone()).await;
+        expect_packet(&mut peer, &answer).await;
     }
 }

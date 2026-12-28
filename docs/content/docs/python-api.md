@@ -93,6 +93,10 @@ Receivers use `join_group(group_id)` to become members, register a payload recei
 
 ## Lossless sessions
 
+Lossless sessions use a session ID derived from the group ID and the source node ID. All lossless sends and receives use the shared packet links, whether a node runs in normal or max mode.
+
+**Breaking change.** Remove `src_port` and `dst_port` from calls to `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`. Passing either keyword raises `TypeError`. The packet methods `send_to_node`, `register_receiver_from_node` and `register_receiver_for_group` still accept both ports.
+
 `send_data` and `send_data_from_file` return a session ID. Both take a positive `block_size` in bytes, defaulting to 8,500. In plain and Cloudcast modes the maximum is 65,451 bytes. In FEC mode each symbol can carry up to 65,443 bytes. See [block size limits](/docs/config/lossless#block-size-limits) for the FEC calculation.
 
 Both calls raise `RuntimeError` at startup if the requested block size exceeds the limit, even for a smaller buffer or file. The error includes the maximum block size in bytes.
@@ -159,9 +163,7 @@ payload_bytes = bytes(payload.read())
 print(len(payload_bytes), payload_bytes)
 ```
 
-This is an intentional breaking change in the Python receive API: `receive_data(...)` and `receive_data_async(...)` no longer accept `expected_bytes` or a receiver-side `block_size`.
-
-The sender fixes `total_bytes` and `block_size` in the first manifest for a session. Receivers only register by `(group_id, source_node_id)` plus optional port overrides, then read the reconstructed bytes from `get_data_buffer(...)`.
+Register with `receive_data(group_id, source_node_id)` or `await receive_data_async(group_id, source_node_id)`. The sender supplies `total_bytes` and `block_size` in the first manifest. Neither receive method accepts `expected_bytes` or `block_size`. To write directly to a file, use `receive_data_to_file(group_id, source_node_id, output_path)`.
 
 ### Waiting for a transfer
 

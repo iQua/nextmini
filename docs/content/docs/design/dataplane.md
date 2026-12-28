@@ -11,9 +11,57 @@ The `Conductor` owns one control-plane interface, one or more processor actors, 
 
 A packet never jumps directly into forwarding logic. It is first accepted by a `ProcessorHandle` and then either sent to processor lanes or to the connector path.
 
-If the destination is the local node, routing stays inside the processor path. If the destination is remote and `OperatingMode::Max` is enabled, routing moves to the connector path. In all other cases, including normal mode, remote packets stay on the processor path.
+Max mode applies to IPv4 packets that the node creates for a remote destination. The connector handles those packets. Packets arriving over a shared link stay on shared links at every relay, even in max mode. Local traffic and all lossless frames stay with the processors.
 
-In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
+In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. Lossless frames on the main link hash the session label across those same lanes. A reader learns the endpoint addresses only after the path lookup. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
+
+### Link hello
+
+A TCP or QUIC link starts with eight bytes in each direction. A UDP dialer sends the same bytes once as a datagram. All integers use network byte order.
+
+| Bytes | Value |
+| --- | --- |
+| 0 | `07` |
+| 1 | Version `01` |
+| 2–3 | Zero for the main link or the tree ID plus one |
+| 4 | Zero |
+| 5–7 | Sending node ID |
+
+The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version, node ID or tree closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. The hello identifies a peer by its claim alone. Keep link ports on a trusted network.
+
+The separate QUIC connection for split TCP streams has no link hello.
+
+### Link records
+
+Each TCP or QUIC record starts with a four-byte length in network byte order. It counts the 28-byte header and inner payload together, from 29 through 65,563 bytes. A UDP datagram starts directly with the header. The UDP reader always reserves room for a 9,000-byte inner packet and the header. The scheduler and traffic counters use the inner size.
+
+| Header bytes | Value in network byte order |
+| --- | --- |
+| 0–1 | `05 40` |
+| 2–3 | Kind |
+| 4–6 | Path number |
+| 7 | Zero |
+| 8–11 | `FF 4E 81 04` |
+| 12 | Hops left, initially 64 |
+| 13–15 | Source node |
+| 16 | Zero |
+| 17–19 | Destination node or group |
+| 20–27 | Flow label |
+
+Kind `0x0800` carries an IPv4 packet of at least 20 bytes. The source takes the endpoints from the selected path. The link determines the transport scope at the receiver. A link writer counts and drops packets that have no header.
+
+Kind `0x88B5` carries one encoded lossless frame of up to 65,479 bytes. The label is its 64-bit session ID. The session header follows the link header directly. Schedulers and byte counters count the encoded frame, 56 bytes fewer than with the old IPv4 and TCP wrapper. Control frames such as `Manifest` and `SourceDone` use this same kind on the main link.
+
+Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first byte after the header. The other control forms and unsupported kinds are counted and skipped. A bad length, a wrong constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
+
+### Flow openings
+
+Max-mode TCP connections and split TCP streams start with 42 bytes in network byte order. Byte 0 is `06`. Bytes 1–28 hold the header above with kind `0x88B6` and a nonzero path. Byte 29 is the form. Bytes 30–37 hold the source and destination IPv4 addresses, followed by the two 16-bit ports in the same order. Upgrade all nodes together. The old 17-byte opening is rejected.
+
+The source chooses the path and writes 64 hops. A relay checks the path number and endpoints, subtracts one hop and copies the form, addresses and ports unchanged. It needs at least two hops left to forward. The last node checks the addresses against the path. Replies use the same connection even without a reverse route.
+
+- Form 2 carries one TCP byte stream. The far end sends one byte before any payload, with `00` for connected, `01` for failure, `02` for denied, `04` for unreachable or `05` for refused. Each direction then carries plain bytes.
+- Form 3 carries IPv4 packets from a max-mode source to another node. Each packet has a four-byte length followed by the packet itself. There is no answer byte. A relay closes the connection if the next hop is an outside server or the path fails.
 
 ### QUIC threads on Linux
 
@@ -27,7 +75,7 @@ Namespace nodes, macOS, TCP and UDP links, and concurrent processing with `enfor
 
 ### Packet runs and queue limits
 
-A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. Each packet on the stream still has its own four-byte length and payload.
+A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. The QUIC reader groups consecutive records with identical 28-byte headers. For IPv4 it reads the first inner packet for the flow ID. For a lossless run the processor builds the ID from the path and label before queueing the run. Each packet retains its own length, header and payload on the wire.
 
 When a Linux TUN read yields several packets, they share one buffer. Its size is the sum of the packet lengths, including the headers repeated on each segment. A single queued packet can keep that whole buffer alive. A read that yields just one packet allocates only that packet's bytes.
 
@@ -43,30 +91,35 @@ A rate-limited writer takes up to 32 packets per turn. An unlimited writer takes
 
 ### Local delivery and max mode
 
-Each TUN queue has separate Tokio tasks for reading and writing packets. A local processor first checks for lossless delivery, then sends ordinary traffic for `local_address` to the TUN writer. Other local traffic can go to the Python interface or user-space TCP.
+Each TUN queue has separate Tokio tasks for reading and writing packets. The processor delivers local lossless frames only to the session runtime. Without a runtime it counts and drops them. It sends IPv4 traffic for `local_address` to the TUN writer. Other local IPv4 traffic can go to the Python interface or user-space TCP.
 
 Each TUN reader reports a TCP flow to the statistics task when it first sees data. It reports the flow again on the first data packet at least one second after the previous report. The reader keeps 32 entries. Two flows that hash to the same entry can cause extra reports. The reader reports every FIN and RST immediately and forgets that flow, so a new connection using the same ports can be reported at once. Pure ACKs do not start a flow.
 
 The statistics task sends flow reports to the controller once a second. If a connection reuses the same ports before the next report, the task keeps the previous connection's pending start, route assignments and finish. The controller uses the flow ID and start time to distinguish connections.
 
-IPv4 fragments share a flow for each address pair. The node forwards them without interpreting their payload as TCP flags, data or lossless options. The destination kernel reassembles the datagram.
+IPv4 fragments share a flow for each address pair. The node forwards them without interpreting their payload as TCP flags or data. The destination kernel reassembles the datagram.
 
 Processor lanes receive route and group updates over a broadcast channel. The [max-mode connector](#max-mode) has its own routing table. It receives individual packets in order and hands them to the task that owns each flow's TCP connection. If there is no route, it logs the failure and drops the packet.
 
 ## Processor Route Resolution
 
-Routing decisions are centralized in `RoutingTable`.
+Every processor worker and the connector keep their own routing table. The controller installs path numbers, endpoints and next hops by message. Upgrade all nodes and the controller together. The group route message now includes a separate `tree_id`.
 
-Route keys are derived from two inputs: extracted node IDs from a packet flow and local group-directory state. Unicast keys become `(src_node_id, dst_node_id)`. Group destination IPs are first mapped to `(src_node_id, group_id)` and then either include an explicit tree id or fall back to control-tree selection.
+An ordinary path uses its database `route_id`, from 1 to 8,388,607. The controller logs and skips other IDs. Keep the number when editing a path with `UPDATE`. Deleting and inserting routes consumes new numbers. A full mesh of 100 nodes uses 9,900 numbers per installation, so about 847 complete installations fit. Do not reuse numbers while nodes are running.
 
-For unicast, the first resolution result for a flow is cached, so subsequent packets from the same flow reuse the same route id.  
-For multicast, route selection is tree-aware: if a packet carries an explicit tree, that tree is used; if not, the table chooses tree 0 when available, otherwise the smallest installed tree for that `(src, group)` pair.
+The controller computes a group path as `8388608 + group_id * 256 + tree_id`. Group IDs run from 1 to 32,767 and tree IDs from 0 to 255. A tree keeps its number when its edges change. Nodes use the supplied number and tree ID directly.
 
-The routing table keeps two multicast caches, one for explicit tree selection and one for control-tree fallback. Both caches are invalidated when the corresponding route set is reinstalled, so new controller state becomes effective on the next lookup.
+For unicast, the source selects among routes for the two endpoints using rendezvous hashing. It caches the path number. IPv4 packets carry a 64-bit hash of the flow ID as their label. Lossless frames carry the session ID. Pinning a flow at its source fixes the path carried on every packet link until the route table changes. At a unicast branch the label modulo the number of next hops selects one of them. A path to multiple destinations sends a copy to every next hop.
 
-On success, unicast and processor-local multicast can return multiple next hops. The processor sends one copy per hop. In connector mode, `get_next_hop_by_flow` enforces the single-hop behavior needed by max mode, where each flow has one connection to one next hop.
+For groups, the directory maps the destination address to a group ID. The source looks up the group and requested tree. With no tree specified it uses the lowest installed tree.
 
-If resolution fails, the packet is intentionally dropped with a clear error path in logs. That is the design intent: forwarding only relies on control-plane-installed route state.
+A receiving node looks up the path number and checks both endpoint IDs against the path entry. The relay keeps the label and follows this entry even if it would have chosen a different path itself. Replacing a route with a different number causes nodes that have removed the old entry to drop packets on the old path. TCP and lossless sessions can recover through retransmission.
+
+A packet can cross at most 64 links. The source writes 64. A relay forwards only when at least two hops remain, subtracting one before it sends. Local delivery still works with one or zero left, including at a group member that also has downstream neighbors.
+
+At every hop, including the source, the lossless flow ID consists of the four-byte source address, four-byte destination address and eight-byte session ID in network byte order. The path identifies the nodes in the user-space subnet or the destination group in the group directory. All hops report the same ID in `metrics.flow_id` even if the sender supplied a TUN address. The monitor decodes this field and `app_flows.flow_id` the same way. The monitor displays a session ID when the last four bytes are nonzero. A session ending in four zero bytes displays as ports.
+
+Before local IPv4 delivery, the node checks each inner address pair against the path's endpoints, including every packet in a run. It counts drops and limits warnings to twice per second per worker. A packet created here for this node needs no path. A packet read from a max-mode flow connection must also be for this node, so a reply on that connection needs no route back.
 
 ## Max mode
 
@@ -90,19 +143,22 @@ Once TCP reports a broken connection, both ends forget it. The next packet of th
 
 Max mode has these limits:
 
+- Lossless transfers use shared packet links in both modes. A max-mode sender, relay or receiver keeps lossless frames on those links.
 - Relays do not see packets. Scheduling, packet dropping and link rates do not apply to spliced traffic, and neither do flow statistics on the relay or any hook or capture that works on packets. The source does not apply a scheduling discipline either.
 - A relay holds two sockets for each flow, and on Linux also two pipes. That is six file descriptors. Raise the limit on open files for thousands of flows.
 - The links must use TCP. The controller refuses a configuration that combines `operating_mode = "max"` with `udp` or `quic`.
 
 With TCP links, nodes accept max-mode connections on `max_server_port`. The same port serves the SOCKS5 proxy, which carries traffic between a client and a server outside the topology. The port does not authenticate anyone, so a node listens on it only if the experiment has a node in max mode or a configured route whose ends lie outside the topology. Use such experiments on networks where you trust every host.
 
+The proxy allows ten seconds to connect and receive the form 2 answer before replying to the client. A relay passes the answer through the splice. The last node connects directly to the outside server and sends it only application bytes. This also applies when the proxy itself is the last node. A path ending at a dataplane node returns `02` for form 2.
+
 ## Split TCP
 
 With QUIC links, an application can use its node's [SOCKS5 proxy](/docs/config/controller#node-specifications) to reach a server at a node's virtual IPv4 address. The proxy accepts unauthenticated `CONNECT` requests on loopback. Other traffic stays on the ordinary links.
 
-The first node terminates the application's TCP connection. At each hop, the connector selects one neighbor. Flows to that neighbor share a separate QUIC connection. Each gets its own bidirectional stream. Replies follow the same streams in reverse. The last node connects only to its own virtual address. **The server sees the last node's address.** Firewall rules on the TUN interface do not see this local connection.
+The first node terminates the application's TCP connection and selects the path. Each relay follows the path and label in the form 2 opening. Flows to the same neighbor share a separate QUIC connection. Each gets its own bidirectional stream. Replies follow the same streams in reverse. The last node connects only to its own virtual address. **The server sees the last node's address.** Firewall rules on the TUN interface do not see this local connection.
 
-The proxy waits for the result of the last node's TCP connection attempt before replying. The last node has 5 seconds to connect. Each upstream node allows 10 seconds in total to obtain a connection and stream and receive the reply. SOCKS5 reports success as `00`, a refusal as `05`, an unreachable next hop or missing route as `04`, a disallowed destination as `02` and a timeout or other failure as `01`.
+The proxy waits for the result of the last node's TCP connection attempt before replying. The last node has 5 seconds to connect. Each upstream node allows 10 seconds in total to obtain a connection and stream and receive the reply. SOCKS5 reports success as `00`, a refusal as `05`, an unreachable next hop or missing route as `04`, a disallowed destination as `02` and a timeout or other failure as `01`. While the controller replaces a route, a new connection can get SOCKS5 code `04` and succeed on a second attempt once the nodes have the new route.
 
 Only the dialer opens streams. It can have 128 active flows per connection. A further flow waits for a slot within the same 10-second limit. QUIC batches credit updates, so the receiver allows 144 streams and 72 MiB per connection to keep the last flow moving when the other 127 stall.
 
@@ -120,8 +176,6 @@ Replies travel back along the original streams. For reporting, each node looks u
 
 ## Route lifecycle and coherence
 
-Controller updates are applied incrementally but treated as authoritative. Route installs clear relevant caches for affected `(src, dst)` or `(src, group)` keys before insertion, and pinned routes are refreshed only through explicit control updates.
+Each processor and the connector install controller messages independently. A changed unicast table replaces the previous paths and clears cached flow choices. Replaying an identical table on reconnect preserves the cache. A group update replaces the paths for that source and group.
 
-Connector and processor tables are updated independently because they are different actors, but both consume the same route sources from the controller stream.
-
-Pinned route updates flow through `ProcessorMessage::PinRouteForFlow` and are just cached pre-seeds for specific flows. They still follow the same invalidation model when controller routes refresh.
+`ProcessorMessage::PinRouteForFlow` sets the source's cached path number and label. The next packet carries that choice over the packet links. Relays use their installed entry for that number even when their own flow cache contains a different choice.

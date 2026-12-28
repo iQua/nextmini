@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ahash::AHashMap;
 use jumphash::JumpHasher;
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::SendError;
@@ -28,14 +27,16 @@ use crate::node::connector::Connector;
 use crate::node::connector::ConnectorMessage;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::flow::{UserSpaceSender, UserSpaceServer};
+use crate::node::header::Header;
 use crate::node::home::{self, Changes, Homes};
 use crate::node::local::interface::LocalInterfaceHandle;
+use crate::node::network::framing::Drops;
 use crate::node::network::scope::{ScopedNode, TransportScope};
 use crate::node::network::tcp_max::TcpMaxClient;
-use crate::node::packet::{Packet, PacketPath};
+use crate::node::packet::{Envelope, Packet};
 #[cfg(feature = "python-extension")]
 use crate::node::python::interface::PythonInterfaceHandle;
-use crate::node::route::RoutingTable;
+use crate::node::route::{HopBuffer, RoutingTable};
 use crate::node::run::Run;
 use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::session::api::{InboundFrame as LosslessInboundFrame, LosslessRuntimeHandle};
@@ -152,6 +153,13 @@ pub enum ProcessorHandle {
     Concurrent(ConcurrentProcHandle),
 }
 
+fn uses_connector(config: &LocalConfig, packet: &Packet) -> bool {
+    config.operating_mode == OperatingMode::Max
+        && !packet.envelope.lossless
+        && packet.envelope.header.is_none()
+        && config.ip_to_node_id(packet.flow_id.dst_ip()) != config.node_id
+}
+
 impl ProcessorHandle {
     pub fn new(config: LocalConfig) -> Self {
         match config.feature {
@@ -175,8 +183,7 @@ impl ProcessorHandle {
             broadcast_sender,
             packet_senders: vec![packet_sender],
             ordinary_lanes: Arc::from([0]),
-            drops_since_last_log: 0,
-            last_drop_log: Instant::now(),
+            drops: Drops::default(),
             connector_packet_sender,
             connector_message_sender,
             sync_tracker: Arc::new(SyncTracker::new()),
@@ -184,6 +191,18 @@ impl ProcessorHandle {
         };
 
         (ProcessorHandle::Sequential(handle), packet_receiver)
+    }
+
+    pub(super) fn config(&self) -> &LocalConfig {
+        match self {
+            Self::Sequential(handle) => &handle.config,
+            Self::Concurrent(handle) => &handle.config,
+        }
+    }
+
+    pub(super) fn is_local(&self, flow_id: FlowId) -> bool {
+        let config = self.config();
+        config.ip_to_node_id(flow_id.dst_ip()) == config.node_id
     }
 
     pub(super) fn homes(&self) -> Option<&Homes> {
@@ -214,10 +233,7 @@ impl ProcessorHandle {
         scheduler: SchedulerHandle,
     ) -> Result<(), SendError<ProcessorMessage>> {
         let scoped_node = ScopedNode::new(node_id, scope);
-        let config = match self {
-            ProcessorHandle::Sequential(handle) => &handle.config,
-            ProcessorHandle::Concurrent(handle) => &handle.config,
-        };
+        let config = self.config();
         let dispatcher = config.channel_backpressure.then(|| {
             FanoutDispatcher::new(
                 scoped_node,
@@ -403,10 +419,58 @@ impl ProcessorHandle {
         };
     }
 
+    /// Each link or TUN reader owns a handle and counts all of its queue drops together.
+    pub(crate) async fn process_input(&mut self, packet: Packet) {
+        let id = packet.flow_id;
+        if !self.enqueue(packet).await {
+            let drops = match self {
+                Self::Sequential(h) => &mut h.drops,
+                Self::Concurrent(h) => &mut h.drops,
+            };
+            drops.add(
+                1,
+                "processor or connector channel full or closed",
+                None,
+                Some(id),
+            );
+        }
+    }
+
     pub async fn process_packet(&self, packet: Packet) {
+        let flow_id = packet.flow_id;
+        if !self.enqueue(packet).await {
+            warn!(
+                flow_id,
+                "Local packet dropped because the processor or connector channel is full or closed"
+            );
+        }
+    }
+
+    async fn enqueue(&self, packet: Packet) -> bool {
+        if !self.config().channel_backpressure {
+            return self.try_process_packet(packet) == SendOutcome::Queued;
+        }
+        let connector = uses_connector(self.config(), &packet);
         match self {
-            ProcessorHandle::Sequential(handle) => handle.process_packet(packet).await,
-            ProcessorHandle::Concurrent(handle) => handle.process_packet(packet).await,
+            Self::Sequential(h) => {
+                let sender = if connector {
+                    &h.connector_packet_sender
+                } else {
+                    &h.packet_senders[h.select_processor_ingress_lane(&packet)]
+                };
+                sender
+                    .send(ProcessorPacket::ProcessPacket(packet))
+                    .await
+                    .is_ok()
+            }
+            Self::Concurrent(h) => {
+                let message = ProcessorPacket::ProcessPacket(packet);
+                if connector {
+                    h.connector_packet_sender.send(message).await.is_ok()
+                } else {
+                    h.packet_sender.send_async(message).await.is_ok()
+                }
+            }
         }
     }
 
@@ -427,7 +491,7 @@ impl ProcessorHandle {
             return handle.process_run(run);
         }
         for packet in run.into_packets() {
-            self.process_packet(packet).await;
+            self.process_input(packet).await;
         }
     }
 
@@ -458,7 +522,7 @@ impl ProcessorHandle {
 
     #[allow(
         dead_code,
-        reason = "Used by Python bindings when this module is built as a library."
+        reason = "Synchronous entry point for Rust callers outside the Tokio runtime."
     )]
     pub fn process_packet_blocking(&self, packet: Packet) {
         match self {
@@ -563,36 +627,22 @@ impl ProcessorHandle {
     pub(super) async fn route_flow(
         &self,
         flow_id: FlowId,
+        header: Option<Header>,
     ) -> (super::connector::FlowRoute, Option<NodeId>) {
         let (reply, route) = tokio::sync::oneshot::channel();
         let _ = self
             .connector_message_sender()
-            .send(ConnectorMessage::RouteFlow { flow_id, reply })
+            .send(ConnectorMessage::RouteFlow(flow_id, header, reply))
             .await;
         route
             .await
             .unwrap_or((super::connector::FlowRoute::None, None))
     }
-
-    pub async fn inbound_max_request(&self, flow_id: FlowId, stream: TcpStream) {
-        if let Err(e) = self
-            .connector_message_sender()
-            .send(ConnectorMessage::InboundMaxRequest(flow_id, stream))
-            .await
-        {
-            error!(
-                "Error sending the InboundMaxRequest message to the connector: {}",
-                e
-            );
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
 pub struct SequentialProcHandle {
-    // Each TUN or QUIC reader owns its handle and counts drops across all lanes.
-    drops_since_last_log: usize,
-    last_drop_log: Instant,
+    drops: Drops,
     homes: Option<Homes>,
     config: LocalConfig,
     broadcast_sender: broadcast::Sender<ProcessorMessage>,
@@ -674,8 +724,7 @@ impl SequentialProcHandle {
 
         Self {
             homes,
-            drops_since_last_log: 0,
-            last_drop_log: Instant::now(),
+            drops: Drops::default(),
             ordinary_lanes: Self::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
@@ -724,46 +773,17 @@ impl SequentialProcHandle {
         );
     }
 
-    pub async fn process_packet(&self, packet: Packet) {
-        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
-
-        // sends through the processor for local delivery
-        if dst_node_id == self.config.node_id {
-            self.send_to_processor(packet).await;
-        } else {
-            // sends according to the operating mode
-            match self.config.operating_mode {
-                OperatingMode::Normal => {
-                    self.send_to_processor(packet).await;
-                }
-                OperatingMode::Max => {
-                    self.send_to_connector(packet).await;
-                }
-            }
-        }
-    }
-
     pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
-        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
-
-        // sends through the processor for local delivery
-        if dst_node_id == self.config.node_id {
-            self.try_send_to_processor(packet)
+        if uses_connector(&self.config, &packet) {
+            self.try_send_to_connector(packet)
         } else {
-            // sends according to the operating mode
-            match self.config.operating_mode {
-                OperatingMode::Normal => self.try_send_to_processor(packet),
-                OperatingMode::Max => self.try_send_to_connector(packet),
-            }
+            self.try_send_to_processor(packet)
         }
     }
 
     fn lossless_ingress_contract(&self, packet: &Packet) -> LosslessIngressContract {
-        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
-        let uses_processor_ingress = dst_node_id == self.config.node_id
-            || matches!(self.config.operating_mode, OperatingMode::Normal);
-        if uses_processor_ingress
-            && let TransportScope::Tree(tree_id) = TransportScope::from_packet(packet)
+        if !uses_connector(&self.config, packet)
+            && let Some(tree_id) = packet.lossless_fec_tree_id()
             && usize::from(tree_id) + 1 < self.packet_senders.len()
         {
             return LosslessIngressContract::TreeVisibleNonBlocking;
@@ -771,74 +791,44 @@ impl SequentialProcHandle {
         LosslessIngressContract::SharedQueueNonBlocking
     }
 
-    fn select_processor_ingress_lane(&self, path: PacketPath) -> usize {
+    fn select_processor_ingress_lane(&self, packet: &Packet) -> usize {
+        self.ingress_lane(packet.flow_id, packet.envelope)
+    }
+
+    fn ingress_lane(&self, flow_id: FlowId, envelope: Envelope) -> usize {
         let lane_count = self.packet_senders.len();
         if lane_count <= 1 {
             return 0;
         }
-        match path.tree_id.into() {
-            TransportScope::Default => {
-                self.ordinary_lanes[path.flow_id.hash(self.ordinary_lanes.len())]
-            }
+        // The source knows the endpoint addresses before the first hop. A link
+        // reader only knows the session label. Both must select the same lane.
+        let flow_id = if envelope.lossless {
+            u128::from(flow_id as u64)
+        } else {
+            flow_id
+        };
+        match envelope.scope {
+            TransportScope::Default => self.ordinary_lanes[flow_id.hash(self.ordinary_lanes.len())],
             TransportScope::Tree(tree_id) if usize::from(tree_id) + 1 < lane_count => {
                 usize::from(tree_id) + 1
             }
             TransportScope::Tree(tree_id) => {
                 let hasher = JumpHasher::new_with_keys(FLOW_TREE_HASH_KEY_0, FLOW_TREE_HASH_KEY_1);
-                hasher.slot(&(path.flow_id, tree_id), lane_count as u32) as usize
+                hasher.slot(&(flow_id, tree_id), lane_count as u32) as usize
             }
         }
     }
 
     fn process_run(&mut self, run: Run) {
-        let lane = self.select_processor_ingress_lane(run.path);
+        let lane = self.ingress_lane(run.flow_id, run.envelope);
         let dropped = run.try_send(
             &self.packet_senders[lane],
             ProcessorPacket::ProcessRun,
             ProcessorPacket::ProcessPacket,
         );
         if dropped > 0 {
-            self.drops_since_last_log += dropped;
-            let now = Instant::now();
-            if now.duration_since(self.last_drop_log) >= Duration::from_millis(500) {
-                warn!(
-                    node_id = self.config.node_id,
-                    dropped = self.drops_since_last_log,
-                    "Processor channel full or closed"
-                );
-                self.drops_since_last_log = 0;
-                self.last_drop_log = now;
-            }
-        }
-    }
-
-    async fn send_to_processor(&self, packet: Packet) {
-        let idx = self.select_processor_ingress_lane(packet.path());
-        let sender = &self.packet_senders[idx];
-
-        if self.config.channel_backpressure {
-            if let Err(e) = sender.send(ProcessorPacket::ProcessPacket(packet)).await {
-                error!("SequentialProcHandle: processor channel closed; dropping packet: {e}");
-            }
-        } else if let Err(e) = sender.try_send(ProcessorPacket::ProcessPacket(packet)) {
-            warn!("SequentialProcHandle: processor channel full; dropping packet: {e}");
-        }
-    }
-
-    async fn send_to_connector(&self, packet: Packet) {
-        if self.config.channel_backpressure {
-            if let Err(e) = self
-                .connector_packet_sender
-                .send(ProcessorPacket::ProcessPacket(packet))
-                .await
-            {
-                error!("SequentialProcHandle: connector channel closed; dropping packet: {e}");
-            }
-        } else if let Err(e) = self
-            .connector_packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(packet))
-        {
-            warn!("SequentialProcHandle: connector channel full; dropping packet: {e}");
+            self.drops
+                .add(dropped, "processor channel full or closed", None, None);
         }
     }
 
@@ -848,7 +838,7 @@ impl SequentialProcHandle {
     }
 
     fn try_send_to_processor(&self, packet: Packet) -> SendOutcome {
-        let idx = self.select_processor_ingress_lane(packet.path());
+        let idx = self.select_processor_ingress_lane(&packet);
         let sender = &self.packet_senders[idx];
         map_tokio_try_send_outcome(sender.try_send(ProcessorPacket::ProcessPacket(packet)))
     }
@@ -860,26 +850,17 @@ impl SequentialProcHandle {
         )
     }
 
-    /// For sync producers (Python API, TCP readers, and QUIC readers).
+    /// Blocking sends must run outside the Tokio runtime.
     pub fn process_packet_blocking(&self, packet: Packet) {
-        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
-
-        if dst_node_id == self.config.node_id {
-            self.send_to_processor_blocking(packet);
+        if uses_connector(&self.config, &packet) {
+            self.send_to_connector_blocking(packet);
         } else {
-            match self.config.operating_mode {
-                OperatingMode::Normal => {
-                    self.send_to_processor_blocking(packet);
-                }
-                OperatingMode::Max => {
-                    self.send_to_connector_blocking(packet);
-                }
-            }
+            self.send_to_processor_blocking(packet);
         }
     }
 
     fn send_to_processor_blocking(&self, packet: Packet) {
-        let idx = self.select_processor_ingress_lane(packet.path());
+        let idx = self.select_processor_ingress_lane(&packet);
         let sender = &self.packet_senders[idx];
 
         if self.config.channel_backpressure {
@@ -914,6 +895,7 @@ impl SequentialProcHandle {
 
 #[derive(Clone, Debug)]
 pub struct ConcurrentProcHandle {
+    drops: Drops,
     homes: Option<Homes>,
     config: LocalConfig,
     broadcast_sender: broadcast::Sender<ProcessorMessage>,
@@ -973,6 +955,7 @@ impl ConcurrentProcHandle {
         });
 
         Self {
+            drops: Drops::default(),
             homes,
             config,
             broadcast_sender,
@@ -1023,37 +1006,11 @@ impl ConcurrentProcHandle {
         );
     }
 
-    pub async fn process_packet(&self, packet: Packet) {
-        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
-
-        // sends through the processor for local delivery
-        if dst_node_id == self.config.node_id {
-            self.send_to_processor(packet).await;
-        } else {
-            // sends according to the operating mode
-            match self.config.operating_mode {
-                OperatingMode::Normal => {
-                    self.send_to_processor(packet).await;
-                }
-                OperatingMode::Max => {
-                    self.send_to_connector(packet).await;
-                }
-            }
-        }
-    }
-
     pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
-        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
-
-        // sends through the processor for local delivery
-        if dst_node_id == self.config.node_id {
-            self.try_send_to_processor(packet)
+        if uses_connector(&self.config, &packet) {
+            self.try_send_to_connector(packet)
         } else {
-            // sends according to the operating mode
-            match self.config.operating_mode {
-                OperatingMode::Normal => self.try_send_to_processor(packet),
-                OperatingMode::Max => self.try_send_to_connector(packet),
-            }
+            self.try_send_to_processor(packet)
         }
     }
 
@@ -1062,53 +1019,10 @@ impl ConcurrentProcHandle {
     }
 
     pub fn process_packet_blocking(&self, packet: Packet) {
-        let dst_node_id = self.config.ip_to_node_id(packet.flow_id.dst_ip());
-
-        if dst_node_id == self.config.node_id {
-            self.send_to_processor_blocking(packet);
+        if uses_connector(&self.config, &packet) {
+            self.send_to_connector_blocking(packet);
         } else {
-            match self.config.operating_mode {
-                OperatingMode::Normal => {
-                    self.send_to_processor_blocking(packet);
-                }
-                OperatingMode::Max => {
-                    self.send_to_connector_blocking(packet);
-                }
-            }
-        }
-    }
-
-    async fn send_to_processor(&self, packet: Packet) {
-        if self.config.channel_backpressure {
-            if let Err(e) = self
-                .packet_sender
-                .send_async(ProcessorPacket::ProcessPacket(packet))
-                .await
-            {
-                warn!("ConcurrentProcHandle: flume channel closed; dropping packet: {e}");
-            }
-        } else if let Err(e) = self
-            .packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(packet))
-        {
-            warn!("ConcurrentProcHandle: flume channel full; dropping packet: {e}");
-        }
-    }
-
-    async fn send_to_connector(&self, packet: Packet) {
-        if self.config.channel_backpressure {
-            if let Err(e) = self
-                .connector_packet_sender
-                .send(ProcessorPacket::ProcessPacket(packet))
-                .await
-            {
-                warn!("ConcurrentProcHandle: connector channel closed; dropping packet: {e}");
-            }
-        } else if let Err(e) = self
-            .connector_packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(packet))
-        {
-            warn!("ConcurrentProcHandle: connector channel full; dropping packet: {e}");
+            self.send_to_processor_blocking(packet);
         }
     }
 
@@ -1351,6 +1265,7 @@ struct Processor {
 
     // the routing table
     routing_table: RoutingTable,
+    drops: Drops,
 
     // optional flow stats reporter for route telemetry
     flowstats_reporter: Option<FlowStatsReporterHandle>,
@@ -1382,6 +1297,7 @@ impl Processor {
             user_space_senders: AHashMap::new(),
             server: None,
             routing_table: RoutingTable::new(config.clone()),
+            drops: Drops::default(),
             flowstats_reporter: None,
             schedulers: AHashMap::new(),
             fanout_dispatchers: AHashMap::new(),
@@ -1545,95 +1461,96 @@ impl Processor {
         }
     }
 
-    /// Forwards a run without backpressure. It stays together on its way to one link or to the TUN
-    /// interface.
-    async fn process_run(&mut self, run: Run) {
-        let PacketPath {
-            flow_id,
-            lossless,
-            tree_id,
-        } = run.path;
-        let next_hops = self.routing_table.get_next_hops_by_flow_and_tree(
-            flow_id,
-            tree_id,
-            self.flowstats_reporter.as_ref(),
-        );
-        if let Ok(next_hops) = next_hops
-            && let [next_hop_id] = next_hops[..]
-        {
+    fn next_hops(
+        &mut self,
+        flow_id: &mut FlowId,
+        envelope: &mut Envelope,
+        count: usize,
+    ) -> Option<HopBuffer> {
+        let local = self.routing_table.local_id;
+        if let Some(header) = &mut envelope.header {
+            let mut hops = match self.routing_table.follow(*header, flow_id) {
+                Ok(hops) => hops,
+                Err(reason) => {
+                    self.drops.add(count, reason, Some(*header), Some(*flow_id));
+                    return None;
+                }
+            };
+            if hops.iter().any(|&hop| hop != local) && !header.advance() {
+                self.drops
+                    .add(count, "hop limit reached", Some(*header), Some(*flow_id));
+                // A member of a multicast tree can also be a relay.
+                hops.retain(|hop| *hop == local);
+            }
+            return (!hops.is_empty()).then_some(hops);
+        }
+
+        if self.config.ip_to_node_id(flow_id.dst_ip()) == local {
+            return Some(HopBuffer::from(&[local][..]));
+        }
+        let tree = envelope.scope.tree_id();
+        let path = if envelope.lossless {
+            self.routing_table.choose_lossless_path(flow_id, tree)
+        } else {
+            self.routing_table
+                .choose_path(*flow_id, tree, self.flowstats_reporter.as_ref())
+        };
+        match path {
+            Ok((header, hops)) => {
+                envelope.header = Some(header);
+                Some(hops)
+            }
+            Err(reason) => {
+                self.drops.add(count, &reason, None, Some(*flow_id));
+                None
+            }
+        }
+    }
+
+    /// Keep a run together on its way to one link or to the TUN interface.
+    async fn process_run(&mut self, mut run: Run) {
+        let count = run.count();
+        let Some(hops) = self.next_hops(&mut run.flow_id, &mut run.envelope, count) else {
+            return;
+        };
+        if let [next_hop_id] = hops[..] {
             if next_hop_id == self.routing_table.local_id {
-                if !lossless
-                    && flow_id.dst_ip() == self.config.local_address
+                if !run.envelope.lossless
+                    && run.flow_id.dst_ip() == self.config.local_address
+                    && run.envelope.header.is_none_or(|h| {
+                        self.routing_table.matches_inner(h, run.flow_id) && run.addresses_match()
+                    })
                     && let Some(local_interface) = &self.local_interface
                 {
                     return local_interface.write_run(run);
                 }
             } else if let Some(scheduler) = self
                 .schedulers
-                .get(&ScopedNode::new(next_hop_id, tree_id.into()))
+                .get(&ScopedNode::new(next_hop_id, run.envelope.scope))
             {
                 return scheduler.send_run(run);
             }
         }
         for packet in run.into_packets() {
-            self.process_packet(packet).await;
+            self.forward_packet(packet, &hops).await;
         }
     }
 
-    /// Processes inbound packets for outbound delivery.
-    async fn process_packet(&mut self, packet: Packet) {
-        let fec_tree_id = packet.lossless_fec_tree_id();
-        self.forward_packet(packet, fec_tree_id).await;
+    async fn process_packet(&mut self, mut packet: Packet) {
+        if let Some(hops) = self.next_hops(&mut packet.flow_id, &mut packet.envelope, 1) {
+            self.forward_packet(packet, &hops).await;
+        }
     }
 
-    async fn forward_packet(&mut self, packet: Packet, fec_tree_id: Option<u16>) {
-        let packet_flow_id = packet.flow_id;
-
-        let reporter = self.flowstats_reporter.as_ref();
-        match self.routing_table.get_next_hops_by_flow_and_tree(
-            packet_flow_id,
-            fec_tree_id,
-            reporter,
-        ) {
-            Ok(next_hops) => {
-                if next_hops.is_empty() {
-                    error!("No next hops available for flow {}.", packet_flow_id);
-                    return;
-                }
-
-                let last = next_hops.len() - 1;
-                let mut primary_packet = Some(packet);
-
-                for (idx, next_hop_id) in next_hops.into_iter().enumerate() {
-                    let pkt = if idx == last {
-                        primary_packet
-                            .take()
-                            .expect("packet already dispatched to last hop")
-                    } else {
-                        primary_packet
-                            .as_ref()
-                            .expect("packet missing during multicast fan-out")
-                            .clone()
-                    };
-
-                    self.send_packet(pkt, next_hop_id).await;
-                }
-            }
-            Err(e) => {
-                if let Some(tree_id) = fec_tree_id
-                    && e.contains("Unknown multicast tree route")
-                {
-                    warn!(
-                        flow_id = packet_flow_id,
-                        tree_id,
-                        reason = %e,
-                        "Dropping packet because multicast tree route is unknown"
-                    );
-                    return;
-                }
-                error!("Error resolving route for flow {}: {}", packet_flow_id, e);
-            }
+    async fn forward_packet(&mut self, packet: Packet, hops: &[NodeId]) {
+        let Some((&last, others)) = hops.split_last() else {
+            error!(flow_id = packet.flow_id, "No next hops available");
+            return;
+        };
+        for &hop in others {
+            self.send_packet(packet.clone(), hop).await;
         }
+        self.send_packet(packet, last).await;
     }
 
     /// Locates a channel sender for delivering packets in user-space flows, based on the flow ID.
@@ -1655,17 +1572,41 @@ impl Processor {
     /// Sends a packet to its destined next hop, including local delivery to the TUN interface,
     /// a user-space TCP client, or a user-space TCP server.
     async fn send_packet(&mut self, packet: Packet, next_hop_id: NodeId) {
-        #[allow(unused_mut)]
         let mut packet = packet;
-
-        // checks if the next hop is the dst node
         if next_hop_id == self.routing_table.local_id {
-            // if possible, deliver to the lossless transport subsystem
-            packet = match self.try_deliver_lossless(packet).await {
-                Ok(()) => return,
-                Err(packet) => packet,
-            };
-
+            if let Some(session_id) = packet.lossless_session_id() {
+                let Some(handle) = &self.lossless_handle else {
+                    self.drops.add(
+                        1,
+                        "no session runtime",
+                        packet.envelope.header,
+                        Some(packet.flow_id),
+                    );
+                    return;
+                };
+                let source = packet.envelope.header.map_or_else(
+                    || self.config.ip_to_node_id(packet.flow_id.src_ip()),
+                    |header| header.source as NodeId,
+                );
+                let frame = LosslessInboundFrame {
+                    bytes: packet.into_bytes(),
+                    peer_id: (source != INVALID).then_some(source),
+                };
+                handle.deliver(session_id, frame).await;
+                return;
+            }
+            if let Some(header) = packet.envelope.header {
+                packet.check_delivery_flow();
+                if !self.routing_table.matches_inner(header, packet.flow_id) {
+                    self.drops.add(
+                        1,
+                        "inner addresses outside path",
+                        Some(header),
+                        Some(packet.flow_id),
+                    );
+                    return;
+                }
+            }
             // local TUN delivery: use the destination IP address to distinguish between the TUN interface
             // and user-space TCP clients or servers
             if packet.flow_id.dst_ip() == self.config.local_address {
@@ -1687,53 +1628,33 @@ impl Processor {
 
                 let dest = self.user_space_sender(&packet);
                 if let Some(sender) = dest
-                    && sender.try_send(packet).is_err()
+                    && let Err(err) = sender.try_send(packet)
                 {
-                    error!("Failed to send a packet in user-space flows to its local destination.");
+                    let packet = err.into_inner();
+                    self.drops.add(
+                        1,
+                        "user-space queue full or closed",
+                        packet.envelope.header,
+                        Some(packet.flow_id),
+                    );
                 }
             }
         } else {
-            let scope = TransportScope::from_packet(&packet);
+            let scope = packet.envelope.scope;
             let key = ScopedNode::new(next_hop_id, scope);
             if let Some(dispatcher) = self.fanout_dispatchers.get(&key) {
                 dispatcher.send(packet).await;
             } else if let Some(scheduler) = self.schedulers.get(&key) {
                 scheduler.send(packet).await;
             } else {
-                error!(
-                    next_hop_id,
-                    ?scope,
-                    "No scheduler available for scoped remote transport"
+                self.drops.add(
+                    1,
+                    "no scheduler for scoped transport",
+                    packet.envelope.header,
+                    Some(packet.flow_id),
                 );
             }
         }
-    }
-
-    /// Hand a lossless-session packet to the session runtime, or give it back when it is not one.
-    ///
-    /// Delivery consumes the packet so its TCP payload can move to the session runtime as a
-    /// zero-copy view.
-    async fn try_deliver_lossless(&mut self, packet: Packet) -> Result<(), Packet> {
-        let Some(handle) = self.lossless_handle.clone() else {
-            return Err(packet);
-        };
-        let Some(session_id) = packet.lossless_session_id() else {
-            return Err(packet);
-        };
-
-        let src_node = self.config.ip_to_node_id(packet.flow_id.src_ip());
-        let peer_id = if src_node == INVALID {
-            None
-        } else {
-            Some(src_node)
-        };
-
-        let bytes = packet.into_tcp_payload_bytes()?;
-
-        handle
-            .deliver(session_id, LosslessInboundFrame { bytes, peer_id })
-            .await;
-        Ok(())
     }
 }
 
@@ -1741,9 +1662,8 @@ impl Processor {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use nextmini_messages::MULTITREE_STRIDE;
-
     use super::*;
+    use crate::node::header::{Header, TEST_HEADER};
     use crate::node::scheduler::sched::SchedulerReaderMessage;
 
     fn base_config(operating_mode: OperatingMode) -> LocalConfig {
@@ -1763,38 +1683,27 @@ mod tests {
     }
 
     fn make_fec_packet(dst_ip: Ipv4Addr, tree_id: u16) -> Packet {
-        Packet::build_ipv4_tcp_packet_with_lossless_meta(
-            Ipv4Addr::new(10, 0, 0, 9),
-            4000,
-            dst_ip,
-            5000,
-            Some(crate::node::packet::LosslessTransportMeta {
-                session_id: 17,
-                tree_id: Some(tree_id),
-            }),
-            b"x",
-        )
+        Packet::lossless([10, 0, 0, 9].into(), dst_ip, 17, Some(tree_id), vec![b'x'])
     }
 
     fn make_multicast_fec_packet(dst_ip: Ipv4Addr, tree_id: u16, sequence: u8) -> Packet {
-        Packet::build_ipv4_tcp_packet_with_lossless_meta(
-            Ipv4Addr::new(10, 0, 0, 1),
-            4000,
+        Packet::lossless(
+            [10, 0, 0, 1].into(),
             dst_ip,
-            5000,
-            Some(crate::node::packet::LosslessTransportMeta {
-                session_id: 17,
-                tree_id: Some(tree_id),
-            }),
-            &[sequence],
+            17,
+            Some(tree_id),
+            vec![sequence],
         )
     }
 
     fn packet_sequence(packet: &Packet) -> u8 {
-        *packet
-            .tcp_payload()
-            .and_then(|payload| payload.first())
-            .expect("forwarded packet should carry its sequence")
+        if packet.envelope.lossless {
+            packet.bytes()[0]
+        } else {
+            packet
+                .tcp_payload()
+                .expect("forwarded packet should carry its sequence")[0]
+        }
     }
 
     async fn recv_scheduler_sequence(receiver: &mut mpsc::Receiver<SchedulerReaderMessage>) -> u8 {
@@ -1827,8 +1736,7 @@ mod tests {
         let (connector_message_sender, _) = mpsc::channel(1);
         SequentialProcHandle {
             homes: None,
-            drops_since_last_log: 0,
-            last_drop_log: Instant::now(),
+            drops: Drops::default(),
             ordinary_lanes: SequentialProcHandle::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
@@ -1848,6 +1756,35 @@ mod tests {
         make_sequential_handle_with_lanes(config, vec![packet_sender], connector_packet_sender)
     }
 
+    #[tokio::test]
+    async fn a_local_producer_warns_with_each_flow_id_when_the_queue_is_full() {
+        let mut config = base_config(OperatingMode::Normal);
+        config.channel_backpressure = false;
+        let (producer, queue) = ProcessorHandle::new_sequential_stub_for_test(config);
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        producer
+            .process_packet(make_packet([10, 0, 0, 2].into()))
+            .await;
+        let dropped = [3, 4].map(|dst| make_packet([10, 0, 0, dst].into()));
+        let ids = dropped.each_ref().map(|packet| packet.flow_id);
+        for packet in dropped {
+            producer.process_packet(packet).await;
+        }
+        drop(guard);
+        let log = std::io::read_to_string(reader).unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(log.matches("WARN").count(), 2, "{log}");
+        for id in ids {
+            assert!(log.contains(&format!("flow_id={id}")), "{log}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_reader_reports_many_dropped_runs_at_most_twice_a_second() {
         let (lines, logs) = mpsc::unbounded_channel();
@@ -1861,18 +1798,19 @@ mod tests {
         let mut config = base_config(OperatingMode::Normal);
         config.channel_backpressure = false;
         let (mut reader, _queue) = ProcessorHandle::new_sequential_stub_for_test(config);
-        for _ in 0..2 {
+        for expected in 1..=2 {
             for _ in 0..100 {
                 reader
                     .process_packets(vec![make_packet([10, 0, 0, 2].into())])
                     .await;
             }
+            assert_eq!(logs.len(), expected);
             tokio::time::advance(Duration::from_millis(500)).await;
         }
         reader
             .process_packets(vec![make_packet([10, 0, 0, 2].into())])
             .await;
-        assert_eq!(logs.len(), 2);
+        assert_eq!(logs.len(), 3);
     }
 
     #[tokio::test]
@@ -1945,7 +1883,8 @@ mod tests {
                 group_id: GROUP_ID,
                 src_node_id: 1,
                 routes: vec![GroupRoutingTableEntry {
-                    route_id: GROUP_ID * MULTITREE_STRIDE + usize::from(tree_id),
+                    route_id: 9_000_001,
+                    tree_id,
                     next_hops,
                     src_node_id: 1,
                     group_id: GROUP_ID,
@@ -2507,6 +2446,7 @@ mod tests {
         let (broadcast_sender, _) = broadcast::channel(1);
         let (connector_message_sender, _) = mpsc::channel(1);
         ConcurrentProcHandle {
+            drops: Drops::default(),
             homes: None,
             config,
             broadcast_sender,
@@ -2614,7 +2554,7 @@ mod tests {
 
         for tree in 0..3 {
             assert_eq!(
-                handle.select_processor_ingress_lane(make_fec_packet(remote_ip, tree).path()),
+                handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, tree)),
                 usize::from(tree) + 1
             );
         }
@@ -2633,18 +2573,41 @@ mod tests {
             let packet =
                 Packet::build_ipv4_tcp_packet(Ipv4Addr::new(10, 0, 0, 9), port, dst, 5000, b"data");
             assert_eq!(
-                handle.select_processor_ingress_lane(packet.path()),
+                handle.select_processor_ingress_lane(&packet),
                 [0, 2, 4][packet.flow_id.hash(3)]
             );
         }
         assert_eq!(
-            handle.select_processor_ingress_lane(make_fec_packet(dst, 0).path()),
+            handle.select_processor_ingress_lane(&make_fec_packet(dst, 0)),
             1
         );
         assert_eq!(
-            handle.select_processor_ingress_lane(make_fec_packet(dst, 2).path()),
+            handle.select_processor_ingress_lane(&make_fec_packet(dst, 2)),
             3
         );
+    }
+
+    #[test]
+    fn main_link_lossless_lane_hashes_only_the_session_label() {
+        let mut config = base_config(OperatingMode::Normal);
+        config.num_packet_processors = 4;
+        let senders = (0..4).map(|_| mpsc::channel(1).0).collect();
+        let handle = make_sequential_handle_with_lanes(config, senders, mpsc::channel(1).0);
+        for label in 0..32 {
+            let packet = Packet::from_link(
+                Header {
+                    kind: 0x88b5,
+                    label,
+                    ..TEST_HEADER
+                },
+                TransportScope::Default,
+                vec![0; 32].into(),
+            );
+            assert_eq!(
+                handle.select_processor_ingress_lane(&packet),
+                u128::from(label).hash(4)
+            );
+        }
     }
 
     #[test]
@@ -2728,9 +2691,9 @@ mod tests {
         let blocked_tree = 0;
         let writable_tree = 1;
         let blocked_lane =
-            handle.select_processor_ingress_lane(make_fec_packet(remote_ip, blocked_tree).path());
+            handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, blocked_tree));
         let writable_lane =
-            handle.select_processor_ingress_lane(make_fec_packet(remote_ip, writable_tree).path());
+            handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, writable_tree));
         assert_ne!(blocked_lane, writable_lane);
         handle.packet_senders[blocked_lane]
             .try_send(ProcessorPacket::ProcessPacket(make_packet(remote_ip)))
@@ -2771,7 +2734,7 @@ mod tests {
         let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
 
         let packet = make_fec_packet(remote_ip, 3);
-        let expected_lane = handle.select_processor_ingress_lane(packet.path());
+        let expected_lane = handle.select_processor_ingress_lane(&packet);
         handle.process_packet_blocking(packet);
 
         for (idx, receiver) in processor_receivers.iter_mut().enumerate() {
@@ -2901,5 +2864,510 @@ mod tests {
             LosslessIngressContract::SharedQueueNonBlocking
         );
         assert_eq!(attempt.outcome, SendOutcome::Queued);
+    }
+
+    fn path(number: usize, hops: &[NodeId]) -> RoutingTableEntry {
+        RoutingTableEntry {
+            route_id: number,
+            src_node_id: 1,
+            dst_node_id: 2,
+            next_hops: hops.to_vec(),
+            forward_mode: nextmini_messages::RouteForwardingMode::Unicast,
+        }
+    }
+
+    fn worker(node: NodeId, routes: Vec<RoutingTableEntry>) -> Processor {
+        let config = LocalConfig {
+            node_id: node,
+            local_address: [10, 0, 0, node as u8].into(),
+            ..base_config(OperatingMode::Normal)
+        };
+        let mut worker = Processor::new(
+            PacketReceiver::Sequential(mpsc::channel(1).1),
+            broadcast::channel(1).1,
+            mpsc::unbounded_channel().0,
+            config,
+        );
+        worker.routing_table.install_routes(routes);
+        worker
+    }
+
+    fn link(worker: &mut Processor, node: NodeId) -> mpsc::Receiver<SchedulerReaderMessage> {
+        let (tx, rx) = mpsc::channel(16);
+        worker.schedulers.insert(
+            ScopedNode::new(node, TransportScope::Default),
+            SchedulerHandle::new_for_test(tx, false),
+        );
+        rx
+    }
+
+    fn take(rx: &mut mpsc::Receiver<SchedulerReaderMessage>) -> Packet {
+        let SchedulerReaderMessage::InboundPacket(packet) = rx.try_recv().expect("missing packet")
+        else {
+            panic!("expected one packet");
+        };
+        packet
+    }
+
+    fn ip(src: u8, dst: u8) -> Packet {
+        Packet::build_ipv4_tcp_packet(
+            [192, 168, 0, src].into(),
+            4100,
+            [192, 168, 0, dst].into(),
+            5200,
+            b"x",
+        )
+    }
+
+    fn arriving(header: Header) -> Packet {
+        let mut packet = ip(1, 2);
+        packet.envelope.header = Some(header);
+        packet
+    }
+
+    fn sink(worker: &mut Processor, id: FlowId) -> mpsc::Receiver<Packet> {
+        let (tx, rx) = mpsc::channel(8);
+        worker.user_space_senders.insert(id, tx);
+        rx
+    }
+
+    #[tokio::test]
+    async fn pinned_path_beats_the_relays_own_choice_over_three_nodes() {
+        let packet = ip(1, 2);
+        let id = packet.flow_id;
+        let mut first = worker(1, vec![path(1, &[3]), path(2, &[3])]);
+        let mut last = worker(2, vec![path(1, &[2]), path(2, &[2])]);
+        let (own, _) = first.routing_table.choose_path(id, None, None).unwrap();
+        let pinned = 3 - own.path;
+        let mut relay = worker(
+            3,
+            vec![path(own.path as usize, &[4]), path(pinned as usize, &[2])],
+        );
+        let (_, own_hops) = relay.routing_table.choose_path(id, None, None).unwrap();
+        assert_eq!(&own_hops[..], &[4]);
+        let mut a = link(&mut first, 3);
+        let b = link(&mut relay, 4);
+        let mut c = link(&mut relay, 2);
+        let mut delivered = sink(&mut last, id);
+        first
+            .handle_message(ProcessorMessage::PinRouteForFlow(id, pinned as usize))
+            .await;
+        first.process_packet(packet.clone()).await;
+        let chosen = take(&mut a);
+        let header = chosen.envelope.header.unwrap();
+        assert_eq!(
+            (header.path, header.source, header.destination, header.hops),
+            (pinned, 1, 2, 64)
+        );
+        relay.process_packet(chosen).await;
+        assert!(b.is_empty());
+        let forwarded = take(&mut c);
+        assert_eq!(
+            forwarded.envelope.header,
+            Some(Header { hops: 63, ..header })
+        );
+        last.process_packet(forwarded).await;
+        assert_eq!(delivered.try_recv().unwrap().bytes(), packet.bytes());
+    }
+
+    #[tokio::test]
+    async fn relay_follows_the_wire_label_and_decrements_a_run_once() {
+        let mut relay = worker(3, vec![path(1, &[4, 5])]);
+        let mut even = link(&mut relay, 4);
+        let mut odd = link(&mut relay, 5);
+        for (label, output) in [(0, &mut even), (1, &mut odd)] {
+            let header = Header {
+                label,
+                hops: 2,
+                ..TEST_HEADER
+            };
+            let run = Run::split(vec![arriving(header); 9]).next().unwrap();
+            relay.process_run(run).await;
+            let SchedulerReaderMessage::InboundRun(Some(run)) = output.try_recv().unwrap() else {
+                panic!("missing run")
+            };
+            assert_eq!(run.count(), 9);
+            for packet in run.into_packets() {
+                assert_eq!(packet.envelope.header, Some(Header { hops: 1, ..header }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_or_replaced_paths_drop_without_affecting_the_next_packet() {
+        let mut relay = worker(3, vec![path(1, &[2])]);
+        let mut output = link(&mut relay, 2);
+        for bad in [
+            Header {
+                path: 0,
+                ..TEST_HEADER
+            },
+            Header {
+                path: 99,
+                ..TEST_HEADER
+            },
+            Header {
+                source: 9,
+                ..TEST_HEADER
+            },
+            Header {
+                destination: 9,
+                ..TEST_HEADER
+            },
+            Header {
+                hops: 1,
+                ..TEST_HEADER
+            },
+            Header {
+                hops: 0,
+                ..TEST_HEADER
+            },
+        ] {
+            relay.process_packet(arriving(bad)).await;
+            assert!(output.is_empty(), "{bad:?}");
+            relay.process_packet(arriving(TEST_HEADER)).await;
+            assert_eq!(take(&mut output).envelope.header.unwrap().hops, 63);
+        }
+        relay.routing_table.install_routes(vec![path(2, &[2])]);
+        relay.process_packet(arriving(TEST_HEADER)).await;
+        assert!(output.is_empty());
+        relay
+            .process_packet(arriving(Header {
+                path: 2,
+                ..TEST_HEADER
+            }))
+            .await;
+        assert_eq!(take(&mut output).envelope.header.unwrap().path, 2);
+    }
+
+    #[tokio::test]
+    async fn two_node_loop_stops_after_64_links() {
+        let mut a = worker(1, vec![path(1, &[3])]);
+        let mut b = worker(3, vec![path(1, &[1])]);
+        let mut ab = link(&mut a, 3);
+        let mut ba = link(&mut b, 1);
+        a.process_packet(ip(1, 2)).await;
+        for hops in (1..=64).rev() {
+            let (worker, incoming) = if hops % 2 == 0 {
+                (&mut b, &mut ab)
+            } else {
+                (&mut a, &mut ba)
+            };
+            let packet = take(incoming);
+            assert_eq!(packet.envelope.header.unwrap().hops, hops);
+            worker.process_packet(packet).await;
+        }
+        assert!(ab.is_empty() && ba.is_empty());
+    }
+
+    #[tokio::test]
+    async fn both_ends_receive_a_copy_but_only_local_delivery_survives_the_last_hop() {
+        let mut route = path(1, &[2, 4]);
+        route.forward_mode = nextmini_messages::RouteForwardingMode::Multicast;
+        let mut a = worker(2, vec![route]);
+        let mut b = worker(4, vec![path(1, &[4])]);
+        let mut output = link(&mut a, 4);
+        let mut local = sink(&mut a, ip(1, 2).flow_id);
+        let mut distant = sink(&mut b, ip(1, 2).flow_id);
+        for hops in [2, 1, 0] {
+            a.process_packet(arriving(Header {
+                hops,
+                ..TEST_HEADER
+            }))
+            .await;
+            assert!(local.try_recv().is_ok());
+            if hops == 2 {
+                let copy = take(&mut output);
+                assert_eq!(copy.envelope.header.unwrap().hops, 1);
+                b.process_packet(copy).await;
+                assert!(distant.try_recv().is_ok());
+            }
+            assert!(output.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unchosen_local_packets_need_no_route_and_path_zero_does_not_reset() {
+        let mut last = worker(2, vec![]);
+        let mut local = sink(&mut last, ip(1, 2).flow_id);
+        last.process_packet(arriving(Header {
+            path: 0,
+            ..TEST_HEADER
+        }))
+        .await;
+        last.process_packet(arriving(TEST_HEADER)).await;
+        assert!(local.is_empty());
+        last.process_packet(ip(1, 2)).await;
+        assert!(local.try_recv().unwrap().envelope.header.is_none());
+    }
+
+    #[tokio::test]
+    async fn last_node_checks_each_inner_address_even_in_one_wire_run() {
+        use crate::node::network::framing::{RunFinder, write_records};
+        let mut last = worker(
+            2,
+            vec![
+                path(1, &[2]),
+                RoutingTableEntry {
+                    src_node_id: 7,
+                    ..path(2, &[2])
+                },
+            ],
+        );
+        let mut good = sink(&mut last, ip(1, 2).flow_id);
+        let bad = sink(&mut last, ip(7, 2).flow_id);
+        let mut packets = [ip(1, 2), ip(7, 2), ip(1, 7), ip(1, 2)];
+        for packet in &mut packets {
+            packet.envelope.header = Some(TEST_HEADER);
+        }
+        last.process_packet(packets[1].clone()).await;
+        assert!(bad.is_empty());
+        let mut bytes = Vec::new();
+        write_records(&mut bytes, &packets).await.unwrap();
+        let mut runs = Vec::new();
+        RunFinder::new(TransportScope::Default)
+            .add(bytes.into(), &mut runs)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        last.process_run(runs.pop().unwrap()).await;
+        for _ in 0..2 {
+            assert_eq!(good.try_recv().unwrap().bytes(), packets[0].bytes());
+        }
+        assert!(good.is_empty() && bad.is_empty());
+    }
+
+    #[tokio::test]
+    async fn max_relay_keeps_incoming_packets_and_lossless_off_the_connector() {
+        let config = base_config(OperatingMode::Max);
+        let (tx, mut local) = mpsc::channel(4);
+        let (cx, remote) = mpsc::channel(4);
+        let handle = ProcessorHandle::Sequential(make_sequential_handle(config, tx, cx));
+        let mut packet = ip(2, 1);
+        packet.envelope.header = Some(TEST_HEADER);
+        handle.process_packet(packet).await;
+        assert!(local.try_recv().is_ok());
+        handle
+            .process_packet(make_fec_packet([10, 0, 0, 2].into(), 1))
+            .await;
+        assert!(local.try_recv().is_ok());
+        assert!(remote.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn packet_drop_warnings_are_limited_to_twice_per_second_per_reader_and_worker() {
+        let (tx, logs) = mpsc::unbounded_channel();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || {
+                tx.send(()).unwrap();
+                std::io::sink()
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut relay = worker(3, vec![path(1, &[2])]);
+        let mut last = worker(2, vec![path(1, &[2])]);
+        let _full = sink(&mut last, ip(1, 2).flow_id);
+        let mut config = base_config(OperatingMode::Max);
+        config.channel_backpressure = false;
+        let (tx, _local) = mpsc::channel(1);
+        let (cx, _remote) = mpsc::channel(1);
+        let mut input = ProcessorHandle::Sequential(make_sequential_handle(config, tx, cx));
+        for _ in 0..2 {
+            for _ in 0..16 {
+                input
+                    .process_packets(vec![ip(1, 2), arriving(TEST_HEADER)])
+                    .await;
+                last.process_packet(arriving(TEST_HEADER)).await;
+                relay.process_packet(arriving(TEST_HEADER)).await;
+                relay
+                    .process_packet(arriving(Header {
+                        path: 99,
+                        ..TEST_HEADER
+                    }))
+                    .await;
+            }
+            tokio::time::advance(Duration::from_millis(500)).await;
+        }
+        assert_eq!(relay.drops.count, 64);
+        assert_eq!(last.drops.count, 24);
+        assert_eq!(logs.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn relay_sends_manifest_on_the_main_link_while_the_lowest_tree_is_stalled() {
+        use nextmini_messages::lossless_session::{
+            LosslessSessionControl, LosslessSessionManifest, LosslessSessionMode, encode_control,
+        };
+        let group = [239, 1, 2, 3].into();
+        let mut relay =
+            multicast_processor(base_config(OperatingMode::Normal), group, 0, vec![4]).await;
+        let mut main = link(&mut relay, 4);
+        let (tx, stalled) = mpsc::channel(1);
+        let tree = SchedulerHandle::new_for_test(tx, true);
+        tree.send(make_multicast_fec_packet(group, 0, 0)).await;
+        relay
+            .schedulers
+            .insert(ScopedNode::new(4, TransportScope::Tree(0)), tree);
+        let header = Header {
+            kind: 0x88b5,
+            path: 9_000_001,
+            destination: 7,
+            label: 0x0123_4567_89ab_cdef,
+            ..TEST_HEADER
+        };
+        let manifest = LosslessSessionControl::Manifest {
+            manifest: LosslessSessionManifest {
+                block_size: 8500,
+                total_bytes: 100,
+                total_blocks: 1,
+                mode: LosslessSessionMode::Plain,
+            },
+        };
+        for control in [manifest, LosslessSessionControl::SourceDone { round_id: 2 }] {
+            let frame = encode_control(header.label, &control);
+            let input = Packet::from_link(header, TransportScope::Default, frame.clone().into());
+            timeout(Duration::from_secs(1), relay.process_packet(input))
+                .await
+                .unwrap();
+            let output = take(&mut main);
+            assert_eq!(output.envelope.scope, TransportScope::Default);
+            assert_eq!(output.envelope.header, Some(Header { hops: 63, ..header }));
+            assert_eq!(output.flow_id, 0xc0a8_0001_ef01_0203_0123_4567_89ab_cdef);
+            assert_eq!(output.bytes(), frame);
+        }
+        assert_eq!(stalled.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lossless_without_runtime_skips_tun_and_user_space_even_for_local_runs() {
+        let (tun, output) = LocalInterfaceHandle::test_writer();
+        let mut last = worker(2, vec![path(1, &[2])]);
+        last.local_interface = Some(Arc::new(tun));
+        for dst in [[10, 0, 0, 2], [192, 168, 0, 2]] {
+            let packet = make_fec_packet(dst.into(), 0);
+            let user = sink(&mut last, packet.flow_id);
+            last.process_packet(packet.clone()).await;
+            last.process_run(Run::split(vec![packet.clone(), packet]).next().unwrap())
+                .await;
+            assert!(output.is_empty());
+            assert!(user.is_empty());
+        }
+        assert_eq!(last.drops.count, 6);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "python-extension")]
+    async fn lossless_without_runtime_skips_registered_python_receivers() {
+        let mut last = worker(2, vec![]);
+        let packet = make_fec_packet([192, 168, 0, 2].into(), 0);
+        let python = PythonInterfaceHandle::new(1, false);
+        let receiver = python.register_receiver(packet.flow_id).await;
+        last.python_interface = Some(python);
+        last.process_packet(packet).await;
+        assert!(receiver.is_empty());
+        assert_eq!(last.drops.count, 1);
+    }
+
+    #[tokio::test]
+    async fn lossless_source_and_relay_use_path_addresses_and_the_pinned_session() {
+        let session_id = 0x0000_ffff_0102_0304;
+        let expected = 0xc0a8_0001_c0a8_0002_0000_ffff_0102_0304;
+        let mut source = worker(1, vec![path(1, &[4]), path(2, &[3])]);
+        source
+            .routing_table
+            .pin_route_for_flow(expected, 2)
+            .unwrap();
+        let mut first = link(&mut source, 3);
+        let mut relay = worker(3, vec![path(2, &[2])]);
+        let mut second = link(&mut relay, 2);
+        let payload =
+            nextmini_messages::lossless_session::encode_block_data(session_id, 1, b"data");
+        let packet = Packet::lossless(
+            [10, 0, 0, 1].into(),
+            [10, 0, 0, 2].into(),
+            session_id,
+            None,
+            payload.clone(),
+        );
+        source.process_packet(packet).await;
+        let sent = take(&mut first);
+        let header = sent.envelope.header.unwrap();
+        assert_eq!(
+            (header.kind, header.path, header.label),
+            (0x88b5, 2, session_id)
+        );
+        assert_eq!(sent.flow_id, expected);
+        let input = Packet::from_link(header, TransportScope::Default, payload.clone().into());
+        relay.process_packet(input).await;
+        let forwarded = take(&mut second);
+        assert_eq!(forwarded.flow_id, expected);
+        assert_eq!(forwarded.bytes(), payload);
+    }
+
+    #[tokio::test]
+    async fn multicast_control_uses_the_chosen_tree_on_the_main_link() {
+        let group = [239, 1, 2, 3].into();
+        let mut relay =
+            multicast_processor(base_config(OperatingMode::Normal), group, 3, vec![4]).await;
+        let tree = |route_id, tree_id, node| GroupRoutingTableEntry {
+            route_id,
+            tree_id,
+            src_node_id: 1,
+            group_id: 7,
+            next_hops: vec![node],
+        };
+        relay.routing_table.install_group_routes(
+            7,
+            1,
+            vec![tree(9_000_002, 1, 5), tree(9_000_001, 3, 4)],
+        );
+        let mut chosen = link(&mut relay, 4);
+        let lowest = link(&mut relay, 5);
+        let header = Header {
+            kind: 0x88b5,
+            path: 9_000_001,
+            destination: 7,
+            ..TEST_HEADER
+        };
+        let packet = Packet::from_link(header, TransportScope::Default, b"control".to_vec().into());
+        relay.process_packet(packet).await;
+        assert!(lowest.is_empty());
+        assert_eq!(take(&mut chosen).envelope.scope, TransportScope::Default);
+    }
+
+    #[tokio::test]
+    async fn tun_delivery_checks_the_middle_of_a_framed_run() {
+        use crate::node::local::interface::LocalInterfaceMessage;
+        use crate::node::network::framing::{RunFinder, write_records};
+        let (tun, mut output) = LocalInterfaceHandle::test_writer();
+        let mut last = worker(2, vec![path(1, &[2])]);
+        last.local_interface = Some(Arc::new(tun));
+        let mut bytes = Vec::new();
+        for src in [1, 9, 1] {
+            let mut packet = Packet::build_ipv4_tcp_packet(
+                [10, 0, 0, src].into(),
+                22,
+                [10, 0, 0, 2].into(),
+                33,
+                b"x",
+            );
+            packet.envelope.header = Some(TEST_HEADER);
+            write_records(&mut bytes, &[packet]).await.unwrap();
+        }
+        let mut runs = Vec::new();
+        RunFinder::new(TransportScope::Default)
+            .add(bytes.into(), &mut runs)
+            .unwrap();
+        last.process_run(runs.pop().unwrap()).await;
+        let mut received = Vec::new();
+        while let Ok(msg) = output.try_recv() {
+            match msg {
+                LocalInterfaceMessage::WritePacket(p) => received.push(p),
+                LocalInterfaceMessage::WriteRun(Some(run)) => received.extend(run.into_packets()),
+                LocalInterfaceMessage::WriteRun(None) => {}
+            }
+        }
+        assert_eq!(received.len(), 2);
+        assert!(received.iter().all(|p| p.bytes()[15] == 1));
     }
 }

@@ -18,13 +18,10 @@ const SOURCE_NODE_ID: usize = 71;
 const RECEIVER_A: usize = 72;
 const RECEIVER_B: usize = 73;
 const RECEIVER_C: usize = 74;
-const SRC_PORT: u16 = 4770;
-const DST_PORT: u16 = 5770;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_converges_across_staggered_multi_receiver_fec_rounds() {
-    let mut harness =
-        common::packet_capture(SOURCE_NODE_ID, RECEIVER_A, SRC_PORT, DST_PORT, 1, 2048).await;
+    let mut harness = common::packet_capture(SOURCE_NODE_ID, RECEIVER_A, 1, 2048).await;
     let session_id = 0xFEC6_0001;
     let sender_cfg = SenderConfig {
         session: harness.session_config(session_id, 16),
@@ -206,15 +203,7 @@ async fn sender_converges_across_staggered_multi_receiver_fec_rounds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_fec_receiver_replays_complete_on_duplicate_source_done_only() {
-    let mut capture = common::packet_capture(
-        RECEIVER_A,
-        SOURCE_NODE_ID,
-        SRC_PORT + 1,
-        DST_PORT + 1,
-        1,
-        2048,
-    )
-    .await;
+    let mut capture = common::packet_capture(RECEIVER_A, SOURCE_NODE_ID, 1, 2048).await;
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.fec_enabled = true;
     runtime_cfg.peer_report_timeout_ms = 200;
@@ -334,14 +323,12 @@ async fn completed_fec_receiver_replays_complete_on_duplicate_source_done_only()
 }
 
 async fn collect_symbols_until_source_done(
-    packet_rx: &mut mpsc::Receiver<nextmini::node::packet::Packet>,
+    packet_rx: &mut common::PacketReceiver,
 ) -> Vec<(u64, u32)> {
     let mut symbols = Vec::new();
     loop {
         let packet = common::recv_packet(packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include TCP payload");
+        let payload = packet.bytes();
         if let Some((_, LosslessSessionControl::SourceDone { .. })) =
             lossless_session::decode_control(payload)
         {
@@ -356,14 +343,10 @@ async fn collect_symbols_until_source_done(
     }
 }
 
-async fn recv_control(
-    packet_rx: &mut mpsc::Receiver<nextmini::node::packet::Packet>,
-) -> LosslessSessionControl {
+async fn recv_control(packet_rx: &mut common::PacketReceiver) -> LosslessSessionControl {
     loop {
         let packet = common::recv_packet(packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include TCP payload");
+        let payload = packet.bytes();
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             return control;
         }

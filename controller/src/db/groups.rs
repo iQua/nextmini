@@ -4,8 +4,7 @@ use anyhow::{Context, Result as AnyResult};
 use sqlx::{Pool, Postgres};
 
 use crate::models::{Group, GroupMember};
-use crate::utils::allocate_multicast_ip;
-use nextmini_messages::{MULTICAST_ROUTE_FLAG, MULTITREE_STRIDE};
+use crate::utils::{allocate_multicast_ip, tree_path_number};
 
 pub async fn create_group(
     db_pool: &Pool<Postgres>,
@@ -22,12 +21,7 @@ pub async fn create_group(
         anyhow::bail!("groups_id_seq produced a negative id: {next_id}");
     }
     let next_id = usize::try_from(next_id).context("groups_id_seq produced out-of-range id")?;
-    let max_group_id = (MULTICAST_ROUTE_FLAG / MULTITREE_STRIDE).saturating_sub(1);
-    if next_id > max_group_id {
-        anyhow::bail!(
-            "group id {next_id} exceeds supported multicast route namespace (max {max_group_id})"
-        );
-    }
+    tree_path_number(next_id, 0).map_err(anyhow::Error::msg)?;
 
     let group_ip = allocate_multicast_ip(base_addr, mask, next_id as u32);
     let group_ip_string = group_ip.to_string();

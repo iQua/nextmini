@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::flow::PROBE_FLOW_ID;
+use crate::node::header::CONTROL;
 use crate::node::network::framing;
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::listener::{IncomingLinks, serve_tcp, startup_failed};
@@ -117,6 +117,7 @@ pub struct TcpReader {
     processors: ProcessorHandle,
     local_node_id: usize,
     reporter: Option<ControllerReporterHandle>,
+    scope: TransportScope,
     active_probes: AHashMap<u64, ProbeState>,
 }
 
@@ -126,42 +127,38 @@ struct ProbeState {
     bytes_received: usize,
 }
 
-/// Probe payload layout (17-byte header inside TCP payload):
-///   [0]       flags  (0x00 = data, 0x01 = last packet)
-///   [1..9]    probe_id       (u64 BE)
-///   [9..17]   sender_node_id (u64 BE)
-///   [17..]    padding
-const PROBE_HEADER_LEN: usize = 17;
-
 impl TcpReader {
     pub fn new(
         stream: ReadHalf<TcpStream>,
         processors: ProcessorHandle,
         local_node_id: usize,
         reporter: Option<ControllerReporterHandle>,
+        scope: TransportScope,
     ) -> Self {
         Self {
             stream: BufReader::with_capacity(32 * 1024, stream),
             processors,
             local_node_id,
             reporter,
+            scope,
             active_probes: AHashMap::new(),
         }
     }
 
     pub async fn run(mut self) {
+        let mut drops = framing::Drops::default();
         loop {
             // A buffered frame can skip both socket reads. Keep charging the
             // cooperative budget for the length and body so the processor can run.
             for _ in 0..2 {
                 tokio::task::consume_budget().await;
             }
-            match framing::read_packet(&mut self.stream).await {
+            match framing::read_record(&mut self.stream, self.scope, &mut drops).await {
                 Ok(packet) => {
-                    if packet.flow_id == PROBE_FLOW_ID {
+                    if packet.envelope.header.is_some_and(|h| h.kind == CONTROL) {
                         self.handle_probe(packet);
                     } else {
-                        self.processors.process_packet(packet).await;
+                        self.processors.process_input(packet).await;
                     }
                 }
                 Err(error) => {
@@ -177,15 +174,23 @@ impl TcpReader {
     }
 
     fn handle_probe(&mut self, packet: Packet) {
-        let payload = match packet.tcp_payload() {
-            Some(p) if p.len() >= PROBE_HEADER_LEN => p,
-            _ => return,
-        };
+        // The record reader checked the form, flags and 17-byte metadata.
+        let payload = &packet.bytes()[1..];
 
         let flags = payload[0];
         let probe_id = u64::from_be_bytes(payload[1..9].try_into().unwrap());
         let sender_node_id = u64::from_be_bytes(payload[9..17].try_into().unwrap()) as usize;
 
+        // Do not let incomplete probes grow the table without bound.
+        if self.active_probes.len() >= 64
+            && !self.active_probes.contains_key(&probe_id)
+            && let Some((&oldest, _)) = self
+                .active_probes
+                .iter()
+                .min_by_key(|(_, probe)| probe.first_arrival)
+        {
+            self.active_probes.remove(&oldest);
+        }
         let state = self
             .active_probes
             .entry(probe_id)
@@ -193,7 +198,7 @@ impl TcpReader {
                 first_arrival: Instant::now(),
                 bytes_received: 0,
             });
-        state.bytes_received += packet.packet_size;
+        state.bytes_received = state.bytes_received.saturating_add(packet.packet_size);
 
         if flags == 0x01 {
             let elapsed = state.first_arrival.elapsed();
@@ -237,7 +242,7 @@ impl TcpWriter {
 
     /// Writes multiple packets to the TCP network stream.
     pub async fn write_packets(&mut self, packets: Vec<Packet>) -> Result<()> {
-        framing::write_packets(&mut self.stream, &packets).await
+        framing::write_records(&mut self.stream, &packets).await
     }
 }
 
@@ -262,7 +267,13 @@ mod tests {
         client.shutdown().await.expect("close test client");
 
         let (reader, _writer) = tokio::io::split(server);
-        let reader = TcpReader::new(reader, ProcessorHandle::new(Default::default()), 1, None);
+        let reader = TcpReader::new(
+            reader,
+            ProcessorHandle::new(Default::default()),
+            1,
+            None,
+            TransportScope::Default,
+        );
 
         timeout(Duration::from_secs(1), reader.run())
             .await
@@ -281,19 +292,23 @@ mod tests {
         let (reader, _writer) = tokio::io::split(server);
         let (processors, mut output) =
             ProcessorHandle::new_sequential_stub_for_test(Default::default());
-        let task = tokio::spawn(TcpReader::new(reader, processors, 1, None).run());
+        let task = tokio::spawn(
+            TcpReader::new(reader, processors, 1, None, TransportScope::Default).run(),
+        );
 
         let packet = |data: &[u8]| {
-            Packet::build_ipv4_tcp_packet(
+            let mut packet = Packet::build_ipv4_tcp_packet(
                 [10, 0, 0, 1].into(),
                 4000,
                 [10, 0, 0, 2].into(),
                 5000,
                 data,
-            )
+            );
+            packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+            packet
         };
         let mut frames = Vec::new();
-        framing::write_packets(&mut frames, &[packet(b"first"), packet(b"second")])
+        framing::write_records(&mut frames, &[packet(b"first"), packet(b"second")])
             .await
             .unwrap();
         // Hold back the last byte until the first packet arrives. Keep the socket open for both.

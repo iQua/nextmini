@@ -45,14 +45,15 @@ SetGroupRoutes { group_id: 7, edges: [(1, 3), (1, 6)] }
 The controller stores the edges in `group_routes` and pushes `InstallGroupRoutes` to
 nodes referenced by the DAG.
 
-`SetGroupRoutes` installs tree `0`. The controller computes each route ID as `group_id * 65536 + tree_id`, so group `7` on tree `0` uses route `458752`. The source, node `1`, receives the following entry.
+`SetGroupRoutes` installs tree `0`. The controller computes each route ID as `8388608 + group_id * 256 + tree_id`, so group `7` on tree `0` uses route `8390400`. The source, node `1`, receives the following entry.
 
 ```
 InstallGroupRoutes {
     group_id: 7,
     src_node_id: 1,
     routes: [{
-        route_id: 458752,
+        route_id: 8390400,
+        tree_id: 0,
         next_hops: [3, 6],
         src_node_id: 1,
         group_id: 7
@@ -84,7 +85,8 @@ InstallGroupRoutes {
     group_id: 7,
     src_node_id: 1,
     routes: [{
-        route_id: 458752,
+        route_id: 8390400,
+        tree_id: 0,
         next_hops: [3],
         src_node_id: 1,
         group_id: 7
@@ -99,9 +101,10 @@ InstallGroupRoutes {
 The source application sends packets to `239.255.0.10`.
 
 - The dataplane recognizes the destination IP as a multicast group.
-- `get_next_hops_by_flow` returns all downstream next hops for `(src=1, group_id=7)`.
-- The processor clones packets for each hop using the routing table’s next-hop list.
-- Leaf nodes that are group members see local delivery via their routing entry.
+- Node 1 chooses tree 0 and writes path number `8390400`, source `1` and group `7` in the header.
+- Each relay looks up `8390400`, checks the endpoints and sends one copy to each downstream hop while at least two hops remain.
+- An IPv4 receiver checks both inner addresses before local delivery, even if the packet has no hops left.
+- For a lossless transfer, the same path carries `0x88B5` frames. The processor delivers them directly to the session runtime using the 64-bit label. The flow ID combines the source user-space address, `239.255.0.10` and the session ID.
 
 ---
 

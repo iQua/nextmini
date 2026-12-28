@@ -65,15 +65,10 @@ pub const INVALID: usize = usize::MAX;
 /// Identifier for a multicast group allocated by the controller.
 pub type GroupId = usize;
 
-/// High-bit namespace separator for multicast route IDs inside dataplane tables.
-///
-/// Multicast route IDs produced by the controller must stay below this value.
-pub const MULTICAST_ROUTE_FLAG: usize = 1 << 30;
-
-/// Number of route-id slots reserved per multicast group for deterministic tree mapping.
-///
-/// Route IDs are computed as: `group_id * MULTITREE_STRIDE + tree_id`.
-pub const MULTITREE_STRIDE: usize = 1 << 16;
+/// The upper half of the 24-bit path space is reserved for multicast trees.
+pub const FIRST_TREE_PATH: usize = 1 << 23;
+/// The path and both endpoints occupy three bytes each on a link.
+pub const MAX_WIRE_ID: usize = (1 << 24) - 1;
 
 /// Directory entry mapping a multicast group id to its allocated IP.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -86,8 +81,8 @@ pub struct GroupDirectoryEntry {
 /// Routing table entry describing multicast fan-out from a node.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct GroupRoutingTableEntry {
-    /// Controller-defined deterministic multicast route identifier.
     pub route_id: usize,
+    pub tree_id: u16,
     pub next_hops: Vec<usize>,
     pub src_node_id: usize,
     pub group_id: GroupId,

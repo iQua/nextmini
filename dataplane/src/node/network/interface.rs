@@ -12,8 +12,9 @@ use ahash::AHashMap;
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
-use crate::node::flow::PROBE_FLOW_ID;
+use crate::node::header::CONTROL;
 use crate::node::home;
+use crate::node::network::framing::Drops;
 use crate::node::network::quic::{QuicClient, QuicReader, QuicWriter};
 use crate::node::network::scope::TransportScope;
 use crate::node::network::tcp::{TcpClient, TcpReader, TcpWriter};
@@ -22,6 +23,12 @@ use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::{FlowId, NodeId};
+
+/// Only the dialer still needs to read the answering hello.
+pub enum LinkPeer {
+    Accepted(NodeId),
+    Dialed(NodeId),
+}
 
 pub enum NetworkStream {
     Tcp(TcpStream),
@@ -51,7 +58,8 @@ pub struct NetworkInterfaceHandle {
     local_id: NodeId,
     remote_node_id: NodeId,
     reporter: ControllerReporterHandle,
-    pub writer: ProtocolWriter,
+    writer: ProtocolWriter,
+    pub(super) drops: Drops,
     reader: AbortOnDrop,
     reader_task: Option<JoinHandle<()>>,
 }
@@ -63,7 +71,7 @@ impl NetworkInterfaceHandle {
         stream: NetworkStream,
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
-        remote_node_id: NodeId,
+        peer: LinkPeer,
         scope: TransportScope,
     ) -> Self {
         // unlike a typical actor that uses a channel for sending messages to the network interface actor,
@@ -73,13 +81,18 @@ impl NetworkInterfaceHandle {
         let network_interface =
             NetworkInterface::new(config, processors).with_reporter(reporter.clone());
 
-        let (writer, reader) = network_interface.init(stream, remote_node_id, scope);
+        let (remote_node_id, expected) = match peer {
+            LinkPeer::Accepted(id) => (id, None),
+            LinkPeer::Dialed(id) => (id, Some(id)),
+        };
+        let (writer, reader) = network_interface.init(stream, expected, scope);
 
         Self {
             local_id,
             remote_node_id,
             reporter,
             writer,
+            drops: Drops::default(),
             reader: AbortOnDrop::new(reader.abort_handle()),
             reader_task: Some(reader),
         }
@@ -110,7 +123,15 @@ impl NetworkInterfaceHandle {
                 .await;
             let stream = NetworkStream::Quic(stream);
             let homes = processors.homes().cloned().unwrap();
-            let link = Self::new(config.clone(), stream, processors, reporter, peer, scope).await;
+            let link = Self::new(
+                config.clone(),
+                stream,
+                processors,
+                reporter,
+                LinkPeer::Dialed(peer),
+                scope,
+            )
+            .await;
             let scheduler = SchedulerHandle::new(config, link);
             socket.established(&homes);
             scheduler
@@ -141,6 +162,7 @@ impl NetworkInterfaceHandle {
             remote_node_id,
             reporter,
             writer,
+            drops: Drops::default(),
             reader: AbortOnDrop::new(reader.abort_handle()),
             reader_task: Some(reader),
         }
@@ -154,15 +176,24 @@ impl NetworkInterfaceHandle {
     }
 
     // Sends packets in batch through the network interface.
-    pub async fn send(&mut self, packets: Vec<Packet>) -> Result<(), Error> {
+    pub async fn send(&mut self, mut packets: Vec<Packet>) -> Result<(), Error> {
         let mut aggregates: AHashMap<FlowId, usize> = AHashMap::default();
 
-        for packet in packets.iter() {
-            if packet.flow_id == PROBE_FLOW_ID {
-                continue;
+        packets.retain(|packet| {
+            let Some(header) = packet.envelope.header else {
+                self.drops.record("unchosen path", None);
+                return false;
+            };
+            if header.kind == CONTROL {
+                if !matches!(self.writer, ProtocolWriter::Tcp(_)) {
+                    self.drops.record("probes require TCP", Some(header));
+                    return false;
+                }
+                return true;
             }
             *aggregates.entry(packet.flow_id).or_default() += packet.packet_size;
-        }
+            true
+        });
 
         if let Err(error) = self.writer.write_packets(packets).await {
             // A failed stream write may have sent part of a frame. UDP errors
@@ -231,42 +262,45 @@ impl NetworkInterface {
                 NetworkStream::Udp(UdpClient { config }.connect(peer, addr, scope).await)
             }
         };
-        self.init(stream, peer, scope)
+        self.init(stream, Some(peer), scope)
     }
 
     pub fn init(
         &self,
         stream: NetworkStream,
-        _remote_node_id: NodeId,
+        expected: Option<NodeId>,
         scope: TransportScope,
     ) -> (ProtocolWriter, JoinHandle<()>) {
         match stream {
             NetworkStream::Tcp(stream) => {
-                let (reader, writer) = tokio::io::split(stream);
-
-                let tcp_reader = TcpReader::new(
-                    reader,
-                    self.processors.clone(),
-                    self.config.node_id,
-                    self.reporter.clone(),
-                );
-                let tcp_writer = TcpWriter::new(writer);
-
-                (
-                    ProtocolWriter::Tcp(tcp_writer),
-                    tokio::spawn(tcp_reader.run()),
-                )
+                let (mut reader, writer) = tokio::io::split(stream);
+                let processors = self.processors.clone();
+                let local = self.config.node_id;
+                let reporter = self.reporter.clone();
+                let task = tokio::spawn(async move {
+                    if let Some(peer) = expected
+                        && scope.read_answer(&mut reader, peer).await.is_err()
+                    {
+                        return;
+                    }
+                    TcpReader::new(reader, processors, local, reporter, scope)
+                        .run()
+                        .await;
+                });
+                (ProtocolWriter::Tcp(TcpWriter::new(writer)), task)
             }
             NetworkStream::Quic(stream) => {
-                let (receive_stream, send_stream) = stream.split();
-
-                let quic_reader = QuicReader::new(receive_stream, self.processors.clone());
-                let quic_writer = QuicWriter::new(send_stream);
-
-                (
-                    ProtocolWriter::Quic(quic_writer),
-                    tokio::spawn(quic_reader.run()),
-                )
+                let (mut reader, writer) = stream.split();
+                let processors = self.processors.clone();
+                let task = tokio::spawn(async move {
+                    if let Some(peer) = expected
+                        && scope.read_answer(&mut reader, peer).await.is_err()
+                    {
+                        return;
+                    }
+                    QuicReader::new(reader, processors, scope).run().await;
+                });
+                (ProtocolWriter::Quic(QuicWriter::new(writer)), task)
             }
             NetworkStream::Udp(udp_stream) => {
                 let mut udp_reader =

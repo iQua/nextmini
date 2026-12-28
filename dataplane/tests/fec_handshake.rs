@@ -31,7 +31,7 @@ async fn start_runtime_sender(
     ready_grace_ms: u64,
     session_id: u64,
 ) -> RuntimeHarness {
-    let capture = common::packet_capture(1, 2, 4310, 5310, 1, 2048).await;
+    let capture = common::packet_capture(1, 2, 1, 2048).await;
 
     let mut runtime_cfg = capture.cfg.lossless_runtime_config.clone();
     runtime_cfg.fec_enabled = fec_enabled;
@@ -86,8 +86,6 @@ async fn start_sender_with_runtime_config(
                     .node_id
                     .ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
                 dst_ip: 2usize.ip_addr(cfg.user_space_base_addr, cfg.local_netmask),
-                src_port: 4410,
-                dst_port: 5410,
             },
             pacing: None,
             receiver_ids: vec![2],
@@ -209,9 +207,7 @@ async fn start_sender_defaults_to_raptorq_fec_scheme() {
     let mut harness = start_runtime_sender(true, 400, 0x0FEC_2005).await;
 
     let manifest_packet = common::recv_packet(&mut harness.capture.packet_rx).await;
-    let manifest_payload = manifest_packet
-        .tcp_payload()
-        .expect("manifest packet should include payload");
+    let manifest_payload = manifest_packet.bytes();
     let (_, control) =
         lossless_session::decode_control(manifest_payload).expect("expected manifest control");
     let LosslessSessionControl::Manifest { manifest } = control else {
@@ -274,9 +270,7 @@ async fn plain_sender_waits_for_ready_before_emitting_block_data() {
         manifest_packet.lossless_session_id(),
         Some(harness.session_id)
     );
-    let manifest_payload = manifest_packet
-        .tcp_payload()
-        .expect("manifest packet should include payload");
+    let manifest_payload = manifest_packet.bytes();
     let (_, control) =
         lossless_session::decode_control(manifest_payload).expect("expected manifest control");
     match control {
@@ -288,14 +282,12 @@ async fn plain_sender_waits_for_ready_before_emitting_block_data() {
 
     let quiet_deadline = Instant::now() + Duration::from_millis(100);
     while Instant::now() < quiet_deadline {
-        if let Ok(Some(packet)) =
+        if let Ok(Some(message)) =
             timeout(Duration::from_millis(20), harness.capture.packet_rx.recv()).await
         {
-            let payload = packet
-                .tcp_payload()
-                .expect("captured packet should include payload");
+            let packet = common::captured_packet(message);
             assert!(
-                lossless_session::decode_block_data(payload).is_none(),
+                lossless_session::decode_block_data(packet.bytes()).is_none(),
                 "sender must not emit block data before Ready"
             );
         }
@@ -313,9 +305,7 @@ async fn plain_sender_waits_for_ready_before_emitting_block_data() {
     let mut saw_source_done = false;
     while !saw_block_data || !saw_source_done {
         let packet = common::recv_packet(&mut harness.capture.packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include payload");
+        let payload = packet.bytes();
         if lossless_session::decode_block_data(payload).is_some() {
             saw_block_data = true;
             continue;
@@ -349,9 +339,7 @@ async fn runtime_sender_derives_fec_manifest_from_runtime_config() {
         manifest_packet.lossless_session_id(),
         Some(harness.session_id)
     );
-    let manifest_payload = manifest_packet
-        .tcp_payload()
-        .expect("manifest packet should include payload");
+    let manifest_payload = manifest_packet.bytes();
     let (_, control) =
         lossless_session::decode_control(manifest_payload).expect("expected manifest control");
     match control {

@@ -121,12 +121,7 @@ class Worker:
         Returns:
             Raw bytes of the received shard
         """
-        sid = await self.dataplane.receive_data_async(
-            group_id,
-            src_node_id,
-            src_port=config.TRAINER_PORT,
-            dst_port=config.WORKER_BASE_PORT
-        )
+        sid = await self.dataplane.receive_data_async(group_id, src_node_id)
         
         ok = await self.dataplane.lossless_wait_async(sid, timeout_ms=config.MULTICAST_TIMEOUT_MS)
         if not ok:
@@ -173,12 +168,7 @@ class Worker:
                 # Await the async call to ensure registration completes before sending READY
                 print(f"Registering to receive {size} bytes from {src_node_id} (Group {group_id})...", flush=True)
                 try:
-                    sid = await self.dataplane.receive_data_async(
-                        group_id,
-                        src_node_id,
-                        src_port=config.TRAINER_PORT,
-                        dst_port=config.WORKER_BASE_PORT
-                    )
+                    sid = await self.dataplane.receive_data_async(group_id, src_node_id)
                     print(f"Worker {self.rank} receiver registered. SID={sid}", flush=True)
                 except Exception as e:
                     print(f"Worker {self.rank} failed to register receiver: {e}", flush=True)
@@ -332,8 +322,6 @@ class Worker:
                         [self.trainer_node_id],
                         view,
                         block_size=config.CHUNK_SIZE,
-                        src_port=self.local_port,
-                        dst_port=self.trainer_port,
                     )
                     ok = await self.dataplane.lossless_wait_async(sid, timeout_ms=config.MULTICAST_TIMEOUT_MS)
                 except Exception as e:

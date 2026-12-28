@@ -10,20 +10,21 @@ use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 
-use crate::node::RECEIVE_BUF_SIZE;
+use crate::node::MAX_MTU;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::network::interface::{NetworkInterfaceHandle, NetworkStream};
+use crate::node::header::Header;
+use crate::node::network::framing::{self, Drops};
+use crate::node::network::interface::{LinkPeer, NetworkInterfaceHandle, NetworkStream};
 use crate::node::network::listener::startup_failed;
 use crate::node::network::scope::TransportScope;
 use crate::node::packet::{Packet, PacketBuf};
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
 
-const HANDSHAKE_MAGIC: u8 = 0xAA;
-const HANDSHAKE_LEN: usize = 1 + TransportScope::ENCODED_LEN;
 const SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_PENDING_DATAGRAMS: usize = 2;
+const RECEIVE_BUF_SIZE: usize = MAX_MTU + Header::LEN;
 // Several datagrams share one allocation.
 const RECEIVE_CHUNK_SIZE: usize = 4 * RECEIVE_BUF_SIZE;
 
@@ -66,6 +67,7 @@ impl UdpServer {
         configure_socket_buffers(&raw_socket);
 
         let socket = Arc::new(raw_socket);
+        let mut drops = Drops::default();
         let mut peers = HashMap::<SocketAddr, PeerState>::new();
         let mut recv_buf = BytesMut::new();
         // Keep the old limit of one waiting datagram per worker. Only a full
@@ -117,12 +119,10 @@ impl UdpServer {
                 continue;
             }
 
-            if datagram.len() == HANDSHAKE_LEN && datagram[0] == HANDSHAKE_MAGIC {
-                let mut handshake = [0; TransportScope::ENCODED_LEN];
-                handshake.copy_from_slice(&datagram[1..]);
-                let Some((remote_node_id, scope)) = TransportScope::decode_handshake(&handshake)
+            if let Ok(handshake) = datagram.as_ref().try_into() {
+                let Some((remote_node_id, scope)) = TransportScope::decode_handshake(handshake)
                 else {
-                    warn!("UDP server received invalid scoped transport handshake.");
+                    drops.record("invalid UDP hello", None);
                     continue;
                 };
                 if peers.contains_key(&addr) {
@@ -139,7 +139,7 @@ impl UdpServer {
                     NetworkStream::Udp(stream),
                     self.processors.clone(),
                     self.reporter.clone(),
-                    remote_node_id,
+                    LinkPeer::Accepted(remote_node_id),
                     scope,
                 )
                 .await;
@@ -187,7 +187,7 @@ pub struct UdpClient {
 impl UdpClient {
     pub async fn connect(
         &self,
-        _remote_node_id: usize,
+        remote_node_id: usize,
         remote_addr: &str,
         scope: TransportScope,
     ) -> UdpStream {
@@ -206,13 +206,8 @@ impl UdpClient {
             .await
             .expect("Failed to connect UDP socket");
 
-        let local_node_id = self.config.node_id;
-        let mut handshake = [0u8; HANDSHAKE_LEN];
-        handshake[0] = HANDSHAKE_MAGIC;
-        handshake[1..].copy_from_slice(&scope.encode_handshake(local_node_id));
-
         socket
-            .send(&handshake)
+            .send(&scope.encode_handshake(self.config.node_id))
             .await
             .expect("Failed to send UDP handshake");
 
@@ -228,7 +223,7 @@ impl UdpClient {
                             continue;
                         }
 
-                        if datagram.len() == HANDSHAKE_LEN && datagram[0] == HANDSHAKE_MAGIC {
+                        if datagram.len() == TransportScope::ENCODED_LEN {
                             continue;
                         }
 
@@ -238,7 +233,7 @@ impl UdpClient {
                         }
                     }
                     Err(e) => {
-                        warn!("UDP client recv failed: {e}");
+                        warn!(remote_node_id, "UDP client recv failed: {e}");
                         break;
                     }
                 }
@@ -277,6 +272,7 @@ impl UdpStream {
 
 /// Reads packets for a specific UDP peer from an in-memory queue.
 pub struct UdpReader {
+    scope: TransportScope,
     receiver: mpsc::Receiver<PacketBuf>,
     processors: ProcessorHandle,
 }
@@ -287,28 +283,34 @@ impl UdpReader {
         processors: ProcessorHandle,
         scope: TransportScope,
     ) -> Self {
-        let _ = scope;
         Self {
+            scope,
             receiver,
             processors,
         }
     }
 
     pub async fn run(&mut self) {
+        let mut drops = Drops::default();
         while let Some(buf) = self.receiver.recv().await {
-            let packet_size = buf.len();
-            if packet_size < 20 {
-                continue;
-            }
-
-            let packet = Packet::new(packet_size, buf);
-            self.processors.process_packet(packet).await;
+            let header = match framing::accept(&buf, false, &mut drops) {
+                Ok(Some(header)) => header,
+                Ok(None) => continue,
+                Err(_) => {
+                    drops.record("invalid UDP header", None);
+                    continue;
+                }
+            };
+            let packet =
+                Packet::from_link(header, self.scope, buf.into_bytes().slice(Header::LEN..));
+            self.processors.process_input(packet).await;
         }
     }
 }
 
 /// Sends packets to a specific UDP peer.
 pub struct UdpWriter {
+    datagram: Vec<u8>,
     socket: Arc<UdpSocket>,
     remote_addr: SocketAddr,
 }
@@ -318,19 +320,26 @@ impl UdpWriter {
         Self {
             socket,
             remote_addr,
+            datagram: Vec::with_capacity(RECEIVE_BUF_SIZE),
         }
     }
 
     pub async fn write_packets(&mut self, packets: Vec<Packet>) -> std::io::Result<()> {
         for packet in packets {
-            let slice = packet.bytes();
+            let header = packet
+                .envelope
+                .header
+                .ok_or(std::io::ErrorKind::InvalidInput)?;
+            self.datagram.clear();
+            self.datagram.extend_from_slice(&header.to_bytes());
+            self.datagram.extend_from_slice(packet.bytes());
             let written = self
                 .socket
-                .send_to(slice, self.remote_addr)
+                .send_to(&self.datagram, self.remote_addr)
                 .await
                 .map_err(|e| std::io::Error::new(e.kind(), format!("udp send failed: {e}")))?;
 
-            if written != slice.len() {
+            if written != self.datagram.len() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     "UDP send_to wrote fewer bytes than expected",
@@ -410,8 +419,7 @@ mod tests {
         let addr = socket.local_addr().unwrap();
         let task = tokio::spawn(async move { server.serve(socket).await });
 
-        let mut handshake = [HANDSHAKE_MAGIC; HANDSHAKE_LEN];
-        handshake[1..].copy_from_slice(&TransportScope::Tree(1).encode_handshake(3));
+        let handshake = TransportScope::Tree(1).encode_handshake(3);
         let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let packet = Packet::build_ipv4_tcp_packet(
@@ -421,6 +429,8 @@ mod tests {
             80,
             b"hello",
         );
+        let header = crate::node::header::TEST_HEADER.to_bytes();
+        let datagram = [&header[..], packet.bytes()].concat();
         let mut buf = [0; 128];
         for (i, peer) in [&first, &second].into_iter().enumerate() {
             peer.send_to(&handshake, addr).await.unwrap();
@@ -436,11 +446,8 @@ mod tests {
             assert_eq!(scoped_node.scope, TransportScope::Tree(1));
             if i == 1 {
                 // Fill the last slot too before draining the original peer's queue.
-                buf[1] = 5;
-                first
-                    .send_to(&buf[..packet.bytes().len()], addr)
-                    .await
-                    .unwrap();
+                buf[29] = 5;
+                first.send_to(&buf[..datagram.len()], addr).await.unwrap();
                 for seq in 1..=5 {
                     let Some(ProcessorPacket::ProcessPacket(p)) =
                         timeout(WAIT, packets.recv()).await.unwrap()
@@ -452,13 +459,15 @@ mod tests {
             }
             // A duplicate must not replace the live stream or obscure a later port change.
             peer.send_to(&handshake, addr).await.unwrap();
-            peer.send_to(packet.bytes(), addr).await.unwrap();
+            peer.send_to(&[0; 48], addr).await.unwrap();
+            peer.send_to(&datagram, addr).await.unwrap();
             let Some(ProcessorPacket::ProcessPacket(received)) =
                 timeout(WAIT, packets.recv()).await.unwrap()
             else {
                 panic!()
             };
             assert_eq!(received.bytes(), packet.bytes());
+            assert_eq!(received.envelope.scope, TransportScope::Tree(1));
             assert!(joins.is_empty());
             scheduler.send(received).await;
             let (n, src) = timeout(WAIT, peer.recv_from(&mut buf))
@@ -466,11 +475,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(src, addr);
-            assert_eq!(&buf[..n], packet.bytes());
+            assert_eq!(&buf[..n], datagram);
             if i == 0 {
                 // One packet each in the processor channel, reader, peer channel and listener.
                 for seq in 1..=4 {
-                    buf[1] = seq;
+                    buf[29] = seq;
                     peer.send_to(&buf[..n], addr).await.unwrap();
                 }
             }
@@ -495,10 +504,12 @@ mod tests {
         let addr = peer.local_addr().unwrap().to_string();
         let mut stream = client.connect(3, &addr, TransportScope::Tree(1)).await;
         let mut handshake = [0; 64];
-        let (_, client_addr) = timeout(WAIT, peer.recv_from(&mut handshake))
+        let (n, client_addr) = timeout(WAIT, peer.recv_from(&mut handshake))
             .await
             .unwrap()
             .unwrap();
+
+        assert_eq!(&handshake[..n], &[7, 1, 0, 2, 0, 0, 0, 0]);
 
         for (round, size) in SIZES.repeat(8).into_iter().enumerate() {
             let sent = payload(round, size);
@@ -531,5 +542,24 @@ mod tests {
         })
         .await
         .expect("UDP receive task retained the old client socket");
+    }
+
+    #[tokio::test]
+    async fn accepts_9028_bytes_after_small_datagrams() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut buf = BytesMut::new();
+        // Leave 9,016 bytes in the old 36,016-byte allocation.
+        for size in [1_400; 19].into_iter().chain([400, 9_028]) {
+            let sent = payload(0, size);
+            peer.send_to(&sent, addr).await.unwrap();
+            let (received, _) = timeout(WAIT, receive(&socket, &mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.len(), size);
+            assert_eq!(received, sent);
+        }
     }
 }

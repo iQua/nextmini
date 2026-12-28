@@ -1,75 +1,40 @@
-use std::net::Ipv4Addr;
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::timeout;
 
-use nextmini::node::NodeIdExt;
-use nextmini::node::config::LocalConfig;
 use nextmini::node::packet::Packet;
 use nextmini::node::processor::ProcessorHandle;
 use nextmini::node::session::api::InboundFrame;
 use nextmini::node::session::receiver;
-use nextmini::node::session::runtime::{ReceiverConfig, TransportRoute};
+use nextmini::node::session::runtime::ReceiverConfig;
 use nextmini_messages::lossless_session::{
     self, LosslessSessionControl, LosslessSessionFecMode, LosslessSessionManifest,
     LosslessSessionMode, NeedBlock, NeedReport,
 };
-use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
 
 const SESSION_ID: u64 = 0xA55A;
 const SOURCE_NODE_ID: usize = 11;
 const RECEIVER_NODE_ID: usize = 12;
-const SRC_PORT: u16 = 4500;
-const DST_PORT: u16 = 4600;
 
 struct ReceiverHarness {
     _processors: ProcessorHandle,
     tx: mpsc::Sender<InboundFrame>,
-    packet_rx: mpsc::Receiver<Packet>,
+    packet_rx: common::PacketReceiver,
     receiver_task: tokio::task::JoinHandle<Result<(), String>>,
     sink: Arc<Mutex<Vec<u8>>>,
 }
 
 async fn build_receiver_harness() -> ReceiverHarness {
-    let cfg = LocalConfig {
-        node_id: RECEIVER_NODE_ID,
-        n_nodes: SOURCE_NODE_ID.max(RECEIVER_NODE_ID) + 1,
-        num_packet_processors: 1,
-        channel_capacity: 1024,
-        user_space_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-        local_netmask: Ipv4Addr::new(255, 255, 255, 0),
-        ..Default::default()
-    };
-    let processors = ProcessorHandle::new(cfg.clone());
-
-    let src_ip = RECEIVER_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
-    let dst_ip = SOURCE_NODE_ID.ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
-    processors
-        .update_routing_table(vec![RoutingTableEntry {
-            route_id: 88,
-            next_hops: vec![cfg.node_id],
-            src_node_id: cfg.node_id,
-            dst_node_id: SOURCE_NODE_ID,
-            forward_mode: RouteForwardingMode::Unicast,
-        }])
-        .await;
-
-    let flow_id = Packet::flow_id_from_parts(src_ip, SRC_PORT, dst_ip, DST_PORT);
-    let (packet_tx, packet_rx) = mpsc::channel(512);
-    processors.connect_user_space_sender(flow_id, packet_tx);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let capture = common::packet_capture(RECEIVER_NODE_ID, SOURCE_NODE_ID, 1, 1024).await;
 
     let sink = Arc::new(Mutex::new(Vec::new()));
     let receiver_cfg = ReceiverConfig {
         session_id: SESSION_ID,
-        route: TransportRoute {
-            src_ip,
-            dst_ip,
-            src_port: SRC_PORT,
-            dst_port: DST_PORT,
-        },
+        route: capture.route(),
         local_node_id: RECEIVER_NODE_ID,
         sink_buffer: Some(sink.clone()),
         sink_file: None,
@@ -80,12 +45,12 @@ async fn build_receiver_harness() -> ReceiverHarness {
     };
 
     let (tx, rx) = mpsc::channel::<InboundFrame>(128);
-    let receiver_task = tokio::spawn(receiver::run(receiver_cfg, rx, processors.clone()));
+    let receiver_task = tokio::spawn(receiver::run(receiver_cfg, rx, capture.processors.clone()));
 
     ReceiverHarness {
-        _processors: processors,
+        _processors: capture.processors,
         tx,
-        packet_rx,
+        packet_rx: capture.packet_rx,
         receiver_task,
         sink,
     }
@@ -109,16 +74,14 @@ async fn send_frame(tx: &mpsc::Sender<InboundFrame>, bytes: Vec<u8>) {
     .expect("frame should be delivered to receiver");
 }
 
-async fn recv_control(packet_rx: &mut mpsc::Receiver<Packet>) -> (Packet, LosslessSessionControl) {
+async fn recv_control(packet_rx: &mut common::PacketReceiver) -> (Packet, LosslessSessionControl) {
     loop {
-        let packet = timeout(Duration::from_secs(2), packet_rx.recv())
+        let message = timeout(Duration::from_secs(2), packet_rx.recv())
             .await
             .expect("timed out waiting for receiver output")
             .expect("receiver output channel closed");
-        let payload = packet
-            .tcp_payload()
-            .expect("receiver output should carry TCP payload");
-        if let Some((_, control)) = lossless_session::decode_control(payload) {
+        let packet = common::captured_packet(message);
+        if let Some((_, control)) = lossless_session::decode_control(packet.bytes()) {
             return (packet, control);
         }
     }

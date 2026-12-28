@@ -1,8 +1,26 @@
 """Exercise the installed nextmini_py wheel without a controller or a TUN device."""
 
+import inspect
 import sys
 
 import nextmini_py
+
+dp = nextmini_py.Dataplane
+ports = {"src_port", "dst_port"}
+for method in (
+    dp.send_data,
+    dp.send_data_from_file,
+    dp.receive_data,
+    dp.receive_data_to_file,
+    dp.receive_data_async,
+):
+    assert ports.isdisjoint(inspect.signature(method).parameters), method.__name__
+for method in (
+    dp.send_to_node,
+    dp.register_receiver_from_node,
+    dp.register_receiver_for_group,
+):
+    assert ports <= inspect.signature(method).parameters.keys(), method.__name__
 
 builder = nextmini_py.PacketBuilder()
 assert builder.write(b"nextmini") == 8

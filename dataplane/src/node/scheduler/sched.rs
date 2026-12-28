@@ -133,8 +133,10 @@ impl SchedulerHandle {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test(
+    /// Expose the scheduler input to the session integration tests.
+    #[doc(hidden)]
+    #[allow(dead_code, reason = "Integration tests link the library directly")]
+    pub fn new_for_test(
         reader_sender: mpsc::Sender<SchedulerReaderMessage>,
         backpressure: bool,
     ) -> Self {
@@ -163,7 +165,7 @@ impl SchedulerHandle {
 
     /// Sends a run without waiting for room.
     pub fn send_run(&self, run: Run) {
-        let flow_id = run.path.flow_id;
+        let flow_id = run.flow_id;
         let packets = run.count();
         let dropped = run.try_send(
             &self.reader_sender,
@@ -226,7 +228,7 @@ mod tests {
     use crate::node::controller::interface::ControllerInterfaceHandle;
     use crate::node::controller::reporter::ControllerReporterHandle;
     use crate::node::network::framing;
-    use crate::node::network::interface::NetworkStream;
+    use crate::node::network::interface::{LinkPeer, NetworkStream};
     use crate::node::network::scope::TransportScope;
     use crate::node::processor::ProcessorHandle;
 
@@ -245,7 +247,7 @@ mod tests {
             NetworkStream::Tcp(stream.unwrap().0),
             processors.clone(),
             ControllerReporterHandle::new(controller, 60),
-            2,
+            LinkPeer::Accepted(2),
             TransportScope::Default,
         )
         .await;
@@ -327,20 +329,28 @@ mod tests {
         .expect("the replaced link kept its queue");
 
         // A packet that arrives on the old link leaves on the new one.
-        let packet = Packet::build_ipv4_tcp_packet(
+        let mut packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
             Ipv4Addr::new(10, 0, 0, 2),
             5000,
             b"old link",
         );
-        framing::write_packets(&mut old_peer, std::slice::from_ref(&packet))
+        packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+        framing::write_records(&mut old_peer, std::slice::from_ref(&packet))
             .await
             .unwrap();
-        let received = timeout(Duration::from_secs(2), framing::read_packet(&mut new_peer))
-            .await
-            .expect("the replaced link stopped receiving")
-            .unwrap();
+        let received = timeout(
+            Duration::from_secs(2),
+            framing::read_record(
+                &mut new_peer,
+                TransportScope::Default,
+                &mut framing::Drops::default(),
+            ),
+        )
+        .await
+        .expect("the replaced link stopped receiving")
+        .unwrap();
         assert_eq!(received.bytes(), packet.bytes());
 
         old_peer.shutdown().await.unwrap();
@@ -369,13 +379,14 @@ mod tests {
         let processors = ProcessorHandle::new(LocalConfig::default());
         let (interface, _peer) = connected_interface(&processors).await;
         let queue = Arc::new(FifoQueue::new(packets + 1));
-        let packet = Packet::build_ipv4_tcp_packet(
+        let mut packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
             Ipv4Addr::new(10, 0, 0, 2),
             5000,
             b"waiting",
         );
+        packet.envelope.header = Some(crate::node::header::TEST_HEADER);
         for _ in 0..=packets {
             assert!(queue.enqueue(packet.clone()).is_ok());
         }

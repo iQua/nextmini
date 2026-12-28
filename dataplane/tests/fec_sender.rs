@@ -19,7 +19,7 @@ const SOLICITATION_TEST_PEER_REPORT_TIMEOUT_MS: u64 = 1500;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_prioritizes_source_symbols_before_extra_symbols() {
-    let mut harness = common::packet_capture(1, 2, 4100, 5200, 1, 2048).await;
+    let mut harness = common::packet_capture(1, 2, 1, 2048).await;
 
     let session_id = 0xFEC5_0001;
     let manifest = LosslessSessionManifest {
@@ -58,9 +58,7 @@ async fn sender_prioritizes_source_symbols_before_extra_symbols() {
         let packet = common::recv_packet(&mut harness.packet_rx).await;
         assert_eq!(packet.lossless_session_id(), Some(session_id));
 
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include TCP payload");
+        let payload = packet.bytes();
 
         if let Some((_, control)) = lossless_session::decode_control(payload) {
             match control {
@@ -137,7 +135,7 @@ async fn sender_prioritizes_source_symbols_before_extra_symbols() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_starts_repair_after_first_receiver_need_without_waiting_for_every_peer() {
-    let mut harness = common::packet_capture(1, 2, 4102, 5202, 1, 2048).await;
+    let mut harness = common::packet_capture(1, 2, 1, 2048).await;
     let session_id = 0xFEC5_0002;
     let manifest = LosslessSessionManifest {
         block_size: 16,
@@ -215,7 +213,7 @@ async fn sender_starts_repair_after_first_receiver_need_without_waiting_for_ever
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_extends_repair_burst_when_late_receiver_need_arrives_after_local_exhaustion() {
-    let mut harness = common::packet_capture(1, 2, 4103, 5203, 1, 2048).await;
+    let mut harness = common::packet_capture(1, 2, 1, 2048).await;
     let session_id = 0xFEC5_0003;
     let manifest = LosslessSessionManifest {
         block_size: 16,
@@ -317,7 +315,7 @@ async fn sender_extends_repair_burst_when_late_receiver_need_arrives_after_local
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_merges_same_round_need_while_repair_is_still_in_flight() {
-    let mut harness = common::packet_capture(1, 2, 4106, 5206, 1, 2048).await;
+    let mut harness = common::packet_capture(1, 2, 1, 2048).await;
     let session_id = 0xFEC5_0006;
     let manifest = LosslessSessionManifest {
         block_size: 16,
@@ -415,7 +413,7 @@ async fn sender_merges_same_round_need_while_repair_is_still_in_flight() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_ignores_future_round_fec_need_while_waiting_for_reports() {
-    let mut harness = common::packet_capture(1, 2, 4107, 5207, 1, 2048).await;
+    let mut harness = common::packet_capture(1, 2, 1, 2048).await;
     let session_id = 0xFEC5_0007;
     let manifest = LosslessSessionManifest {
         block_size: 16,
@@ -515,7 +513,7 @@ async fn sender_ignores_future_round_fec_need_while_waiting_for_reports() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_accepts_delayed_control_feedback_before_peer_report_timeout() {
-    let mut harness = common::packet_capture(1, 2, 4108, 5208, 1, 2048).await;
+    let mut harness = common::packet_capture(1, 2, 1, 2048).await;
     let session_id = 0xFEC5_0008;
     let manifest = LosslessSessionManifest {
         block_size: 16,
@@ -599,7 +597,7 @@ async fn sender_accepts_delayed_control_feedback_before_peer_report_timeout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_retransmits_source_done_while_waiting_for_silent_peer_and_times_out() {
-    let mut harness = common::packet_capture(1, 2, 4105, 5205, 1, 2048).await;
+    let mut harness = common::packet_capture(1, 2, 1, 2048).await;
     let session_id = 0xFEC5_0005;
     let manifest = LosslessSessionManifest {
         block_size: 16,
@@ -653,7 +651,7 @@ async fn sender_retransmits_source_done_while_waiting_for_silent_peer_and_times_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_aborts_on_changed_same_round_fec_need_from_one_peer() {
-    let mut harness = common::packet_capture(1, 2, 4104, 5204, 1, 2048).await;
+    let mut harness = common::packet_capture(1, 2, 1, 2048).await;
     let session_id = 0xFEC5_0004;
     let manifest = LosslessSessionManifest {
         block_size: 16,
@@ -733,15 +731,10 @@ fn fec_status_frame(
     }
 }
 
-async fn wait_for_source_done(
-    packet_rx: &mut mpsc::Receiver<nextmini::node::packet::Packet>,
-    expected_round_id: u32,
-) {
+async fn wait_for_source_done(packet_rx: &mut common::PacketReceiver, expected_round_id: u32) {
     loop {
         let packet = common::recv_packet(packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include TCP payload");
+        let payload = packet.bytes();
         if let Some((_, LosslessSessionControl::SourceDone { round_id })) =
             lossless_session::decode_control(payload)
         {
@@ -752,13 +745,11 @@ async fn wait_for_source_done(
 }
 
 async fn recv_symbol(
-    packet_rx: &mut mpsc::Receiver<nextmini::node::packet::Packet>,
+    packet_rx: &mut common::PacketReceiver,
 ) -> nextmini_messages::lossless_session::LosslessSessionBlockSymbol {
     loop {
         let packet = common::recv_packet(packet_rx).await;
-        let payload = packet
-            .tcp_payload()
-            .expect("captured packet should include TCP payload");
+        let payload = packet.bytes();
         if let Some((_, symbol, _)) = lossless_session::decode_block_symbol(payload) {
             return symbol;
         }

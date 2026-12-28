@@ -248,9 +248,7 @@ impl FecSender {
                 session_id: shared.session.session_id,
                 tree_id: Some(tree_id),
                 src_ip: shared.route.src_ip,
-                src_port: shared.route.src_port,
                 dst_ip: shared.route.dst_ip,
-                dst_port: shared.route.dst_port,
             },
             &[],
         );
@@ -408,9 +406,7 @@ impl FecSender {
                         session_id: shared.session.session_id,
                         tree_id: Some(tree_id),
                         src_ip: shared.route.src_ip,
-                        src_port: shared.route.src_port,
                         dst_ip: shared.route.dst_ip,
-                        dst_port: shared.route.dst_port,
                     },
                     &self.frame_scratch,
                 );
@@ -788,12 +784,9 @@ mod tests {
             let route_tree_id = packet
                 .lossless_fec_tree_id()
                 .expect("FEC packet should carry a route tree id");
-            let (_, symbol, _) = nextmini_messages::lossless_session::decode_block_symbol(
-                packet
-                    .tcp_payload()
-                    .expect("FEC packet should carry a block symbol frame"),
-            )
-            .expect("FEC packet payload should decode as a block symbol");
+            let (_, symbol, _) =
+                nextmini_messages::lossless_session::decode_block_symbol(packet.bytes())
+                    .expect("FEC packet payload should decode as a block symbol");
             assert_eq!(symbol.symbol_id, expected_symbol_id);
             assert_eq!(symbol.tree_id, route_tree_id);
             observed.push(route_tree_id);
@@ -1019,8 +1012,6 @@ mod tests {
             route: TransportRoute {
                 src_ip: Ipv4Addr::new(10, 0, 0, 1),
                 dst_ip: Ipv4Addr::new(10, 0, 0, 2),
-                src_port: 1111,
-                dst_port: 2222,
             },
             processors,
             manifest,

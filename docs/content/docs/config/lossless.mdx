@@ -3,6 +3,8 @@ title: "Lossless Session Configuration"
 description: "Configure block transfers, forward error correction and Cloudcast striping."
 ---
 
+Lossless transfers always use the shared packet links. Senders, receivers and relays can each use normal or max mode.
+
 Set these options in the dataplane's `[lossless_runtime_config]` table. Fields that you leave out, or the whole table, use the defaults below.
 
 ## Fields
@@ -16,7 +18,7 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 | `peer_report_timeout_ms` | `15000` | Time in milliseconds before the sender aborts a round with missing receiver reports. |
 | `fec_enabled` | `false` | Enable RaptorQ forward error correction (FEC) on senders and receivers. A receiver with this disabled rejects FEC manifests. |
 | `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block, from 1 to 56,403. |
-| `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs in ascending order. |
+| `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs from 0 to 255 in ascending order. |
 | `fec_default_tree_weights` | `[]` | Relative weights for Cloudcast, in tree ID order. The runtime uses equal weights if the number of weights differs from the number of trees. |
 | `cloudcast_stripes` | `0` | Number of stripes for the weighted tree assignment. Zero uses the number of trees. |
 | `cloudcast_stripe_tree_ids` | `[]` | Explicit tree ID for each stripe. The runtime keeps IDs in `fec_default_tree_ids` and uses the weighted assignment if none remain. |
@@ -28,7 +30,7 @@ The sender checks the configured block size at session start, even if the entire
 - Plain and Cloudcast send one block per packet. The limit is 65,451 bytes per block.
 - FEC sends one symbol per packet. Each symbol can carry up to 65,443 bytes, so the maximum block size is 65,443 times `fec_default_symbols_per_block`. With two source symbols, the limit is 130,886 bytes.
 
-These limits come from the packet headers and length field. The dataplane does not reduce the block size to fit the TUN MTU. The link transport can impose a lower limit.
+The encoded frame limit is 65,479 bytes, including 28 bytes for a plain block header or 36 bytes for a symbol header. The [link header](/docs/design/dataplane#link-records) is separate. On UDP, keep the entire frame within 9,000 bytes. The dataplane does not reduce the block size to fit a link.
 
 ## Example
 

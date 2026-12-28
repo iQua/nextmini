@@ -5,7 +5,7 @@ use std::fmt::{Display, Formatter};
 
 use nextmini_messages::lossless_session::{MAX_RAPTORQ_SOURCE_SYMBOLS, block_symbol_packet_len};
 
-use crate::node::packet::{LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE};
+use crate::node::packet::MAX_LOSSLESS_FRAME_SIZE;
 
 /// Construction or derivation failures for shared block geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,8 +164,8 @@ impl SymbolGeometry {
         }
         let source_symbols = symbols_per_block as usize;
         let symbol_size = block_size.div_ceil(source_symbols);
-        if block_symbol_packet_len(symbol_size, LOSSLESS_TRANSPORT_OVERHEAD)
-            .is_none_or(|packet_len| packet_len > MAX_FRAMED_PACKET_SIZE)
+        if block_symbol_packet_len(symbol_size, 0)
+            .is_none_or(|packet_len| packet_len > MAX_LOSSLESS_FRAME_SIZE)
         {
             return Err(PlanError::SymbolSizeTooLarge);
         }
@@ -190,9 +190,7 @@ impl SymbolGeometry {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        BlockPlan, LOSSLESS_TRANSPORT_OVERHEAD, MAX_FRAMED_PACKET_SIZE, PlanError, SymbolGeometry,
-    };
+    use super::{BlockPlan, MAX_LOSSLESS_FRAME_SIZE, PlanError, SymbolGeometry};
 
     #[test]
     fn block_plan_tracks_full_and_final_blocks() {
@@ -278,8 +276,7 @@ mod tests {
 
     #[test]
     fn symbol_geometry_rejects_unframeable_symbol_payloads() {
-        let max_symbol_size = MAX_FRAMED_PACKET_SIZE
-            - LOSSLESS_TRANSPORT_OVERHEAD
+        let max_symbol_size = MAX_LOSSLESS_FRAME_SIZE
             - nextmini_messages::lossless_session::LosslessSessionHeader::LEN
             - 16;
 

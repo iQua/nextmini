@@ -48,9 +48,12 @@ def test_udp(network):
         assert src.recvfrom(2048) == (payload, dst.getsockname())
 
 
-def transfer(net, barrier):
+def transfer(net, barrier, sender=0, receiver=-1):
     payload = os.urandom(1024 * 1024)
-    with net.hosts[-1].bind(net.address(-1)) as dst, net.hosts[0].bind(net.address(0)) as src:
+    with (
+        net.hosts[receiver].bind(net.address(receiver)) as dst,
+        net.hosts[sender].bind(net.address(sender)) as src,
+    ):
         dst.settimeout(10)
         src.settimeout(10)
         dst.listen()
@@ -75,6 +78,13 @@ def transfer(net, barrier):
 
 def test_tcp_checksum(network):
     transfer(network, Barrier(1))
+
+
+@pytest.mark.parametrize("modes", [("max", "max", "normal"), ("normal", "max", "max")], ids="-".join)
+@pytest.mark.parametrize(("sender", "receiver"), [(0, 2), (2, 0)])
+def test_max_relay_between_mixed_modes(modes, sender, receiver):
+    with Nextmini("tcp", 3, modes=modes) as net:
+        transfer(net, Barrier(1), sender, receiver)
 
 
 def test_user_space_tcp(network):

@@ -261,6 +261,7 @@ impl QuicClient {
 pub struct QuicReader<S = ReceiveStream> {
     stream: S,
     processors: ProcessorHandle,
+    scope: TransportScope,
 }
 
 impl<S, E> QuicReader<S>
@@ -268,12 +269,16 @@ where
     S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
     E: std::fmt::Display,
 {
-    pub fn new(stream: S, processors: ProcessorHandle) -> Self {
-        Self { stream, processors }
+    pub fn new(stream: S, processors: ProcessorHandle, scope: TransportScope) -> Self {
+        Self {
+            stream,
+            processors,
+            scope,
+        }
     }
 
     pub async fn run(mut self) {
-        let (mut finder, mut runs) = (RunFinder::default(), Vec::new());
+        let (mut finder, mut runs) = (RunFinder::new(self.scope), Vec::new());
         while let Some(chunk) = self.stream.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
@@ -309,7 +314,7 @@ impl QuicWriter {
 
     /// Writes multiple packets to the QUIC network stream.
     pub async fn write_packets(&mut self, packets: Vec<Packet>) -> Result<()> {
-        framing::write_packets(&mut self.stream, &packets).await
+        framing::write_records(&mut self.stream, &packets).await
     }
 }
 
@@ -345,7 +350,7 @@ mod tests {
 
     async fn assert_reader_stops_after(input: impl Stream<Item = Result<Bytes>> + Send) {
         let processors = ProcessorHandle::new(Default::default());
-        let reader = QuicReader::new(Box::pin(input), processors);
+        let reader = QuicReader::new(Box::pin(input), processors, TransportScope::Default);
         timeout(Duration::from_secs(1), reader.run())
             .await
             .expect("reader loop should stop");

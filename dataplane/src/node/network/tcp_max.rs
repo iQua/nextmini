@@ -11,7 +11,9 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use crate::node::config::LocalConfig;
+use crate::node::connector::ConnectorMessage;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
+use crate::node::header::{CONTROL, Header};
 use crate::node::network::framing;
 use crate::node::network::listener::{serve_tcp, startup_failed};
 use crate::node::network::socks5;
@@ -20,7 +22,7 @@ use crate::node::processor::ProcessorHandle;
 use crate::node::{FlowId, NodeId};
 
 /// How long packets of a flow may wait for its connection.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A node that restarts refuses connections for a moment.
 const RECONNECT_PAUSE: Duration = Duration::from_secs(1);
 
@@ -54,16 +56,19 @@ impl TcpMaxServer {
             async move {
                 keep_alive(&stream);
                 let mut version = [0];
-                let flow_id = if stream.peek(&mut version).await? == 1 && version == [5] {
-                    let id = socks5::request(&mut stream).await?;
-                    // Max mode has no answer from the destination.
-                    socks5::reply(&mut stream, 0).await?;
-                    id
+                let (id, opening) = if stream.peek(&mut version).await? == 1 && version == [5] {
+                    (socks5::request(&mut stream).await?, None)
                 } else {
-                    read_opening(&mut stream).await?
+                    let (header, form, id) = read_opening(&mut stream).await?;
+                    (id, Some((header, form)))
                 };
-                processors.inbound_max_request(flow_id, stream).await;
-                Ok(())
+                // Release the handshake slot. The flow task waits for the far end.
+                let msg = ConnectorMessage::InboundMaxRequest(id, opening, stream);
+                processors
+                    .connector_message_sender()
+                    .send(msg)
+                    .await
+                    .map_err(|_| Error::new(ErrorKind::BrokenPipe, "max connector stopped"))
             }
         })
         .await;
@@ -71,25 +76,41 @@ impl TcpMaxServer {
 }
 
 const OPENING_VERSION: u8 = 6;
+pub(crate) const STREAM: u8 = 2;
+pub(crate) const PACKETS: u8 = 3;
 
-pub(super) async fn read_opening(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<FlowId> {
+pub(crate) async fn read_opening(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> io::Result<(Header, u8, FlowId)> {
     if stream.read_u8().await? != OPENING_VERSION {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "unsupported flow opening",
         ));
     }
-    stream.read_u128().await
+    let mut bytes = [0; 41];
+    stream.read_exact(&mut bytes).await?;
+    let form = bytes[28];
+    let header = Header::parse(&bytes)
+        .filter(|h| h.kind == CONTROL && h.path != 0 && matches!(form, STREAM | PACKETS))
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid flow opening"))?;
+    let mut id = [0; 16];
+    id[..12].copy_from_slice(&bytes[29..]);
+    Ok((header, form, FlowId::from_be_bytes(id)))
 }
 
 pub(super) async fn write_opening(
     stream: &mut (impl AsyncWrite + Unpin),
+    header: Header,
+    form: u8,
     flow_id: FlowId,
 ) -> io::Result<()> {
-    let mut header = [0; 17];
-    header[0] = OPENING_VERSION;
-    header[1..].copy_from_slice(&flow_id.to_be_bytes());
-    stream.write_all(&header).await
+    let mut bytes = [0; 42];
+    bytes[0] = OPENING_VERSION;
+    bytes[1..29].copy_from_slice(&header.to_bytes());
+    bytes[29] = form;
+    bytes[30..].copy_from_slice(&flow_id.to_be_bytes()[..12]);
+    stream.write_all(&bytes).await
 }
 
 #[derive(Debug, Clone)]
@@ -207,7 +228,12 @@ impl TcpMaxClient {
     }
 
     /// Connects to the max port of the next hop for this flow.
-    pub async fn connect(flow_id: FlowId, addr: &str) -> io::Result<TcpStream> {
+    pub(crate) async fn connect(
+        addr: &str,
+        header: Header,
+        form: u8,
+        flow_id: FlowId,
+    ) -> io::Result<TcpStream> {
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut stream = loop {
             match connect_before(deadline, addr).await {
@@ -217,7 +243,7 @@ impl TcpMaxClient {
                 result => break result?,
             }
         };
-        write_opening(&mut stream, flow_id).await?;
+        timeout_at(deadline, write_opening(&mut stream, header, form, flow_id)).await??;
         Ok(stream)
     }
 
@@ -252,10 +278,11 @@ pub(super) fn keep_alive(stream: &TcpStream) {
 /// this direction when it changes, and once per tick while packets arrive.
 async fn receive(
     read: OwnedReadHalf,
-    processors: ProcessorHandle,
+    mut processors: ProcessorHandle,
     report: watch::Sender<Direction>,
 ) {
     let mut read = BufReader::with_capacity(32 * 1024, read);
+    let mut drops = framing::Drops::default();
     let mut received = Direction::Unused;
     let mut reported = Instant::now();
     loop {
@@ -266,13 +293,22 @@ async fn receive(
         }
         match framing::read_packet(&mut read).await {
             Ok(packet) => {
+                if !processors.is_local(packet.flow_id) {
+                    drops.add(
+                        1,
+                        "nonlocal packet on max connection",
+                        None,
+                        Some(packet.flow_id),
+                    );
+                    continue;
+                }
                 let before = received;
                 received = received.after(&packet);
                 if received != before || reported.elapsed() >= TICK {
                     reported = Instant::now();
                     let _ = report.send(received);
                 }
-                processors.process_packet(packet).await;
+                processors.process_input(packet).await;
             }
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return,
             Err(error) => return warn!(%error, "Max-mode packet reader stopped"),
@@ -333,11 +369,19 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn tcp_opening_is_version_six_and_the_big_endian_flow_id() {
+    async fn tcp_opening_carries_the_path_and_twelve_address_and_port_bytes() {
         let id = Packet::flow_id_from_parts([10, 0, 0, 1].into(), 1234, [10, 0, 0, 2].into(), 443);
-        let expected = [6, 10, 0, 0, 1, 10, 0, 0, 2, 4, 210, 1, 187, 0, 0, 0, 0];
+        let expected = [
+            6, 5, 64, 0x88, 0xb6, 0, 0, 1, 0, 255, 78, 129, 4, 64, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0,
+            0, 0, 0, 42, 3, 10, 0, 0, 1, 10, 0, 0, 2, 4, 210, 1, 187,
+        ];
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = TcpMaxClient::connect(id, &listener.local_addr().unwrap().to_string())
+        let header = Header {
+            kind: CONTROL,
+            ..crate::node::header::TEST_HEADER
+        };
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut client = TcpMaxClient::connect(&addr, header, PACKETS, id)
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
@@ -345,24 +389,34 @@ mod tests {
         let mut bytes = Vec::new();
         server.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, expected);
+        let mut legacy = [0; 42];
+        legacy[0] = 6;
+        legacy[1..17].copy_from_slice(&id.to_be_bytes());
+        assert!(read_opening(&mut &legacy[..]).await.is_err());
+        assert!(read_opening(&mut &legacy[..17]).await.is_err());
+        for (index, bad) in [(3, 8), (7, 0), (29, 1), (29, 4)] {
+            let mut malformed = expected;
+            malformed[index] = bad;
+            assert!(read_opening(&mut &malformed[..]).await.is_err());
+        }
         server.write_all(&expected).await.unwrap();
         server.write_u8(42).await.unwrap();
-        assert_eq!(read_opening(&mut client).await.unwrap(), id);
+        assert_eq!(
+            read_opening(&mut client).await.unwrap(),
+            (header, PACKETS, id)
+        );
         assert_eq!(client.read_u8().await.unwrap(), 42);
     }
 
     #[tokio::test]
     async fn opening_rejects_unknown_versions_and_truncation_without_panicking() {
         for version in 0..=u8::MAX {
-            let mut bytes = rand::random::<[u8; 18]>();
+            let mut bytes: [u8; 41] = std::array::from_fn(|_| rand::random());
             bytes[0] = version;
             for len in 0..=bytes.len() {
                 let mut input = &bytes[..len];
                 let result = read_opening(&mut input).await;
-                if version == 6 && len >= 17 {
-                    assert_eq!(result.unwrap().to_be_bytes(), bytes[1..17]);
-                    assert_eq!(input, &bytes[17..len]);
-                } else if version != 6 && len > 0 {
+                if version != 6 && len > 0 {
                     assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
                     assert_eq!(input, &bytes[1..len]);
                 } else {

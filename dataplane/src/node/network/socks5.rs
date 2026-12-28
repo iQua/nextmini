@@ -55,7 +55,7 @@ pub(super) async fn request(stream: &mut TcpStream) -> io::Result<FlowId> {
     ))
 }
 
-pub(super) async fn reply(stream: &mut TcpStream, code: u8) -> io::Result<()> {
+pub(crate) async fn reply(stream: &mut TcpStream, code: u8) -> io::Result<()> {
     stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 

@@ -284,9 +284,7 @@ impl PlainSender {
                 session_id: shared.session.session_id,
                 tree_id: None,
                 src_ip: shared.route.src_ip,
-                src_port: shared.route.src_port,
                 dst_ip: shared.route.dst_ip,
-                dst_port: shared.route.dst_port,
             },
             block_id,
             &payload,
@@ -396,8 +394,6 @@ mod tests {
             route: TransportRoute {
                 src_ip: Ipv4Addr::new(10, 0, 0, 1),
                 dst_ip: Ipv4Addr::new(10, 0, 0, 2),
-                src_port: 1111,
-                dst_port: 2222,
             },
             processors,
             manifest,

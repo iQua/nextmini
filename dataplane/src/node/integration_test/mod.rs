@@ -177,8 +177,6 @@ async fn run_source(
         route: TransportRoute {
             src_ip: config.user_space_address,
             dst_ip: group_ip,
-            src_port: harness_cfg.src_port,
-            dst_port: harness_cfg.dst_port,
         },
         pacing: config.lossless_runtime_config.data_bucket.clone(),
         receiver_ids: harness_cfg.receiver_ids.clone(),
@@ -271,8 +269,6 @@ async fn receive_group(
                 dst_ip: harness_cfg
                     .source_node_id
                     .ip_addr(config.user_space_base_addr, config.local_netmask),
-                src_port: harness_cfg.src_port,
-                dst_port: harness_cfg.dst_port,
             },
             local_node_id: config.node_id,
             sink_buffer: sink.clone(),

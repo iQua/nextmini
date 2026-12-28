@@ -356,21 +356,13 @@ mod tests {
 
     #[test]
     fn fec_need_packet_sizing_accepts_only_the_framed_boundary() {
-        const MAX_PACKET_SIZE: usize = u16::MAX as usize;
-        const TRANSPORT_OVERHEAD: usize = 56;
+        const MAX_FRAME_SIZE: usize = 65_479;
 
-        let max_blocks = max_fec_need_blocks(MAX_PACKET_SIZE, TRANSPORT_OVERHEAD)
-            .expect("transport overhead should leave room for a Need frame");
+        let max_blocks = max_fec_need_blocks(MAX_FRAME_SIZE, 0).expect("room for a Need frame");
 
         assert_eq!(max_blocks, 6545);
-        assert!(
-            fec_need_packet_len(max_blocks, TRANSPORT_OVERHEAD)
-                .is_some_and(|len| len <= MAX_PACKET_SIZE)
-        );
-        assert!(
-            fec_need_packet_len(max_blocks + 1, TRANSPORT_OVERHEAD)
-                .is_some_and(|len| len > MAX_PACKET_SIZE)
-        );
+        assert!(fec_need_packet_len(max_blocks, 0).is_some_and(|len| len <= MAX_FRAME_SIZE));
+        assert!(fec_need_packet_len(max_blocks + 1, 0).is_some_and(|len| len > MAX_FRAME_SIZE));
     }
 
     #[test]

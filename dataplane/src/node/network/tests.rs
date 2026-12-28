@@ -12,7 +12,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::interface::{NetworkInterfaceHandle, NetworkStream};
+use super::interface::{LinkPeer, NetworkInterfaceHandle, NetworkStream};
 use super::listener::MAX_PENDING_HANDSHAKES;
 use super::quic::{QuicServer, socket_io};
 use super::scope::TransportScope;
@@ -78,6 +78,12 @@ async fn tcp_accepts_a_valid_peer_past_silent_and_invalid_handshakes() {
         .await
         .unwrap();
     expect_join(&mut rx).await;
+    let mut answer = [0; 8];
+    timeout(WAIT, invalid.read_exact(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer, [7, 1, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         timeout(WAIT, invalid.read(&mut [0]))
             .await
@@ -202,6 +208,18 @@ async fn max_accepts_a_socks_request_past_partial_max_and_socks_handshakes() {
     idle_socks.write_all(&[5, 1]).await.unwrap();
     let mut invalid = TcpStream::connect(addr).await.unwrap();
     invalid.write_all(&[0xff]).await.unwrap();
+    let mut peer = socks(addr, addr.port()).await;
+    expect_reply(&mut peer, 4).await;
+    assert_eq!(
+        timeout(WAIT, invalid.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+async fn socks(addr: SocketAddr, port: u16) -> TcpStream {
     let mut peer = TcpStream::connect(addr).await.unwrap();
     peer.write_all(&[5, 1, 0]).await.unwrap();
     let mut response = [0; 2];
@@ -210,23 +228,146 @@ async fn max_accepts_a_socks_request_past_partial_max_and_socks_handshakes() {
         .expect("max listener blocked")
         .unwrap();
     assert_eq!(response, [5, 0]);
-    let [high, low] = addr.port().to_be_bytes();
+    let [high, low] = port.to_be_bytes();
     peer.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, high, low])
         .await
         .unwrap();
+    peer
+}
+
+async fn expect_reply(peer: &mut TcpStream, code: u8) {
     let mut reply = [0; 10];
     timeout(WAIT, peer.read_exact(&mut reply))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reply, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(
-        timeout(WAIT, invalid.read(&mut [0]))
+    assert_eq!(reply, [5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
+}
+
+// The outside client and server both use loopback (ID 1). Only the forward path exists.
+async fn max_node(node_id: usize, next: usize, peer: Option<SocketAddr>) -> SocketAddr {
+    let processors = ProcessorHandle::new(LocalConfig {
+        node_id,
+        external_base_addr: [127, 0, 0, 0].into(),
+        num_packet_processors: 1,
+        ..Default::default()
+    });
+    if let Some(addr) = peer {
+        processors.add_node_address(next, addr.to_string()).await;
+    }
+    processors
+        .update_routing_table(vec![RoutingTableEntry {
+            route_id: 7,
+            src_node_id: 1,
+            dst_node_id: 1,
+            next_hops: vec![next],
+            forward_mode: RouteForwardingMode::Unicast,
+        }])
+        .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { TcpMaxServer::new(processors).serve(listener).await });
+    addr
+}
+
+#[tokio::test]
+async fn max_socks_reports_the_outside_connection_directly_and_over_two_and_three_nodes() {
+    let mut entry = max_node(4, 1, None).await;
+    for node in (2..=4).rev() {
+        if node != 4 {
+            entry = max_node(node, node + 1, Some(entry)).await;
+        }
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut client = socks(entry, port).await;
+        let (mut socket, _) = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+        socket.write_u8(42).await.unwrap();
+        expect_reply(&mut client, 0).await;
+        assert_eq!(client.read_u8().await.unwrap(), 42);
+        client.write_u8(99).await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), 99);
+        drop(server);
+        expect_reply(&mut socks(entry, port).await, 5).await;
+    }
+}
+
+#[tokio::test]
+async fn max_socks_keeps_listening_while_seventy_flows_wait_for_the_last_node() {
+    let last = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = max_node(3, 4, Some(last.local_addr().unwrap())).await;
+    let entry = max_node(2, 3, Some(relay)).await;
+    let mut pending = Vec::new();
+    timeout(WAIT, async {
+        for _ in 0..=70 {
+            let client = socks(entry, last.local_addr().unwrap().port()).await;
+            let (mut peer, _) = last.accept().await.unwrap();
+            assert_eq!(
+                client.try_read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let mut bytes = [0; 42];
+            peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!((bytes[7], bytes[13], bytes[29]), (7, 63, 2));
+            pending.push((client, peer));
+        }
+    })
+    .await
+    .unwrap();
+    let (mut client, mut peer) = pending.pop().unwrap();
+    peer.write_all(&[0, 42]).await.unwrap();
+    expect_reply(&mut client, 0).await;
+    assert_eq!(client.read_u8().await.unwrap(), 42);
+    for (code, expected) in [(1, 1), (2, 2), (4, 4), (5, 5), (255, 1)] {
+        let (mut client, mut peer) = pending.pop().unwrap();
+        peer.write_u8(code).await.unwrap();
+        expect_reply(&mut client, expected).await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    expect_reply(&mut pending[0].0, 1).await;
+}
+
+#[tokio::test]
+async fn max_rejects_wrong_endpoints_and_forms_before_dialing() {
+    use crate::node::header::{CONTROL, Header, TEST_HEADER};
+    let local = max_node(1, 1, None).await;
+    let exit = max_node(2, 1, None).await;
+    let relay = max_node(3, 2, Some(exit)).await;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let [hi, lo] = server.local_addr().unwrap().port().to_be_bytes();
+    let header = Header {
+        kind: CONTROL,
+        path: 7,
+        destination: 1,
+        ..TEST_HEADER
+    };
+    let wrong_source = Header {
+        source: 9,
+        ..header
+    };
+    for (addr, form, dst, h, expected) in [
+        (local, 2, 1, header, Some(2)),
+        (exit, 2, 9, header, Some(4)),
+        (exit, 3, 1, header, None),
+        (relay, 2, 1, Header { hops: 1, ..header }, Some(4)),
+        (relay, 2, 1, Header { path: 8, ..header }, Some(4)),
+        (relay, 3, 1, Header { path: 8, ..header }, None),
+        (relay, 2, 1, wrong_source, Some(4)),
+    ] {
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_u8(6).await.unwrap();
+        peer.write_all(&h.to_bytes()).await.unwrap();
+        peer.write_all(&[form, 127, 0, 0, 1, 127, 0, 0, dst, 1, 2, hi, lo])
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        timeout(WAIT, peer.read_to_end(&mut reply))
             .await
             .unwrap()
-            .unwrap(),
-        0
-    );
+            .unwrap();
+        assert_eq!(reply, expected.as_slice());
+    }
 }
 
 // Use fresh credentials for real loopback QUIC connections, without relying on
@@ -410,8 +551,15 @@ impl Node {
                 .await
                 .unwrap();
             let stream = NetworkStream::Quic(stream);
-            NetworkInterfaceHandle::new(config, stream, processors, reporter(), peer_id, scope)
-                .await
+            NetworkInterfaceHandle::new(
+                config,
+                stream,
+                processors,
+                reporter(),
+                LinkPeer::Dialed(peer_id),
+                scope,
+            )
+            .await
         } else {
             let addr = peer.addr.to_string();
             NetworkInterfaceHandle::new_as_client(
@@ -638,5 +786,393 @@ async fn occupied_listener_reports_its_address_and_fails_the_node() {
             0
         };
         assert_eq!(output.status.code(), Some(expected), "{kind}: {log}");
+    }
+}
+
+#[test]
+fn link_hello_encodes_node_and_tree_in_eight_bytes() {
+    for (scope, value) in [
+        (TransportScope::Default, [0, 0]),
+        (TransportScope::Tree(0), [0, 1]),
+        (TransportScope::Tree(255), [1, 0]),
+    ] {
+        let hello = scope.encode_handshake(0x123456);
+        assert_eq!(
+            hello.as_slice(),
+            &[7, 1, value[0], value[1], 0, 0x12, 0x34, 0x56]
+        );
+        assert_eq!(
+            TransportScope::decode_handshake(&hello),
+            Some((0x123456, scope))
+        );
+        for (index, byte) in [(0, 6), (1, 2), (2, 2), (4, 1)] {
+            let mut invalid = hello;
+            invalid[index] = byte;
+            assert!(TransportScope::decode_handshake(&invalid).is_none());
+        }
+    }
+}
+
+const OLD_HELLO: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0];
+const VERSION_TWO: &[u8] = &[7, 2, 0, 0, 0, 0, 0, 3];
+
+#[tokio::test]
+async fn bad_udp_hellos_share_one_warning_before_a_valid_hello() {
+    let (_guard, mut lines) = capture_logs();
+    let (mut node, serve) = Node::bind(1, Protocol::Udp).await;
+    let _server = AbortOnDropHandle::new(tokio::spawn(serve));
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for _ in 0..10 {
+        peer.send_to(VERSION_TWO, node.addr).await.unwrap();
+    }
+    let hello = TransportScope::Tree(1).encode_handshake(3);
+    peer.send_to(&hello, node.addr).await.unwrap();
+    expect_join(&mut node.messages).await;
+    assert_eq!(read_log(&mut lines).matches("WARN").count(), 1);
+}
+
+fn capture_logs() -> (
+    tracing::subscriber::DefaultGuard,
+    mpsc::UnboundedReceiver<String>,
+) {
+    let (tx, lines) = mpsc::unbounded_channel();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || LineSender(tx.clone()))
+        .finish();
+    (tracing::subscriber::set_default(subscriber), lines)
+}
+
+fn read_log(lines: &mut mpsc::UnboundedReceiver<String>) -> String {
+    let mut log = String::new();
+    while let Ok(line) = lines.try_recv() {
+        log.push_str(&line);
+    }
+    log
+}
+
+async fn check_incompatible_peer(protocol: Protocol, hello: &[u8]) {
+    let (_log, mut lines) = capture_logs();
+    let (node, serve) = Node::bind(1, protocol).await;
+    let _server = AbortOnDropHandle::new(tokio::spawn(serve));
+    let mut data = hello.to_vec();
+    let packet =
+        Packet::build_ipv4_tcp_packet([10, 0, 0, 3].into(), 4000, node.address(), 5000, b"old");
+    let (tx, mut delivered) = mpsc::channel(1);
+    node.processors
+        .connect_user_space_sender(packet.flow_id, tx);
+    node.processors
+        .update_routing_table(vec![RoutingTableEntry {
+            route_id: 1,
+            src_node_id: 3,
+            dst_node_id: 1,
+            next_hops: vec![1],
+            forward_mode: RouteForwardingMode::Unicast,
+        }])
+        .await;
+    node.processors.sync_workers().await;
+    let joins = node.processors.broadcast_sender().subscribe();
+    data.extend_from_slice(&(packet.packet_size as u32).to_be_bytes());
+    data.extend_from_slice(packet.bytes());
+    async fn check(
+        mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        data: &[u8],
+    ) {
+        stream.write_all(data).await.unwrap();
+        let mut answer = [0; 8];
+        stream.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer, [7, 1, 0, 0, 0, 0, 0, 1]);
+        assert!(!matches!(stream.read(&mut [0]).await, Ok(1)));
+    }
+    if let Some(client) = &node.quic_client {
+        let mut conn = client
+            .connect(Connect::new(node.addr).with_server_name("Nextmini"))
+            .await
+            .unwrap();
+        check(conn.open_bidirectional_stream().await.unwrap(), &data).await;
+    } else {
+        check(TcpStream::connect(node.addr).await.unwrap(), &data).await;
+    }
+    assert!(joins.is_empty(), "a bad hello installed a scheduler");
+    assert!(delivered.try_recv().is_err());
+    let log = read_log(&mut lines);
+    assert!(
+        log.contains("local_version=1")
+            && log.contains(&format!("peer_version={}", hello[1]))
+            && log.contains("peer_node=3"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn incompatible_tcp_hello_is_answered_and_closed_without_delivery() {
+    for hello in [VERSION_TWO, OLD_HELLO] {
+        timeout(WAIT, check_incompatible_peer(Protocol::Tcp, hello))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn incompatible_quic_hello_is_answered_and_closed_without_delivery() {
+    for hello in [VERSION_TWO, OLD_HELLO] {
+        timeout(WAIT, check_incompatible_peer(Protocol::Quic, hello))
+            .await
+            .unwrap();
+    }
+}
+
+async fn dial_tcp() -> (
+    TcpStream,
+    NetworkInterfaceHandle,
+    mpsc::Receiver<crate::node::processor::ProcessorPacket>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = LocalConfig {
+        node_id: 1,
+        protocol: Protocol::Tcp,
+        ..Default::default()
+    };
+    let (processors, packets) = ProcessorHandle::new_sequential_stub_for_test(config.clone());
+    let link = NetworkInterfaceHandle::new_as_client(
+        config,
+        3,
+        listener.local_addr().unwrap().to_string(),
+        TransportScope::Default,
+        processors,
+        reporter(),
+    )
+    .await;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut hello = [0; 8];
+    stream.read_exact(&mut hello).await.unwrap();
+    assert_eq!(hello, [7, 1, 0, 0, 0, 0, 0, 1]);
+    (stream, link, packets)
+}
+
+#[tokio::test]
+async fn a_max_relay_forwards_on_the_packet_link_with_one_less_hop() {
+    use crate::node::header::{Header, TEST_HEADER};
+    let config = LocalConfig {
+        node_id: 1,
+        num_packet_processors: 2,
+        operating_mode: nextmini_messages::OperatingMode::Max,
+        ..Default::default()
+    };
+    let relay = ProcessorHandle::new(config.clone());
+    let (mut peer, link, _rx) = dial_tcp().await;
+    let scope = TransportScope::Default;
+    peer.write_all(&scope.encode_handshake(3)).await.unwrap();
+    relay
+        .add_node(3, scope, SchedulerHandle::new(config, link))
+        .unwrap();
+    relay
+        .update_routing_table(vec![RoutingTableEntry {
+            route_id: 1,
+            src_node_id: 2,
+            dst_node_id: 3,
+            next_hops: vec![3],
+            forward_mode: RouteForwardingMode::Unicast,
+        }])
+        .await;
+    relay.sync_workers().await;
+    let header = Header {
+        source: 2,
+        destination: 3,
+        ..TEST_HEADER
+    };
+    let mut ip =
+        Packet::build_ipv4_tcp_packet([10, 0, 0, 2].into(), 1, [10, 0, 0, 3].into(), 2, b"data");
+    ip.envelope.header = Some(header);
+    relay.process_packet(ip.clone()).await;
+    let mut drops = Default::default();
+    let read = super::framing::read_record(&mut peer, scope, &mut drops);
+    let got = timeout(WAIT, read).await.unwrap().unwrap();
+    assert_eq!(got.bytes(), ip.bytes());
+    assert_eq!(got.envelope.header, Some(Header { hops: 63, ..header }));
+}
+
+#[tokio::test]
+async fn a_peer_closing_before_its_hello_answer_warns_once() {
+    let (_guard, mut lines) = capture_logs();
+    let (peer, _link, mut packets) = dial_tcp().await;
+    drop(peer);
+    assert!(timeout(WAIT, packets.recv()).await.unwrap().is_none());
+    let log = read_log(&mut lines);
+    let reason = "node 3, it closed the link before answering; it may run an older version";
+    assert_eq!(log.matches(reason).count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn dialer_logs_wrong_hello_and_closes_the_link() {
+    let (_log, mut lines) = capture_logs();
+    for reply in [
+        VERSION_TWO,
+        OLD_HELLO,
+        &[7, 1, 0, 0, 0, 0, 0, 4],
+        &[7, 1, 0, 1, 0, 0, 0, 3],
+    ] {
+        let (mut peer, link, mut packets) = dial_tcp().await;
+        let _scheduler = SchedulerHandle::new(LocalConfig::default(), link);
+        peer.write_all(reply).await.unwrap();
+        assert!(!matches!(
+            timeout(WAIT, peer.read(&mut [0])).await.unwrap(),
+            Ok(1)
+        ));
+        assert!(packets.try_recv().is_err());
+        let log = read_log(&mut lines);
+        assert!(
+            log.contains("local_version=1")
+                && log.contains(&format!("peer_version={}", reply[1]))
+                && log.contains("expected_node=3"),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dialer_sends_at_once_and_accepts_a_hello_after_six_seconds() {
+    use crate::node::processor::ProcessorPacket;
+    let (_log, mut lines) = capture_logs();
+    let (mut peer, mut link, mut packets) = dial_tcp().await;
+    let mut packet = Packet::build_ipv4_tcp_packet(
+        [10, 0, 0, 1].into(),
+        4000,
+        [10, 0, 0, 3].into(),
+        5000,
+        b"early",
+    );
+    packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+    link.send(vec![packet.clone()]).await.unwrap();
+    let mut frame = vec![0; 32 + packet.packet_size];
+    timeout(WAIT, peer.read_exact(&mut frame))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&frame[32..], packet.bytes());
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let delay = Duration::from_secs(6);
+    timeout(delay, async {
+        while !lines
+            .recv()
+            .await
+            .unwrap()
+            .contains("node 3 hasn't answered")
+        {}
+    })
+    .await
+    .expect("missing warning after five seconds of silence");
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    tokio::time::advance(delay.saturating_sub(start.elapsed())).await;
+    tokio::time::resume();
+    peer.write_all(&[7, 1, 0, 0, 0, 0, 0, 3]).await.unwrap();
+    peer.write_all(&frame).await.unwrap();
+    let Some(ProcessorPacket::ProcessPacket(received)) =
+        timeout(WAIT, packets.recv()).await.unwrap()
+    else {
+        panic!("lost response")
+    };
+    assert_eq!(received.bytes(), packet.bytes());
+}
+
+#[tokio::test]
+async fn a_tree_hello_keeps_the_main_link_for_the_same_peer() {
+    let (mut a, server) = Node::bind(1, Protocol::Tcp).await;
+    let (b, _) = Node::bind(2, Protocol::Tcp).await;
+    let _server = AbortOnDropHandle::new(tokio::spawn(server));
+    b.dial(&a).await;
+    a.link_added().await;
+    let mut tree = TcpStream::connect(a.addr).await.unwrap();
+    tree.write_all(&[7, 1, 0, 1, 0, 0, 0, 2]).await.unwrap();
+    let mut answer = [0; 8];
+    timeout(WAIT, tree.read_exact(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer, [7, 1, 0, 1, 0, 0, 0, 1]);
+    a.link_added().await;
+    a.delivers_to(&b).await;
+}
+
+#[tokio::test]
+async fn link_writer_counts_and_discards_unrouted_packets() {
+    let (_log, mut lines) = capture_logs();
+    let (mut peer, mut link, _) = dial_tcp().await;
+    peer.write_all(&[7, 1, 0, 0, 0, 0, 0, 3]).await.unwrap();
+    let packet =
+        Packet::build_ipv4_tcp_packet([10, 0, 0, 1].into(), 1, [10, 0, 0, 3].into(), 2, b"a");
+    let mut batch = vec![packet.clone(); 4];
+    let mut good = packet.clone();
+    good.envelope.header = Some(crate::node::header::TEST_HEADER);
+    batch.push(good);
+    link.send(batch).await.unwrap();
+    assert_eq!(link.drops.count, 4);
+    let mut drops = super::framing::Drops::default();
+    let received = timeout(
+        WAIT,
+        super::framing::read_record(&mut peer, TransportScope::Default, &mut drops),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(received.bytes(), packet.bytes());
+    assert_eq!(
+        received.envelope.header,
+        Some(crate::node::header::TEST_HEADER)
+    );
+    let log = read_log(&mut lines);
+    assert_eq!(log.matches("unchosen").count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn largest_lossless_frame_crosses_tcp_and_quic_links() {
+    use crate::node::processor::ProcessorPacket;
+
+    for protocol in [Protocol::Tcp, Protocol::Quic, Protocol::Udp] {
+        let size = if matches!(protocol, Protocol::Udp) {
+            9_000
+        } else {
+            65_479
+        };
+        let (mut a, _) = Node::bind(1, protocol.clone()).await;
+        let (mut b, server) = Node::bind(2, protocol).await;
+        let _server = AbortOnDropHandle::new(tokio::spawn(server));
+        a.config.channel_backpressure = true;
+        let mut packets;
+        (a.processors, packets) = ProcessorHandle::new_sequential_stub_for_test(a.config.clone());
+        a.messages = a.processors.broadcast_sender().subscribe();
+        a.dial(&b).await;
+        b.link_added().await;
+        b.processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 41,
+                src_node_id: 2,
+                dst_node_id: 1,
+                next_hops: vec![1],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        b.processors.sync_workers().await;
+
+        let frame =
+            nextmini_messages::lossless_session::encode_block_data(321, 0, &vec![42; size - 28]);
+        let packet = Packet::lossless(b.address(), a.address(), 321, None, frame);
+        assert_eq!(packet.packet_size, size);
+        b.processors.process_packet(packet.clone()).await;
+        let Some(ProcessorPacket::ProcessPacket(got)) =
+            timeout(WAIT, packets.recv()).await.unwrap()
+        else {
+            panic!("missing frame")
+        };
+        assert_eq!(got.packet_size, size);
+        let h = got.envelope.header.unwrap();
+        assert_eq!(h.label, 321);
+        assert_eq!(
+            (h.kind, h.path, h.hops, h.source, h.destination),
+            (0x88b5, 41, 64, 2, 1)
+        );
+        assert_eq!(got.envelope.scope, TransportScope::Default);
+        assert_eq!(got.bytes(), packet.bytes());
     }
 }
