@@ -33,7 +33,7 @@ use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
-const FLOW_WINDOW: u32 = 256 * 1024;
+const FLOW_WINDOW: u32 = 512 * 1024;
 const MAX_FLOWS: u64 = 128;
 const COPY_SIZE: usize = 64 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(5);
@@ -643,12 +643,12 @@ mod tests {
 
     #[test]
     fn only_the_dialer_may_open_up_to_128_flows_with_independent_credit() {
-        assert_eq!(FLOW_WINDOW, 256 * 1024);
+        assert_eq!(FLOW_WINDOW, 512 * 1024);
         assert_eq!(MAX_FLOWS, 128);
         for (local, remote) in [(0, MAX_FLOWS), (MAX_FLOWS, 0)] {
             let flow = limits(FLOW_WINDOW, local, remote).unwrap();
             let advertised = flow.advertised_flow_control_limits();
-            assert_eq!(advertised.max_data.as_u64(), 36 * 1024 * 1024);
+            assert_eq!(advertised.max_data.as_u64(), 72 * 1024 * 1024);
             let streams = flow.stream_limits();
             assert_eq!(
                 streams.max_open_local_bidirectional_streams,
