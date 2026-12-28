@@ -7,10 +7,15 @@ The controller lets standard Tailscale clients find and reach one another.
 It accepts capability 148 or later. The [testbed](/docs/devel/testbed) uses
 Tailscale 1.104.7.
 
-**Every member can see every other member and reach all ports.** Join only
-machines you trust. Use a separate test host if you already run Tailscale
-on this machine. Two clients with network interfaces can install conflicting
-routes for the same addresses.
+**A machine can see and reach only machines joined under the same `--user`.**
+They can reach each other on all ports, so join only machines you trust.
+The controller omits other users' machines and profiles from your network
+map. Even if you know another user's tailnet address, your client lacks
+the WireGuard key to reach it.
+
+Use a separate test host if you already run Tailscale on this machine.
+Two clients with network interfaces can install conflicting routes for
+the same addresses.
 
 ## Configure the controller
 
@@ -100,7 +105,9 @@ derper -hostname relay.example.com -certmode manual -certdir DIR -http-port -1 \
 For each new connection `derper` asks the controller whether it knows the
 node key. The reply contains only `Allow`. Keep both admission flags so
 the relay refuses new connections while the controller is unreachable.
-Existing relay connections can continue.
+Existing relay connections can continue. All registered machines share
+the relay. Machines belonging to different users cannot reach each
+other through it.
 
 Save the DERP map as `relays.json` in the controller's working directory.
 For a self-signed relay, add `"CertName": "sha256-raw:HEX"` to the node,
@@ -167,22 +174,24 @@ tailscale up --login-server=https://control.example.com:8443 --auth-key=file:/pa
 
 ## Reach a machine by name
 
-Issue a second key and join a second client. Run `tailscale ip -4` on
-the second client. On the first, check `tailscale status` and run
-`tailscale ping` with the second client's address. A direct path shows
-an IP address and port. A relayed path shows `via DERP(lab)` for the
-example above.
+Issue a second key for the same `--user` and join a second client.
+Run `tailscale ip -4` on the second client. On the first, check
+`tailscale status` and run `tailscale ping` with the second client's
+address. A direct path shows an IP address and port. A relayed path
+shows `via DERP(lab)` for the example above.
 
-MagicDNS resolves short names like `laptop` from the peer list. A member
-can take a local machine's short name. The full name `laptop.tailnet.internal`
-always selects the tailnet machine. Other names use the existing resolvers.
+MagicDNS resolves names from your peer list. It has no entries for other
+users' machines. A peer can take a local machine's short name, such as
+`laptop`. Use `laptop.tailnet.internal` to select the tailnet machine.
+Other names use the existing resolvers.
 To keep system DNS unchanged, pass `--accept-dns=false` to `tailscale up`
 when joining or run `tailscale set --accept-dns=false` after joining.
 
 To change the name, run `tailscale set --hostname=laptop` on the machine
-you want to rename. The controller numbers duplicates, for example
-`laptop-1`. The machine and its peers learn the assigned name. The old
-name stops resolving to that machine.
+you want to rename. Names are unique across all users. If another user
+already has `laptop`, your machine can receive `laptop-1`. The machine
+and its peers learn the assigned name. The old name stops resolving to
+that machine.
 
 If `tailscale status` shows `userid:...` for a new user, check the name
 with `tailscale whois` and the peer's address. Tailscale 1.104.7 can
@@ -191,6 +200,7 @@ keep showing the number until you restart `tailscaled` on that client.
 ## Use Rex between machines
 
 Join both machines with separate keys issued for the same `--user`.
+Nextmini makes the two machines peers only if their users match.
 Rex accepts that owner's machines by default. **Anyone who can join as
 that user can run commands on the user's Rex servers.**
 
@@ -219,8 +229,9 @@ standard Tailscale client.
 ## List and remove machines
 
 Run `controller tailnet-nodes` in the directory containing `config.toml`.
-It reads PostgreSQL directly and shows each machine's name, IPv4 and IPv6
-addresses, user, ephemeral flag, join time and last known home relay.
+It reads PostgreSQL directly and lists machines for **all users**. Each
+row shows the name, IPv4 and IPv6 addresses, user, ephemeral flag, join
+time and last known home relay.
 The database has no online status. Check `tailscale status` on a client
 to see which peers are online.
 
