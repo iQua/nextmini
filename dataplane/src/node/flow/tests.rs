@@ -189,6 +189,67 @@ async fn running_flow_survives_controller_disconnect() {
     .expect("flow did not finish after the controller disconnected");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_server_outlives_the_link_thread_that_hosted_its_lane() {
+    use crate::node::home::Home;
+    use nextmini_messages::{Protocol, RouteForwardingMode, RoutingTableEntry};
+
+    timeout(Duration::from_secs(5), async {
+        let mut cfg = config(2);
+        cfg.protocol = Protocol::Quic;
+        let mut server = Client::new(cfg.clone(), vec![]);
+        let mut client = Client::new(config(1), vec![flow()]);
+        let (_, to_client) = client.sender().await;
+        let lane = ProcessorHandle::new(cfg);
+        let homes = lane.homes().unwrap();
+        let workers = homes.borrow().clone().unwrap();
+        let link = Home::start("quic", homes.subscribe()).unwrap();
+        let stopped = link.runtime.spawn(std::future::pending::<()>());
+        lane.connect_server(server.flows.server.clone());
+        lane.update_routing_table(vec![RoutingTableEntry {
+            route_id: 1,
+            next_hops: vec![2],
+            src_node_id: 1,
+            dst_node_id: 2,
+            forward_mode: RouteForwardingMode::Unicast,
+        }])
+        .await;
+        lane.sync_workers().await;
+        link.established(homes);
+        // The link, the watch and the lane must all hold the home before the SYN.
+        while link.alive.as_ref().unwrap().strong_count() < 3 {
+            tokio::task::yield_now().await;
+        }
+        lane.process_packet(client.packet().await).await;
+        let (_, to_server) = server.sender().await;
+        to_client.send(server.packet().await).await.unwrap();
+
+        workers.established(homes);
+        drop(link);
+        assert!(stopped.await.unwrap_err().is_cancelled());
+        assert!(!to_server.is_closed(), "the server died with the old home");
+        loop {
+            tokio::select! {
+                _ = to_server.closed() => break,
+                p = client.packet() => lane.process_packet(p).await,
+                p = server.packet() => to_client.send(p).await.unwrap(),
+            }
+        }
+        assert!(server.flows.server.senders.lock().unwrap().is_empty());
+        assert!(matches!(
+            client.reports.recv().await,
+            Some(DataplaneToController::UserFlowStart { .. })
+        ));
+        assert!(matches!(
+            client.reports.recv().await,
+            Some(DataplaneToController::FlowFinished { .. })
+        ));
+    })
+    .await
+    .expect("the flow did not finish after the lane moved");
+}
+
 #[tokio::test(start_paused = true)]
 async fn wraps_client_ports_and_skips_active_ports() {
     let mut cfg = config(1);

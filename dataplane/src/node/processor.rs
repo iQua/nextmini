@@ -175,6 +175,8 @@ impl ProcessorHandle {
             broadcast_sender,
             packet_senders: vec![packet_sender],
             ordinary_lanes: Arc::from([0]),
+            drops_since_last_log: 0,
+            last_drop_log: Instant::now(),
             connector_packet_sender,
             connector_message_sender,
             sync_tracker: Arc::new(SyncTracker::new()),
@@ -410,13 +412,13 @@ impl ProcessorHandle {
 
     /// Processes packets that arrived together, in their order.
     #[cfg(any(target_os = "linux", test))]
-    pub async fn process_packets(&self, packets: Vec<Packet>) {
+    pub async fn process_packets(&mut self, packets: Vec<Packet>) {
         for run in Run::split(packets) {
             self.process_run(run).await;
         }
     }
 
-    pub async fn process_run(&self, run: Run) {
+    pub async fn process_run(&mut self, run: Run) {
         // With backpressure, each packet waits for a place of its own.
         if let ProcessorHandle::Sequential(handle) = self
             && handle.config.operating_mode == OperatingMode::Normal
@@ -574,6 +576,9 @@ impl ProcessorHandle {
 
 #[derive(Clone, Debug)]
 pub struct SequentialProcHandle {
+    // Each TUN or QUIC reader owns its handle and counts drops across all lanes.
+    drops_since_last_log: usize,
+    last_drop_log: Instant,
     homes: Option<Homes>,
     config: LocalConfig,
     broadcast_sender: broadcast::Sender<ProcessorMessage>,
@@ -655,6 +660,8 @@ impl SequentialProcHandle {
 
         Self {
             homes,
+            drops_since_last_log: 0,
+            last_drop_log: Instant::now(),
             ordinary_lanes: Self::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
@@ -769,17 +776,25 @@ impl SequentialProcHandle {
         }
     }
 
-    fn process_run(&self, run: Run) {
+    fn process_run(&mut self, run: Run) {
         let lane = self.select_processor_ingress_lane(run.path);
-        let flow_id = run.path.flow_id;
-        let packets = run.count();
         let dropped = run.try_send(
             &self.packet_senders[lane],
             ProcessorPacket::ProcessRun,
             ProcessorPacket::ProcessPacket,
         );
         if dropped > 0 {
-            warn!(node_id = self.config.node_id, %flow_id, lane, packets, dropped, "Processor channel full or closed");
+            self.drops_since_last_log += dropped;
+            let now = Instant::now();
+            if now.duration_since(self.last_drop_log) >= Duration::from_millis(500) {
+                warn!(
+                    node_id = self.config.node_id,
+                    dropped = self.drops_since_last_log,
+                    "Processor channel full or closed"
+                );
+                self.drops_since_last_log = 0;
+                self.last_drop_log = now;
+            }
         }
     }
 
@@ -1396,6 +1411,7 @@ impl Processor {
                     // starts processing queued packet messages in batches
                     while let Some(msg) = self.packet_receiver.try_recv() {
                         self.handle_packet_message(msg).await;
+                        tokio::task::consume_budget().await;
                     }
                 }
                 recv_result = self.broadcast_receiver.recv() => {
@@ -1797,6 +1813,8 @@ mod tests {
         let (connector_message_sender, _) = mpsc::channel(1);
         SequentialProcHandle {
             homes: None,
+            drops_since_last_log: 0,
+            last_drop_log: Instant::now(),
             ordinary_lanes: SequentialProcHandle::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
@@ -1816,6 +1834,33 @@ mod tests {
         make_sequential_handle_with_lanes(config, vec![packet_sender], connector_packet_sender)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_reports_many_dropped_runs_at_most_twice_a_second() {
+        let (lines, logs) = mpsc::unbounded_channel();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || {
+                lines.send(()).unwrap();
+                std::io::sink()
+            })
+            .finish();
+        let _log = tracing::subscriber::set_default(subscriber);
+        let mut config = base_config(OperatingMode::Normal);
+        config.channel_backpressure = false;
+        let (mut reader, _queue) = ProcessorHandle::new_sequential_stub_for_test(config);
+        for _ in 0..2 {
+            for _ in 0..100 {
+                reader
+                    .process_packets(vec![make_packet([10, 0, 0, 2].into())])
+                    .await;
+            }
+            tokio::time::advance(Duration::from_millis(500)).await;
+        }
+        reader
+            .process_packets(vec![make_packet([10, 0, 0, 2].into())])
+            .await;
+        assert_eq!(logs.len(), 2);
+    }
+
     #[tokio::test]
     async fn runs_and_single_packets_of_one_flow_share_a_lane_in_order() {
         use ProcessorPacket::{ProcessPacket, ProcessRun};
@@ -1824,7 +1869,7 @@ mod tests {
         config.channel_backpressure = false;
         let (tx_a, a) = mpsc::channel(4);
         let (tx_b, b) = mpsc::channel(4);
-        let handle = ProcessorHandle::Sequential(make_sequential_handle_with_lanes(
+        let mut handle = ProcessorHandle::Sequential(make_sequential_handle_with_lanes(
             config,
             vec![tx_a, tx_b],
             mpsc::channel(1).0,
@@ -1894,6 +1939,40 @@ mod tests {
             })
             .await;
         processor
+    }
+
+    #[tokio::test]
+    async fn a_busy_lane_gives_the_refill_task_a_turn_before_the_queue_empties() {
+        let (tx, rx) = mpsc::channel(1024);
+        let (_control, updates) = broadcast::channel(1);
+        let mut lane = Processor::new(
+            PacketReceiver::Sequential(rx),
+            updates,
+            mpsc::unbounded_channel().0,
+            LocalConfig::default(),
+        );
+        let mut running = std::pin::pin!(lane.run(std::future::pending()));
+        for _ in 0..tx.max_capacity() {
+            tx.try_send(ProcessorPacket::ProcessRun(None)).unwrap();
+        }
+
+        // Poll one turn at a time so even a lane that never yields under load
+        // runs out of messages and lets the refill task report the failure.
+        for _ in 0..3 {
+            let sender = tx.clone();
+            let refill = tokio::spawn(async move {
+                let free = sender.capacity();
+                assert!(
+                    (1..sender.max_capacity()).contains(&free),
+                    "{free} free slots"
+                );
+                for _ in 0..free {
+                    sender.try_send(ProcessorPacket::ProcessRun(None)).unwrap();
+                }
+            });
+            assert!(futures_util::poll!(&mut running).is_pending());
+            refill.await.unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2202,7 +2281,7 @@ mod tests {
         config.channel_backpressure = false;
         let (processor, mut local) = mpsc::channel(4);
         let (connector, mut remote) = mpsc::channel(4);
-        let handle =
+        let mut handle =
             ProcessorHandle::Sequential(make_sequential_handle(config, processor, connector));
         let packet = |id| {
             Packet::build_ipv4_tcp_packet(
@@ -2231,7 +2310,7 @@ mod tests {
         let config = base_config(OperatingMode::Normal);
         let (ordinary, mut other) = mpsc::channel(1);
         let (tree, mut lane) = mpsc::channel(1);
-        let handle = ProcessorHandle::Sequential(make_sequential_handle_with_lanes(
+        let mut handle = ProcessorHandle::Sequential(make_sequential_handle_with_lanes(
             config,
             vec![ordinary, tree],
             mpsc::channel(1).0,
@@ -2261,7 +2340,7 @@ mod tests {
             ..base_config(OperatingMode::Normal)
         };
         let next_hop = 3;
-        let handle = ProcessorHandle::new(config);
+        let mut handle = ProcessorHandle::new(config);
         let route = RoutingTableEntry {
             route_id: 1,
             next_hops: vec![next_hop],

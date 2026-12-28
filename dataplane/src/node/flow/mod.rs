@@ -9,6 +9,7 @@ use std::time::Duration;
 use ahash::AHashMap;
 use nextmini_messages::{Flow, FlowLen};
 use nextmini_tcp::{Endpoint, State};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::{info, warn};
@@ -39,6 +40,7 @@ impl UserSpaceFlows {
         reporter: FlowStatsReporterHandle,
     ) -> Self {
         let server = Arc::new(UserSpaceServer {
+            runtime: Handle::current(),
             config,
             processors,
             reporter,
@@ -100,6 +102,8 @@ fn addresses(id: FlowId) -> (SocketAddrV4, SocketAddrV4) {
 
 #[derive(Debug)]
 pub struct UserSpaceServer {
+    // A flow can outlive the link thread that received its SYN.
+    runtime: Handle,
     config: LocalConfig,
     processors: ProcessorHandle,
     reporter: FlowStatsReporterHandle,
@@ -147,7 +151,7 @@ impl UserSpaceServer {
             }
         }
         let node = self.clone();
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             let passive = flow.is_none();
             let node_id = node.config.node_id;
             match node.drive(id, tcp, &mut input, flow).await {

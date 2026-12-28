@@ -1,6 +1,7 @@
 // Socket setup and clock adapted from s2n-quic-platform 0.94.0's Tokio provider.
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+// See LICENSE-s2n-quic for the license text.
 
 //! s2n-quic's default provider does not expose the Linux UDP segmentation limit.
 //! Use its socket tasks and event loop with a larger number of datagrams per send.
