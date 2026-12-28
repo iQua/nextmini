@@ -16,6 +16,7 @@ use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::lossless_unicast::LosslessUnicastFlowManager;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::UserSpaceFlows;
+use crate::node::header::{CONTROL, Header, PROBE};
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::network::scope::TransportScope;
 use crate::node::network::tcp_max::TcpMaxClient;
@@ -668,29 +669,36 @@ impl ControllerToDataplaneReceiver {
         }
     }
 
-    /// Probe payload:  [flags:1][probe_id:8][sender_node_id:8][padding]
-    /// 1360 bytes of TCP payload + 20 IP + 20 TCP header = 1400-byte virtual packet.
+    /// Include the form byte in the probe size so the requested byte count stays unchanged.
     const PROBE_PAYLOAD_SIZE: usize = 1360;
 
     fn send_probe(&self, remote_node_id: usize, probe_id: u64, probe_bytes: usize) {
         let num_packets = (probe_bytes / Self::PROBE_PAYLOAD_SIZE).max(1);
-        let sender_id = self.config.node_id as u64;
+        let sender_id = self.config.node_id;
+        if sender_id > nextmini_messages::MAX_WIRE_ID
+            || remote_node_id > nextmini_messages::MAX_WIRE_ID
+        {
+            warn!(sender_id, remote_node_id, "Probe endpoints exceed 24 bits");
+            return;
+        }
+        let header = Header {
+            kind: CONTROL,
+            path: 0,
+            hops: 64,
+            source: sender_id as u32,
+            destination: remote_node_id as u32,
+            label: probe_id,
+        };
         let mut packets = Vec::with_capacity(num_packets);
-
         for i in 0..num_packets {
-            let is_last = i == num_packets - 1;
             let mut payload = vec![0u8; Self::PROBE_PAYLOAD_SIZE];
-            payload[0] = u8::from(is_last); // 0x00 data, 0x01 last
-            payload[1..9].copy_from_slice(&probe_id.to_be_bytes());
-            payload[9..17].copy_from_slice(&sender_id.to_be_bytes());
-
-            packets.push(Packet::build_ipv4_tcp_packet(
-                std::net::Ipv4Addr::new(127, 0, 0, 1),
-                0,
-                std::net::Ipv4Addr::new(127, 0, 0, 2),
-                0,
-                &payload,
-            ));
+            payload[0] = PROBE;
+            payload[1] = u8::from(i == num_packets - 1);
+            payload[2..10].copy_from_slice(&probe_id.to_be_bytes());
+            payload[10..18].copy_from_slice(&(sender_id as u64).to_be_bytes());
+            let mut packet = Packet::from_vec(payload);
+            packet.envelope.header = Some(header);
+            packets.push(packet);
         }
 
         info!(
@@ -1628,6 +1636,123 @@ mod tests {
             receiver.handle_local_event(event).await;
             assert!(receiver.lossless_topology_ready, "group {group_id}");
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_probe_reports_bandwidth_then_the_same_link_delivers_an_ip_packet() {
+        use crate::node::network::interface::{LinkPeer, NetworkStream};
+        use crate::node::processor::ProcessorPacket;
+        use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
+        use tokio::net::TcpStream;
+
+        let source = state();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let (remote, mut reports) = ControllerInterfaceHandle::test_handle();
+        let config = LocalConfig {
+            node_id: 2,
+            ..Default::default()
+        };
+        let (processors, mut delivered) =
+            ProcessorHandle::new_sequential_stub_for_test(config.clone());
+        let scope = TransportScope::Default;
+        let _receiver = NetworkInterfaceHandle::new(
+            config,
+            NetworkStream::Tcp(peer),
+            processors,
+            ControllerReporterHandle::new(remote, 60),
+            LinkPeer::Accepted(1),
+            scope,
+        )
+        .await;
+        let sender = NetworkInterfaceHandle::new(
+            source.config.clone(),
+            NetworkStream::Tcp(stream),
+            source.processors.clone(),
+            source.reporter.clone(),
+            LinkPeer::Accepted(2),
+            scope,
+        )
+        .await;
+        source
+            .processors
+            .add_node(
+                2,
+                scope,
+                SchedulerHandle::new(source.config.clone(), sender),
+            )
+            .unwrap();
+        source
+            .processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 42,
+                src_node_id: 1,
+                dst_node_id: 2,
+                next_hops: vec![2],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        source.processors.sync_workers().await;
+        source.send_probe(2, 123, 4096);
+        let wait = Duration::from_secs(2);
+        let result = timeout(wait, reports.recv()).await.unwrap();
+        assert!(
+            matches!(result, Some(DataplaneToController::ProbeLinkResult {
+            probe_id: 123, from_node_id: 1, to_node_id: 2, bandwidth_mbps: rate,
+        }) if rate > 0.0 && rate.is_finite())
+        );
+        let packet =
+            Packet::build_ipv4_tcp_packet([10, 0, 0, 1].into(), 11, [10, 0, 0, 2].into(), 22, b"x");
+        source.processors.process_packet(packet.clone()).await;
+        let Some(ProcessorPacket::ProcessPacket(p)) =
+            timeout(wait, delivered.recv()).await.unwrap()
+        else {
+            panic!("missing packet")
+        };
+        assert_eq!(p.bytes(), packet.bytes());
+    }
+    #[tokio::test]
+    async fn probe_has_path_zero_and_form_one_without_a_fake_ip_packet() {
+        use crate::node::network::interface::{LinkPeer, NetworkStream};
+        use tokio::{io::AsyncReadExt, net::TcpStream};
+        let source = state();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let scope = TransportScope::Default;
+        let link = NetworkInterfaceHandle::new(
+            source.config.clone(),
+            NetworkStream::Tcp(stream),
+            source.processors.clone(),
+            source.reporter.clone(),
+            LinkPeer::Accepted(2),
+            scope,
+        )
+        .await;
+        source
+            .processors
+            .add_node(2, scope, SchedulerHandle::new(source.config.clone(), link))
+            .unwrap();
+        source.processors.sync_workers().await;
+        source.send_probe(2, 123, 10);
+        let mut prefix = [0; 50];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            u32::from_be_bytes(prefix[..4].try_into().unwrap()),
+            28 + 1360
+        );
+        assert_eq!(&prefix[4..12], &[5, 0x40, 0x88, 0xb6, 0, 0, 0, 0]);
+        assert_eq!(&prefix[32..34], &[1, 1]);
+        assert_eq!(&prefix[34..42], &123u64.to_be_bytes());
+        assert_eq!(&prefix[42..50], &1u64.to_be_bytes());
     }
 }
 

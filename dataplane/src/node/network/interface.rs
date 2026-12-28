@@ -12,8 +12,9 @@ use ahash::AHashMap;
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
-use crate::node::flow::PROBE_FLOW_ID;
+use crate::node::header::CONTROL;
 use crate::node::home;
+use crate::node::network::framing::Drops;
 use crate::node::network::quic::{QuicClient, QuicReader, QuicWriter};
 use crate::node::network::scope::TransportScope;
 use crate::node::network::tcp::{TcpClient, TcpReader, TcpWriter};
@@ -57,7 +58,8 @@ pub struct NetworkInterfaceHandle {
     local_id: NodeId,
     remote_node_id: NodeId,
     reporter: ControllerReporterHandle,
-    pub writer: ProtocolWriter,
+    writer: ProtocolWriter,
+    pub(super) drops: Drops,
     reader: AbortOnDrop,
     reader_task: Option<JoinHandle<()>>,
 }
@@ -90,6 +92,7 @@ impl NetworkInterfaceHandle {
             remote_node_id,
             reporter,
             writer,
+            drops: Drops::default(),
             reader: AbortOnDrop::new(reader.abort_handle()),
             reader_task: Some(reader),
         }
@@ -159,6 +162,7 @@ impl NetworkInterfaceHandle {
             remote_node_id,
             reporter,
             writer,
+            drops: Drops::default(),
             reader: AbortOnDrop::new(reader.abort_handle()),
             reader_task: Some(reader),
         }
@@ -172,15 +176,24 @@ impl NetworkInterfaceHandle {
     }
 
     // Sends packets in batch through the network interface.
-    pub async fn send(&mut self, packets: Vec<Packet>) -> Result<(), Error> {
+    pub async fn send(&mut self, mut packets: Vec<Packet>) -> Result<(), Error> {
         let mut aggregates: AHashMap<FlowId, usize> = AHashMap::default();
 
-        for packet in packets.iter() {
-            if packet.flow_id == PROBE_FLOW_ID {
-                continue;
+        packets.retain(|packet| {
+            let Some(header) = packet.envelope.header else {
+                self.drops.record("unchosen path", None);
+                return false;
+            };
+            if header.kind == CONTROL {
+                if !matches!(self.writer, ProtocolWriter::Tcp(_)) {
+                    self.drops.record("probes require TCP", Some(header));
+                    return false;
+                }
+                return true;
             }
             *aggregates.entry(packet.flow_id).or_default() += packet.packet_size;
-        }
+            true
+        });
 
         if let Err(error) = self.writer.write_packets(packets).await {
             // A failed stream write may have sent part of a frame. UDP errors
@@ -270,7 +283,7 @@ impl NetworkInterface {
                     {
                         return;
                     }
-                    TcpReader::new(reader, processors, local, reporter)
+                    TcpReader::new(reader, processors, local, reporter, scope)
                         .run()
                         .await;
                 });
@@ -285,7 +298,7 @@ impl NetworkInterface {
                     {
                         return;
                     }
-                    QuicReader::new(reader, processors).run().await;
+                    QuicReader::new(reader, processors, scope).run().await;
                 });
                 (ProtocolWriter::Quic(QuicWriter::new(writer)), task)
             }

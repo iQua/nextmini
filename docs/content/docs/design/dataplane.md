@@ -31,6 +31,27 @@ The listener answers as soon as it has all eight bytes, even if it will reject t
 
 The separate QUIC connection for split TCP streams has no link hello.
 
+### Link records
+
+Each TCP or QUIC record starts with a four-byte length in network byte order. It counts the 28-byte header and inner payload together, from 29 through 65,563 bytes. A UDP datagram starts directly with the header. The UDP reader always reserves room for a 9,000-byte inner packet and the header. The scheduler and traffic counters use the inner size.
+
+| Header bytes | Value in network byte order |
+| --- | --- |
+| 0–1 | `05 40` |
+| 2–3 | Kind |
+| 4–6 | Path number |
+| 7 | Zero |
+| 8–11 | `FF 4E 81 04` |
+| 12 | Hops left, initially 64 |
+| 13–15 | Source node |
+| 16 | Zero |
+| 17–19 | Destination node or group |
+| 20–27 | Flow label |
+
+Kind `0x0800` carries an IPv4 packet of at least 20 bytes. The source takes the endpoints from the selected path. The link determines the transport scope at the receiver. A link writer counts and drops packets that have no header.
+
+Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first byte after the header. The other control forms and unsupported kinds are counted and skipped. A bad length, a wrong constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
+
 ### QUIC threads on Linux
 
 A standalone Linux node uses one thread per QUIC socket. Each link the node dials runs its socket, reader, writer and scheduler together. Dialing 64 neighbors takes 64 threads, plus one thread per listening socket. All links accepted on one socket share its thread. The controller, sessions and connector stay on the ordinary Tokio workers.
@@ -43,7 +64,7 @@ Namespace nodes, macOS, TCP and UDP links, and concurrent processing with `enfor
 
 ### Packet runs and queue limits
 
-A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. Each packet on the stream still has its own four-byte length and payload.
+A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane. The QUIC reader groups consecutive records with identical 28-byte headers. It reads the first inner packet for the flow ID. Each packet retains its own length, header and payload on the wire.
 
 When a Linux TUN read yields several packets, they share one buffer. Its size is the sum of the packet lengths, including the headers repeated on each segment. A single queued packet can keep that whole buffer alive. A read that yields just one packet allocates only that packet's bytes.
 

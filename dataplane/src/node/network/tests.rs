@@ -832,20 +832,21 @@ async fn dialer_sends_at_once_and_accepts_a_hello_after_six_seconds() {
     use crate::node::processor::ProcessorPacket;
     let (_log, mut lines) = capture_logs();
     let (mut peer, mut link, mut packets) = dial_tcp().await;
-    let packet = Packet::build_ipv4_tcp_packet(
+    let mut packet = Packet::build_ipv4_tcp_packet(
         [10, 0, 0, 1].into(),
         4000,
         [10, 0, 0, 3].into(),
         5000,
         b"early",
     );
+    packet.envelope.header = Some(crate::node::header::TEST_HEADER);
     link.send(vec![packet.clone()]).await.unwrap();
-    let mut frame = vec![0; 4 + packet.packet_size];
+    let mut frame = vec![0; 32 + packet.packet_size];
     timeout(WAIT, peer.read_exact(&mut frame))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&frame[4..], packet.bytes());
+    assert_eq!(&frame[32..], packet.bytes());
     tokio::time::pause();
     let start = tokio::time::Instant::now();
     let delay = Duration::from_secs(6);
@@ -889,4 +890,89 @@ async fn a_tree_hello_keeps_the_main_link_for_the_same_peer() {
     assert_eq!(answer, [7, 1, 0, 1, 0, 0, 0, 1]);
     a.link_added().await;
     a.delivers_to(&b).await;
+}
+
+#[tokio::test]
+async fn link_writer_counts_and_discards_unrouted_packets() {
+    let (_log, mut lines) = capture_logs();
+    let (mut peer, mut link, _) = dial_tcp().await;
+    peer.write_all(&[7, 1, 0, 0, 0, 0, 0, 3]).await.unwrap();
+    let packet =
+        Packet::build_ipv4_tcp_packet([10, 0, 0, 1].into(), 1, [10, 0, 0, 3].into(), 2, b"a");
+    let mut batch = vec![packet.clone(); 4];
+    let mut good = packet.clone();
+    good.envelope.header = Some(crate::node::header::TEST_HEADER);
+    batch.push(good);
+    link.send(batch).await.unwrap();
+    assert_eq!(link.drops.count, 4);
+    let mut drops = super::framing::Drops::default();
+    let received = timeout(
+        WAIT,
+        super::framing::read_record(&mut peer, TransportScope::Default, &mut drops),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(received.bytes(), packet.bytes());
+    assert_eq!(
+        received.envelope.header,
+        Some(crate::node::header::TEST_HEADER)
+    );
+    let log = read_log(&mut lines);
+    assert_eq!(log.matches("unchosen").count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn largest_lossless_frame_crosses_tcp_and_quic_links() {
+    use crate::node::packet::LosslessTransportMeta;
+    use crate::node::processor::ProcessorPacket;
+
+    for protocol in [Protocol::Tcp, Protocol::Quic] {
+        let (mut a, _) = Node::bind(1, protocol.clone()).await;
+        let (mut b, server) = Node::bind(2, protocol).await;
+        let _server = AbortOnDropHandle::new(tokio::spawn(server));
+        a.config.channel_backpressure = true;
+        let mut packets;
+        (a.processors, packets) = ProcessorHandle::new_sequential_stub_for_test(a.config.clone());
+        a.messages = a.processors.broadcast_sender().subscribe();
+        a.dial(&b).await;
+        b.link_added().await;
+        b.processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 41,
+                src_node_id: 2,
+                dst_node_id: 1,
+                next_hops: vec![1],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        b.processors.sync_workers().await;
+
+        let packet = Packet::build_ipv4_tcp_packet_with_lossless_meta(
+            b.address(),
+            42,
+            a.address(),
+            44,
+            Some(LosslessTransportMeta {
+                session_id: 321,
+                tree_id: None,
+            }),
+            &vec![42; 65_479],
+        );
+        assert_eq!(packet.packet_size, 65535);
+        b.processors.process_packet(packet.clone()).await;
+        let Some(ProcessorPacket::ProcessPacket(got)) =
+            timeout(WAIT, packets.recv()).await.unwrap()
+        else {
+            panic!("missing frame")
+        };
+        assert_eq!(got.packet_size, 65535);
+        let h = got.envelope.header.unwrap();
+        assert_eq!(
+            (h.kind, h.path, h.hops, h.source, h.destination),
+            (0x800, 41, 64, 2, 1)
+        );
+        assert_eq!(got.envelope.scope, TransportScope::Default);
+        assert_eq!(got.bytes(), packet.bytes());
+    }
 }

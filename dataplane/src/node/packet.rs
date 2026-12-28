@@ -4,6 +4,8 @@ use std::ops::Deref;
 use byteorder::{BigEndian, ByteOrder};
 use bytes::{Bytes, BytesMut};
 
+use crate::node::header::Header;
+use crate::node::network::scope::TransportScope;
 use crate::node::{FlowId, flow};
 
 /// Maximum serialized IPv4 packet size supported by the packet envelope.
@@ -11,7 +13,7 @@ pub(crate) const MAX_FRAMED_PACKET_SIZE: usize = u16::MAX as usize;
 /// IPv4, TCP, and private lossless-option bytes around a lossless frame.
 pub(crate) const LOSSLESS_TRANSPORT_OVERHEAD: usize = 20 + 20 + 16;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PacketBuf(BytesMut);
 
 impl PacketBuf {
@@ -42,14 +44,6 @@ impl PacketBuf {
         self.0.freeze()
     }
 
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub fn as_slice(&self) -> &[u8] {
         &self.0
     }
@@ -67,40 +61,26 @@ impl Deref for PacketBuf {
     }
 }
 
-/// What decides the lane, the route and the link of a packet.
+/// Only a locally produced packet may have no header. Even path zero on a
+/// link is a chosen path (a control record).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PacketPath {
-    pub flow_id: FlowId,
+pub(crate) struct Envelope {
+    pub header: Option<Header>,
+    pub scope: TransportScope,
     pub lossless: bool,
-    pub tree_id: Option<u16>,
 }
 
-impl PacketPath {
-    /// Reads the path from the headers of a packet.
-    pub fn of(packet: &[u8]) -> Self {
-        Self::new(Packet::get_flow_id_from_buf(packet), packet)
-    }
-
-    fn new(flow_id: FlowId, packet: &[u8]) -> Self {
-        let meta = Packet::lossless_transport_meta(packet);
-        Self {
-            flow_id,
-            lossless: meta.is_some(),
-            tree_id: meta.and_then(|meta| meta.tree_id),
-        }
-    }
-}
-
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Packet {
     pub flow_id: FlowId,
+    pub(crate) envelope: Envelope,
     pub packet_size: usize,
     buffer: PacketData,
 }
 
 /// QUIC provides immutable slices that can outlive the stream read. The other
 /// readers fill a writable buffer.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum PacketData {
     Buffer(PacketBuf),
     Shared(Bytes),
@@ -127,22 +107,42 @@ impl Packet {
             buffer.truncate(packet_size);
         }
         let actual_size = buffer.len().min(packet_size);
-        let flow_id = if buffer.is_empty() {
-            flow::INVALID_FLOW_ID
-        } else {
-            Self::get_flow_id_from_buf(&buffer[..actual_size])
-        };
+        let meta = Self::lossless_transport_meta(&buffer);
         Self {
-            flow_id,
+            flow_id: Self::get_flow_id_from_buf(&buffer),
+            envelope: Envelope {
+                header: None,
+                scope: meta.and_then(|m| m.tree_id).into(),
+                lossless: meta.is_some(),
+            },
             packet_size: actual_size,
             buffer: PacketData::Buffer(buffer),
         }
     }
 
+    pub(crate) fn from_link(header: Header, scope: TransportScope, bytes: Bytes) -> Self {
+        let (flow_id, envelope) = Self::link_metadata(header, scope, &bytes);
+        Self::of_flow(flow_id, envelope, bytes)
+    }
+
+    pub(crate) fn link_metadata(
+        header: Header,
+        scope: TransportScope,
+        bytes: &[u8],
+    ) -> (FlowId, Envelope) {
+        let envelope = Envelope {
+            header: Some(header),
+            scope,
+            lossless: Self::lossless_transport_meta(bytes).is_some(),
+        };
+        (Self::get_flow_id_from_buf(bytes), envelope)
+    }
+
     /// Wraps the bytes of a packet whose flow is known.
-    pub(crate) fn of_flow(flow_id: FlowId, bytes: Bytes) -> Self {
+    pub(crate) fn of_flow(flow_id: FlowId, envelope: Envelope, bytes: Bytes) -> Self {
         Self {
             flow_id,
+            envelope,
             packet_size: bytes.len(),
             buffer: PacketData::Shared(bytes),
         }
@@ -222,9 +222,7 @@ impl Packet {
     }
 
     pub fn tcp_payload_len(&self) -> usize {
-        self.tcp_payload_bounds()
-            .map(|(start, end)| end - start)
-            .unwrap_or(0)
+        self.tcp_payload().map_or(0, <[u8]>::len)
     }
 
     pub fn has_tcp_payload(&self) -> bool {
@@ -249,13 +247,9 @@ impl Packet {
         Ok(bytes.slice(start..end))
     }
 
-    pub fn path(&self) -> PacketPath {
-        PacketPath::new(self.flow_id, self.bytes())
-    }
-
-    /// Returns the FEC tree id when this packet carries a lossless-session FEC data frame.
+    /// Locally chosen tree or the scope of the incoming link.
     pub fn lossless_fec_tree_id(&self) -> Option<u16> {
-        Self::lossless_transport_meta(self.bytes())?.tree_id
+        self.envelope.scope.tree_id()
     }
 
     pub fn lossless_session_id(&self) -> Option<u64> {
@@ -307,6 +301,10 @@ impl Packet {
 
     /// Construct a minimal IPv4/TCP packet that wraps the provided payload.
     /// Checksums are omitted—the overlay stack guarantees integrity.
+    #[allow(
+        dead_code,
+        reason = "Used by the Python bindings and integration tests"
+    )]
     pub fn build_ipv4_tcp_packet(
         src_ip: Ipv4Addr,
         src_port: u16,
@@ -478,13 +476,6 @@ impl Packet {
     }
 }
 
-impl Clone for Packet {
-    fn clone(&self) -> Self {
-        // Duplicate the underlying bytes; flow_id will be recomputed consistently.
-        Packet::from_vec(self.bytes().to_vec())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,15 +567,13 @@ mod tests {
             b"data",
         );
         let mut bytes = packet.bytes().to_vec();
-        let expected = PacketPath {
-            flow_id: Packet::flow_id_from_parts([10, 0, 0, 1].into(), 0, [10, 0, 0, 2].into(), 0),
-            lossless: false,
-            tree_id: None,
-        };
+        let expected = Packet::flow_id_from_parts([10, 0, 0, 1].into(), 0, [10, 0, 0, 2].into(), 0);
         for fragment in [0x2000_u16, 1] {
             bytes[6..8].copy_from_slice(&fragment.to_be_bytes());
-            assert_eq!(PacketPath::of(&bytes), expected);
-            assert_eq!(Packet::from_vec(bytes.clone()).path(), expected);
+            let packet = Packet::from_vec(bytes.clone());
+            assert_eq!(packet.flow_id, expected);
+            assert!(!packet.envelope.lossless);
+            assert_eq!(packet.envelope.scope, TransportScope::Default);
         }
     }
 
@@ -812,5 +801,15 @@ mod tests {
 
         assert_eq!(packet.lossless_session_id(), None);
         assert_eq!(packet.lossless_fec_tree_id(), None);
+    }
+    #[test]
+    fn cloning_preserves_an_assigned_flow_id() {
+        let mut packet = Packet::from_vec(vec![0; 40]);
+        packet.flow_id = 123;
+        packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+        packet.envelope.scope = TransportScope::Tree(5);
+        let copy = packet.clone();
+        assert_eq!(copy.flow_id, 123);
+        assert_eq!(copy.envelope, packet.envelope);
     }
 }

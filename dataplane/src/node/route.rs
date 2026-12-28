@@ -5,13 +5,14 @@ use std::net::Ipv4Addr;
 use tracing::debug;
 
 use nextmini_messages::{
-    GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, INVALID, RouteForwardingMode,
-    RoutingTableEntry,
+    GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, INVALID, MAX_WIRE_ID,
+    RouteForwardingMode, RoutingTableEntry,
 };
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::flow;
+use crate::node::header::{Header, IPV4};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -22,6 +23,19 @@ pub enum RouteKey {
         group_id: GroupId,
         tree_id: Option<u16>,
     },
+}
+
+impl RouteKey {
+    fn endpoints(self) -> (NodeId, usize) {
+        match self {
+            Self::Unicast(src, dst) => (src, dst),
+            Self::Multicast {
+                src_node_id,
+                group_id,
+                ..
+            } => (src_node_id, group_id),
+        }
+    }
 }
 
 /// The routing table in the dataplane.
@@ -238,12 +252,40 @@ impl RoutingTable {
         tree_id: Option<u16>,
         flowstats_reporter: Option<&FlowStatsReporterHandle>,
     ) -> Result<HopBuffer, String> {
+        self.choose_path(flow_id, tree_id, flowstats_reporter)
+            .map(|(_, hops)| hops)
+    }
+
+    pub(crate) fn choose_path(
+        &mut self,
+        flow_id: FlowId,
+        tree_id: Option<u16>,
+        flowstats_reporter: Option<&FlowStatsReporterHandle>,
+    ) -> Result<(Header, HopBuffer), String> {
         let choice = self.select(flow_id, tree_id, flowstats_reporter)?;
         let path = self
             .paths
             .get(&choice.number)
             .ok_or_else(|| format!("No next hops found for route {}", choice.number))?;
-        path.for_label(choice.number, choice.label)
+        let (source, destination) = path.key.endpoints();
+        if !(1..=MAX_WIRE_ID).contains(&choice.number)
+            || source > MAX_WIRE_ID
+            || destination > MAX_WIRE_ID
+        {
+            return Err(format!(
+                "Invalid path {} from {source} to {destination}",
+                choice.number
+            ));
+        }
+        let header = Header {
+            kind: IPV4,
+            path: choice.number as u32,
+            hops: 64,
+            source: source as u32,
+            destination: destination as u32,
+            label: choice.label,
+        };
+        Ok((header, path.for_label(choice.number, choice.label)?))
     }
 
     fn select(
@@ -280,8 +322,8 @@ impl RoutingTable {
         Ok(choice)
     }
 
-    /// Pins the local choice until the next routing table installation. Packets
-    /// carry no route ID, so transit nodes still select by flow hash.
+    /// Pins the local choice until the next routing table installation. Transit
+    /// nodes still select by flow hash.
     pub fn pin_route_for_flow(&mut self, flow_id: FlowId, route_id: usize) -> Result<(), String> {
         // Validate route exists
         let next_hops = self

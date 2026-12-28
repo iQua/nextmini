@@ -3,6 +3,7 @@ pub mod config;
 pub mod connector;
 pub mod controller;
 pub mod flow;
+pub(crate) mod header;
 mod home;
 #[cfg(feature = "python-extension")]
 pub mod integration_test;
@@ -60,7 +61,8 @@ impl NodeIdExt for NodeId {
 /// The maximum Maximum Transmission Unit (MTU).
 const MAX_MTU: usize = 9000;
 
-/// The buffer size for the network interface reader to receive a packet from the network.
+/// The local interface reader allows four bytes of packet information.
+#[cfg(any(not(target_os = "linux"), test))]
 const RECEIVE_BUF_SIZE: usize = MAX_MTU + 4;
 
 /// The flow ID is a 128-bit integer, used to store complete 4-tuple: src_ip(32) + dst_ip(32) + src_port(16)

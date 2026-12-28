@@ -21,8 +21,6 @@ use crate::node::processor::ProcessorHandle;
 use crate::node::{FlowId, FlowIdExt};
 
 pub const INVALID_FLOW_ID: u128 = u128::MAX;
-/// Reserved for link probes from 127.0.0.1 to 127.0.0.2 with ports zero.
-pub const PROBE_FLOW_ID: u128 = 0x7F00_0001_7F00_0002_0000_0000_0000_0000;
 pub type UserSpaceSender = mpsc::Sender<Packet>;
 
 const MAX_SERVERS: usize = 256;

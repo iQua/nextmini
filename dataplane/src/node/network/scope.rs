@@ -6,7 +6,6 @@ use tokio::time::timeout;
 use tracing::warn;
 
 use crate::node::NodeId;
-use crate::node::packet::Packet;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TransportScope {
@@ -40,8 +39,11 @@ impl TransportScope {
     const HELLO: u8 = 7;
     const VERSION: u8 = 1;
 
-    pub fn from_packet(packet: &Packet) -> Self {
-        packet.lossless_fec_tree_id().into()
+    pub fn tree_id(self) -> Option<u16> {
+        match self {
+            Self::Default => None,
+            Self::Tree(id) => Some(id),
+        }
     }
 
     pub fn encode_handshake(self, local_node_id: NodeId) -> [u8; Self::ENCODED_LEN] {

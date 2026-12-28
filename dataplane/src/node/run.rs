@@ -1,7 +1,10 @@
 use bytes::{Buf, Bytes};
 use tokio::sync::mpsc;
 
-use crate::node::packet::{Packet, PacketPath};
+use crate::node::FlowId;
+use crate::node::header::Header;
+use crate::node::network::scope::TransportScope;
+use crate::node::packet::{Envelope, Packet};
 
 // Reduce channel traffic for long runs while bounding the packets a full channel can hold.
 const PACKETS_PER_SLOT: usize = 8;
@@ -9,7 +12,8 @@ const PACKETS_PER_SLOT: usize = 8;
 /// Consecutive packets with one path. A processor can route the whole run with one lookup.
 #[derive(Debug)]
 pub struct Run {
-    pub path: PacketPath,
+    pub flow_id: FlowId,
+    pub(crate) envelope: Envelope,
     packets: Packets,
 }
 
@@ -27,17 +31,31 @@ impl Run {
     #[cfg(any(target_os = "linux", test))]
     pub fn split(mut packets: Vec<Packet>) -> impl Iterator<Item = Self> {
         std::iter::from_fn(move || {
-            let path = packets.first()?.path();
-            let run = packets.iter().take_while(|packet| packet.path() == path);
+            let first = packets.first()?;
+            let (flow_id, envelope) = (first.flow_id, first.envelope);
+            let run = packets
+                .iter()
+                .take_while(|packet| packet.flow_id == flow_id && packet.envelope == envelope);
             let rest = packets.split_off(run.count());
             let packets = Packets::Loose(std::mem::replace(&mut packets, rest).into_iter());
-            Some(Self { path, packets })
+            Some(Self {
+                flow_id,
+                envelope,
+                packets,
+            })
         })
     }
 
-    pub(crate) fn framed(path: PacketPath, data: Bytes, count: usize) -> Self {
+    pub(crate) fn framed(header: Header, scope: TransportScope, data: Bytes, count: usize) -> Self {
+        let mut first = data.as_ref();
+        let len = first.get_u32() as usize;
+        let (flow_id, envelope) = Packet::link_metadata(header, scope, &first[Header::LEN..len]);
         let packets = Packets::Framed { data, count };
-        Self { path, packets }
+        Self {
+            flow_id,
+            envelope,
+            packets,
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -78,13 +96,22 @@ impl Run {
         let mut packets = self.packets;
         std::iter::from_fn(move || match &mut packets {
             #[cfg(any(target_os = "linux", test))]
-            Packets::Loose(packets) => packets.next(),
+            Packets::Loose(packets) => {
+                let mut packet = packets.next()?;
+                packet.envelope = self.envelope;
+                Some(packet)
+            }
             Packets::Framed { data, .. } => {
                 if data.is_empty() {
                     return None;
                 }
                 let len = data.get_u32() as usize;
-                Some(Packet::of_flow(self.path.flow_id, data.split_to(len)))
+                data.advance(Header::LEN);
+                Some(Packet::of_flow(
+                    self.flow_id,
+                    self.envelope,
+                    data.split_to(len - Header::LEN),
+                ))
             }
         })
     }

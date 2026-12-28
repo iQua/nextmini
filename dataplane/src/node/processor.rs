@@ -32,10 +32,10 @@ use crate::node::home::{self, Changes, Homes};
 use crate::node::local::interface::LocalInterfaceHandle;
 use crate::node::network::scope::{ScopedNode, TransportScope};
 use crate::node::network::tcp_max::TcpMaxClient;
-use crate::node::packet::{Packet, PacketPath};
+use crate::node::packet::{Envelope, Packet};
 #[cfg(feature = "python-extension")]
 use crate::node::python::interface::PythonInterfaceHandle;
-use crate::node::route::RoutingTable;
+use crate::node::route::{HopBuffer, RoutingTable};
 use crate::node::run::Run;
 use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::session::api::{InboundFrame as LosslessInboundFrame, LosslessRuntimeHandle};
@@ -763,7 +763,7 @@ impl SequentialProcHandle {
         let uses_processor_ingress = dst_node_id == self.config.node_id
             || matches!(self.config.operating_mode, OperatingMode::Normal);
         if uses_processor_ingress
-            && let TransportScope::Tree(tree_id) = TransportScope::from_packet(packet)
+            && let Some(tree_id) = packet.lossless_fec_tree_id()
             && usize::from(tree_id) + 1 < self.packet_senders.len()
         {
             return LosslessIngressContract::TreeVisibleNonBlocking;
@@ -771,27 +771,29 @@ impl SequentialProcHandle {
         LosslessIngressContract::SharedQueueNonBlocking
     }
 
-    fn select_processor_ingress_lane(&self, path: PacketPath) -> usize {
+    fn select_processor_ingress_lane(&self, packet: &Packet) -> usize {
+        self.ingress_lane(packet.flow_id, packet.envelope.scope)
+    }
+
+    fn ingress_lane(&self, flow_id: FlowId, scope: TransportScope) -> usize {
         let lane_count = self.packet_senders.len();
         if lane_count <= 1 {
             return 0;
         }
-        match path.tree_id.into() {
-            TransportScope::Default => {
-                self.ordinary_lanes[path.flow_id.hash(self.ordinary_lanes.len())]
-            }
+        match scope {
+            TransportScope::Default => self.ordinary_lanes[flow_id.hash(self.ordinary_lanes.len())],
             TransportScope::Tree(tree_id) if usize::from(tree_id) + 1 < lane_count => {
                 usize::from(tree_id) + 1
             }
             TransportScope::Tree(tree_id) => {
                 let hasher = JumpHasher::new_with_keys(FLOW_TREE_HASH_KEY_0, FLOW_TREE_HASH_KEY_1);
-                hasher.slot(&(path.flow_id, tree_id), lane_count as u32) as usize
+                hasher.slot(&(flow_id, tree_id), lane_count as u32) as usize
             }
         }
     }
 
     fn process_run(&mut self, run: Run) {
-        let lane = self.select_processor_ingress_lane(run.path);
+        let lane = self.ingress_lane(run.flow_id, run.envelope.scope);
         let dropped = run.try_send(
             &self.packet_senders[lane],
             ProcessorPacket::ProcessRun,
@@ -813,7 +815,7 @@ impl SequentialProcHandle {
     }
 
     async fn send_to_processor(&self, packet: Packet) {
-        let idx = self.select_processor_ingress_lane(packet.path());
+        let idx = self.select_processor_ingress_lane(&packet);
         let sender = &self.packet_senders[idx];
 
         if self.config.channel_backpressure {
@@ -848,7 +850,7 @@ impl SequentialProcHandle {
     }
 
     fn try_send_to_processor(&self, packet: Packet) -> SendOutcome {
-        let idx = self.select_processor_ingress_lane(packet.path());
+        let idx = self.select_processor_ingress_lane(&packet);
         let sender = &self.packet_senders[idx];
         map_tokio_try_send_outcome(sender.try_send(ProcessorPacket::ProcessPacket(packet)))
     }
@@ -879,7 +881,7 @@ impl SequentialProcHandle {
     }
 
     fn send_to_processor_blocking(&self, packet: Packet) {
-        let idx = self.select_processor_ingress_lane(packet.path());
+        let idx = self.select_processor_ingress_lane(&packet);
         let sender = &self.packet_senders[idx];
 
         if self.config.channel_backpressure {
@@ -1545,95 +1547,63 @@ impl Processor {
         }
     }
 
-    /// Forwards a run without backpressure. It stays together on its way to one link or to the TUN
-    /// interface.
-    async fn process_run(&mut self, run: Run) {
-        let PacketPath {
+    fn next_hops(&mut self, flow_id: FlowId, envelope: &mut Envelope) -> Option<HopBuffer> {
+        match self.routing_table.choose_path(
             flow_id,
-            lossless,
-            tree_id,
-        } = run.path;
-        let next_hops = self.routing_table.get_next_hops_by_flow_and_tree(
-            flow_id,
-            tree_id,
+            envelope.scope.tree_id(),
             self.flowstats_reporter.as_ref(),
-        );
-        if let Ok(next_hops) = next_hops
-            && let [next_hop_id] = next_hops[..]
-        {
+        ) {
+            Ok((header, hops)) => {
+                envelope.header.get_or_insert(header);
+                Some(hops)
+            }
+            Err(reason) => {
+                warn!(flow_id, %reason, "Dropping packet without a route");
+                None
+            }
+        }
+    }
+
+    /// Keep a run together on its way to one link or to the TUN interface.
+    async fn process_run(&mut self, mut run: Run) {
+        let Some(hops) = self.next_hops(run.flow_id, &mut run.envelope) else {
+            return;
+        };
+        if let [next_hop_id] = hops[..] {
             if next_hop_id == self.routing_table.local_id {
-                if !lossless
-                    && flow_id.dst_ip() == self.config.local_address
+                if !run.envelope.lossless
+                    && run.flow_id.dst_ip() == self.config.local_address
                     && let Some(local_interface) = &self.local_interface
                 {
                     return local_interface.write_run(run);
                 }
             } else if let Some(scheduler) = self
                 .schedulers
-                .get(&ScopedNode::new(next_hop_id, tree_id.into()))
+                .get(&ScopedNode::new(next_hop_id, run.envelope.scope))
             {
                 return scheduler.send_run(run);
             }
         }
         for packet in run.into_packets() {
-            self.process_packet(packet).await;
+            self.forward_packet(packet, &hops).await;
         }
     }
 
-    /// Processes inbound packets for outbound delivery.
-    async fn process_packet(&mut self, packet: Packet) {
-        let fec_tree_id = packet.lossless_fec_tree_id();
-        self.forward_packet(packet, fec_tree_id).await;
+    async fn process_packet(&mut self, mut packet: Packet) {
+        if let Some(hops) = self.next_hops(packet.flow_id, &mut packet.envelope) {
+            self.forward_packet(packet, &hops).await;
+        }
     }
 
-    async fn forward_packet(&mut self, packet: Packet, fec_tree_id: Option<u16>) {
-        let packet_flow_id = packet.flow_id;
-
-        let reporter = self.flowstats_reporter.as_ref();
-        match self.routing_table.get_next_hops_by_flow_and_tree(
-            packet_flow_id,
-            fec_tree_id,
-            reporter,
-        ) {
-            Ok(next_hops) => {
-                if next_hops.is_empty() {
-                    error!("No next hops available for flow {}.", packet_flow_id);
-                    return;
-                }
-
-                let last = next_hops.len() - 1;
-                let mut primary_packet = Some(packet);
-
-                for (idx, next_hop_id) in next_hops.into_iter().enumerate() {
-                    let pkt = if idx == last {
-                        primary_packet
-                            .take()
-                            .expect("packet already dispatched to last hop")
-                    } else {
-                        primary_packet
-                            .as_ref()
-                            .expect("packet missing during multicast fan-out")
-                            .clone()
-                    };
-
-                    self.send_packet(pkt, next_hop_id).await;
-                }
-            }
-            Err(e) => {
-                if let Some(tree_id) = fec_tree_id
-                    && e.contains("Unknown multicast tree route")
-                {
-                    warn!(
-                        flow_id = packet_flow_id,
-                        tree_id,
-                        reason = %e,
-                        "Dropping packet because multicast tree route is unknown"
-                    );
-                    return;
-                }
-                error!("Error resolving route for flow {}: {}", packet_flow_id, e);
-            }
+    async fn forward_packet(&mut self, packet: Packet, hops: &[NodeId]) {
+        let Some((&last, others)) = hops.split_last() else {
+            error!(flow_id = packet.flow_id, "No next hops available");
+            return;
+        };
+        for &hop in others {
+            self.send_packet(packet.clone(), hop).await;
         }
+        self.send_packet(packet, last).await;
     }
 
     /// Locates a channel sender for delivering packets in user-space flows, based on the flow ID.
@@ -1693,7 +1663,7 @@ impl Processor {
                 }
             }
         } else {
-            let scope = TransportScope::from_packet(&packet);
+            let scope = packet.envelope.scope;
             let key = ScopedNode::new(next_hop_id, scope);
             if let Some(dispatcher) = self.fanout_dispatchers.get(&key) {
                 dispatcher.send(packet).await;
@@ -2613,7 +2583,7 @@ mod tests {
 
         for tree in 0..3 {
             assert_eq!(
-                handle.select_processor_ingress_lane(make_fec_packet(remote_ip, tree).path()),
+                handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, tree)),
                 usize::from(tree) + 1
             );
         }
@@ -2632,16 +2602,16 @@ mod tests {
             let packet =
                 Packet::build_ipv4_tcp_packet(Ipv4Addr::new(10, 0, 0, 9), port, dst, 5000, b"data");
             assert_eq!(
-                handle.select_processor_ingress_lane(packet.path()),
+                handle.select_processor_ingress_lane(&packet),
                 [0, 2, 4][packet.flow_id.hash(3)]
             );
         }
         assert_eq!(
-            handle.select_processor_ingress_lane(make_fec_packet(dst, 0).path()),
+            handle.select_processor_ingress_lane(&make_fec_packet(dst, 0)),
             1
         );
         assert_eq!(
-            handle.select_processor_ingress_lane(make_fec_packet(dst, 2).path()),
+            handle.select_processor_ingress_lane(&make_fec_packet(dst, 2)),
             3
         );
     }
@@ -2727,9 +2697,9 @@ mod tests {
         let blocked_tree = 0;
         let writable_tree = 1;
         let blocked_lane =
-            handle.select_processor_ingress_lane(make_fec_packet(remote_ip, blocked_tree).path());
+            handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, blocked_tree));
         let writable_lane =
-            handle.select_processor_ingress_lane(make_fec_packet(remote_ip, writable_tree).path());
+            handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, writable_tree));
         assert_ne!(blocked_lane, writable_lane);
         handle.packet_senders[blocked_lane]
             .try_send(ProcessorPacket::ProcessPacket(make_packet(remote_ip)))
@@ -2770,7 +2740,7 @@ mod tests {
         let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
 
         let packet = make_fec_packet(remote_ip, 3);
-        let expected_lane = handle.select_processor_ingress_lane(packet.path());
+        let expected_lane = handle.select_processor_ingress_lane(&packet);
         handle.process_packet_blocking(packet);
 
         for (idx, receiver) in processor_receivers.iter_mut().enumerate() {
