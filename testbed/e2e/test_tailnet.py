@@ -79,7 +79,7 @@ def test_clients_reach_each_other_directly(pair):
 def start_resolver(host):
     # Answer one ordinary name and return NXDOMAIN for everything else, including
     # the short name that falls back to this resolver after a rename.
-    dns = host.start("resolver", "python3", "-u", "-c", r"""
+    dns = host.start(f"resolver-{host.ns}", "python3", "-u", "-c", r"""
 import socket
 import struct
 
@@ -273,6 +273,45 @@ def test_stopped_ephemeral_client_disappears(members):
     # Losing the whole map must not count as removal.
     a, b = clients
     assert all(c.peer(peer) for c, peer in [(a, b), (b, a)])
+
+
+@pytest.mark.parametrize("relay", [False, True], ids=["direct", "relay"])
+def test_nextmini_only_connects_machines_of_the_same_user(relay):
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
+        clients = {}
+        users = {1: "alice", 2: "alice", 3: "bob", 4: "bob"}
+        for i, user in users.items():
+            node = host(net, i)
+            if relay:
+                # Block all client pairs, leaving the shared relay and STUN reachable.
+                tailscale.block_udp(node, "192.0.2.0/29")
+            start_resolver(node)
+            key = net.control.join_key(user)
+            clients[i] = net.client(node, f"node{i}", key=key, locked=False)
+
+        for client in clients.values():
+            client.wait_ready()
+            client.cli("set", "--accept-dns=true")
+            until(lambda: "100.100.100.100" in client.host.run("cat", "/etc/resolv.conf"), "DNS")
+
+        rows = [line.split() for line in net.control.nodes().splitlines()[2:]]
+        assert {row[0]: row[3] for row in rows} == {f"node{i}": user for i, user in users.items()}
+        for i, j in [(1, 2), (2, 1), (3, 4), (4, 3)]:
+            a, b = clients[i], clients[j]
+            if relay:
+                a.wait_relay(b)
+            else:
+                a.wait_direct(b, f"192.0.2.{j}")
+            assert a.host.ping(b.name)
+            names = [peer["DNSName"] for peer in a.status()["Peer"].values()]
+            assert names == [f"{b.name}.tailnet.internal."]
+            for k, other in clients.items():
+                if users[k] != users[i]:
+                    for name in (other.name, f"{other.name}.tailnet.internal."):
+                        with pytest.raises(RuntimeError, match="exited 2"):
+                            a.host.run("getent", "ahostsv4", name)
+                    assert not a.host.ping(other.ip)
 
 
 def test_nextmini_keeps_the_same_row_until_logout():

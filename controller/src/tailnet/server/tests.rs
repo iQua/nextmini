@@ -215,8 +215,8 @@ async fn a_stalled_reader_catches_up_in_one_answer_while_others_keep_receiving_c
 ) -> Result<()> {
     let endpoint = listen(&pool).await;
     let a = join(&pool, endpoint, 1, "alice").await;
-    let b = join(&pool, endpoint, 2, "bob").await;
-    let c = join(&pool, endpoint, 3, "carol").await;
+    let b = join(&pool, endpoint, 2, "alice").await;
+    let c = join(&pool, endpoint, 3, "alice").await;
     let mut fast = maps(&c, 3).await;
     read_map(&mut fast).await;
     drop(a);
@@ -271,10 +271,10 @@ async fn a_returning_machine_replaces_its_unread_streams_and_leaves_room_for_pee
     for (_, _, resume) in older {
         timeout(Duration::from_secs(2), resume.closed()).await?;
     }
-    let b = join(&pool, endpoint, 2, "bob").await;
+    let b = join(&pool, endpoint, 2, "alice").await;
     let mut updates = maps(&b, 2).await;
     assert_eq!(read_map(&mut updates).await["Peers"][0]["Online"], true);
-    let _c = join(&pool, endpoint, 3, "carol").await;
+    let _c = join(&pool, endpoint, 3, "alice").await;
     assert_eq!(read_map(&mut updates).await["PeersChanged"][0]["ID"], 3);
     assert!(!newest.is_closed());
     Ok(())
@@ -345,7 +345,8 @@ async fn the_first_returning_machine_gets_a_complete_map_with_stored_peers(
 ) -> Result<()> {
     let endpoint = listen(&pool).await;
     let a = join(&pool, endpoint, 1, "alice").await;
-    let b = join(&pool, endpoint, 2, "bob").await;
+    let b = join(&pool, endpoint, 2, "alice").await;
+    drop(join(&pool, endpoint, 3, "bob").await);
     report(&b, 999).await;
     drop((a, b));
 
@@ -354,7 +355,7 @@ async fn the_first_returning_machine_gets_a_complete_map_with_stored_peers(
     let peer = &first["Peers"][0];
     assert_eq!(first["Peers"].as_array().unwrap().len(), 1);
     let profiles = first["UserProfiles"].as_array().unwrap();
-    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles.len(), 1);
     for (node, stored) in [&first["Node"], peer]
         .into_iter()
         .zip(store::load_nodes(&pool).await?)
@@ -419,7 +420,7 @@ async fn replacing_a_stream_preserves_online_status_until_the_last_stream_closes
     let a = join(&pool, endpoint, 1, "alice").await;
     let mut changes = maps(&a, 1).await;
     read_map(&mut changes).await;
-    let b = join(&pool, endpoint, 2, "bob").await;
+    let b = join(&pool, endpoint, 2, "alice").await;
     let added = read_map(&mut changes).await;
     assert_eq!(added["PeersChanged"][0]["ID"], 2);
     assert_eq!(added["PeersChanged"][0]["Online"], false);
@@ -428,7 +429,7 @@ async fn replacing_a_stream_preserves_online_status_until_the_last_stream_closes
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["ID"] == user_id("bob"))
+            .any(|p| p["ID"] == user_id("alice"))
     );
     let mut old = maps(&b, 2).await;
     read_map(&mut old).await;
@@ -536,7 +537,7 @@ async fn removal_during_a_pending_report_ends_the_stream_and_revokes_admission(
 ) -> Result<()> {
     let endpoint = listen(&pool).await;
     let a = join(&pool, endpoint, 1, "alice").await;
-    let b = join(&pool, endpoint, 2, "bob").await;
+    let b = join(&pool, endpoint, 2, "alice").await;
     let mut stream = maps(&b, 2).await;
     let old = read_map(&mut stream).await;
     let mut observer = maps(&a, 1).await;
@@ -571,7 +572,7 @@ async fn removal_during_a_pending_report_ends_the_stream_and_revokes_admission(
     )
     .await;
 
-    let key = store::create_key(&pool, KeyOptions::new("bob"))
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
         .await?
         .into_string();
     assert_eq!(
@@ -588,7 +589,7 @@ async fn removal_during_a_pending_report_ends_the_stream_and_revokes_admission(
 async fn losing_the_listener_reloads_missed_offline_removals(pool: PgPool) -> Result<()> {
     let endpoint = listen(&pool).await;
     let a = join(&pool, endpoint, 1, "alice").await;
-    drop(join(&pool, endpoint, 2, "bob").await);
+    drop(join(&pool, endpoint, 2, "alice").await);
     let mut observer = maps(&a, 1).await;
     assert_eq!(read_map(&mut observer).await["Peers"][0]["Online"], false);
     sqlx::query("DELETE FROM tailnet_nodes WHERE id=2")
@@ -641,7 +642,7 @@ async fn a_restarting_client_can_advertise_a_new_endpoint_while_postgres_is_away
 ) -> Result<()> {
     let endpoint = listen(&pool).await;
     let a = join(&pool, endpoint, 1, "alice").await;
-    let b = join(&pool, endpoint, 2, "bob").await;
+    let b = join(&pool, endpoint, 2, "alice").await;
     let mut observer = maps(&a, 1).await;
     read_map(&mut observer).await;
     pool.close().await;
@@ -669,7 +670,7 @@ async fn a_pending_reload_serves_maps_and_relay_admission_but_refuses_writes(
         .await?;
     let endpoint = listen(&db).await;
     let a = join(&pool, endpoint, 1, "alice").await;
-    let b = join(&pool, endpoint, 2, "bob").await;
+    let b = join(&pool, endpoint, 2, "alice").await;
     let mut changes = maps(&a, 1).await;
     assert_eq!(read_map(&mut changes).await["Peers"][0]["Online"], false);
 
