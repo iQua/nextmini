@@ -84,6 +84,7 @@ struct NodesCommand {
 pub async fn nodes(args: &[std::ffi::OsString]) -> Result<()> {
     let cmd = NodesCommand::parse_from(args);
     let mut db = connect(&get_config("config.toml")?).await?;
+    store::create_tables(&mut db).await?;
     if let Some(name) = cmd.remove {
         ensure!(
             store::remove_by_name(&mut db, &name).await?,

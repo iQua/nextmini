@@ -8,8 +8,9 @@ import time
 import pytest
 
 from testbed import tailscale
-from testbed.control import Headscale, Nextmini
+from testbed.control import Endpoint, Headscale, Nextmini
 from testbed.lab import Lab, until
+from testbed.postgres import Postgres
 
 EPHEMERAL_LIMIT = 120
 
@@ -333,10 +334,12 @@ def test_nextmini_restarts_a_known_client_without_postgres():
         a.wait_direct(b, "192.0.2.2")
 
 
-def test_nextmini_requires_tailnet_before_issuing_keys():
+def test_nextmini_lists_before_first_start_but_requires_tailnet_for_keys():
     with Lab() as lab:
-        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
-        (lab.path / "config.toml").write_text(net.control.db.config)
+        control = Nextmini(Endpoint(lab, lab.segment("lan")))
+        db = Postgres(control.host)
+        (lab.path / "config.toml").write_text(db.config)
+        assert control.nodes().endswith("HOME RELAY")
         with pytest.raises(RuntimeError, match=r"\[tailnet\]"):
-            net.control.join_key(net.user)
-        assert net.control.query("SELECT count(*) FROM tailnet_auth_keys") == "0"
+            control.join_key("testbed")
+        assert db.query("SELECT count(*) FROM tailnet_auth_keys") == "0"
