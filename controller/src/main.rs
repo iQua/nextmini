@@ -23,9 +23,11 @@ use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_rustls::server::TlsStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_util::either::Either;
 use tracing::{debug, error, info, warn};
 
 use anyhow::Result as AnyResult;
@@ -49,7 +51,7 @@ use crate::utils::{
     build_startup_response, canonicalize_group_route_trees,
 };
 
-type Socket = WebSocketStream<TcpStream>;
+type Socket = WebSocketStream<Either<TcpStream, TlsStream<TcpStream>>>;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -77,7 +79,7 @@ fn reset_requested(args: &[std::ffi::OsString], env: Option<&str>) -> AnyResult<
         [] => Ok(matches!(env, Some("1" | "true" | "yes"))),
         [flag] if flag == "--reset-db" => Ok(true),
         _ => anyhow::bail!(
-            "Usage: controller [--reset-db] | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h] | controller tailnet-nodes [--remove NAME]"
+            "Usage: controller [--reset-db] | controller invite | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h] | controller tailnet-nodes [--remove NAME]"
         ),
     }
 }
@@ -85,6 +87,13 @@ fn reset_requested(args: &[std::ffi::OsString], env: Option<&str>) -> AnyResult<
 #[tokio::main]
 async fn main() -> AnyResult<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [arg] if arg == "invite") {
+        anyhow::ensure!(
+            get_config("config.toml")?.require_invite,
+            "Set require_invite = true in config.toml first"
+        );
+        return Signer::print_invite();
+    }
     if args.first().is_some_and(|arg| arg == "tailnet-key") {
         return tailnet_key::issue(&args).await;
     }
@@ -95,9 +104,15 @@ async fn main() -> AnyResult<()> {
     let reset = reset_requested(&args, std::env::var("CONTROLLER_RESET_DB").ok().as_deref())?;
     let config = get_config("config.toml")?;
     // Check both listeners and the server identity before a requested database reset.
-    let signer = (config.protocol == nextmini_messages::Protocol::Quic)
-        .then(Signer::load_or_create)
-        .transpose()?;
+    let (signer, tls) = if config.require_invite {
+        let signer = Signer::load_or_create()?;
+        let tls = signer.acceptor()?;
+        (Some(signer), Some(tls))
+    } else if config.protocol == nextmini_messages::Protocol::Quic {
+        (Some(Signer::load_or_create()?), None)
+    } else {
+        (None, None)
+    };
     let tailnet_server = match &config.tailnet {
         Some(settings) => Some(tailnet::server::Server::bind(settings).await?),
         None => None,
@@ -159,9 +174,17 @@ async fn main() -> AnyResult<()> {
         info!("New connection from {}.", peer);
 
         let context = context.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             let result: AnyResult<()> = async {
-                let socket = timeout(FRAME_TIMEOUT, accept_async(stream)).await??;
+                let socket = timeout(FRAME_TIMEOUT, async {
+                    let stream = match tls {
+                        Some(tls) => Either::Right(tls.accept(stream).await?),
+                        None => Either::Left(stream),
+                    };
+                    accept_async(stream).await
+                })
+                .await??;
                 handle_connection(socket, context).await
             }
             .await;
@@ -188,17 +211,29 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         Some(Message::Binary(data)) => rmp_serde::from_slice(&data).ok(),
         _ => None,
     };
+    let unreadable = "cannot read StartUp, use the same version for the controller and all nodes";
     let Some(DataplaneToController::StartUp {
-        node_id: Some(node_id),
+        node_id,
         private_network_name,
         private_network_addr,
         public_network_addr,
         tls_key,
+        invite,
     }) = request
     else {
-        let reason =
-            "cannot read StartUp, use the same version for the controller and all nodes".into();
-        return refuse(socket, deadline, reason).await;
+        return refuse(socket, deadline, unreadable.into()).await;
+    };
+    if context.config.require_invite
+        && !context
+            .signer
+            .as_ref()
+            .zip(invite.as_ref())
+            .is_some_and(|(s, proof)| s.accepts(proof))
+    {
+        return refuse(socket, deadline, "registration refused".into()).await;
+    }
+    let Some(node_id) = node_id else {
+        return refuse(socket, deadline, unreadable.into()).await;
     };
     if node_id > MAX_WIRE_ID {
         let reason = format!("node ID {node_id} exceeds {MAX_WIRE_ID}");
@@ -235,6 +270,7 @@ async fn serve(
     let quic = context
         .signer
         .as_ref()
+        .filter(|_| context.config.protocol == nextmini_messages::Protocol::Quic)
         .map(|s| s.sign(session.key.id, &point))
         .transpose()?;
     timeout_at(deadline, send_initial_state(socket, context, session, quic)).await??;
@@ -926,7 +962,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (node, stream) = tokio::join!(connect_async(url), async {
-            accept_async(listener.accept().await.unwrap().0).await
+            accept_async(Either::Left(listener.accept().await.unwrap().0)).await
         });
         let (node, _) = node.unwrap();
         tokio::spawn(handle_connection(stream.unwrap(), context.clone()));
@@ -942,6 +978,57 @@ mod tests {
         let reply = timeout(Duration::from_secs(2), node.next()).await.unwrap();
         assert!(matches!(reply, Some(Ok(Message::Close(Some(frame))))
             if frame.code == CloseCode::Policy && frame.reason.as_str() == "cannot read StartUp, use the same version for the controller and all nodes"));
+    }
+
+    #[tokio::test]
+    async fn checks_the_invite_before_the_number_or_database() -> AnyResult<()> {
+        let database = TcpListener::bind("127.0.0.1:0").await?;
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(database.local_addr()?.port());
+        let signer = Signer::generate()?;
+        let proof = signer.proof();
+        let context = ConnectionContext::new(
+            Arc::new(PgPoolOptions::new().connect_lazy_with(options)),
+            toml::from_str("require_invite = true")?,
+            Some(signer),
+        );
+        let wrong = Signer::generate()?.proof();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        for (id, invite, reason) in [
+            (Some(1), None, "registration refused"),
+            (Some(1), Some(wrong.clone()), "registration refused"),
+            (None, Some(wrong.clone()), "registration refused"),
+            (Some(MAX_WIRE_ID + 1), Some(wrong), "registration refused"),
+            (
+                Some(MAX_WIRE_ID + 1),
+                Some(proof),
+                "node ID 16777216 exceeds 16777215",
+            ),
+        ] {
+            let mut node = open(&context).await;
+            let request = DataplaneToController::StartUp {
+                node_id: id,
+                private_network_name: String::new(),
+                private_network_addr: String::new(),
+                public_network_addr: String::new(),
+                tls_key: key.public_key_raw().to_vec(),
+                invite: invite.clone(),
+            };
+            if let Some(secret) = invite {
+                assert!(!format!("{request:?}").contains(&secret.0));
+            }
+            node.send(Message::binary(rmp_serde::to_vec(&request)?))
+                .await?;
+            tokio::select! {
+                _ = database.accept() => panic!("uninvited node reached the database"),
+                reply = timeout(Duration::from_secs(2), node.next()) => assert!(matches!(
+                    reply?, Some(Ok(Message::Close(Some(frame))))
+                    if frame.code == CloseCode::Policy && frame.reason.as_str() == reason
+                )),
+            }
+        }
+        Ok(())
     }
 
     /// Connects a node and sends its StartUp message.
@@ -967,6 +1054,7 @@ mod tests {
             public_network_addr: address.into(),
             node_id: Some(node_id),
             tls_key: key,
+            invite: None,
         };
         let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
         node.send(request).await.unwrap();

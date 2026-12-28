@@ -13,8 +13,8 @@ use serde::de::Deserializer;
 use tracing::{error, info, warn};
 
 use nextmini_messages::{
-    ControllerToDataplane, INVALID, OperatingMode, Protocol, SchedulingDiscipline, SplitTcp,
-    TokenBucketSpec, config_diagnostic,
+    ControllerToDataplane, INVALID, InviteProof, OperatingMode, Protocol, SchedulingDiscipline,
+    SplitTcp, TokenBucketSpec, config_diagnostic,
 };
 
 use crate::node::scheduler::drop::DropStrategy;
@@ -69,23 +69,32 @@ fn normalized_address(value: &str) -> String {
     }
 }
 
-fn controller_address(value: &str) -> Result<String, String> {
-    let url = normalized_address(value);
-    let parsed = url::Url::parse(&url).map_err(|e| format!("invalid controller_addr: {e}"))?;
-    match parsed.scheme() {
-        "ws" => Ok(url),
-        "wss" => Err("wss:// requires TLS, which the controller does not support. Use ws:// on a trusted network.".into()),
-        _ => Err("controller_addr must use ws:// or host:port".into()),
-    }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Invite {
+    pub pin: [u8; 32],
+    pub proof: InviteProof,
 }
 
-// ClapSerde wraps file settings in Option, while LocalConfig keeps the resolved string.
-fn deserialize_controller_address<'de, D: Deserializer<'de>, T: From<String>>(
-    deserializer: D,
-) -> Result<T, D::Error> {
-    controller_address(&String::deserialize(deserializer)?)
-        .map(T::from)
-        .map_err(serde::de::Error::custom)
+impl TryFrom<String> for Invite {
+    type Error = &'static str;
+
+    fn try_from(line: String) -> Result<Self, Self::Error> {
+        let invalid = "invalid invite, copy the whole line from controller invite";
+        let (hash, proof) = line
+            .strip_prefix("nminvite-")
+            .and_then(|s| s.split_once('-'))
+            .ok_or(invalid)?;
+        let mut pin = [0; 32];
+        hex::decode_to_slice(hash, &mut pin).map_err(|_| invalid)?;
+        if proof.len() != 64 || !proof.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid);
+        }
+        Ok(Self {
+            pin,
+            proof: InviteProof(proof.to_ascii_lowercase()),
+        })
+    }
 }
 
 #[derive(Parser)]
@@ -126,8 +135,11 @@ pub struct LocalConfig {
     /// The server address.
     #[default("".to_string())]
     #[arg(long)]
-    #[serde(deserialize_with = "deserialize_controller_address")]
     pub controller_addr: String,
+
+    #[default(None)]
+    #[arg(skip)]
+    pub invite: Option<Invite>,
 
     /// Timeout (ms) for establishing the initial WebSocket connection to the controller.
     #[default(5000)]
@@ -428,10 +440,27 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
+    pub(super) fn controller_url(&self) -> Result<url::Url, String> {
+        let url = url::Url::parse(&self.controller_addr)
+            .map_err(|e| format!("invalid controller_addr: {e}"))?;
+        match url.scheme() {
+            "wss" if self.invite.is_none() => {
+                Err("wss:// requires an invite in the node file for TLS".into())
+            }
+            "ws" | "wss" => Ok(url),
+            _ => Err("controller_addr must use ws://, wss:// or host:port".into()),
+        }
+    }
+
     fn parse_file(input: &str) -> Result<Self, String> {
-        toml::from_str::<<Self as ClapSerde>::Opt>(input)
+        let mut config = toml::from_str::<<Self as ClapSerde>::Opt>(input)
             .map(Self::from)
-            .map_err(|e| config_diagnostic(input, e.span(), e.message()))
+            .map_err(|e| config_diagnostic(input, e.span(), e.message()))?;
+        if !config.controller_addr.is_empty() {
+            config.normalize_controller_addr();
+            config.controller_url()?;
+        }
+        Ok(config)
     }
 
     #[cfg(feature = "python-extension")]
@@ -507,15 +536,6 @@ impl LocalConfig {
     }
 
     fn from_args(mut args: Args) -> Result<Self, String> {
-        // Clap includes the original value in parser errors. Addresses may contain credentials.
-        let positional = args
-            .controller_addr_override
-            .as_deref()
-            .map(controller_address)
-            .transpose()?;
-        if let Some(addr) = &mut args.args.controller_addr {
-            *addr = controller_address(addr)?;
-        }
         let path = args.config_path.as_deref().unwrap_or("config.toml");
         let mut config = match std::fs::read_to_string(path) {
             Ok(content) => Self::parse_file(&content).map_err(|e| format!("{path}: {e}"))?,
@@ -524,9 +544,15 @@ impl LocalConfig {
             }
             Err(e) => return Err(format!("Cannot read configuration file {path}: {e}")),
         };
+        // Check each address with the file's invite, even if another flag overrides it.
+        let addresses = [
+            args.args.controller_addr.take(),
+            args.controller_addr_override,
+        ];
         config = config.merge(&mut args.args);
-        if let Some(addr) = positional {
-            config.controller_addr = addr;
+        for addr in addresses.into_iter().flatten() {
+            config.controller_addr = normalized_address(&addr);
+            config.controller_url()?;
         }
         if config.controller_addr.is_empty() {
             return Err(format!(
@@ -1107,6 +1133,7 @@ mod tests {
     #[test]
     fn rejects_ineffective_dataplane_flags() {
         for (flag, value) in [
+            ("--invite", "private"),
             ("--protocol", "quic"),
             ("--split-tcp", "proxy"),
             ("--scheduler-type", "wrr"),
@@ -1120,15 +1147,47 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_controller_schemes_fail_for_both_address_flags() {
+    fn wss_without_an_invite_fails_for_both_address_flags() {
         for args in [
             vec!["nextmini", "wss://controller.example"],
             vec!["nextmini", "--controller-addr", "wss://controller.example"],
+            vec![
+                "nextmini",
+                "--controller-addr",
+                "wss://controller.example",
+                "localhost",
+            ],
         ] {
             let parsed = Args::try_parse_from(args).unwrap();
             let error = LocalConfig::from_args(parsed).unwrap_err();
             assert!(error.contains("wss://") && error.contains("TLS"), "{error}");
+            assert!(error.contains("invite"));
             assert!(!error.contains("controller.example"));
+        }
+    }
+
+    #[test]
+    fn plain_override_cannot_hide_wss_without_an_invite() {
+        let path = std::env::temp_dir().join(format!("node-wss-{}.toml", std::process::id()));
+        std::fs::write(&path, "controller_addr = 'wss://controller.example'").unwrap();
+        let args =
+            Args::try_parse_from(["nextmini", "-c", path.to_str().unwrap(), "localhost"]).unwrap();
+        let result = LocalConfig::from_args(args);
+        std::fs::remove_file(path).unwrap();
+        assert!(result.is_err_and(|error| error.contains("invite")));
+    }
+
+    #[test]
+    fn a_misplaced_invite_stays_out_of_config_errors() {
+        let part = "cd".repeat(32);
+        let line = format!("nminvite-{part}-{part}");
+        for input in [
+            format!("invite = {line}"),
+            format!("{line} = true"),
+            format!("[{line}]"),
+        ] {
+            let error = LocalConfig::parse_file(&input).unwrap_err();
+            assert!(!error.contains(&part));
         }
     }
 
@@ -1185,11 +1244,45 @@ mod tests {
 
     #[cfg(feature = "python-extension")]
     #[test]
-    fn refuses_wss_instead_of_retrying_without_tls_support() {
+    fn python_configuration_requires_an_invite_for_wss() {
         let error = LocalConfig::from_toml_str("controller_addr = 'wss://controller.example'")
             .unwrap_err()
             .to_string();
         assert!(error.contains("wss://") && error.contains("TLS"), "{error}");
+        assert!(error.contains("invite"));
+        let part = "ab".repeat(32);
+        let input = format!(
+            "controller_addr = 'wss://controller.example'\ninvite = 'nminvite-{part}-{part}'"
+        );
+        let config = LocalConfig::from_toml_str(&input).unwrap();
+        assert!(!format!("{config:?}").contains(&part));
+    }
+
+    #[test]
+    fn file_invites_are_validated_and_redacted_with_address_overrides() {
+        let part = "cd".repeat(32);
+        for line in [
+            format!("wrong-{part}-{part}"),
+            format!("nminvite-short-{part}"),
+            format!("nminvite-{part}-!{part}"),
+            format!("nminvite-{part}-{}", "z".repeat(64)),
+        ] {
+            let error = LocalConfig::parse_file(&format!("invite = '{line}'")).unwrap_err();
+            assert!(error.contains("invite") && !error.contains(&part));
+        }
+        let path = std::env::temp_dir().join(format!("node-invite-{}.toml", std::process::id()));
+        std::fs::write(&path, format!("invite = 'nminvite-{part}-{part}'")).unwrap();
+        let args = Args::try_parse_from([
+            "nextmini",
+            "-c",
+            path.to_str().unwrap(),
+            "wss://controller.example",
+        ])
+        .unwrap();
+        let result = LocalConfig::from_args(args);
+        std::fs::remove_file(path).unwrap();
+        let config = result.unwrap();
+        assert!(!format!("{config:?}").contains(&part));
     }
 
     #[test]

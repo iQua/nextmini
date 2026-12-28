@@ -9,13 +9,21 @@ The controller expects five nodes. The Swarm service uses task slots 1 through 5
 
 ## Controller host
 
-Run these commands from the repository root. PostgreSQL is available on the host's loopback interface. Use a disposable database.
+For [node invites](/docs/config/controller#node-invites), set `require_invite = true` at the top of `controller-config.toml` before starting. Run these commands from the repository root. PostgreSQL is available on the host's loopback interface. Use a disposable database.
 
 ```bash
 cd examples/multi-dc
 docker compose -p nextmini-multi-dc -f controller-standalone.yml up -d --build
 docker compose -p nextmini-multi-dc -f controller-standalone.yml logs controller | grep 'controller is now listening'
 ```
+
+If you enabled invites, run this command in a private terminal on the controller host.
+
+```bash
+docker compose -p nextmini-multi-dc -f controller-standalone.yml exec -T controller /var/nextmini/controller invite
+```
+
+Set `invite` to the complete line in double quotes in `examples/multi-dc/config.toml` on each eligible worker. Transfer it privately, restrict the file to its owner and keep the change out of Git. The existing `ws://` command uses TLS with the invite. The TCP links between nodes still need a trusted network.
 
 ## Swarm hosts
 
@@ -47,10 +55,10 @@ On the manager, remove only the stack created for this run.
 docker stack rm nextmini-multi-dc
 ```
 
-On the controller host, stop the Compose project from `examples/multi-dc`. Its named volume keeps the routes and completed flows.
+On the controller host, stop the Compose project from `examples/multi-dc`. The `postgres-data` volume keeps the routes and completed flows. The `state` volume keeps `signer.pem` across rebuilds. Keep both volumes by omitting `-v`.
 
 ```bash
 docker compose -p nextmini-multi-dc -f controller-standalone.yml down
 ```
 
-To change the topology or replay the flow, use a new project name with `-p` in all controller Compose commands for the next run. This gives the controller a fresh database and preserves the old volume.
+To change the topology or replay the flow, use a new project name with `-p` in all controller Compose commands for the next run. This gives the controller a fresh database and a new signer. With invites enabled, obtain a new line and update every worker before deploying again.

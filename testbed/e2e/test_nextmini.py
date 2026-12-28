@@ -221,6 +221,34 @@ def test_controller_restart_restores_registration(restarted_controller):
     until(lambda: net.registered_ids() == expected, "all nodes registered")
 
 
+@pytest.mark.parametrize("protocol", ["tcp", "quic"])
+def test_invited_nodes_rejoin_after_restart_and_reset(protocol):
+    with Nextmini(protocol, require_invite=True) as net:
+        proof = net.invite.rsplit("-", 1)[1].encode()
+
+        def check_pair():
+            assert net.registered_ids() == [1, 2]
+            transfer(net, Barrier(1))
+            if any(proof in child.log.read_bytes() for child in [net.controller, *net.nodes]):
+                pytest.fail("registration proof in logs")
+
+        check_pair()
+        with net.hosts[0].bind() as silent:
+            silent.settimeout(3)
+            silent.connect(("192.0.2.254", net.port))
+            net.restart_node(1)
+            check_pair()
+
+        for args in [(), ("--reset-db",)]:
+            before = [ready_reports(node) for node in net.nodes]
+            net.restart_controller(*args)
+            until(
+                lambda: all(ready_reports(n) > last for n, last in zip(net.nodes, before)),
+                "both invited nodes to reconnect",
+            )
+            check_pair()
+
+
 def tcp_peers(host):
     # An unchanged address alone does not prove the same TCP socket survived.
     rows = host.run("ss", "-4HtnOe", "state", "established")

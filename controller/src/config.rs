@@ -134,6 +134,8 @@ pub struct Config {
     /// Port for the controller WebSocket listener.
     pub port: u16,
 
+    pub require_invite: bool,
+
     pub tailnet: Option<crate::tailnet::TailnetConfig>,
 
     /// The base ipv4 address for the network
@@ -283,6 +285,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             port: 3000,
+            require_invite: false,
             tailnet: None,
             base_addr: Ipv4Addr::new(10, 0, 0, 0),
             net_mask: Ipv4Addr::new(255, 255, 0, 0),

@@ -1,3 +1,6 @@
+volumes:
+    state:
+
 services:
     postgres:
         container_name: postgres
@@ -28,8 +31,10 @@ services:
             context: ../../
             dockerfile: ./controller/Dockerfile
         stdin_open: true
+        working_dir: /state
         volumes:
-            - ./controller-config.toml:/var/nextmini/config.toml
+            - state:/state
+            - ./controller-config.toml:/state/config.toml:ro
         depends_on:
             - postgres
         ports:

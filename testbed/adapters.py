@@ -112,8 +112,9 @@ class Nextmini(Direct):
 
     def __init__(
         self, protocol, size=2, *, mesh=False, delay_ms=0, flow_transport="tcp", split=False,
-        modes=None, extra_node_config=""
+        modes=None, extra_node_config="", require_invite=False
     ):
+        self.require_invite = require_invite
         self.flow_transport = flow_transport
         self.extra_node_config = extra_node_config
         self.split = split
@@ -151,7 +152,8 @@ class Nextmini(Direct):
             with self.hosts[0].bind("127.0.0.1") as proxy:
                 self.max_port = proxy.getsockname()[1]
             modes = '[[nodes]]\nnode_id = 1\nsplit_tcp = "proxy"\n'
-        (self.lab.path / "config.toml").write_text(f"""port = {self.port}
+        admission = "require_invite = true\n" if self.require_invite else ""
+        (self.lab.path / "config.toml").write_text(f"""{admission}port = {self.port}
 max_server_port = {self.max_port}
 protocol = "{self.protocol}"
 flow_transport = "{self.flow_transport}"
@@ -161,11 +163,14 @@ edges = {edges}
 [routing]
 protocol = "shortest_path"
 {self.db.config}{modes}""")
+        self.invite = None
+        if self.require_invite:
+            self.invite = self.control.run("controller", "invite", cwd=self.lab.path)
         self.start_controller()
         self._start_nodes([None] * self.size)
 
-    def start_controller(self):
-        self.controller = self.control.start("controller", "controller")
+    def start_controller(self, *args):
+        self.controller = self.control.start("controller", "controller", *args)
         # Replayed reports can push the startup line out of the log tail before the first poll.
         self.controller.wait_for(
             lambda: self.control.run("ss", "-Hlnt", "sport", "=", f":{self.port}"),
@@ -185,6 +190,8 @@ protocol = "shortest_path"
         if port is None:
             port = host.port(socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM)
         cfg = self.lab.path / f"node{i + 1}.toml"
+        cfg.touch(mode=0o600)
+        admission = f'invite = "{self.invite}"\n' if self.invite else ""
         cfg.write_text(f"""controller_addr = "ws://192.0.2.254:{self.port}"
 node_id = {i + 1}
 private_network_name = "testbed"
@@ -192,7 +199,7 @@ private_network_port = "{port}"
 public_network_port = "{port}"
 enable_local_interface = true
 tun_interface_name = "nm0"
-{self.extra_node_config}""")
+{admission}{self.extra_node_config}""")
         child = host.start(f"node{i + 1}", "nextmini", "--config-path", cfg)
         # A UDP handshake sent before the previous node binds its socket is lost.
         child.wait_for(
@@ -243,9 +250,9 @@ tun_interface_name = "nm0"
         node = self.nodes[i] = self._node(i, port)
         node.wait_for(lambda: "Local topology ready" in node.logs(), "local topology")
 
-    def restart_controller(self):
+    def restart_controller(self, *args):
         self.controller.stop(kill=True)
-        self.start_controller()
+        self.start_controller(*args)
 
     def restart_with_new_node_ports(self):
         # Pick new ports while the previous listeners still hold the old ones.
