@@ -31,7 +31,7 @@ On each dataplane VM, set `public_network_addr` and `public_network_interface` i
 
 ## Start the controller
 
-From the repository root on the controller VM, run the following commands.
+For [node invites](/docs/config/controller#node-invites), set `require_invite = true` at the top of `controller-config.toml` before starting. From the repository root on the controller VM, run the following commands.
 
 ```bash
 cd examples/sba-compose
@@ -39,7 +39,13 @@ docker compose -f controller-docker-compose.yml up -d --build
 docker compose -f controller-docker-compose.yml logs --tail 100 controller
 ```
 
-Wait for the controller to listen on TCP port `3000`.
+Wait for the controller to listen on TCP port `3000`. If you enabled invites, run this in a private terminal on the controller VM.
+
+```bash
+docker compose -f controller-docker-compose.yml exec -T controller /var/nextmini/controller invite
+```
+
+Send the line privately to both nodes. Set `invite` to that line in double quotes in `node1-config.toml` and `node2-config.toml` on their respective hosts. Keep those files private and out of Git. The existing `ws://` command uses TLS with the invite. The controller's `state` volume keeps `signer.pem` across rebuilds. Keep the same Compose project and avoid `down -v`. The TCP links between nodes still need a trusted network.
 
 ## Start the nodes
 

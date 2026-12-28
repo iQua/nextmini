@@ -2,6 +2,7 @@ version: '3.8'
 
 volumes:
   postgres-data:
+  state:
 
 services:
   postgres:
@@ -32,8 +33,10 @@ services:
       dockerfile: ./controller/Dockerfile
     ports:
       - "0.0.0.0:3000:3000"  # Binds to all interfaces for external access.
+    working_dir: /state
     volumes:
-      - ./controller-config.toml:/var/nextmini/config.toml
+      - state:/state
+      - ./controller-config.toml:/state/config.toml:ro
     depends_on:
       postgres:
         condition: service_healthy

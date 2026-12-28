@@ -36,7 +36,9 @@ Each node generates a P-256 key at startup and keeps the private key in memory. 
 
 The dialer checks the next hop's number. On ordinary and tree links, both peers also compare the number in the hello with the certificate. A split TCP listener checks membership only. A relay can read what it forwards. The certificate does not authenticate the original source of a packet or flow.
 
-**Keep the controller on a trusted network.** Registration uses plain WebSocket. Anyone who can reach it can claim a free number, and someone on the path can replace the signer in the reply. The controller refuses a second registration while the first is connected. A disconnect frees the number without revoking the certificate. Certificates are valid from 1970 to 4096 without renewal. To withdraw a leaked credential, replace the signer and restart all nodes.
+**Use [node invites](/docs/config/controller#node-invites) or keep the controller on a trusted network.** Without invites, registration uses plain WebSocket. Anyone who can reach it can claim a free number, and someone on the path can replace the signer in the reply. Set `require_invite = true` on the controller and `invite` on each node to protect that connection with TLS 1.3.
+
+All invited nodes trust each other. An invite does not bind a node to a number. The controller refuses a second registration while the first is connected. A disconnect frees the number without revoking the certificate. Certificates are valid from 1970 to 4096 without renewal. If a credential leaks, replace the signer, distribute a new invite if enabled and restart all nodes.
 
 TCP, UDP and max mode have no link encryption or peer authentication. Protect the SOCKS5 ports and PostgreSQL separately.
 

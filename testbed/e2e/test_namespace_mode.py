@@ -37,12 +37,18 @@ class Namespaces:
             "all namespace nodes ready", timeout=30,
         )
 
-    def start(self, controller, nodes):
+    def start(self, controller, nodes, *, require_invite=False):
+        if require_invite:
+            controller = "require_invite = true\n" + controller
         (self.path / "config.toml").write_text(
             f"port = {self.port}\nmax_server_port = {self.max_port}\n{controller}\n{self.db.config}"
         )
+        if require_invite:
+            invite = self.host.run("controller", "invite", cwd=self.path)
+            nodes = f'invite = "{invite}"\n{nodes}'
         self.start_controller()
         config = self.path / "nodes.toml"
+        config.touch(mode=0o600)
         config.write_text(nodes)
         self.launcher = self.host.start(
             "launcher", "nextmini", "--config-path", config, RUST_LOG="info", NO_COLOR="1"
@@ -75,7 +81,7 @@ num_packet_processors = 1
 num_tun_queues = 1
 interval_between_spawn = 1
 child_start_delay_ms = 0
-''')
+''', require_invite=mode == "tcp")
         supervisor, = children(self.launcher.process.pid)
         self.pids = children(supervisor)
         assert len(self.pids) == count

@@ -8,13 +8,16 @@ use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, interval_at, sleep, sleep_until, timeout, timeout_at};
+use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{WebSocketStream, client_async};
+use tokio_util::either::Either;
 use tracing::{info, warn};
 
 use crate::node::config::{LocalConfig, QuicIdentity};
+use crate::node::controller::tls;
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Socket = WebSocketStream<Either<TcpStream, TlsStream<TcpStream>>>;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const QUEUE_LIMIT: usize = 16_384;
@@ -54,6 +57,8 @@ pub(super) async fn start(
         outbox: Outbox::default(),
     };
     tokio::spawn(connection.run(socket));
+    // Only the connection task needs the proof for reconnects.
+    config.invite = None;
     Ok((config, events))
 }
 
@@ -143,12 +148,36 @@ pub(super) fn changed_setting(config: &LocalConfig, reply: &ControllerToDataplan
     }
 }
 
+async fn open(config: &LocalConfig) -> Result<Socket, String> {
+    let url = config.controller_url()?;
+    let host = url
+        .host_str()
+        .ok_or("missing controller host")?
+        .trim_matches(['[', ']']);
+    let port = url
+        .port_or_known_default()
+        .ok_or("missing controller port")?;
+    let tcp = TcpStream::connect((host, port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let stream = match &config.invite {
+        Some(invite) => Either::Right(tls::connect(tcp, host, invite.pin).await?),
+        None => Either::Left(tcp),
+    };
+    client_async(&config.controller_addr, stream)
+        .await
+        .map(|(socket, _)| socket)
+        .map_err(|e| match config.invite {
+            None => format!("{e}. If the controller requires TLS, set invite in the node file"),
+            Some(_) => e.to_string(),
+        })
+}
+
 async fn attempt(config: &LocalConfig, tls_key: &[u8]) -> Result<(Socket, Message), String> {
     let connect_timeout = Duration::from_millis(config.controller_connect_timeout_ms.max(1));
-    let (mut socket, _) = timeout(connect_timeout, connect_async(&config.controller_addr))
+    let mut socket = timeout(connect_timeout, open(config))
         .await
-        .map_err(|_| "WebSocket handshake timed out")?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "WebSocket handshake timed out")??;
     let startup = DataplaneToController::StartUp {
         private_network_name: config.private_network_name.clone(),
         private_network_addr: format!(
@@ -161,6 +190,7 @@ async fn attempt(config: &LocalConfig, tls_key: &[u8]) -> Result<(Socket, Messag
         ),
         node_id: Some(config.node_id),
         tls_key: tls_key.to_vec(),
+        invite: config.invite.as_ref().map(|invite| invite.proof.clone()),
     };
     let bytes = rmp_serde::to_vec(&startup).map_err(|e| e.to_string())?;
     let reply = timeout(FRAME_TIMEOUT, async {
@@ -381,6 +411,116 @@ impl Outbox {
         while self.sent > 0 && self.queue[0].confirm_at.is_some_and(|ping| ping <= pong) {
             self.queue.pop_front();
             self.sent -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::*;
+    use crate::node::config::{Invite, test_signer};
+    use sha2::{Digest, Sha256};
+    use tokio::net::TcpListener;
+    use tokio_rustls::rustls::{
+        ServerConfig,
+        crypto::aws_lc_rs,
+        pki_types::PrivatePkcs8KeyDer,
+        sign::{CertifiedKey, SingleCertAndKey},
+        version::{TLS12, TLS13},
+    };
+
+    type Issuer = rcgen::CertifiedIssuer<'static, KeyPair>;
+
+    async fn exchange(
+        scheme: &str,
+        trusted: Option<&Issuer>,
+        cert: &Issuer,
+        key: &Issuer,
+        version: &'static tokio_rustls::rustls::SupportedProtocolVersion,
+    ) -> Result<(), String> {
+        let secret = "ab".repeat(32);
+        let invite = trusted.map(|signer| {
+            let pin = hex::encode(Sha256::digest(signer.der()));
+            Invite::try_from(format!("nminvite-{pin}-{secret}")).unwrap()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = LocalConfig {
+            controller_addr: format!("{scheme}://{}", listener.local_addr().unwrap()),
+            invite,
+            ..LocalConfig::default()
+        };
+        // A custom resolver lets a real TLS server present a mismatched key pair.
+        let key = PrivatePkcs8KeyDer::from(key.key().serialize_der());
+        let key = aws_lc_rs::sign::any_supported_type(&key.into()).unwrap();
+        let pair = CertifiedKey::new(vec![cert.der().clone()], key);
+        let tls = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(std::sync::Arc::new(SingleCertAndKey::from(pair)));
+        let server = async {
+            let tcp = listener.accept().await.unwrap().0;
+            let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls));
+            let Ok(tls) = acceptor.accept(tcp).await else {
+                return false;
+            };
+            let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+            let data = ws.next().await.unwrap().unwrap().into_data();
+            assert!(matches!(rmp_serde::from_slice(&data),
+                    Ok(DataplaneToController::StartUp { invite: Some(proof), .. }) if proof.0 == secret));
+            ws.close(None).await.unwrap();
+            true
+        };
+        let (result, sent) = timeout(Duration::from_secs(5), async {
+            tokio::join!(attempt(&config, &[4; 65]), server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(sent, result.is_ok());
+        result.map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn plain_websocket_to_the_tls_port_explains_the_invite() {
+        let s = test_signer();
+        let error = exchange("ws", None, &s, &s, &TLS13).await.unwrap_err();
+        assert!(error.contains("invite") && error.contains("TLS"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn wrong_certificate_gets_no_proof() {
+        let s = test_signer();
+        let other = test_signer();
+        let error = exchange("ws", Some(&s), &other, &other, &TLS13)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "the controller's certificate doesn't match the invite"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_certificate_with_another_key_gets_no_proof() {
+        let s = test_signer();
+        let error = exchange("ws", Some(&s), &s, &test_signer(), &TLS13)
+            .await
+            .unwrap_err();
+        assert!(error.contains("BadSignature"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn tls12_only_server_gets_no_proof() {
+        let s = test_signer();
+        let error = exchange("wss", Some(&s), &s, &s, &TLS12).await.unwrap_err();
+        assert!(error.contains("ProtocolVersion"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn invite_authenticates_both_schemes_over_tls13() {
+        let s = test_signer();
+        for scheme in ["ws", "wss"] {
+            exchange(scheme, Some(&s), &s, &s, &TLS13).await.unwrap();
         }
     }
 }

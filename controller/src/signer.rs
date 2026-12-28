@@ -4,15 +4,17 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use nextmini_messages::QuicCertificates;
+use nextmini_messages::{InviteProof, QuicCertificates};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
     PublicKeyData, SignatureAlgorithm, date_time_ymd,
 };
-use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+use sha2::{Digest, Sha256};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
 use tokio_rustls::rustls::server::ParsedCertificate;
 
 const NAME: &str = "Nextmini signer";
+const FILE: &str = "signer.pem";
 
 pub struct Point<'a>(&'a [u8]);
 
@@ -46,6 +48,41 @@ fn params() -> CertificateParams {
 }
 
 impl Signer {
+    pub fn print_invite() -> Result<()> {
+        let signer = Self::load_or_create()?;
+        let pin = data_encoding::HEXLOWER.encode(&Sha256::digest(signer.der()?));
+        let path = Path::new(FILE).canonicalize()?;
+        writeln!(std::io::stderr(), "{}", path.display())?;
+        writeln!(std::io::stdout(), "nminvite-{pin}-{}", signer.proof().0)?;
+        Ok(())
+    }
+
+    fn der(&self) -> Result<CertificateDer<'static>> {
+        Ok(CertificateDer::from_pem_slice(self.certificate.as_bytes())?)
+    }
+
+    pub fn acceptor(&self) -> Result<tokio_rustls::TlsAcceptor> {
+        let key = PrivatePkcs8KeyDer::from(self.issuer.key().serialize_der());
+        controller::tls::from_der(
+            vec![self.der()?],
+            key.into(),
+            &[&tokio_rustls::rustls::version::TLS13],
+        )
+    }
+
+    pub fn accepts(&self, presented: &InviteProof) -> bool {
+        // Comparing digests avoids exposing a matching prefix of the reusable proof.
+        Sha256::digest(&presented.0) == Sha256::digest(self.proof().0)
+    }
+
+    pub fn proof(&self) -> InviteProof {
+        let digest = Sha256::new()
+            .chain_update(b"Nextmini invite v1\0")
+            .chain_update(self.issuer.key().serialized_der())
+            .finalize();
+        InviteProof(data_encoding::HEXLOWER.encode(&digest))
+    }
+
     pub fn generate() -> Result<Self> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let ca = params();
@@ -56,7 +93,7 @@ impl Signer {
     }
 
     pub fn load_or_create() -> Result<Self> {
-        let path = Path::new("signer.pem");
+        let path = Path::new(FILE);
         let signer = Self::generate()?;
         match OpenOptions::new()
             .write(true)
@@ -69,7 +106,9 @@ impl Signer {
                 file.write_all(signer.certificate.as_bytes())?;
                 file.sync_all()?;
                 File::open(".")?.sync_all()?;
-                tracing::warn!("Created signer.pem. Keep it across restarts or restart all nodes");
+                tracing::warn!(
+                    "Created signer.pem. If it replaces a lost signer, update any invites and restart all nodes"
+                );
                 Ok(signer)
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {

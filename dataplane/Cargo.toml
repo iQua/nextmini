@@ -19,7 +19,7 @@ clap-serde-derive = "1.0.0"
 crossbeam-queue = "0.3.14"
 flume = "0.12.0"
 futures-util.workspace = true
-hex = { version = "0.4.3", optional = true }
+hex = "0.4.3"
 jumphash = "0.1.10"
 network-interface = "2.0.5"
 nextmini-messages.workspace = true
@@ -31,13 +31,14 @@ rmp-serde.workspace = true
 # Linux QUIC I/O uses the platform queues directly. Upgrade these three crates together.
 s2n-quic = "=1.94.0"
 serde.workspace = true
-sha2 = { version = "0.11.3", optional = true }
+sha2.workspace = true
 smallvec = "2.0.0"
 socket2 = { version = "0.6.7", default-features = false, features = ["all"] }
 time.workspace = true
 tokio = { workspace = true, features = ["full"] }
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
-tokio-util = { version = "0.7.20", features = ["rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -57,4 +58,4 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []
-python-extension = ["dep:hex", "dep:sha2"]
+python-extension = []

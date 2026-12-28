@@ -18,7 +18,11 @@ Boolean options require a value. The CLI column shows an example for each one. U
 
 ## Controller Connection
 
-Supply a host, a `host:port` pair or a `ws://` URL. The node prefixes bare addresses with `ws://`. Use a trusted network. The controller does not support TLS, so a `wss://` address stops startup.
+Supply a host, a `host:port` pair or a WebSocket URL. Without an invite the node uses plain `ws://` and rejects `wss://` at startup. Use plain WebSocket only on a trusted network.
+
+If the controller [requires invites](/docs/config/controller#node-invites), put `invite = "<entire line from controller invite>"` at the top of the node file. Replace the text between the quotes, including the angle brackets. The node then uses TLS 1.3 even for a bare address or a `ws://` override. It checks the controller certificate and handshake signature before sending the membership proof. A different signer produces the message “the controller's certificate doesn't match the invite”. Check the address and obtain the current line from the controller operator.
+
+Keep the file private (mode `0600`) and out of version control. The Python API and namespace children use the same setting. There is no command-line option because arguments are visible in process listings. Avoid `RUST_LOG=trace` with invites. The WebSocket library logs frame contents at that level, including the secret proof.
 
 The node reconnects automatically. Remove `restart_on_disconnect` and the `--restart-on-disconnect` flag from older configurations. Neither is needed.
 
@@ -35,6 +39,7 @@ Restart the nodes after changing the topology or other controller settings. A ru
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
 | `controller_addr` | `String` | unset | `--controller-addr` | Required here or on the command line, for example `ws://192.168.1.1:3000`. |
+| `invite` | `String` | unset | (not exposed) | Shared secret line for the controller. File only. |
 | `controller_connect_timeout_ms` | `u64` | `5000` | (not exposed) | Timeout in milliseconds for each WebSocket connection attempt, including reconnects. Config-file only. |
 
 ## Node Identity

@@ -40,6 +40,10 @@ pub fn config_diagnostic(
         })
         .last()
         .unwrap_or("configuration");
+    // A misplaced invite can become the unknown field name in both strings.
+    if key.contains("nminvite-") || message.contains("nminvite-") {
+        return format!("line {line}, put the quoted invite in the invite setting");
+    }
     // Serde can quote a rejected value (including an entire URL) in the reason too.
     let has_url = message.split_whitespace().any(|word| {
         word.split_once("://")
@@ -104,6 +108,16 @@ pub struct QuicCertificates {
     pub certificate: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct InviteProof(pub String);
+
+impl fmt::Debug for InviteProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// Types of messages used to communicate from the dataplane to the controller.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type")]
@@ -114,6 +128,7 @@ pub enum DataplaneToController {
         public_network_addr: String,
         node_id: Option<usize>,
         tls_key: Vec<u8>,
+        invite: Option<InviteProof>,
     },
     Metrics {
         metrics: Vec<Metric>,
