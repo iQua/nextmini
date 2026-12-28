@@ -41,7 +41,7 @@ impl TcpServer {
 
     pub(super) async fn serve(&self, listener: TcpListener) {
         serve_tcp(listener, |stream| {
-            self.0.clone().handshake(stream, NetworkStream::Tcp)
+            self.0.clone().handshake(stream, NetworkStream::Tcp, None)
         })
         .await;
     }

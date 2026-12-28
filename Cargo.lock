@@ -312,13 +312,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cert-gen"
-version = "0.1.0"
-dependencies = [
- "rcgen",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1740,8 +1733,10 @@ dependencies = [
  "nix 0.32.0",
  "rand 0.10.5",
  "raptorq",
+ "rcgen",
  "rmp-serde",
  "rtnetlink",
+ "rustls-webpki",
  "s2n-quic",
  "s2n-quic-core",
  "s2n-quic-platform",
@@ -2281,8 +2276,8 @@ version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
+ "aws-lc-rs",
  "pem",
- "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -3865,12 +3860,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",
  "nom",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror",
  "time",

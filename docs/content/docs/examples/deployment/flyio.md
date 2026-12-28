@@ -22,6 +22,8 @@ docker build -f examples/flyio/Dockerfile.dataplane .
 
 With an authenticated `flyctl` and a suitable network, `bash examples/flyio/deploy.sh` creates a database app, a controller app and two node apps. Choose unused names. The node names append `-node-1` and `-node-2` to the controller name. The script creates temporary configuration files and stops if app creation fails. Check each app with `flyctl status -a APP_NAME` and confirm both nodes report their local topology as ready.
 
+For QUIC, mount a persistent volume at `/app` on the controller and make `/app/config.toml` available there. Keep `/app/signer.pem` on that volume across restarts and replacements. The TCP template does not provision this volume.
+
 ## Remove only this deployment
 
 Keep the names of the apps that were actually created, including after a partial deployment. Pass those exact names to `bash examples/flyio/cleanup.sh APP_NAME ...` in node, controller, database order. Confirm each removal separately. Removing the database can destroy data.

@@ -11,6 +11,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, frame::codin
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
 use super::{ControllerInterfaceHandle, LocalConfig, TransportScope};
+use crate::node::config::{test_identity, test_signer};
 
 type Socket = WebSocketStream<TcpStream>;
 
@@ -61,26 +62,89 @@ async fn send(socket: &mut Socket, msg: Down) {
         .unwrap();
 }
 
-async fn reply(socket: &mut Socket, max_server_port: u16) {
-    send(
-        socket,
-        Down::StartUp {
+fn startup(max_server_port: u16, quic: Option<nextmini_messages::QuicCertificates>) -> Down {
+    Down::StartUp {
+        node_id: 1,
+        net_mask: Ipv4Addr::new(255, 255, 0, 0),
+        virtual_base_addr: Ipv4Addr::new(10, 0, 0, 0),
+        user_space_base_addr: Ipv4Addr::new(10, 1, 0, 0),
+        external_base_addr: Ipv4Addr::new(10, 2, 0, 0),
+        max_server_port,
+        protocol: if quic.is_some() {
+            Protocol::Quic
+        } else {
+            Protocol::Tcp
+        },
+        quic,
+        scheduler_type: SchedulingDiscipline::Fifo,
+        node_spec: NodeSpec {
             node_id: 1,
-            net_mask: Ipv4Addr::new(255, 255, 0, 0),
-            virtual_base_addr: Ipv4Addr::new(10, 0, 0, 0),
-            user_space_base_addr: Ipv4Addr::new(10, 1, 0, 0),
-            external_base_addr: Ipv4Addr::new(10, 2, 0, 0),
-            max_server_port,
-            protocol: Protocol::Tcp,
-            scheduler_type: SchedulingDiscipline::Fifo,
-            node_spec: NodeSpec {
-                node_id: 1,
-                operating_mode: OperatingMode::Normal,
-                split_tcp: Default::default(),
-            },
+            operating_mode: OperatingMode::Normal,
+            split_tcp: Default::default(),
+        },
+    }
+}
+
+async fn reply(socket: &mut Socket, max_server_port: u16) {
+    send(socket, startup(max_server_port, None)).await;
+}
+
+#[tokio::test]
+async fn an_unparseable_quic_address_leaves_the_controller_connection_alive() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = config(&listener);
+    cfg.feature = crate::node::config::Feature::Concurrent;
+    cfg.enforce_tcp_order = true;
+    let (node, mut socket) = tokio::join!(ControllerInterfaceHandle::new(cfg), async {
+        let mut socket = accept(&listener).await;
+        let chain = test_identity(&test_signer(), 1).chain;
+        send(&mut socket, startup(0, Some(chain))).await;
+        socket
+    });
+    let _node = node.unwrap();
+    send(
+        &mut socket,
+        Down::AddNode {
+            remote_node_id: 2,
+            remote_addr: "bad address".into(),
         },
     )
     .await;
+    install(&mut socket).await;
+}
+
+#[tokio::test]
+async fn reconnect_ignores_reissued_certificates_but_requires_the_same_signer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let signer = test_signer();
+    let issue = |issuer: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>| {
+        startup(0, Some(test_identity(issuer, 1).chain))
+    };
+    let (node, first) = tokio::join!(ControllerInterfaceHandle::new(config(&listener)), async {
+        let mut socket = accept(&listener).await;
+        send(&mut socket, issue(&signer)).await;
+        socket
+    });
+    let node = node.unwrap().0;
+    assert!(!format!("{:?}", node.config).contains("BEGIN"));
+    assert!(node.config.quic.is_some());
+    drop(first);
+    let mut changed = accept(&listener).await;
+    let foreign = issue(&test_signer());
+    assert_eq!(
+        super::connection::changed_setting(&node.config, &foreign),
+        "signer"
+    );
+    send(&mut changed, foreign).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(2), changed.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Close(_)))
+    ));
+    let mut next = accept(&listener).await;
+    send(&mut next, issue(&signer)).await;
+    install(&mut next).await;
 }
 
 async fn start() -> (TcpListener, Socket, ControllerInterfaceHandle) {
@@ -352,22 +416,11 @@ async fn a_silent_controller_gets_a_ping_after_ten_seconds_then_is_replaced() {
 #[tokio::test]
 async fn a_changed_startup_setting_is_identified_even_for_an_invalid_new_subnet() {
     let (listener, mut socket, node) = start().await;
-    let startup = |mask| Down::StartUp {
-        node_id: 1,
-        net_mask: mask,
-        virtual_base_addr: node.config.virtual_base_addr,
-        user_space_base_addr: node.config.user_space_base_addr,
-        external_base_addr: node.config.external_base_addr,
-        max_server_port: 0,
-        protocol: Protocol::Tcp,
-        scheduler_type: SchedulingDiscipline::Fifo,
-        node_spec: NodeSpec {
-            node_id: 1,
-            operating_mode: OperatingMode::Normal,
-            split_tcp: Default::default(),
-        },
+    let mut changed = startup(0, None);
+    let Down::StartUp { net_mask, .. } = &mut changed else {
+        unreachable!()
     };
-    let changed = startup(Ipv4Addr::BROADCAST);
+    *net_mask = Ipv4Addr::BROADCAST;
     assert_eq!(
         super::connection::changed_setting(&node.config, &changed),
         "net_mask"
@@ -466,6 +519,8 @@ async fn reconnect_logs_once_each_time_the_failure_reason_changes() {
     assert_eq!(log.matches("max_server_port").count(), 2, "{log}");
     assert_eq!(log.matches("already in use").count(), 1, "{log}");
     assert_eq!(log.matches("cannot parse StartUp").count(), 1, "{log}");
+    let reason = rmp_serde::from_slice::<Down>(&[0xc1]).unwrap_err();
+    assert!(log.contains(&format!("cannot parse StartUp: {reason}")));
 }
 
 async fn expect_dial(peer: &TcpListener, expected: TransportScope) -> TcpStream {

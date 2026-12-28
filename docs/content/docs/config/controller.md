@@ -18,7 +18,7 @@ With TCP links, every node opens this port to any client if a node uses max mode
 
 With QUIC links, the controller keeps this port only if at least one node sets `split_tcp = "proxy"`. Every node then listens on UDP `0.0.0.0:<max_server_port>` for flow streams. Only nodes set to `proxy` also listen on TCP `127.0.0.1:<max_server_port>` for SOCKS5.
 
-Choose a port distinct from the QUIC link ports. The flow listener does not authenticate clients. Allow UDP in both directions only between trusted neighbors. A node cannot open flows toward a neighbor behind NAT that blocks this port.
+Choose a port distinct from the QUIC link ports. The flow listener accepts only clients with a node certificate from the same signer. Allow UDP in both directions only between trusted neighbors. A node cannot open flows toward a neighbor behind NAT that blocks this port.
 
 The optional [tailnet listener](/docs/config/tailnet) runs on a separate port.
 It lets Tailscale clients join and reach one another directly or through
@@ -49,6 +49,23 @@ Set these fields at the top of the controller file, before any TOML table. The c
 | `protocol` | `Protocol` | `tcp` | Transport protocol: `tcp`, `udp`, or `quic`. |
 | `flow_transport` | `FlowTransport` | `tcp` | Transport for controller-managed flows: `tcp` or `lossless_unicast`. |
 | `scheduler_type` | `SchedulingDiscipline` | `fifo` | Scheduler discipline: `fifo` or `wrr` (weighted round-robin). |
+
+With `protocol = "quic"`, the controller creates `signer.pem` beside `config.toml` and uses it to sign one certificate per registered node. Keep the file private (mode `0600`) and keep it across restarts. The controller checks it before connecting to PostgreSQL, including with `--reset-db`. If it is missing, the controller creates a new signer and you must restart every node. A running node keeps its existing links and retries registration if the signer changes. An empty or damaged file, a mismatched key or access by other users stops startup.
+
+With Compose, mount the controller's working directory and put the configuration inside it. This keeps the signer across container recreation. Removing the volume with `docker compose down -v` also deletes the signer.
+
+```yaml
+services:
+  controller:
+    build: { context: ., dockerfile: controller/Dockerfile }
+    command: ["/var/nextmini/controller"]
+    working_dir: /state
+    volumes:
+      - state:/state
+      - ./config.toml:/state/config.toml:ro
+volumes:
+  state:
+```
 
 ## Topology Configuration
 
@@ -178,7 +195,7 @@ split_tcp = "proxy"  # off (default) | proxy
 
 Set the application's SOCKS5 proxy to `127.0.0.1:8081` if you kept the default port. Use `CONNECT` with the destination node's virtual IPv4 address and the server's TCP port. The proxy rejects hostnames and IPv6 addresses. Any local process can use it without authentication.
 
-The controller rejects max mode on non-TCP links and split TCP on non-QUIC links. Upgrade the controller and all nodes together because the `StartUp` message now includes `split_tcp`.
+The controller rejects max mode on non-TCP links and split TCP on non-QUIC links. Upgrade the controller and all nodes together because the `StartUp` messages include the node’s public key and, for QUIC, certificates.
 
 ## Database Configuration
 

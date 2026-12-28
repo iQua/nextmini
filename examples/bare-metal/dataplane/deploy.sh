@@ -15,7 +15,6 @@ BUNDLE=$(mktemp)
 trap 'rm -f "$BUNDLE"' EXIT
 tar -czf "$BUNDLE" \
     -C "$REPO_ROOT/target/release" nextmini \
-    -C "$REPO_ROOT" server_cert.pem server_key.pem \
     -C "$SCRIPT_DIR/.." process.sh -C "$SCRIPT_DIR" node.toml
 
 ssh_opts=(-n)

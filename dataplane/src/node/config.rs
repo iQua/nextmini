@@ -1,4 +1,5 @@
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_tungstenite::tungstenite::{Error, Message};
@@ -105,6 +106,17 @@ pub struct Args {
     /// All other configuration options for the dataplane node.
     #[clap(flatten)]
     pub args: <LocalConfig as ClapSerde>::Opt,
+}
+
+pub struct QuicIdentity {
+    pub key: String,
+    pub chain: nextmini_messages::QuicCertificates,
+}
+
+impl std::fmt::Debug for QuicIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
 }
 
 /// Configuration options for the dataplane, read from a configuration file or from the command-line.
@@ -309,6 +321,11 @@ pub struct LocalConfig {
     #[arg(skip)]
     #[serde(skip)]
     pub protocol: Protocol,
+
+    #[default(None)]
+    #[arg(skip)]
+    #[serde(skip)]
+    pub quic: Option<Arc<QuicIdentity>>,
 
     /// The scheduling discipline.
     #[default(SchedulingDiscipline::Fifo)]
@@ -679,6 +696,7 @@ impl LocalConfig {
                         protocol,
                         scheduler_type,
                         node_spec,
+                        ..
                     } => {
                         if node_spec.operating_mode == OperatingMode::Max
                             && protocol != Protocol::Tcp
@@ -951,6 +969,37 @@ fn default_netmask() -> Ipv4Addr {
 }
 
 #[cfg(test)]
+pub(crate) fn test_signer() -> rcgen::CertifiedIssuer<'static, rcgen::KeyPair> {
+    use rcgen::*;
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "Test signer");
+    params.not_before = date_time_ymd(1970, 1, 1);
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    CertifiedIssuer::self_signed(params, key).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn test_identity(
+    signer: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>,
+    id: usize,
+) -> QuicIdentity {
+    use rcgen::*;
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = CertificateParams::new(vec![format!("node-{id}")]).unwrap();
+    params.not_before = date_time_ymd(1970, 1, 1);
+    QuicIdentity {
+        key: key.serialize_pem(),
+        chain: nextmini_messages::QuicCertificates {
+            signer: signer.pem(),
+            certificate: params.signed_by(&key, signer).unwrap().pem(),
+        },
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::Args;
     use super::{
@@ -979,6 +1028,7 @@ mod tests {
             protocol,
             scheduler_type: SchedulingDiscipline::Fifo,
             node_spec,
+            quic: None,
         };
         let reply = Message::binary(rmp_serde::to_vec(&reply).unwrap());
         let mut config = LocalConfig::default();

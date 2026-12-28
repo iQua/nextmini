@@ -9,7 +9,6 @@ RUN apk update && \
 
 WORKDIR /var/nextmini
 COPY Cargo.toml Cargo.lock ./
-COPY cert-gen ./cert-gen
 COPY controller ./controller
 COPY dataplane ./dataplane
 COPY messages ./messages

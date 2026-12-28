@@ -12,16 +12,17 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::interface::{LinkPeer, NetworkInterfaceHandle, NetworkStream};
+use super::interface::NetworkInterfaceHandle;
 use super::listener::MAX_PENDING_HANDSHAKES;
-use super::quic::{QuicServer, socket_io};
+use super::quic::{self, QuicServer};
 use super::scope::TransportScope;
 use super::tcp::TcpServer;
 use super::tcp_max::TcpMaxServer;
 use super::udp::UdpServer;
-use crate::node::config::LocalConfig;
+use crate::node::config::{LocalConfig, test_identity, test_signer};
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
+use crate::node::home::Home;
 use crate::node::packet::Packet;
 use crate::node::processor::{ProcessorHandle, ProcessorMessage};
 use crate::node::scheduler::sched::SchedulerHandle;
@@ -33,11 +34,11 @@ fn reporter() -> ControllerReporterHandle {
     ControllerReporterHandle::new(controller, 60)
 }
 
-async fn expect_join(rx: &mut broadcast::Receiver<ProcessorMessage>) {
+async fn expect_join(rx: &mut broadcast::Receiver<ProcessorMessage>, id: usize) {
     assert!(matches!(
         timeout(WAIT, rx.recv()).await.expect("listener blocked on a previous handshake").unwrap(),
         ProcessorMessage::AddNode { scoped_node, .. }
-            if scoped_node.remote_node_id == 3 && scoped_node.scope == TransportScope::Tree(1)
+            if scoped_node.remote_node_id == id && scoped_node.scope == TransportScope::Tree(1)
     ));
 }
 
@@ -77,7 +78,7 @@ async fn tcp_accepts_a_valid_peer_past_silent_and_invalid_handshakes() {
     peer.write_all(&TransportScope::Tree(1).encode_handshake(3))
         .await
         .unwrap();
-    expect_join(&mut rx).await;
+    expect_join(&mut rx, 3).await;
     let mut answer = [0; 8];
     timeout(WAIT, invalid.read_exact(&mut answer))
         .await
@@ -121,7 +122,7 @@ async fn tcp_bounds_pending_handshakes_and_releases_slots_after_the_deadline() {
     })
     .await
     .expect("silent connections outlived the handshake deadline");
-    expect_join(&mut rx).await;
+    expect_join(&mut rx, 3).await;
 }
 
 #[tokio::test]
@@ -370,66 +371,10 @@ async fn max_rejects_wrong_endpoints_and_forms_before_dialing() {
     }
 }
 
-// Use fresh credentials for real loopback QUIC connections, without relying on
-// a node's working directory or checking a private key into the test suite.
-struct Credentials(std::path::PathBuf);
-impl Drop for Credentials {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-fn credentials() -> Credentials {
-    let dir = std::env::temp_dir().join(format!("nextmini-quic-{}", rand::random::<u64>()));
-    std::fs::create_dir(&dir).unwrap();
-    let dir = Credentials(dir);
-    let status = std::process::Command::new("openssl")
-        .current_dir(&dir.0)
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-nodes",
-            "-keyout",
-            "server_key.pem",
-            "-out",
-            "server_cert.pem",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=Nextmini",
-            "-addext",
-            "subjectAltName=DNS:Nextmini",
-            "-addext",
-            "basicConstraints=critical,CA:FALSE",
-        ])
-        .status()
-        .expect("OpenSSL is required for loopback QUIC tests");
-    assert!(status.success());
-    dir
-}
-
-fn quic_endpoints(home: Option<crate::node::home::Home>) -> (Server, Client) {
-    let dir = credentials();
-    let cert = dir.0.join("server_cert.pem");
-    let key = dir.0.join("server_key.pem");
-    let server = Server::builder()
-        .with_tls((cert.as_path(), key.as_path()))
-        .unwrap()
-        .with_io(socket_io("127.0.0.1:0".parse().unwrap(), home.clone()).unwrap())
-        .unwrap()
-        .start()
-        .unwrap();
-    let client = Client::builder()
-        .with_tls(cert.as_path())
-        .unwrap()
-        .with_io(socket_io("127.0.0.1:0".parse().unwrap(), home).unwrap())
-        .unwrap()
-        .start()
-        .unwrap();
+fn quic_endpoints(home: Option<Home>) -> (Server, Client) {
+    let signer = test_signer();
+    let server = quic::test_server(&test_identity(&signer, 1), home.clone(), Default::default());
+    let client = quic::client(home, Default::default(), Some(&test_identity(&signer, 7))).unwrap();
     (server, client)
 }
 
@@ -441,7 +386,7 @@ async fn quic_join_after(bad_handshake: Option<&[u8]>) {
     let mut rx = processors.broadcast_sender().subscribe();
     let listener = QuicServer::new(config, processors, reporter());
     let task = AbortOnDropHandle::new(tokio::spawn(async move { listener.serve(server).await }));
-    let connect = || client.connect(Connect::new(addr).with_server_name("Nextmini"));
+    let connect = || client.connect(Connect::new(addr).with_server_name("node-1"));
     let mut first = timeout(WAIT, connect()).await.unwrap().unwrap();
     if let Some(input) = bad_handshake {
         let mut stream = first.open_bidirectional_stream().await.unwrap();
@@ -459,16 +404,23 @@ async fn quic_join_after(bad_handshake: Option<&[u8]>) {
     let mut stream = peer.open_bidirectional_stream().await.unwrap();
     stream
         .send(Bytes::copy_from_slice(
-            &TransportScope::Tree(1).encode_handshake(3),
+            &TransportScope::Tree(1).encode_handshake(7),
         ))
         .await
         .unwrap();
-    expect_join(&mut rx).await;
+    expect_join(&mut rx, 7).await;
 }
 
 #[tokio::test]
 async fn quic_accepts_a_peer_while_an_earlier_connection_has_no_stream() {
     quic_join_after(None).await;
+}
+
+#[tokio::test]
+async fn quic_rejects_a_hello_for_another_node_and_keeps_listening() {
+    for scope in [TransportScope::Default, TransportScope::Tree(1)] {
+        quic_join_after(Some(&scope.encode_handshake(8))).await;
+    }
 }
 
 #[tokio::test]
@@ -486,8 +438,7 @@ struct Node {
     processors: ProcessorHandle,
     messages: broadcast::Receiver<ProcessorMessage>,
     addr: SocketAddr,
-    // Trusts this node's certificate, so it belongs to the peer that dials.
-    quic_client: Option<Client>,
+    signer: Option<rcgen::CertifiedIssuer<'static, rcgen::KeyPair>>,
 }
 
 type ServerTask = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -503,7 +454,7 @@ impl Node {
         };
         let processors = ProcessorHandle::new(config.clone());
         let messages = processors.broadcast_sender().subscribe();
-        let mut quic_client = None;
+        let mut signer = None;
         let (addr, server): (_, ServerTask) = match protocol {
             Protocol::Tcp => {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -518,8 +469,10 @@ impl Node {
                 (addr, Box::pin(async move { server.serve(socket).await }))
             }
             Protocol::Quic => {
-                let (endpoint, client) = quic_endpoints(None);
-                quic_client = Some(client);
+                let ca = test_signer();
+                let endpoint =
+                    quic::test_server(&test_identity(&ca, node_id), None, Default::default());
+                signer = Some(ca);
                 let addr = endpoint.local_addr().unwrap();
                 let server = QuicServer::new(config.clone(), processors.clone(), reporter());
                 (addr, Box::pin(async move { server.serve(endpoint).await }))
@@ -530,48 +483,29 @@ impl Node {
             processors,
             messages,
             addr,
-            quic_client,
+            signer,
         };
         (node, server)
     }
 
     async fn dial(&self, peer: &Node) {
-        let config = self.config.clone();
-        let processors = self.processors.clone();
+        let mut config = self.config.clone();
+        config.quic = peer
+            .signer
+            .as_ref()
+            .map(|s| test_identity(s, config.node_id).into());
         let peer_id = peer.config.node_id;
         let scope = TransportScope::Default;
-        let interface = if let Some(client) = &peer.quic_client {
-            // The node's own QUIC client reads its certificate from the working directory.
-            let connect = Connect::new(peer.addr).with_server_name("Nextmini");
-            let mut connection = client.connect(connect).await.unwrap();
-            let mut stream = connection.open_bidirectional_stream().await.unwrap();
-            let handshake = scope.encode_handshake(config.node_id);
-            stream
-                .send(Bytes::copy_from_slice(&handshake))
-                .await
-                .unwrap();
-            let stream = NetworkStream::Quic(stream);
-            NetworkInterfaceHandle::new(
-                config,
-                stream,
-                processors,
-                reporter(),
-                LinkPeer::Dialed(peer_id),
-                scope,
-            )
-            .await
-        } else {
-            let addr = peer.addr.to_string();
-            NetworkInterfaceHandle::new_as_client(
-                config,
-                peer_id,
-                addr,
-                scope,
-                processors,
-                reporter(),
-            )
-            .await
-        };
+        let interface = NetworkInterfaceHandle::new_as_client(
+            config,
+            peer_id,
+            peer.addr.to_string(),
+            scope,
+            self.processors.clone(),
+            reporter(),
+        )
+        .await
+        .unwrap();
         let scheduler = SchedulerHandle::new(self.config.clone(), interface);
         self.processors.add_node(peer_id, scope, scheduler).unwrap();
     }
@@ -667,7 +601,7 @@ async fn a_socket_off_the_lanes_thread_lives_until_its_endpoint_drains() {
     .await
     .unwrap();
     let addr = server.local_addr().unwrap();
-    let connect = client.connect(Connect::new(addr).with_server_name("Nextmini"));
+    let connect = client.connect(Connect::new(addr).with_server_name("node-1"));
     let connection = timeout(WAIT, connect).await.unwrap().unwrap();
     connection.close(0u32.into());
     drop((connection, client, server));
@@ -695,7 +629,7 @@ async fn a_dead_home_keeps_routing_until_redial_and_threads_end_with_the_node() 
             let socket = socket.unwrap();
             let (mut server, client) = quic_endpoints(Some(socket.clone()));
             let addr = server.local_addr().unwrap();
-            let connect = Connect::new(addr).with_server_name("Nextmini");
+            let connect = Connect::new(addr).with_server_name("node-1");
             let connection = client.connect(connect).await.unwrap();
             let peer = server.accept().await.unwrap();
             socket.established(processors.homes().unwrap());
@@ -727,7 +661,10 @@ async fn occupied_listener_reports_its_address_and_fails_the_node() {
     if let Ok(request) = std::env::var(CHILD) {
         tracing_subscriber::fmt().with_ansi(false).init();
         let (kind, addr) = request.split_once(' ').unwrap();
-        let cfg = LocalConfig::default();
+        let cfg = LocalConfig {
+            quic: Some(test_identity(&test_signer(), 1).into()),
+            ..Default::default()
+        };
         let processors = ProcessorHandle::new(cfg.clone());
         match kind {
             "tcp" => {
@@ -751,7 +688,6 @@ async fn occupied_listener_reports_its_address_and_fails_the_node() {
         return;
     }
 
-    let dir = credentials();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     for kind in ["tcp", "max", "udp", "quic"] {
@@ -763,7 +699,6 @@ async fn occupied_listener_reports_its_address_and_fails_the_node() {
         let output = timeout(
             WAIT,
             tokio::process::Command::new(std::env::current_exe().unwrap())
-                .current_dir(&dir.0)
                 .args([
                     "occupied_listener_reports_its_address_and_fails_the_node",
                     "--nocapture",
@@ -827,7 +762,7 @@ async fn bad_udp_hellos_share_one_warning_before_a_valid_hello() {
     }
     let hello = TransportScope::Tree(1).encode_handshake(3);
     peer.send_to(&hello, node.addr).await.unwrap();
-    expect_join(&mut node.messages).await;
+    expect_join(&mut node.messages, 3).await;
     assert_eq!(read_log(&mut lines).matches("WARN").count(), 1);
 }
 
@@ -884,9 +819,11 @@ async fn check_incompatible_peer(protocol: Protocol, hello: &[u8]) {
         assert_eq!(answer, [7, 2, 0, 0, 0, 0, 0, 1]);
         assert!(!matches!(stream.read(&mut [0]).await, Ok(1)));
     }
-    if let Some(client) = &node.quic_client {
+    if let Some(signer) = &node.signer {
+        let client =
+            quic::client(None, Default::default(), Some(&test_identity(signer, 3))).unwrap();
         let mut conn = client
-            .connect(Connect::new(node.addr).with_server_name("Nextmini"))
+            .connect(Connect::new(node.addr).with_server_name("node-1"))
             .await
             .unwrap();
         check(conn.open_bidirectional_stream().await.unwrap(), &data).await;
@@ -942,7 +879,8 @@ async fn dial_tcp() -> (
         processors,
         reporter(),
     )
-    .await;
+    .await
+    .unwrap();
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut hello = [0; 8];
     stream.read_exact(&mut hello).await.unwrap();
@@ -1054,7 +992,7 @@ async fn a_peer_closing_before_its_hello_answer_warns_once() {
     drop(peer);
     assert!(timeout(WAIT, packets.recv()).await.unwrap().is_none());
     let log = read_log(&mut lines);
-    let reason = "node 3, it closed the link before answering; it may run an older version";
+    let reason = "node 3, it closed the link before answering. It may run an older version or trust another signer";
     assert_eq!(log.matches(reason).count(), 1, "{log}");
 }
 

@@ -98,6 +98,12 @@ pub struct GroupRouteTree {
     pub edges: Vec<(u32, u32)>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct QuicCertificates {
+    pub signer: String,
+    pub certificate: String,
+}
+
 /// Types of messages used to communicate from the dataplane to the controller.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type")]
@@ -107,6 +113,7 @@ pub enum DataplaneToController {
         private_network_addr: String,
         public_network_addr: String,
         node_id: Option<usize>,
+        tls_key: Vec<u8>,
     },
     Metrics {
         metrics: Vec<Metric>,
@@ -468,6 +475,7 @@ pub enum ControllerToDataplane {
         protocol: Protocol,
         scheduler_type: SchedulingDiscipline,
         node_spec: NodeSpec,
+        quic: Option<QuicCertificates>,
     },
     AddNode {
         remote_node_id: usize,

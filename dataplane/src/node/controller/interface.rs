@@ -621,7 +621,7 @@ impl ControllerToDataplaneReceiver {
         let link = NetworkInterfaceHandle::connect(
             self.config.clone(),
             remote_node_id,
-            remote_addr,
+            remote_addr.clone(),
             scope,
             self.processors.clone(),
             self.reporter.clone(),
@@ -634,7 +634,7 @@ impl ControllerToDataplaneReceiver {
             }
             Err(error) => {
                 self.connected_scopes.remove(&(remote_node_id, scope));
-                error!(remote_node_id, ?scope, %error, "QUIC link failed to start");
+                error!(remote_node_id, %remote_addr, ?scope, %error, "QUIC link failed to start");
             }
         }
     }

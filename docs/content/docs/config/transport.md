@@ -30,4 +30,14 @@ To absorb bursts, each QUIC socket requests a 4 MiB receive buffer if the host d
 
 On Linux, QUIC can send up to 44 datagrams together using UDP segmentation offload. At 1,472 bytes per datagram, the group fits within the 65,507-byte UDP payload limit. The internal send queue stays at 128 KiB. On macOS, QUIC uses the library's default socket provider.
 
-The QUIC client trusts the certificate in its local `server_cert.pem`. Separate dataplane image builds generate different self-signed certificates. For an isolated experiment, run all nodes from the same image build. If a connection fails, check the dataplane logs for the peer address and TLS error. The client makes up to ten attempts for an ordinary link. For split TCP it tries once. A new flow can try again after a failed dial.
+## QUIC certificates
+
+Each node generates a P-256 key at startup and keeps the private key in memory. The [controller](/docs/config/controller#protocol-settings) signs the public key after registration. A certificate has one name, such as `node-7`. Both ends of a QUIC connection trust only certificates issued by that controller. Nodes built separately can connect.
+
+The dialer checks the next hop's number. On ordinary and tree links, both peers also compare the number in the hello with the certificate. A split TCP listener checks membership only. A relay can read what it forwards. The certificate does not authenticate the original source of a packet or flow.
+
+**Keep the controller on a trusted network.** Registration uses plain WebSocket. Anyone who can reach it can claim a free number, and someone on the path can replace the signer in the reply. The controller refuses a second registration while the first is connected. A disconnect frees the number without revoking the certificate. Certificates are valid from 1970 to 4096 without renewal. To withdraw a leaked credential, replace the signer and restart all nodes.
+
+TCP, UDP and max mode have no link encryption or peer authentication. Protect the SOCKS5 ports and PostgreSQL separately.
+
+If a connection fails, check the dataplane logs for the peer address and TLS error. The client makes up to ten attempts for an ordinary link. For split TCP it tries once. A new flow can try again after a failed dial.

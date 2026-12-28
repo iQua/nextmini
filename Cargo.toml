@@ -1,5 +1,5 @@
 [workspace]
-members = ["messages", "controller", "dataplane", "cert-gen", "python-api", "tcp"]
+members = ["messages", "controller", "dataplane", "python-api", "tcp"]
 resolver = "3"
 
 [workspace.package]
@@ -21,7 +21,7 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 nextmini-messages = { path = "messages" }
 nextmini-tcp = { path = "tcp" }
 rand = "0.10.5"
-rcgen = { version = "0.14.12", features = ["pem"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rmp-serde = "1.3.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -33,6 +33,7 @@ tokio-tungstenite = "0.30.0"
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 
 # Optimize across crate boundaries on the packet path at the cost of a longer release build.

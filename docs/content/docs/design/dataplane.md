@@ -27,9 +27,11 @@ A TCP or QUIC link starts with eight bytes in each direction. A UDP dialer sends
 | 4 | Zero |
 | 5–7 | Sending node ID |
 
-The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version, node ID or tree closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. The hello identifies a peer by its claim alone. Keep link ports on a trusted network.
+The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version, node ID or tree closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. TCP and UDP trust the ID in the hello. Keep their ports on a trusted network.
 
-Version 2 peers reject version 1 hellos. Upgrade both ends of each link together. The separate QUIC connection for split TCP streams has no link hello.
+On ordinary and tree QUIC links, each end checks that the node ID in the hello matches the peer's certificate. The dialer also checks the ID of the intended neighbor during TLS. The separate QUIC connection for split TCP streams has no link hello. Its dialer checks the next hop and its listener checks membership in the same network.
+
+Version 2 peers reject version 1 hellos. Upgrade both ends of each link together.
 
 ### Link records
 
@@ -44,7 +46,7 @@ The first record in each direction on each stream must include a header. The wri
 
 Each UDP datagram starts directly with its own header. The UDP reader always reserves room for a 9,000-byte inner packet and the header. The scheduler and traffic counters use the inner size.
 
-The header uses the Geneve format (RFC 8926) with one critical path option.
+The 28-byte header uses the Geneve format (RFC 8926) with one critical path option.
 
 | Header bytes | Value in network byte order |
 | --- | --- |
