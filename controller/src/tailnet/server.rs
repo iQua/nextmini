@@ -472,7 +472,12 @@ async fn inner(req: Request<Incoming>, tx: mpsc::Sender<Call>) -> Reply {
 async fn answer_for(answer: Answer, state: &Tailnet) -> Reply {
     if matches!(
         answer,
-        Answer::Refused | Answer::MissingKey | Answer::NotFound | Answer::Invalid | Answer::Failed
+        Answer::Link(_)
+            | Answer::Refused
+            | Answer::MissingKey
+            | Answer::NotFound
+            | Answer::Invalid
+            | Answer::Failed
     ) {
         sleep(Duration::from_secs(1)).await;
     }

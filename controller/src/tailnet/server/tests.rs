@@ -815,6 +815,38 @@ async fn stock_paths_register_reconnect_rotate_and_log_out(pool: PgPool) -> anyh
 }
 
 #[sqlx::test]
+async fn four_blocked_logins_leave_room_for_renewal(pool: PgPool) -> Result<()> {
+    // The default test pool has only five connections, including the listener.
+    let db = PgPool::connect_with((*pool.connect_options()).clone()).await?;
+    let endpoint = listen_with_login(&db, MAX_CONNECTIONS, Some("https://local/login/")).await;
+    let owner = join(&pool, endpoint, 1, "alice").await;
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE tailnet_logins IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let rotate = |n| json!({"NodeKey":NodeKey([n;32]), "OldNodeKey":NodeKey([1;32])});
+    let mut attempts = JoinSet::new();
+    for n in 2..=6 {
+        let c = client(endpoint, n).await;
+        let body = serde_json::to_vec(&rotate(n))?;
+        attempts.spawn(async move { send(&c, "/machine/register", body).await });
+    }
+    let busy = timeout(Duration::from_secs(5), attempts.join_next())
+        .await?
+        .unwrap()?;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!busy.headers().contains_key(RETRY_AFTER));
+    let renewed = register(&owner, rotate(7), StatusCode::OK).await;
+    assert_eq!(renewed["Login"]["LoginName"], "alice");
+    lock.rollback().await?;
+    for reply in attempts.join_all().await {
+        assert_eq!(reply.status(), StatusCode::OK);
+    }
+    db.close().await;
+    Ok(())
+}
+
+#[sqlx::test]
 async fn approval_binds_both_keys_and_retries_without_another_node(pool: PgPool) -> Result<()> {
     let endpoint = listen_with_login(&pool, MAX_CONNECTIONS, Some("https://local/login/")).await;
     let (a, b) = tokio::join!(client(endpoint, 1), client(endpoint, 2));
@@ -822,7 +854,9 @@ async fn approval_binds_both_keys_and_retries_without_another_node(pool: PgPool)
     let bad = register(&a, request(1, "wrong"), ok).await;
     assert_eq!(bad["Error"], "Invalid or expired auth key");
     let mut req = json!({"NodeKey":NodeKey([1;32]), "Hostinfo":{"Hostname":"<a>&\"'"}});
+    let start = Instant::now();
     let stale = register(&a, req.clone(), ok).await;
+    assert!(start.elapsed() >= Duration::from_secs(1));
     let link = register(&a, req.clone(), ok).await;
     req["Followup"] = stale["AuthURL"].clone();
     register(&a, req.clone(), StatusCode::NOT_FOUND).await;

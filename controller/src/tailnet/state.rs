@@ -18,6 +18,8 @@ use super::map::{Maps, StreamKey, Subscription};
 use super::messages::{DerpMap, MapRequest, MapResponse, RegisterRequest};
 use super::store::{self, Device, LoginAttempt, Registration, ReusableKey, StoreError};
 
+const MAX_LOGINS: usize = 4;
+
 #[derive(Clone)]
 pub(super) struct Tailnet {
     tx: mpsc::Sender<Command>,
@@ -321,6 +323,7 @@ async fn run(
 ) -> BTreeMap<i64, Device> {
     let mut counts = HashMap::new();
     let mut busy = HashSet::new();
+    let mut logins = 0;
     let mut waiting = VecDeque::<Pending>::new();
     let mut writes = FuturesUnordered::new();
     let mut ended = FuturesUnordered::new();
@@ -353,7 +356,7 @@ async fn run(
             Some(pending) = async {
                 sleep_until(waiting.front()?.check).await;
                 waiting.pop_front()
-            }, if !closed && !reload && !database_offline && busy.len() < 64 => {
+            }, if !closed && !reload && !database_offline && busy.len() < 64 && logins < MAX_LOGINS => {
                 Command::Request(Box::new(pending.job))
             }
             // A broken COMMIT can have succeeded. Drain writes, then keep serving
@@ -381,9 +384,10 @@ async fn run(
             (id, machine) = maps.expired(&busy), if !closed && !reload && busy.len() < 64 => {
                 Command::Request(Box::new(Job { machine, cap: 0, op: Operation::Expire(id), reply: None }))
             }
-            Some((job, result)) = writes.next() => {
+            Some((job, result, login)) = writes.next() => {
                 let job: Job = job;
                 busy.remove(&job.machine);
+                logins -= login;
                 let answer = match result {
                     Ok(None) => continue,
                     Ok(Some(change)) => {
@@ -406,7 +410,7 @@ async fn run(
             }
             else => break,
         };
-        let job = match command {
+        let mut job = match command {
             Command::Verify(key, machine, reply) => {
                 let _ = reply.send(
                     maps.find(key)
@@ -489,15 +493,26 @@ async fn run(
                 Ok(_) => {}
             }
         }
+        // Only the owner of a registered key can renew outside the login limit.
+        if let Operation::Register(req, login) = &mut job.op
+            && login.is_some()
+            && maps
+                .find(req.old_node_key)
+                .is_some_and(|n| n.machine_key == job.machine)
+        {
+            *login = None;
+        }
+        let login = usize::from(matches!(job.op, Operation::Register(_, Some(_))));
         // Do not let two commits from the same machine reach us out of order.
-        if reload || busy.len() >= 64 || !busy.insert(job.machine) {
+        if reload || busy.len() >= 64 || logins + login > MAX_LOGINS || !busy.insert(job.machine) {
             job.answer(Answer::Busy);
             continue;
         }
+        logins += login;
         let pool = &pool;
         writes.push(async move {
             let result = save(pool, &job).await;
-            (job, result)
+            (job, result, login)
         });
     }
     maps.nodes
