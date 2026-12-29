@@ -102,11 +102,12 @@ impl Hop {
                 let mut read = 0;
                 let mut pacing = target.pacing.map(TokenBucket::new);
                 // Never combine grants or save up records for a later burst.
-                let depth = if opts.quic && pacing.is_none() && target.rate.is_none() {
-                    opts.queue_records
-                } else {
-                    1
-                };
+                let depth =
+                    if (opts.quic || open.group()) && pacing.is_none() && target.rate.is_none() {
+                        opts.queue_records
+                    } else {
+                        1
+                    };
                 let mut batch = Vec::with_capacity(depth);
                 loop {
                     // Send the records that fit now. If the next full block

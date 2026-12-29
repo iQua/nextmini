@@ -326,7 +326,7 @@ where
 }
 
 #[tokio::test(start_paused = true)]
-async fn batches_ready_quic_records_only_without_pacing_or_link_rate() {
+async fn batches_ready_quic_and_group_tcp_records_only_without_pacing_or_link_rate() {
     use nextmini_messages::TokenBucketSpec;
     use std::io::IoSlice;
     use std::pin::Pin;
@@ -395,6 +395,44 @@ async fn batches_ready_quic_records_only_without_pacing_or_link_rate() {
         }
         Answer::Done(2).write(&mut replies).await.unwrap();
         assert!(sender.await.unwrap().unwrap().done.contains(&2));
+    }
+    for (paced, limited, records) in [(true, false, 1), (false, true, 1), (false, false, 4)] {
+        let mut open = group_opening();
+        open.total = 301;
+        open.block_size = 100;
+        let opts = Options {
+            quic: false,
+            ..Default::default()
+        };
+        let spec = TokenBucketSpec {
+            rate: 1000,
+            bucket_size: 1000,
+        };
+        let limiter = super::super::Limiter::new(spec.clone());
+        let mut target = peer(2);
+        target.pacing = paced.then_some(spec);
+        target.rate = limited.then(|| limiter.grants.clone());
+        let (send, mut writes) = mpsc::unbounded_channel();
+        let (read, mut replies) = duplex(128);
+        let mut tree = transfer::Tree::new(open, vec![(target, (read, Writes(send)))], opts, None);
+        tree.ready.insert(2, 0);
+        tree.start(open);
+        assert_eq!(writes.recv().await.unwrap(), [12, 4]);
+        for (block, bytes) in synthetic(open).enumerate() {
+            tree.send(Record {
+                block: block as u32,
+                symbol: 0,
+                bytes,
+            })
+            .await
+            .unwrap();
+        }
+        for expected in [12, 100, 12, 100, 12, 100, 12, 1].chunks(2 * records) {
+            assert_eq!(writes.recv().await.unwrap(), expected);
+        }
+        Answer::Done(2).write(&mut replies).await.unwrap();
+        tree.finish().await.unwrap();
+        assert!(tree.done.contains(&2));
     }
 }
 
