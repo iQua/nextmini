@@ -89,7 +89,7 @@ pub fn packet(
     Transfer::start(rand::random(), move |mut stop| async move {
         let result = tokio::select! {
             result = session.wait_result() => result,
-            _ = stop.recv() => { session.abort(); session.wait_result().await }
+            _ = stop.recv() => { session.abort(); Ok(session.wait().await) }
         };
         let mut receipt = Receipt::default();
         if let Some(done) = session.delivered {

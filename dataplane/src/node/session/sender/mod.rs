@@ -36,6 +36,7 @@ use self::state::{ActiveSessionQuorum, QuorumLiveness};
 const MANIFEST_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Run one sender session until completion or channel shutdown.
+#[allow(dead_code, reason = "standalone sender for integration tests")]
 pub async fn run(
     cfg: SenderConfig,
     ctrl_rx: mpsc::Receiver<InboundFrame>,
