@@ -2,6 +2,8 @@
 
 pub(crate) mod actor;
 mod link;
+#[cfg(any(feature = "python-extension", test))]
+pub(crate) mod striped;
 mod tree;
 mod wire;
 
@@ -35,6 +37,7 @@ pub(crate) async fn route(
     processors: &ProcessorHandle,
     flow: FlowId,
     pin: Option<usize>,
+    tree: Option<u16>,
     key: u64,
     total: u64,
     size: usize,
@@ -43,7 +46,7 @@ pub(crate) async fn route(
         return Err(format!("block_size exceeds {} bytes", wire::MAX_BLOCK));
     }
     let (reply, route) = oneshot::channel();
-    let request = ConnectorMessage::RouteTransfer(flow, pin, reply);
+    let request = ConnectorMessage::RouteTransfer(flow, pin, tree, reply);
     processors
         .connector_message_sender()
         .send(request)
@@ -190,7 +193,9 @@ async fn distribute(
     let deadline = Instant::now() + options.ready;
     while !receivers.iter().all(|node| tree.ready.contains_key(node)) && tree.connected() {
         match timeout_at(deadline, tree.answer()).await {
-            Ok(result) => result?,
+            Ok(result) => {
+                result?;
+            }
             Err(_) => break,
         }
     }

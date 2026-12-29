@@ -230,3 +230,127 @@ async fn dropping_unadmitted_trees_restores_exactly_one_registration() {
         assert_eq!(done.await.unwrap().unwrap(), open.header.label);
     }
 }
+
+use crate::node::session::sender::BlockSource;
+
+#[tokio::test]
+async fn disjoint_surviving_trees_repair_each_others_gaps() {
+    for quic in [false, true] {
+        let opts = Options {
+            quic,
+            ready: SECOND,
+            queue_records: 1,
+            ..Default::default()
+        };
+        let mut open = group_opening();
+        open.symbols = 8;
+        open.trees = 2;
+        let src = Bytes::from_iter((0..open.total).map(|n| n.wrapping_mul(13) as u8));
+        let mut routes = vec![];
+        let mut receivers = JoinSet::new();
+        for node in [2, 3] {
+            let (link, accept) = hop(1, node, quic).await;
+            open.header.path += 1;
+            routes.push((open, to(node as u32, link)));
+            receivers.spawn(async move {
+                let (got, socket) = incoming(accept).await;
+                let actor = Actor::new(node as u32);
+                let (sink, mut bytes) = duplex(open.total as usize);
+                let done = actor.register(got.key, 0, sink).await.unwrap();
+                let read = tokio::spawn(actor.receive(got, socket, opts));
+                assert_eq!(done.await.unwrap().unwrap(), open.header.label);
+                let mut result = vec![];
+                bytes.read_to_end(&mut result).await.unwrap();
+                let _ = read.await.unwrap();
+                result
+            });
+        }
+        let data = BlockSource::new(src.clone(), open.total);
+        let send = transfer::striped::send(
+            routes,
+            &[2, 3],
+            opts,
+            data,
+            &[],
+            None,
+            std::future::pending::<()>(),
+        );
+        assert_eq!(
+            timeout(8 * SECOND, send).await.unwrap().unwrap(),
+            outcome(&[2, 3], &[])
+        );
+        for result in receivers.join_all().await {
+            assert_eq!(result, src);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_slow_tree_gets_the_round_marker_without_holding_up_repairs() {
+    for quic in [false, true] {
+        let opts = Options {
+            quic,
+            ready: 3 * SECOND,
+            ..Default::default()
+        };
+        let open = coded();
+        let (a, first) = hop(1, 2, quic).await;
+        let (b, late) = hop(1, 3, quic).await;
+        let mut second = open;
+        second.header.path += 1;
+        let routes = vec![(open, to(2, a)), (second, to(3, b))];
+        let data = BlockSource::new(Bytes::from_static(b"abcdefghijklm"), open.total);
+        let send = tokio::spawn(transfer::striped::send(
+            routes,
+            &[2],
+            opts,
+            data,
+            &[],
+            None,
+            std::future::pending::<()>(),
+        ));
+        let (_, mut fast) = incoming(first).await;
+        let (_, mut slow) = incoming(late).await;
+        Answer::Ready(2).write(&mut fast.1).await.unwrap();
+        fast.1.flush().await.unwrap();
+        assert!(Record::read(&mut fast.0, open).await.unwrap().includes(2));
+        for b in 0..2 {
+            for s in 0..2 {
+                let r = Record::read(&mut fast.0, open).await.unwrap();
+                assert_eq!((r.block, r.symbol), (b, s));
+            }
+        }
+        assert_eq!(Record::read(&mut fast.0, open).await.unwrap(), data_mark(1));
+        Answer::Ready(2).write(&mut slow.1).await.unwrap();
+        slow.1.flush().await.unwrap();
+        assert!(Record::read(&mut slow.0, open).await.unwrap().includes(2));
+        assert_eq!(Record::read(&mut slow.0, open).await.unwrap(), data_mark(1));
+        for i in 1..=2 {
+            Answer::Missing(2, i, vec![(0, 1)])
+                .write(&mut fast.1)
+                .await
+                .unwrap();
+            fast.1.flush().await.unwrap();
+            let (x, y) = tokio::join!(
+                Record::read(&mut fast.0, open),
+                Record::read(&mut slow.0, open)
+            );
+            let (x, y) = (x.unwrap(), y.unwrap());
+            let (repair, mark, tail) = if x.block == 0 {
+                (x, y, &mut fast.0)
+            } else {
+                (y, x, &mut slow.0)
+            };
+            assert_eq!((repair.block, repair.symbol), (0, i + 1));
+            assert_eq!(mark, data_mark(i + 1));
+            assert_eq!(Record::read(tail, open).await.unwrap(), data_mark(i + 1));
+        }
+        Answer::Done(2).write(&mut slow.1).await.unwrap();
+        slow.1.flush().await.unwrap();
+        assert_eq!(send.await.unwrap().unwrap(), outcome(&[2], &[]));
+    }
+}
+
+fn data_mark(symbol: u32) -> Record {
+    data(u32::MAX, symbol, b"")
+}

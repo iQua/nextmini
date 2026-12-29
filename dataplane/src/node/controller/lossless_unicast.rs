@@ -79,7 +79,8 @@ impl LosslessUnicastFlowManager {
             info!(%flow_id, dst, total, "Lossless sender started");
             let send = async {
                 let size = cfg.lossless_runtime_config.default_block_size;
-                let route = transfer::route(&processors, flow_id, flow.route_id, key, total, size);
+                let route =
+                    transfer::route(&processors, flow_id, flow.route_id, None, key, total, size);
                 let (open, mut next) = route.await?;
                 let rate = flow.flow_spec.flow_rate;
                 let default = &cfg.lossless_runtime_config.data_bucket;

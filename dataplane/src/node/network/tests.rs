@@ -463,7 +463,7 @@ async fn tcp_transfers_open_fresh_hops_close_on_done_and_reset_on_failure() {
     }
     timeout(WAIT, async {
         let mut rejected = TcpStream::connect(via.addr).await.unwrap();
-        let (mut wrong, _) = route(&src.processors, id, Some(8), 12, 4, 4096)
+        let (mut wrong, _) = route(&src.processors, id, Some(8), None, 12, 4, 4096)
             .await
             .unwrap();
         wrong.header.path += 1;
@@ -472,7 +472,7 @@ async fn tcp_transfers_open_fresh_hops_close_on_done_and_reset_on_failure() {
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
 
         for ok in [false, true] {
-            let (open, next) = route(&src.processors, id, Some(8), 13, 4, 4096)
+            let (open, next) = route(&src.processors, id, Some(8), None, 13, 4, 4096)
                 .await
                 .unwrap();
             let task = tokio::spawn(send(open, next, Options::default()));
@@ -503,7 +503,9 @@ async fn tcp_transfers_open_fresh_hops_close_on_done_and_reset_on_failure() {
             }
         }
         drop(end);
-        let (open, next) = route(&src.processors, id, None, 14, 4, 4096).await.unwrap();
+        let (open, next) = route(&src.processors, id, None, None, 14, 4, 4096)
+            .await
+            .unwrap();
         for links in [next, vec![]] {
             let result = send(open, links, Options::default()).await.unwrap();
             assert!(result.lost.contains(&3));

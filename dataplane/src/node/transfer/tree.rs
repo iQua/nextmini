@@ -49,9 +49,11 @@ pub(crate) struct Peer {
 
 struct Hop {
     records: mpsc::Sender<Record>,
+    #[cfg(any(feature = "python-extension", test))]
+    room: Option<tokio_util::sync::PollSender<Record>>,
     close: oneshot::Sender<()>,
     _reader: AbortOnDropHandle<()>,
-    sent_last: bool,
+    can_complete: bool,
 }
 
 impl Hop {
@@ -193,9 +195,11 @@ impl Hop {
         });
         Self {
             records,
+            #[cfg(any(feature = "python-extension", test))]
+            room: None,
             close,
             _reader: AbortOnDropHandle::new(reader),
-            sent_last: false,
+            can_complete: open.striped(),
         }
     }
 }
@@ -207,7 +211,7 @@ pub(super) struct Tree {
     pub ready: BTreeMap<u32, usize>,
     pub done: BTreeSet<u32>,
     pub local: bool,
-    started: bool,
+    pub started: bool,
     blocks: u32,
 }
 
@@ -279,19 +283,19 @@ impl Tree {
         Ok(())
     }
 
-    pub async fn answer(&mut self) -> io::Result<()> {
+    pub async fn answer(&mut self) -> io::Result<Option<Answer>> {
         let (i, answer) = self.events.recv().await.ok_or(ErrorKind::BrokenPipe)?;
         let Some(hop) = &self.hops[i] else {
-            return Ok(());
+            return Ok(None);
         };
         match answer {
             // A branch can have a registration in flight at the deadline.
             // Ignore its late answers without disturbing the others on it.
-            Some(Answer::Ready(_)) if self.started => return Ok(()),
-            Some(Answer::Done(node) | Answer::Lost(node))
+            Some(Answer::Ready(_)) if self.started => return Ok(None),
+            Some(Answer::Done(node) | Answer::Lost(node) | Answer::Missing(node, ..))
                 if self.started && !self.ready.contains_key(&node) =>
             {
-                return Ok(());
+                return Ok(None);
             }
             Some(Answer::Ready(node))
                 if self.ready.len() < MAX_RECEIVERS && !self.ready.contains_key(&node) =>
@@ -299,7 +303,16 @@ impl Tree {
                 self.ready.insert(node, i);
                 self.notify(Answer::Ready(node))?;
             }
-            Some(Answer::Done(node)) if hop.sent_last && self.ready.get(&node) == Some(&i) => {
+            Some(msg @ Answer::Missing(node, ..)) if self.ready.get(&node) == Some(&i) => {
+                if self.parent.is_none() {
+                    return Ok(Some(msg));
+                }
+                self.notify(msg)?;
+                return Ok(None);
+            }
+            Some(Answer::Done(node))
+                if self.started && hop.can_complete && self.ready.get(&node) == Some(&i) =>
+            {
                 self.ready.remove(&node);
                 self.done.insert(node);
                 self.notify(Answer::Done(node))?;
@@ -325,7 +338,7 @@ impl Tree {
         {
             let _ = hop.close.send(());
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Keep processing answers while a read or a place in a queue is pending.
@@ -333,11 +346,31 @@ impl Tree {
         tokio::pin!(work);
         while self.connected() || self.local {
             tokio::select! {
-                result = self.answer(), if self.connected() => result?,
+                result = self.answer(), if self.connected() => { result?; },
                 result = &mut work => return Ok(Some(result)),
             }
         }
         Ok(None)
+    }
+
+    // Reserve the same queue the relay uses. Partial reservations belong to
+    // this tree alone and are reused on the next poll.
+    #[cfg(any(feature = "python-extension", test))]
+    pub fn room(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        self.hops.iter_mut().flatten().all(|hop| {
+            let room = hop
+                .room
+                .get_or_insert_with(|| tokio_util::sync::PollSender::new(hop.records.clone()));
+            matches!(room.poll_reserve(cx), std::task::Poll::Ready(Ok(())))
+        })
+    }
+
+    #[cfg(any(feature = "python-extension", test))]
+    pub fn submit(&mut self, record: Record) {
+        for hop in self.hops.iter_mut().flatten() {
+            hop.can_complete |= record.block.checked_add(1) == Some(self.blocks);
+            let _ = hop.room.as_mut().unwrap().send_item(record.clone());
+        }
     }
 
     pub async fn send(&mut self, record: Record) -> io::Result<()> {
@@ -349,7 +382,7 @@ impl Tree {
             if let Some(Ok(())) = self.serve(tx.send(record.clone())).await?
                 && let Some(hop) = &mut self.hops[i]
             {
-                hop.sent_last = record.block.checked_add(1) == Some(self.blocks);
+                hop.can_complete |= record.block.checked_add(1) == Some(self.blocks);
             }
         }
         Ok(())

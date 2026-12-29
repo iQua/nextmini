@@ -53,6 +53,7 @@ pub enum ConnectorMessage {
     RouteTransfer(
         FlowId,
         Option<usize>,
+        Option<u16>,
         oneshot::Sender<Result<Route, String>>,
     ),
     RouteFlow(
@@ -190,8 +191,8 @@ impl Connector {
             ConnectorMessage::InboundMaxRequest(flow_id, opening, stream) => {
                 self.handle_inbound_request(flow_id, opening, stream);
             }
-            ConnectorMessage::RouteTransfer(id, pin, reply) => {
-                let _ = reply.send(self.route_transfer(id, pin));
+            ConnectorMessage::RouteTransfer(id, pin, tree, reply) => {
+                let _ = reply.send(self.route_transfer(id, pin, tree));
             }
             ConnectorMessage::TransferActor(reply) => {
                 let _ = reply.send(self.transfers.clone());
@@ -254,12 +255,17 @@ impl Connector {
         }
     }
 
-    fn route_transfer(&mut self, mut id: FlowId, pin: Option<usize>) -> Result<Route, String> {
+    fn route_transfer(
+        &mut self,
+        mut id: FlowId,
+        pin: Option<usize>,
+        tree: Option<u16>,
+    ) -> Result<Route, String> {
         let table = &mut self.routing_table;
         if let Some(path) = pin {
             table.pin_route_for_flow(id, path)?;
         }
-        let (header, hops) = table.choose_lossless_path(&mut id, None)?;
+        let (header, hops) = table.choose_lossless_path(&mut id, tree)?;
         Ok(Route {
             id,
             header,
@@ -753,7 +759,7 @@ mod tests {
         node.link_addresses
             .insert(2, server.local_addr().unwrap().to_string());
         let id = Packet::lossless_flow_id([192, 168, 0, 1].into(), [192, 168, 0, 2].into(), 9);
-        let route = node.route_transfer(id, None).unwrap();
+        let route = node.route_transfer(id, None, None).unwrap();
         let open = Opening::plain(route.header, id, 8, 1, 1);
         let task = tokio::spawn(transfer::send(open, route.next, node.options));
         let mut peer = timeout(WAIT, server.accept()).await.unwrap().unwrap();
@@ -769,13 +775,13 @@ mod tests {
         assert!(timeout(WAIT, old.changed()).await.unwrap().is_err());
         assert!(task.await.unwrap().unwrap().lost.contains(&2));
 
-        let next = node.route_transfer(id, None).unwrap().next;
+        let next = node.route_transfer(id, None, None).unwrap().next;
         let _peer = timeout(WAIT, server.accept()).await.unwrap().unwrap();
         let all = vec![next[0].clone(); 512];
         let held = transfer::dial(all, node.options).await.unwrap();
         assert_eq!(held.len(), 512);
         let current = node.transfer_links[&2].clone();
-        let extra = node.route_transfer(id, None).unwrap().next;
+        let extra = node.route_transfer(id, None, None).unwrap().next;
         assert!(current.same_channel(&node.transfer_links[&2]));
         tokio::time::pause();
         let start = Instant::now();
