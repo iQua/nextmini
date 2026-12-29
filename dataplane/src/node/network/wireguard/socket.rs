@@ -7,6 +7,7 @@ use bytes::BytesMut;
 use gotatun_packet::Packet;
 #[cfg(target_os = "linux")]
 use tokio::io::{Interest, unix::AsyncFd};
+use tracing::warn;
 
 type Datagram = (SocketAddr, Packet);
 const SLOTS: usize = 8;
@@ -22,10 +23,18 @@ pub(super) struct Socket {
 
 impl Socket {
     pub fn new(udp: UdpSocket) -> io::Result<Self> {
+        Self::with_buffer_size(udp, 7 << 20)
+    }
+
+    pub(super) fn with_buffer_size(udp: UdpSocket, size: usize) -> io::Result<Self> {
         udp.set_nonblocking(true)?;
         let sock = socket2::SockRef::from(&udp);
-        sock.set_recv_buffer_size(7 << 20)?;
-        sock.set_send_buffer_size(7 << 20)?;
+        if let Err(error) = sock.set_recv_buffer_size(size) {
+            warn!(size, %error, "Failed to set WireGuard receive buffer size");
+        }
+        if let Err(error) = sock.set_send_buffer_size(size) {
+            warn!(size, %error, "Failed to set WireGuard send buffer size");
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             #[cfg(target_os = "linux")]
