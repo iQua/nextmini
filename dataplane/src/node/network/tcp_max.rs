@@ -267,7 +267,7 @@ async fn connect_before(deadline: Instant, addr: &str) -> io::Result<TcpStream> 
 
 /// Lets the kernel find out that the peer has vanished. An idle or spliced connection has no other
 /// way to notice.
-pub(super) fn keep_alive(stream: &TcpStream) {
+pub(crate) fn keep_alive(stream: &TcpStream) {
     let probes = TcpKeepalive::new()
         .with_time(Duration::from_secs(60))
         .with_interval(Duration::from_secs(10));

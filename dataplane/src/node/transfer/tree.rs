@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -12,6 +12,7 @@ type Event = (usize, Option<Answer>);
 
 struct Hop {
     records: mpsc::Sender<Record>,
+    close: oneshot::Sender<()>,
     _reader: AbortOnDropHandle<()>,
     sent_last: bool,
 }
@@ -29,40 +30,43 @@ impl Hop {
         events: mpsc::Sender<Event>,
     ) -> Self {
         let (records, mut queue) = mpsc::channel::<Record>(opts.queue_records);
-        let mut writer = AbortOnDropHandle::new(tokio::spawn(async move {
-            open.write(&mut write, opts.handshake).await?;
-            while let Some(record) = queue.recv().await {
-                record.write(&mut write).await?;
-                if queue.is_empty() {
-                    write.flush().await?;
-                }
-            }
-            io::Result::Ok(())
-        }));
-        let reader = tokio::spawn(async move {
-            let answers = async {
-                while let Ok(Ok(answer)) =
-                    timeout(opts.silence, Answer::read(&mut read, open)).await
-                {
-                    if let Answer::Here(node, bytes) = answer {
-                        if node != peer || bytes > open.total {
-                            break;
-                        }
-                    } else if events.send((slot, Some(answer))).await.is_err() {
-                        break;
+        let (close, end) = oneshot::channel();
+        let failed = events.clone();
+        tokio::spawn(async move {
+            let send = async {
+                open.write(&mut write, opts.handshake).await?;
+                while let Some(record) = queue.recv().await {
+                    record.write(&mut write).await?;
+                    if queue.is_empty() {
+                        write.flush().await?;
                     }
                 }
+                io::Result::Ok(())
             };
+            // Dropping a hop interrupts even a blocked write. Only a validated
+            // Done lets the writer disarm the reset and send FIN.
             tokio::select! {
-                _ = &mut writer => {}
-                _ = answers => {}
+                done = end => if done.is_ok() {
+                    let _ = timeout(opts.silence, write.shutdown()).await;
+                },
+                Err(_) = send => { let _ = failed.send((slot, None)).await; }
             }
-            // Break a blocked write before reporting the loss.
-            drop(writer);
+        });
+        let reader = tokio::spawn(async move {
+            while let Ok(Ok(answer)) = timeout(opts.silence, Answer::read(&mut read, open)).await {
+                if let Answer::Here(node, bytes) = answer {
+                    if node != peer || bytes > open.total {
+                        break;
+                    }
+                } else if events.send((slot, Some(answer))).await.is_err() {
+                    break;
+                }
+            }
             let _ = events.send((slot, None)).await;
         });
         Self {
             records,
+            close,
             _reader: AbortOnDropHandle::new(reader),
             sent_last: false,
         }
@@ -168,8 +172,12 @@ impl Tree {
                 }
             }
         }
-        if self.started && !self.ready.values().any(|&slot| slot == i) {
-            self.hops[i] = None;
+        if self.started
+            && !self.ready.values().any(|&slot| slot == i)
+            && let Some(hop) = self.hops[i].take()
+            && matches!(answer, Some(Answer::Done(_)))
+        {
+            let _ = hop.close.send(());
         }
         Ok(())
     }

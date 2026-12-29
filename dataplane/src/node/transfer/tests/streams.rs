@@ -230,7 +230,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let open = Opening::read(&mut prev.0, opts.handshake).await?;
-    relay(node, open, prev, next, opts).await
+    relay(node, open, prev, std::future::ready(Ok(next)), opts).await
 }
 
 // Limit reads on B's incoming stream, leaving its own answer path untouched.

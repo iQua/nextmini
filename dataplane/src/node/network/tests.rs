@@ -437,6 +437,77 @@ async fn quic_keeps_listening_after_an_invalid_scope() {
     quic_join_after(Some(&[0xff; TransportScope::ENCODED_LEN])).await;
 }
 
+#[tokio::test]
+async fn tcp_transfers_open_fresh_hops_close_on_done_and_reset_on_failure() {
+    use crate::node::transfer::{Opening, Options, route, send};
+
+    let (src, _) = Node::bind(1, Protocol::Tcp).await;
+    let (via, listen) = Node::bind(2, Protocol::Tcp).await;
+    let _server = AbortOnDropHandle::new(tokio::spawn(listen));
+    let end = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = Packet::lossless_flow_id(src.address(), [192, 168, 0, 3].into(), 87);
+    for (node, next, addr) in [(&src, 2, via.addr), (&via, 3, end.local_addr().unwrap())] {
+        node.processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 8,
+                src_node_id: 1,
+                dst_node_id: 3,
+                next_hops: vec![next],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        node.processors
+            .add_node_address(next, String::new(), addr.to_string())
+            .await;
+    }
+    timeout(WAIT, async {
+        let mut rejected = TcpStream::connect(via.addr).await.unwrap();
+        let (mut wrong, _) = route(&src.processors, id, Some(8), 12, 4).await.unwrap();
+        wrong.header.path += 1;
+        wrong.write(&mut rejected, WAIT).await.unwrap();
+        let error = rejected.read(&mut [0]).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+
+        for ok in [false, true] {
+            let (open, next) = route(&src.processors, id, Some(8), 13, 4).await.unwrap();
+            let task = tokio::spawn(send(open, next, Options::default()));
+            let mut peer = end.accept().await.unwrap().0;
+            let received = Opening::read(&mut peer, WAIT).await.unwrap();
+            let mut expected = open;
+            assert!(expected.header.advance());
+            assert_eq!(received, expected);
+            let mut answer = [0; 13];
+            if ok {
+                answer[0] = 2;
+                answer[4] = 3;
+                peer.write_all(&answer).await.unwrap();
+                let mut record = [0; 16];
+                peer.read_exact(&mut record).await.unwrap();
+                assert_eq!(&record[12..], &[0xaa; 4]);
+                answer[0] = 4;
+            }
+            peer.write_all(&answer).await.unwrap();
+            let result = task.await.unwrap().unwrap();
+            let eof = peer.read(&mut [0]).await;
+            if ok {
+                assert_eq!(eof.unwrap(), 0);
+                assert!(result.done.contains(&3));
+            } else {
+                assert_eq!(eof.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+                assert!(result.lost.contains(&3));
+            }
+        }
+        drop(end);
+        let (open, next) = route(&src.processors, id, None, 14, 4).await.unwrap();
+        for links in [next, vec![]] {
+            let result = send(open, links, Options::default()).await.unwrap();
+            assert!(result.lost.contains(&3));
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn opening_burst(protocol: Protocol) {
     use crate::node::header::{Header, TEST_HEADER};
     use crate::node::transfer::Opening;

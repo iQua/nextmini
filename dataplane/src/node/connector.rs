@@ -25,7 +25,7 @@ use crate::node::network::tcp_max::{CONNECT_TIMEOUT, PACKETS, STREAM, TcpMaxClie
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorPacket;
 use crate::node::route::{HopBuffer, RoutingTable};
-use crate::node::transfer::{Opening, Options, Route, actor::Actor};
+use crate::node::transfer::{self, Opening, Options, Route, actor::Actor};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 /// How many packets the connector handles before it looks at its messages again.
@@ -171,22 +171,30 @@ impl Connector {
             }
             ConnectorMessage::InboundTransfer(open, stream) => {
                 let id = self.routing_table.local_id;
-                if open.header.destination as usize != id
-                    || !open
-                        .follow(&self.routing_table)
-                        .is_ok_and(|hops| hops.as_slice() == [id])
-                {
+                let Ok(hops) = open.follow(&self.routing_table) else {
+                    return;
+                };
+                let here = open.header.destination as usize == id;
+                if here != (hops.as_slice() == [id]) {
                     return;
                 }
                 let actor = self.transfers.clone();
+                let next = self.transfer_hops(hops);
                 let opts = Options::default();
                 tokio::spawn(async move {
                     let result = match stream {
-                        NetworkStream::Tcp(tcp) => {
-                            actor.receive(open, tcp.into_split(), opts).await
+                        NetworkStream::Tcp(stream) if here => {
+                            actor.receive(open, transfer::tcp(stream), opts).await
                         }
-                        NetworkStream::Quic(quic) => actor.receive(open, quic.split(), opts).await,
-                        NetworkStream::Udp(_) => return,
+                        NetworkStream::Tcp(stream) => {
+                            let next = transfer::dial(next, opts);
+                            transfer::relay(id as u32, open, transfer::tcp(stream), next, opts)
+                                .await
+                        }
+                        NetworkStream::Quic(quic) if here => {
+                            actor.receive(open, quic.split(), opts).await
+                        }
+                        _ => return,
                     };
                     if let Err(error) = result {
                         debug!(node_id = id, transfer = open.header.label, %error, "Transfer ended");

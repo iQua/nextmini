@@ -18,7 +18,7 @@ use crate::node::connector::ConnectorMessage;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
-use crate::node::transfer::Opening;
+use crate::node::transfer::{self, Opening};
 
 pub(super) const MAX_PENDING_HANDSHAKES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -138,11 +138,12 @@ impl IncomingLinks {
         if buf[0] == OPENING_VERSION {
             let mut input = buf.as_slice().chain(&mut stream);
             let open = Opening::read(&mut input, HANDSHAKE_TIMEOUT).await?;
-            return handoff(
-                &self.processors,
-                ConnectorMessage::InboundTransfer(open, wrap(stream)),
-            )
-            .await;
+            let stream = wrap(stream);
+            if let NetworkStream::Tcp(tcp) = &stream {
+                transfer::arm(tcp)?;
+            }
+            let msg = ConnectorMessage::InboundTransfer(open, stream);
+            return handoff(&self.processors, msg).await;
         }
         // Even an incompatible dialer should learn our version before the link closes.
         let scope = TransportScope::hello_scope(&buf).unwrap_or(TransportScope::Default);

@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod actor;
+mod link;
 mod tree;
 mod wire;
 
@@ -17,6 +18,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout, t
 use crate::node::FlowId;
 use crate::node::connector::ConnectorMessage;
 use crate::node::processor::ProcessorHandle;
+pub(crate) use link::{arm, tcp};
 use tree::Tree;
 pub(crate) use wire::Opening;
 use wire::{Answer, Record};
@@ -53,6 +55,36 @@ pub(crate) async fn route(
 }
 
 const MAX_RECEIVERS: usize = 1024;
+
+pub(crate) async fn dial(
+    next: Vec<(u32, String)>,
+    opts: Options,
+) -> io::Result<Vec<(u32, link::Socket)>> {
+    let mut connected = Vec::new();
+    for (peer, addr) in next {
+        match link::connect(&addr, opts).await {
+            Ok(pair) => connected.push((peer, pair)),
+            Err(error) => tracing::warn!(peer, %addr, %error, "Failed to open transfer hop"),
+        }
+    }
+    Ok(connected)
+}
+
+pub(crate) async fn send(
+    open: Opening,
+    next: Vec<(u32, String)>,
+    opts: Options,
+) -> io::Result<Outcome> {
+    let links = dial(next, opts).await?;
+    source(
+        open,
+        &[open.header.destination],
+        links,
+        opts,
+        synthetic(open),
+    )
+    .await
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
@@ -176,7 +208,9 @@ impl Upstream {
     fn new(node: u32, mut w: impl AsyncWrite + Unpin + Send + 'static, opts: Options) -> Self {
         let (answers, mut rx) = mpsc::channel::<Answer>(2 * MAX_RECEIVERS + 16);
         tokio::spawn(async move {
+            let mut done = false;
             while let Some(answer) = rx.recv().await {
+                done |= matches!(answer, Answer::Done(_));
                 let write = async {
                     answer.write(&mut w).await?;
                     w.flush().await
@@ -185,7 +219,9 @@ impl Upstream {
                     return;
                 }
             }
-            let _ = timeout(opts.silence, w.shutdown()).await;
+            if done {
+                let _ = timeout(opts.silence, w.shutdown()).await;
+            }
         });
         let mut ticks = interval_at(Instant::now() + opts.here, opts.here);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -221,7 +257,7 @@ pub(crate) async fn relay<R, W>(
         impl AsyncRead + Unpin,
         impl AsyncWrite + Unpin + Send + 'static,
     ),
-    next: Vec<(u32, (R, W))>,
+    next: impl Future<Output = io::Result<Vec<(u32, (R, W))>>>,
     options: Options,
 ) -> io::Result<()>
 where
@@ -233,6 +269,7 @@ where
         return Err(ErrorKind::InvalidData.into());
     }
     let mut up = Upstream::new(node, write, options);
+    let next = up.alive(next).await?;
     let mut tree = Tree::new(open, next, options, Some(up.answers.clone()));
     for block in 0..open.blocks() {
         let Some(record) = up.alive(tree.serve(Record::read(&mut read, open))).await? else {
