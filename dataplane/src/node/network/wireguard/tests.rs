@@ -147,12 +147,49 @@ async fn forged_requests_cannot_block_local_handshakes_or_expiry() {
     let confirm = take(a.receive(addr(0), None, reply));
     b.receive(addr(0), None, confirm).unwrap();
     assert!(a.peers[&1].confirmed);
-    assert!(a.initiate(1).is_none());
     MockClock::advance(Duration::from_secs(181));
     flood(&mut a);
     assert!(a.tick(|_, p| sent.push(p)) > Instant::now());
     assert!(!a.peers[&1].confirmed);
     assert_eq!(sent[0][0], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn forged_replies_cannot_block_local_handshakes_or_expiry() {
+    let (mut a, mut b) = connected();
+    let offline = PublicKey::from(&StaticSecret::random());
+    a.install(2, offline, Some(addr(2)), vec![]);
+    let mut reply = None;
+    let mut expired = false;
+    for _ in 0..210 {
+        let d = Duration::from_secs(1);
+        MockClock::advance(d);
+        tokio::time::advance(d).await;
+        a.start_turn();
+        let mut pending = a.indices.iter().filter(|(_, v)| **v == (2, true));
+        if let Some(reply) = reply.take() {
+            let confirm = take(a.receive(addr(1), None, reply));
+            b.receive(addr(1), None, confirm).unwrap();
+        } else if let Some((index, _)) = pending.next() {
+            let mut forged = Packet::copy_from(&[0; 92][..]);
+            forged[0] = 2;
+            forged[8..12].copy_from_slice(&index.to_le_bytes());
+            let tag = a.mac.clone().chain_update(&forged[..60]).finalize();
+            forged[60..76].copy_from_slice(&tag.into_bytes());
+            assert!(a.receive(addr(2), None, forged).is_none());
+        }
+        let mut sent = vec![];
+        let next = a.tick(|id, p| sent.push((id, p)));
+        assert!(next > Instant::now() || !sent.is_empty(), "spinning");
+        expired |= a.peers[&2].retry.is_some();
+        // b stays silent, so its session expires and a asks for a new one.
+        if let Some((_, init)) = sent.into_iter().find(|(id, p)| *id == 1 && p[0] == 1) {
+            assert!(!a.peers[&1].confirmed);
+            b.start_turn();
+            reply = Some(take(b.receive(addr(1), None, init)));
+        }
+    }
+    assert!(expired && a.peers[&1].confirmed);
 }
 
 fn batch(to: SocketAddr, n: u8) -> Vec<(SocketAddr, Packet)> {

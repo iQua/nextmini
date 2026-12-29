@@ -52,6 +52,7 @@ struct Peers {
     peers: HashMap<NodeId, Peer>,
     order: VecDeque<NodeId>,
     incoming_budget: u8,
+    reply_budget: u8,
     local_budget: u8,
 }
 
@@ -74,6 +75,7 @@ impl Peers {
             peers: HashMap::new(),
             order: VecDeque::new(),
             incoming_budget: 1,
+            reply_budget: 1,
             local_budget: 1,
         }
     }
@@ -121,6 +123,7 @@ impl Peers {
     /// If tick deferred work, yield and start a new turn before ticking again.
     fn start_turn(&mut self) {
         self.incoming_budget = 1;
+        self.reply_budget = 1;
         self.local_budget = 1;
     }
 
@@ -244,14 +247,15 @@ impl Peers {
         if source.map_or(self.peers[&id].hint.is_none(), |s| s != id) {
             return None;
         }
-        if kind == 2 {
-            self.local_budget = self.local_budget.checked_sub(1)?;
-        }
         let verified = match self.limiter.verify_packet(from.1, packet) {
             Ok(wg) => wg,
             Err(cookie @ TunnResult::WriteToNetwork(_)) => return Some((id, cookie)),
             Err(_) => return None,
         };
+        if kind == 2 {
+            // Forged replies must not use up the place of initiate and tick.
+            self.reply_budget = self.reply_budget.checked_sub(1)?;
+        }
         let mut result = self.tunnel(id).handle_incoming_packet(verified);
         let peer = self.peers.get_mut(&id)?;
         match &result {
