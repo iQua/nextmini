@@ -95,7 +95,9 @@ The format reserves block `0xffffffff` for the end of a coded round, with the ro
 
 The listener releases its handshake slot before a relay dials. The connector looks up the next hops once, using the flow's fixed path when supplied. A route update applies to the next transfer. Each end of a stream has one reader and one writer task. The source or relay feeds a bounded queue of [`queue_records`](/docs/config/lossless) per next hop. It continues handling answers while waiting for room.
 
-Each QUIC transfer writer limits outstanding payload to 4 MiB or less so record headers also fit in its 5 MiB stream window. QUIC negotiates credit before the listener can read the form. The link listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. Split TCP uses a separate listener.
+Each QUIC transfer writer limits outstanding payload to 4 MiB or less so record headers also fit in its 5 MiB stream window. QUIC announces credit in batches. For 512 active streams the listener allows 576 bidirectional streams. A finished stream can still hold unread data, so the connection window allows another eighth on top of those 576 windows, or 648 × 5 MiB = 3,240 MiB.
+
+QUIC negotiates credit before the listener can read the form. The link listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. Split TCP uses a separate listener.
 
 The receiver actor matches the opening to a local request by key and length. The source waits up to `ready_grace_ms` (15 seconds by default) for `Ready`. A reader reports `Here` every second and on QUIC after each quarter of the outstanding byte limit. A relay keeps reporting while its next hop is slow. A receiver stuck in a write falls silent. After 10 seconds without an answer the previous node drops that branch and reports the missing receiver upstream.
 
@@ -202,7 +204,7 @@ The first node terminates the application's TCP connection and selects the path.
 
 The proxy waits for the result of the last node's TCP connection attempt before replying. The last node has 5 seconds to connect. Each upstream node allows 10 seconds in total to obtain a connection and stream and receive the reply. SOCKS5 reports success as `00`, a refusal as `05`, an unreachable next hop or missing route as `04`, a disallowed destination as `02` and a timeout or other failure as `01`. While the controller replaces a route, a new connection can get SOCKS5 code `04` and succeed on a second attempt once the nodes have the new route.
 
-Only the dialer opens streams. It can have 128 active flows per connection. A further flow waits for a slot within the same 10-second limit. QUIC batches credit updates, so the receiver allows 144 streams and 72 MiB per connection to keep the last flow moving when the other 127 stall.
+Only the dialer opens streams. It can have 128 active flows per connection. A further flow waits for a slot within the same 10-second limit. QUIC batches credit updates, so the receiver allows 144 streams and 81 MiB per connection to keep the last flow moving when the other 127 stall.
 
 Each direction has a 512 KiB send buffer and a 512 KiB receive window per hop. When a reader stalls, its stream stops accepting data once the buffers fill. One flow can send at most 512 KiB per round trip on a hop, about 84 Mbit/s at 50 ms.
 

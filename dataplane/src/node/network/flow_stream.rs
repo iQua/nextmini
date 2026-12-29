@@ -51,7 +51,8 @@ pub(crate) fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits
     // s2n batches MAX_STREAMS and MAX_DATA updates in tenths. Without spare
     // credit, 127 stalled streams can strand the last one or its replacement.
     // The dialer's local QUIC limit still enforces the exact concurrency cap.
-    let credit = |n: u64| n + n / 8;
+    // All the listener's streams can be full. Finished ones count until read.
+    let credit = |n: u64| n + n.div_ceil(8);
     Ok(Limits::default()
         .with_max_open_local_bidirectional_streams(local)?
         .with_max_open_remote_bidirectional_streams(credit(remote))?
@@ -60,7 +61,7 @@ pub(crate) fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits
         .with_max_send_buffer_size(window)?
         .with_bidirectional_local_data_window(window.into())?
         .with_bidirectional_remote_data_window(window.into())?
-        .with_data_window(u64::from(window) * credit(local.max(remote)))?
+        .with_data_window(u64::from(window) * credit(credit(local.max(remote))))?
         // The first ping after a packet can restart the 30 s idle timer once.
         // Waiting the default 22.5 s to ping can hide a dead relay for 52.5 s.
         .with_max_keep_alive_period(Duration::from_secs(3))?
@@ -486,6 +487,13 @@ enum Writer<'a> {
     Quic(&'a mut SendStream),
 }
 
+/// After a write past an exactly full window, s2n 0.94 can sleep through writes to every
+/// stream. A ping wakes it, and costs no packet when it leaves with the data.
+async fn send(writer: &mut SendStream, chunk: bytes::Bytes) -> io::Result<()> {
+    writer.send(chunk).await?;
+    Ok(writer.connection().ping()?)
+}
+
 async fn copy(
     mut from: Reader<'_>,
     mut to: Writer<'_>,
@@ -510,7 +518,7 @@ async fn copy(
         };
         let size = chunk.len();
         match &mut to {
-            Writer::Quic(writer) => writer.send(chunk).await?,
+            Writer::Quic(writer) => send(writer, chunk).await?,
             Writer::Tcp(writer) => writer.write_all(&chunk).await?,
         }
         count.wrote(size);
@@ -657,7 +665,7 @@ mod tests {
         for (local, remote) in [(0, MAX_FLOWS), (MAX_FLOWS, 0)] {
             let flow = limits(FLOW_WINDOW, local, remote).unwrap();
             let advertised = flow.advertised_flow_control_limits();
-            assert_eq!(advertised.max_data.as_u64(), 72 * 1024 * 1024);
+            assert_eq!(advertised.max_data.as_u64(), 81 * 1024 * 1024);
             let streams = flow.stream_limits();
             assert_eq!(
                 streams.max_open_local_bidirectional_streams,
@@ -1354,13 +1362,13 @@ mod tests {
         timeout(WAIT, async {
             let mut stalled = Vec::new();
             for _ in 0..2 {
-                let mut sender = stream(&link).await;
+                let (answer, mut sender) = stream(&link).await.split();
                 sender.send(Bytes::from(vec![1; N])).await.unwrap();
                 let receiver = peer.accept_bidirectional_stream().await.unwrap().unwrap();
                 sender.flush().await.unwrap();
-                sender.send(Bytes::from(vec![2; N])).await.unwrap();
+                send(&mut sender, Bytes::from(vec![2; N])).await.unwrap();
                 assert!(sender.write_u8(3).now_or_never().is_none());
-                stalled.push((sender, receiver));
+                stalled.push((sender, receiver, answer));
             }
             let mut active = stream(&link).await;
             active.write_u8(0).await.unwrap();
@@ -1375,7 +1383,7 @@ mod tests {
 
                 active.write_u8(n + 1).await.unwrap();
             }
-            for (mut sender, mut receiver) in stalled {
+            for (mut sender, mut receiver, _answer) in stalled {
                 assert!(sender.write_u8(3).now_or_never().is_none());
                 receiver.read_exact(&mut buf).await.unwrap();
                 assert_eq!(buf, vec![1; N]);
@@ -1387,6 +1395,36 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_flow_that_exactly_fills_its_window_does_not_hold_up_the_next_stream() {
+        let (entry, _reports) = node(2).await;
+        // s2n only goes to sleep when no ACK is due. Most rounds get there, but not all.
+        for _ in 0..8 {
+            let (link, mut peer) = pair(4096, 2).await;
+            let (mut app, proxy) = tcp().await;
+            let proxy = Side::tcp(proxy).unwrap();
+            let next = FlowRoute::Next(1, PATH, link.clone());
+            let deadline = Instant::now() + OPEN_TIMEOUT;
+            tokio::spawn(entry.clone().dispatch(id(1), proxy, next, None, deadline));
+            let mut full = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+            expect_opening(&mut full, id(1)).await;
+            full.write_u8(0).await.unwrap();
+            reply(&mut app, 0).await;
+            let mut other = stream(&link).await;
+            other.write_u8(1).await.unwrap();
+            let mut reading = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+            app.write_all(&[7; 4096 - 42]).await.unwrap(); // The opening took 42 bytes.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            reading.write_u8(1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            app.write_all(&[7; 4096]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            other.write_u8(2).await.unwrap();
+            let both = timeout(Duration::from_secs(1), reading.read_u16()).await;
+            assert_eq!(both.expect("held up").unwrap(), 0x0102);
+        }
     }
 
     #[tokio::test]
@@ -1570,14 +1608,24 @@ mod tests {
         let mut stalled = Vec::new();
         let window = Bytes::from(vec![7; FLOW_WINDOW as usize]);
         timeout(Duration::from_secs(45), async {
+            // Finished at the dialer, but unread at the listener, where they still hold credit.
+            for _ in 0..16 {
+                let (mut answer, mut sender) = stream(&link).await.split();
+                sender.send(window.clone()).await.unwrap();
+                let mut recv = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+                recv.finish().unwrap();
+                sender.close().await.unwrap();
+                assert!(answer.receive().await.unwrap().is_none());
+                stalled.push((sender, recv, answer));
+            }
             for _ in 1..MAX_FLOWS {
-                let mut sender = stream(&link).await;
+                let (answer, mut sender) = stream(&link).await.split();
                 sender.send(window.clone()).await.unwrap();
                 let recv = peer.accept_bidirectional_stream().await.unwrap().unwrap();
                 sender.flush().await.unwrap();
-                sender.send(window.clone()).await.unwrap();
+                send(&mut sender, window.clone()).await.unwrap();
                 assert!(sender.write_u8(42).now_or_never().is_none());
-                stalled.push((sender, recv));
+                stalled.push((sender, recv, answer));
             }
         })
         .await

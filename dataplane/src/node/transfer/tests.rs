@@ -18,8 +18,10 @@ fn quic_leaves_credit_for_all_stalled_streams_and_batched_updates() {
     let w = limits.stream_limits.max_data_bidi_remote.as_u64();
     let d = limits.max_data.as_u64();
     let count = limits.max_open_remote_bidirectional_streams.as_u64();
-    assert!(count >= 512 + count / 10);
-    assert!(d > 512 * (w + 1500) + d / 10);
+    assert_eq!((w, count, d), (5 << 20, 576, 3240 << 20));
+    assert!(count >= super::STREAMS + count / 10);
+    // Finished streams can still hold their entire window at the receiver.
+    assert!(d > count * (w + 1500) + d / 10);
     for block in [1, 10, 128, 8500, 1 << 20, 4 << 20] {
         let bytes = super::flight(block);
         let records = bytes.div_ceil(u64::from(block));
