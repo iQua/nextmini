@@ -45,6 +45,12 @@ the controller is down. They check delivery counts and recorded flow times for
 a long flow, one that ends during the outage and one inserted after reconnect.
 The suite also runs this check with lossless unicast over TCP.
 
+The four-node lossless tests run through two relays in ordinary and namespace
+mode over TCP, QUIC and TCP with max mode enabled. They check 15 overlapping
+flows, a receiver limited to 5 kB/s and a controller restart. When a relay
+dies, the sender must name the missing receiver within 15 seconds and leave
+the finish time empty.
+
 A ten-node TCP mesh must keep the same sockets across a controller restart.
 Another test blocks one node's controller traffic for 40 seconds. Pings between
 nodes must keep working. A flow inserted during the cut must start after the

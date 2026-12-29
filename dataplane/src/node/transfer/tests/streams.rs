@@ -41,6 +41,87 @@ fn outcome(done: &[u32], lost: &[u32]) -> Outcome {
     }
 }
 
+// Use the same source, hop writers and receiver as controller flows, with a
+// readable destination in place of the synthetic sink.
+async fn transfer_bytes(quic: bool) {
+    use crate::node::config::{test_identity, test_signer};
+    use crate::node::network::{flow_stream, quic};
+    use crate::node::transfer::{self, Link, link};
+    use tokio::task::JoinHandle;
+
+    async fn hop(from: usize, to: usize, quic: bool) -> (Link, JoinHandle<link::Socket>) {
+        if !quic {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let link = Link::Tcp(listener.local_addr().unwrap().to_string());
+            let accept = tokio::spawn(async move {
+                let stream = listener.accept().await.unwrap().0;
+                link::arm(&stream).unwrap();
+                link::tcp(stream)
+            });
+            return (link, accept);
+        }
+        let ca = test_signer();
+        let mut server =
+            quic::test_server(&test_identity(&ca, to), None, transfer::limits().unwrap());
+        let dial = flow_stream::dial_with(
+            server.local_addr().unwrap().to_string(),
+            transfer::WINDOW,
+            transfer::STREAMS,
+            to,
+            Some(test_identity(&ca, from).into()),
+        );
+        let accept = tokio::spawn(async move {
+            let mut conn = server.accept().await.unwrap();
+            let stream = conn.accept_bidirectional_stream().await.unwrap().unwrap();
+            link::quic(stream, None)
+        });
+        (Link::Quic(dial), accept)
+    }
+
+    let opts = Options {
+        quic,
+        ..Default::default()
+    };
+    let open = opening((5 << 20) + 17, 8500);
+    let (first, a) = hop(1, 3, quic).await;
+    let (second, b) = hop(3, 4, quic).await;
+    let (third, c) = hop(4, 2, quic).await;
+    let forward = |id, incoming: JoinHandle<link::Socket>, next, link| async move {
+        let mut socket = incoming.await.unwrap();
+        let open = Opening::read(&mut socket.0, opts.handshake).await.unwrap();
+        let dial = transfer::dial(vec![(peer(next), link)], opts);
+        relay(id, open, socket, dial, opts).await.unwrap();
+    };
+    let receiver = Actor::new(2);
+    let (sink, mut file) = duplex(64 << 10);
+    let done = receiver.register(open.key, open.total, sink).await.unwrap();
+    let receive = async {
+        let mut socket = c.await.unwrap();
+        let last = Opening::read(&mut socket.0, opts.handshake).await.unwrap();
+        assert_eq!(last.header.hops, open.header.hops - 2);
+        receiver.receive(last, socket, opts).await.unwrap();
+    };
+    let mut data = Vec::new();
+    let (result, (), (), (), count) = tokio::join!(
+        transfer::send(open, vec![(peer(3), first)], opts),
+        forward(3, a, 4, second),
+        forward(4, b, 2, third),
+        receive,
+        file.read_to_end(&mut data),
+    );
+    assert_eq!(result.unwrap(), outcome(&[2], &[]));
+    assert_eq!(done.await.unwrap().unwrap(), open.header.label);
+    assert_eq!(count.unwrap() as u64, open.total);
+    assert!(data.iter().all(|&byte| byte == 0xaa));
+}
+
+#[tokio::test]
+async fn two_relays_deliver_every_synthetic_byte_over_tcp_and_quic() {
+    for quic in [false, true] {
+        timeout(15 * SECOND, transfer_bytes(quic)).await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_quic_writer_waits_for_here_after_four_mib() {
     let opts = Options {
