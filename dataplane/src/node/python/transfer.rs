@@ -8,11 +8,13 @@ use bytes::Bytes;
 use nextmini_messages::{MAX_WIRE_ID, Protocol};
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::timeout;
 
 use crate::node::config::LocalConfig;
 use crate::node::connector::ConnectorMessage;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
+use crate::node::session::api::{LosslessRuntimeHandle, LosslessSessionHandle, SessionOutcome};
 use crate::node::session::plan::BlockPlan;
 use crate::node::session::runtime::SenderRequest;
 use crate::node::session::sender::{BlockSource, synthetic_payload_byte};
@@ -43,7 +45,7 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    pub fn start<F: Future<Output = Receipt> + Send + 'static>(
+    fn start<F: Future<Output = Receipt> + Send + 'static>(
         id: u64,
         work: impl FnOnce(mpsc::Receiver<()>) -> F,
     ) -> Self {
@@ -61,32 +63,66 @@ impl Transfer {
     }
 
     pub async fn wait(&mut self, timeout_ms: Option<u64>) -> Result<bool, String> {
-        if let Some(ms) = timeout_ms
-            && tokio::time::timeout(
-                Duration::from_millis(ms),
-                self.end.wait_for(Option::is_some),
-            )
-            .await
-            .is_err()
-        {
-            let _ = self.stop.try_send(());
-            let _ = self.end.wait_for(Option::is_some).await;
-            return Ok(false);
+        let mut end = self.end.clone();
+        let done = end.wait_for(Option::is_some);
+        tokio::pin!(done);
+        if let Some(ms) = timeout_ms {
+            if timeout(Duration::from_millis(ms), &mut done).await.is_err() {
+                let _ = self.stop.try_send(());
+                let _ = done.await;
+                return Ok(false);
+            }
+        } else {
+            let _ = done.await;
         }
-        let end = self
-            .end
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| "transfer stopped")?;
-        let receipt = end.as_ref().unwrap();
-        match &receipt.error {
-            Some(err) => Err(err.clone()),
-            None => Ok(receipt.complete),
-        }
+        let receipt = self.result().ok_or("transfer stopped")?;
+        receipt.error.map_or(Ok(receipt.complete), Err)
     }
 }
 
-pub async fn send(p: &ProcessorHandle, req: SenderRequest) -> Result<Transfer, String> {
+/// Preserve packet completion reports while coded transfers still use the session runtime.
+pub fn packet(
+    mut session: LosslessSessionHandle,
+    names: Vec<usize>,
+    buffer: Option<std::sync::Arc<tokio::sync::Mutex<Vec<u8>>>>,
+) -> Transfer {
+    let id = rand::random();
+    Transfer::start(id, move |mut stop| async move {
+        let result = tokio::select! {
+            result = session.wait_result() => result,
+            _ = stop.recv() => { session.abort(); session.wait_result().await }
+        };
+        let receivers: Vec<_> = session
+            .delivered
+            .map(|done| done.borrow().iter().copied().collect())
+            .unwrap_or_default();
+        let complete = matches!(result, Ok(SessionOutcome::Completed))
+            && names.iter().all(|n| receivers.contains(n));
+        let buffer = match buffer {
+            Some(data) => Some(Bytes::from(std::mem::take(&mut *data.lock().await))),
+            None => None,
+        };
+        Receipt {
+            complete,
+            receivers,
+            buffer,
+            error: result.err(),
+            ..Default::default()
+        }
+    })
+}
+
+pub async fn send(
+    p: &ProcessorHandle,
+    runtime: &LosslessRuntimeHandle,
+    req: SenderRequest,
+    previous: Option<oneshot::Receiver<Vec<Transfer>>>,
+) -> Result<Transfer, String> {
+    if !plain(p.config())? {
+        let names = req.receiver_ids.clone();
+        let handle = runtime.start_sender(req).await.map_err(|e| e.to_string())?;
+        return Ok(packet(handle, names, None));
+    }
     let id = rand::random();
     let flow = Packet::lossless_flow_id(req.route.src_ip, req.route.dst_ip, id);
     let key = req.session.session_id;
@@ -109,27 +145,27 @@ pub async fn send(p: &ProcessorHandle, req: SenderRequest) -> Result<Transfer, S
         (0..plan.total_blocks()).map(move |i| src.block_payload(plan.block_span(i).unwrap()));
     Ok(Transfer::start(id, move |mut stop| async move {
         let send = async {
+            if let Some(previous) = previous {
+                for mut earlier in previous.await.map_err(io::Error::other)? {
+                    let _ = earlier.wait(None).await;
+                }
+            }
             let links = transfer::dial(next, opts).await?;
             transfer::source(open, &names, links, opts, blocks).await
         };
-        let outcome = tokio::select! {
-            result = send => result,
-            _ = stop.recv() => return Receipt::default(),
-        };
-        match outcome {
-            Ok(outcome) => {
-                tracing::info!(transfer=id, done=?outcome.done, lost=?outcome.lost, "Lossless transfer ended");
-                Receipt {
-                    complete: outcome.lost.is_empty(),
-                    receivers: outcome.done.into_iter().map(|n| n as usize).collect(),
-                    ..Default::default()
+        let mut receipt = Receipt::default();
+        tokio::select! {
+            result = send => match result {
+                Ok(outcome) => {
+                    tracing::info!(transfer=id, done=?outcome.done, lost=?outcome.lost, "Lossless transfer ended");
+                    receipt.complete = outcome.lost.is_empty();
+                    receipt.receivers = outcome.done.into_iter().map(|n| n as usize).collect();
                 }
-            }
-            Err(e) => Receipt {
-                error: Some(e.to_string()),
-                ..Default::default()
+                Err(e) => receipt.error = Some(e.to_string()),
             },
+            _ = stop.recv() => {}
         }
+        receipt
     }))
 }
 
@@ -147,37 +183,35 @@ pub async fn receive(
     let actor = rx.await.map_err(|_| "connector stopped")?;
     let (sink, data) = Capture::new(synthetic);
     let memory = file.is_none();
-    let mut end = match file {
+    let end = match file {
         Some(file) => {
             actor
                 .register(key, 0, tokio::fs::File::from_std(file))
                 .await
         }
         None => actor.register(key, 0, sink).await,
-    }
-    .map_err(|e| e.to_string())?;
-    Ok(Transfer::start(
-        rand::random(),
-        move |mut stop| async move {
-            let mut receipt = Receipt::default();
-            tokio::select! {
-                result = &mut end => match result {
-                    Ok(Ok(_)) => receipt.complete = true,
-                    Ok(Err(e)) => receipt.error = Some(e.to_string()),
-                    Err(_) => {}
-                },
-                _ = stop.recv() => {
-                    drop(end);
-                    actor.sweep().await;
-                }
+    };
+    let mut end = end.map_err(|e| e.to_string())?;
+    let id = rand::random();
+    Ok(Transfer::start(id, move |mut stop| async move {
+        let mut receipt = Receipt::default();
+        tokio::select! {
+            result = &mut end => match result {
+                Ok(Ok(_)) => receipt.complete = true,
+                Ok(Err(e)) => receipt.error = Some(e.to_string()),
+                Err(_) => {}
+            },
+            _ = stop.recv() => {
+                drop(end);
+                actor.sweep().await;
             }
-            if memory && let Ok((bytes, elapsed)) = data.await {
-                receipt.buffer = Some(bytes);
-                receipt.elapsed = elapsed;
-            }
-            receipt
-        },
-    ))
+        }
+        if memory && let Ok((bytes, elapsed)) = data.await {
+            receipt.buffer = Some(bytes);
+            receipt.elapsed = elapsed;
+        }
+        receipt
+    }))
 }
 
 // The stream owns its buffer. Return the prefix on every exit, including cancellation.
@@ -192,27 +226,24 @@ struct Capture {
 impl Capture {
     fn new(expected: Option<u64>) -> (Self, oneshot::Receiver<(Bytes, Duration)>) {
         let (tx, rx) = oneshot::channel();
-        (
-            Self {
-                data: Vec::new(),
-                expected,
-                offset: 0,
-                start: None,
-                return_to: Some(tx),
-            },
-            rx,
-        )
+        let sink = Self {
+            expected,
+            return_to: Some(tx),
+            start: None,
+            offset: 0,
+            data: Vec::new(),
+        };
+        (sink, rx)
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
         let elapsed = self.start.map_or(Duration::ZERO, |t| t.elapsed());
-        let _ = self
-            .return_to
-            .take()
-            .unwrap()
-            .send((std::mem::take(&mut self.data).into(), elapsed));
+        let data = std::mem::take(&mut self.data);
+        if let Some(tx) = self.return_to.take() {
+            let _ = tx.send((data.into(), elapsed));
+        }
     }
 }
 
@@ -224,12 +255,8 @@ impl AsyncWrite for Capture {
     ) -> Poll<io::Result<usize>> {
         self.start.get_or_insert_with(Instant::now);
         if let Some(total) = self.expected {
-            if self.offset + buf.len() as u64 > total
-                || buf
-                    .iter()
-                    .zip(self.offset..)
-                    .any(|(&b, i)| b != synthetic_payload_byte(i))
-            {
+            let pattern = (self.offset..).map(synthetic_payload_byte).take(buf.len());
+            if self.offset + buf.len() as u64 > total || pattern.ne(buf.iter().copied()) {
                 return Poll::Ready(Err(io::Error::other("synthetic payload mismatch")));
             }
         } else {

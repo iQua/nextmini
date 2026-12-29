@@ -188,32 +188,14 @@ async fn run_source(
         peer_report_timeout_ms: config.lossless_runtime_config.peer_report_timeout_ms,
     };
 
+    let mut sender = transfer::send(&processors, &lossless_runtime, sender_cfg, None).await?;
+    let session_id = sender.id;
     let transfer_started_at = Instant::now();
-    if transfer::plain(&config)? {
-        let mut sender = transfer::send(&processors, sender_cfg).await?;
-        if !sender.wait(Some(harness_cfg.receive_timeout_ms)).await? {
-            let received = sender.result().unwrap().receivers;
-            let missing: Vec<_> = harness_cfg
-                .receiver_ids
-                .iter()
-                .filter(|id| !received.contains(id))
-                .collect();
-            return Err(format!(
-                "transfer {} missing receivers {missing:?}",
-                sender.id
-            ));
-        }
-    } else {
-        let mut session = lossless_runtime
-            .start_sender(sender_cfg)
-            .await
-            .map_err(|err| format!("lossless sender preflight rejected session {sid}: {err}"))?;
-        let deadline = Duration::from_millis(harness_cfg.receive_timeout_ms);
-        if tokio::time::timeout(deadline, session.wait()).await != Ok(SessionOutcome::Completed) {
-            return Err(format!(
-                "sender session {sid} did not complete successfully"
-            ));
-        }
+    if !sender.wait(Some(harness_cfg.receive_timeout_ms)).await? {
+        let delivered = sender.result().unwrap().receivers;
+        return Err(format!(
+            "transfer {session_id} incomplete, delivered to {delivered:?}"
+        ));
     }
 
     write_performance_metrics(
@@ -233,7 +215,7 @@ async fn run_source(
     info!(
         case = %harness_cfg.case_name,
         node_id = config.node_id,
-        session_id = sid,
+        session_id,
         "Integration test source finished successfully."
     );
     Ok(())
