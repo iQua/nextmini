@@ -39,6 +39,9 @@ pub(crate) async fn route(
     total: u64,
     size: usize,
 ) -> Result<(Opening, Vec<(Peer, Link)>), String> {
+    if size > wire::MAX_BLOCK as usize {
+        return Err(format!("block_size exceeds {} bytes", wire::MAX_BLOCK));
+    }
     let (reply, route) = oneshot::channel();
     let request = ConnectorMessage::RouteTransfer(flow, pin, reply);
     processors
@@ -47,8 +50,7 @@ pub(crate) async fn route(
         .await
         .map_err(|_| "connector stopped")?;
     let route = route.await.map_err(|_| "connector stopped")??;
-    let size = u32::try_from(size).map_err(|_| "block size too large")?;
-    let open = Opening::plain(route.header, route.id, key, total, size);
+    let open = Opening::plain(route.header, route.id, key, total, size as u32);
     open.check().map_err(|e| e.to_string())?;
     Ok((open, route.next))
 }

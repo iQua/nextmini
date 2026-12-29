@@ -15,7 +15,7 @@ use crate::node::route::{HopBuffer, RoutingTable};
 
 const FORM: u8 = 4;
 const MAX_TOTAL: u64 = 1 << 40;
-const MAX_BLOCK: u32 = 4 << 20;
+pub(super) const MAX_BLOCK: u32 = 4 << 20;
 const END_ROUND: u32 = u32::MAX;
 const MAX_MISSING: u32 = 1 << 16;
 
@@ -183,11 +183,8 @@ impl Record {
         r.read_exact(&mut bytes).await?;
         if block == END_ROUND {
             let (ids, _) = bytes.as_chunks::<4>();
-            if !ids.is_sorted_by(|a, b| a < b)
-                || ids
-                    .last()
-                    .is_some_and(|&n| u32::from_be_bytes(n) as usize > MAX_WIRE_ID)
-            {
+            let max = (MAX_WIRE_ID as u32).to_be_bytes();
+            if !ids.is_sorted_by(|a, b| a < b) || ids.last().is_some_and(|id| *id > max) {
                 return Err(InvalidData.into());
             }
         }

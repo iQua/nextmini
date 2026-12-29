@@ -1033,6 +1033,10 @@ mod tests {
         assert_eq!(open.header.destination, 17);
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].0.id, 2);
+        for size in [(4 << 20) + 1, usize::MAX] {
+            let error = route(table, id, None, 42, 103, size).await.err().unwrap();
+            assert!(error.contains("4194304"), "{error}");
+        }
         table.update_group_routes(17, 1, vec![]).await;
         assert!(route(table, id, None, 42, 103, 4096).await.is_err());
     }
