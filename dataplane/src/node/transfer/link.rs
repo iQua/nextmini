@@ -3,22 +3,62 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use s2n_quic::provider::limits::Limits;
+use s2n_quic::stream::{BidirectionalStream, SendStream};
 use socket2::SockRef;
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::Options;
-use crate::node::network::tcp_max;
+use crate::node::network::{flow_stream, quic::StartResult, tcp_max};
 
-pub(crate) type Socket = (OwnedReadHalf, Writer);
+pub(crate) const STREAMS: u64 = 512;
+pub(crate) const WINDOW: u32 = 5 << 20;
+pub(crate) type Socket = (Box<dyn AsyncRead + Unpin + Send>, Writer);
+type Dial = watch::Receiver<Option<flow_stream::FlowLink>>;
 
-pub(super) async fn connect(addr: &str, opts: Options) -> io::Result<Socket> {
-    let stream = timeout(opts.handshake, TcpStream::connect(addr)).await??;
-    stream.set_nodelay(true)?;
-    arm(&stream)?;
-    Ok(tcp(stream))
+pub(crate) fn limits() -> StartResult<Limits> {
+    flow_stream::limits(WINDOW, 0, STREAMS)
+}
+
+// Leave a tenth for batched stream credit, plus the 66-byte opening
+// and one unused byte. Count every 12-byte prefix even for tiny blocks.
+pub(super) fn flight(block: u32) -> u64 {
+    let block = u64::from(block);
+    let records = (u64::from(WINDOW) * 9 / 10 - 67) / (block + 12);
+    (records * block).min(4 << 20)
+}
+
+#[derive(Clone)]
+pub(crate) enum Link {
+    Tcp(String),
+    Quic(Dial),
+}
+
+pub(super) async fn connect(link: Link, opts: Options) -> io::Result<Socket> {
+    match link {
+        Link::Tcp(addr) => {
+            let stream = timeout(opts.handshake, TcpStream::connect(addr)).await??;
+            stream.set_nodelay(true)?;
+            arm(&stream)?;
+            Ok(tcp(stream))
+        }
+        Link::Quic(mut dial) => {
+            timeout(flow_stream::OPEN_TIMEOUT, async {
+                let mut link = dial
+                    .wait_for(Option::is_some)
+                    .await
+                    .map_err(io::Error::other)?
+                    .clone()
+                    .unwrap();
+                Ok(quic(link.stream().await?, Some(dial)))
+            })
+            .await?
+        }
+    }
 }
 
 pub(crate) fn arm(stream: &TcpStream) -> io::Result<()> {
@@ -28,16 +68,41 @@ pub(crate) fn arm(stream: &TcpStream) -> io::Result<()> {
 
 pub(crate) fn tcp(stream: TcpStream) -> Socket {
     let (read, write) = stream.into_split();
-    (read, Writer(Some(write)))
+    (Box::new(read), Writer::Tcp(Some(write)))
 }
 
-pub(crate) struct Writer(Option<OwnedWriteHalf>);
+pub(crate) fn quic(stream: BidirectionalStream, dial: Option<Dial>) -> Socket {
+    let (read, write) = stream.split();
+    (Box::new(read), Writer::Quic { write, _dial: dial })
+}
+
+pub(crate) enum Writer {
+    Tcp(Option<OwnedWriteHalf>),
+    // Keep the dial alive across address updates until this stream ends.
+    Quic {
+        write: SendStream,
+        _dial: Option<Dial>,
+    },
+}
+
+impl Writer {
+    fn output(&mut self) -> Pin<&mut (dyn AsyncWrite + Unpin)> {
+        match self {
+            Self::Tcp(write) => Pin::new(write.as_mut().unwrap()),
+            Self::Quic { write, .. } => Pin::new(write),
+        }
+    }
+}
 
 impl Drop for Writer {
     fn drop(&mut self) {
         // OwnedWriteHalf would issue a shutdown before the abortive close.
-        if let Some(writer) = self.0.take() {
-            writer.forget();
+        match self {
+            Self::Tcp(write) => write.take().unwrap().forget(),
+            Self::Quic { write, .. } => {
+                let _ = write.reset(1u8.into());
+                let _ = write.finish();
+            }
         }
     }
 }
@@ -48,7 +113,7 @@ impl AsyncWrite for Writer {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.0.as_mut().unwrap()).poll_write(cx, buf)
+        self.output().poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -56,7 +121,7 @@ impl AsyncWrite for Writer {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.0.as_mut().unwrap()).poll_write_vectored(cx, bufs)
+        self.output().poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -64,12 +129,13 @@ impl AsyncWrite for Writer {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.0.as_mut().unwrap()).poll_flush(cx)
+        self.output().poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let write = self.0.as_mut().unwrap();
-        SockRef::from(write.as_ref()).set_linger(None)?;
-        Pin::new(write).poll_shutdown(cx)
+        if let Self::Tcp(Some(write)) = &*self {
+            SockRef::from(write.as_ref()).set_linger(None)?;
+        }
+        self.output().poll_shutdown(cx)
     }
 }

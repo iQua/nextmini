@@ -76,7 +76,7 @@ fn socket_io(addr: SocketAddr, home: Option<Home>) -> Result<impl io::Provider> 
     }
 }
 
-pub(super) type StartResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) type StartResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 struct NodeNames;
 
@@ -224,7 +224,7 @@ impl QuicServer {
             addr.parse()?,
             self.1.clone(),
             &self.0.config.quic_congestion_control,
-            Limits::default(),
+            crate::node::transfer::limits()?,
             self.0.config.quic.as_deref(),
         )
     }
@@ -250,9 +250,17 @@ impl QuicServer {
                     .clone()
                     .handshake(stream, NetworkStream::Quic, Some(id))
                     .await?;
-                if transfer.is_none()
-                    && let Some(socket) = socket
-                {
+                if transfer.is_some() {
+                    tokio::spawn(async move {
+                        let mut pending = Handshakes::default();
+                        while let Ok(Some(stream)) = pending
+                            .accept(connection.accept_bidirectional_stream())
+                            .await
+                        {
+                            pending.spawn(peer, links.clone().transfer(stream));
+                        }
+                    });
+                } else if let Some(socket) = socket {
                     socket.established(links.processors.homes().unwrap());
                 }
                 Ok(transfer)
@@ -389,7 +397,7 @@ impl QuicWriter {
 }
 
 #[cfg(test)]
-pub(super) fn test_server(id: &QuicIdentity, socket: Option<Home>, limits: Limits) -> Server {
+pub(crate) fn test_server(id: &QuicIdentity, socket: Option<Home>, limits: Limits) -> Server {
     server(
         "127.0.0.1:0".parse().unwrap(),
         socket,

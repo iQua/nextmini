@@ -117,7 +117,7 @@ impl Actor {
         options: Options,
     ) -> io::Result<()> {
         options.check(open)?;
-        let mut up = Upstream::new(self.node, write, options);
+        let mut up = Upstream::new(self.node, open, write, options);
         let registration = self.offer(open.key, open.total).await?;
         let Registration { mut sink, mut end, .. } = up.alive(async {
             tokio::select! {
@@ -132,7 +132,7 @@ impl Actor {
                 if record.block != block {
                     return Err(ErrorKind::InvalidData.into());
                 }
-                up.bytes += record.bytes.len() as u64;
+                up.received(&record)?;
                 let mut rest = record.bytes.as_ref();
                 while !rest.is_empty() {
                     let n = sink.write(rest).await?;

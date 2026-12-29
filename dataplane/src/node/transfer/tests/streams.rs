@@ -42,6 +42,27 @@ fn outcome(done: &[u32], lost: &[u32]) -> Outcome {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_quic_writer_waits_for_here_after_four_mib() {
+    let opts = Options {
+        quic: true,
+        ..Default::default()
+    };
+    let open = opening(5 << 20, 1 << 20);
+    let (link, (mut read, mut write)) = pipe(64 << 10);
+    let task = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    Opening::read(&mut read, SECOND).await.unwrap();
+    Answer::Ready(2).write(&mut write).await.unwrap();
+    for i in 0..4 {
+        assert_eq!(Record::read(&mut read, open).await.unwrap().block, i);
+    }
+    assert!(timeout(SECOND, read.read_u8()).await.is_err());
+    Answer::Here(2, 1 << 20).write(&mut write).await.unwrap();
+    assert_eq!(Record::read(&mut read, open).await.unwrap().block, 4);
+    Answer::Done(2).write(&mut write).await.unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), outcome(&[2], &[]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
     let open = opening(64 * 1024, 1024);
     for depth in [1, 4, 16] {

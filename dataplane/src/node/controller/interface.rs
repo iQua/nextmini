@@ -994,7 +994,9 @@ mod tests {
         assert!(route(p, id, Some(20), 9, 42).await.is_err());
         assert_eq!(open.header.path, 20);
         assert_eq!(open.header.label, 99);
-        assert_eq!(via_two, [(2, link)]);
+        assert!(
+            matches!(&via_two[..], [(2, crate::node::transfer::Link::Tcp(addr))] if *addr == link)
+        );
     }
 
     #[tokio::test]

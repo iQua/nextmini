@@ -127,6 +127,16 @@ impl IncomingLinks {
         })
     }
 
+    // After the first opening a connection only carries transfers.
+    pub(super) async fn transfer(
+        self: Arc<Self>,
+        mut stream: s2n_quic::stream::BidirectionalStream,
+    ) -> io::Result<Handoff> {
+        let open = Opening::read(&mut stream, HANDSHAKE_TIMEOUT).await?;
+        let msg = ConnectorMessage::InboundTransfer(open, NetworkStream::Quic(stream));
+        handoff(&self.processors, msg).await
+    }
+
     pub(super) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         self: Arc<Self>,
         mut stream: S,

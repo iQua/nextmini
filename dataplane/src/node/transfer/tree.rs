@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -31,12 +31,31 @@ impl Hop {
     ) -> Self {
         let (records, mut queue) = mpsc::channel::<Record>(opts.queue_records);
         let (close, end) = oneshot::channel();
+        let (here, mut progress) = watch::channel(0u64);
         let failed = events.clone();
         tokio::spawn(async move {
             let send = async {
                 open.write(&mut write, opts.handshake).await?;
+                let limit = if opts.quic {
+                    super::flight(open.block_size)
+                } else {
+                    open.total
+                };
+                let mut sent = 0;
+                let mut read = 0;
                 while let Some(record) = queue.recv().await {
+                    let end = sent + record.bytes.len() as u64;
+                    if end > read + limit {
+                        read = *progress
+                            .wait_for(|n| end <= n + limit)
+                            .await
+                            .map_err(io::Error::other)?;
+                        if read > sent {
+                            return Err(ErrorKind::InvalidData.into());
+                        }
+                    }
                     record.write(&mut write).await?;
+                    sent = end;
                     if queue.is_empty() {
                         write.flush().await?;
                     }
@@ -55,9 +74,10 @@ impl Hop {
         let reader = tokio::spawn(async move {
             while let Ok(Ok(answer)) = timeout(opts.silence, Answer::read(&mut read, open)).await {
                 if let Answer::Here(node, bytes) = answer {
-                    if node != peer || bytes > open.total {
+                    if node != peer || bytes > open.total || bytes < *here.borrow() {
                         break;
                     }
+                    here.send_replace(bytes);
                 } else if events.send((slot, Some(answer))).await.is_err() {
                     break;
                 }

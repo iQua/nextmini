@@ -542,6 +542,11 @@ async fn opening_burst(protocol: Protocol) {
                 let mut stream = conn.open_bidirectional_stream().await.unwrap();
                 open.write(&mut stream, WAIT).await.unwrap();
                 held.push(Box::new(stream));
+                let mut second = conn.open_bidirectional_stream().await.unwrap();
+                let mut again = open;
+                again.key += 1000;
+                again.write(&mut second, WAIT).await.unwrap();
+                held.push(Box::new(second));
             } else {
                 let mut stream = TcpStream::connect(to.addr).await.unwrap();
                 open.write(&mut stream, WAIT).await.unwrap();

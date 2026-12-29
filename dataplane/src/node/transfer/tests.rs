@@ -11,6 +11,38 @@ use crate::node::network::tcp_max;
 const SECOND: Duration = Duration::from_secs(1);
 const IPS: u128 = 0xc0a8_0001_c0a8_0002_0000_0000_0000_0000;
 
+#[test]
+fn quic_leaves_credit_for_all_stalled_streams_and_batched_updates() {
+    let limits = super::limits().unwrap().advertised_flow_control_limits();
+    let w = limits.stream_limits.max_data_bidi_remote.as_u64();
+    let d = limits.max_data.as_u64();
+    let count = limits.max_open_remote_bidirectional_streams.as_u64();
+    assert!(count >= 512 + count / 10);
+    assert!(d > 512 * (w + 1500) + d / 10);
+    for block in [1, 10, 128, 8500, 1 << 20, 4 << 20] {
+        let bytes = super::flight(block);
+        let records = bytes.div_ceil(u64::from(block));
+        assert!((u64::from(block)..=4 << 20).contains(&bytes));
+        assert!(66 + bytes + records * 12 + w / 10 < w);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_unanswered_dials_cost_one_timeout() {
+    let (_pending, link) = tokio::sync::watch::channel(None);
+    let next = (2..=4)
+        .map(|i| (i, super::Link::Quic(link.clone())))
+        .collect();
+    let start = tokio::time::Instant::now();
+    assert!(
+        super::dial(next, Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!((10 * SECOND..11 * SECOND).contains(&start.elapsed()));
+}
+
 fn opening(total: u64, block_size: u32) -> Opening {
     Opening::plain(
         TEST_HEADER,

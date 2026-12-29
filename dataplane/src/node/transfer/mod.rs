@@ -11,6 +11,7 @@ use std::io::{self, ErrorKind};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::future::join_all;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout, timeout_at};
@@ -18,7 +19,8 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout, t
 use crate::node::FlowId;
 use crate::node::connector::ConnectorMessage;
 use crate::node::processor::ProcessorHandle;
-pub(crate) use link::{arm, tcp};
+use link::flight;
+pub(crate) use link::{Link, STREAMS, WINDOW, arm, limits, quic, tcp};
 use tree::Tree;
 pub(crate) use wire::Opening;
 use wire::{Answer, Record};
@@ -26,7 +28,7 @@ use wire::{Answer, Record};
 pub struct Route {
     pub header: crate::node::header::Header,
     pub id: FlowId,
-    pub next: Vec<(u32, String)>,
+    pub(crate) next: Vec<(u32, Link)>,
 }
 
 pub(crate) async fn route(
@@ -35,7 +37,7 @@ pub(crate) async fn route(
     pin: Option<usize>,
     key: u64,
     total: u64,
-) -> Result<(Opening, Vec<(u32, String)>), String> {
+) -> Result<(Opening, Vec<(u32, Link)>), String> {
     let (reply, route) = oneshot::channel();
     let request = ConnectorMessage::RouteTransfer(flow, pin, reply);
     processors
@@ -57,22 +59,22 @@ pub(crate) async fn route(
 const MAX_RECEIVERS: usize = 1024;
 
 pub(crate) async fn dial(
-    next: Vec<(u32, String)>,
+    next: Vec<(u32, Link)>,
     opts: Options,
 ) -> io::Result<Vec<(u32, link::Socket)>> {
-    let mut connected = Vec::new();
-    for (peer, addr) in next {
-        match link::connect(&addr, opts).await {
-            Ok(pair) => connected.push((peer, pair)),
-            Err(error) => tracing::warn!(peer, %addr, %error, "Failed to open transfer hop"),
+    let dials = next.into_iter().map(|(peer, link)| async move {
+        match link::connect(link, opts).await {
+            Ok(pair) => return Some((peer, pair)),
+            Err(error) => tracing::warn!(peer, %error, "Failed to open transfer hop"),
         }
-    }
-    Ok(connected)
+        None
+    });
+    Ok(join_all(dials).await.into_iter().flatten().collect())
 }
 
 pub(crate) async fn send(
     open: Opening,
-    next: Vec<(u32, String)>,
+    next: Vec<(u32, Link)>,
     opts: Options,
 ) -> io::Result<Outcome> {
     let links = dial(next, opts).await?;
@@ -88,6 +90,7 @@ pub(crate) async fn send(
 
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
+    pub quic: bool,
     pub queue_records: usize,
     pub handshake: Duration,
     pub here: Duration,
@@ -98,6 +101,7 @@ pub(crate) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            quic: false,
             queue_records: 4,
             handshake: Duration::from_secs(5),
             here: Duration::from_secs(1),
@@ -195,6 +199,7 @@ where
 struct Upstream {
     node: u32,
     bytes: u64,
+    quarter: u64,
     ticks: Interval,
     answers: mpsc::Sender<Answer>,
 }
@@ -205,7 +210,12 @@ fn report(tx: &mpsc::Sender<Answer>, answer: Answer) -> io::Result<()> {
 }
 
 impl Upstream {
-    fn new(node: u32, mut w: impl AsyncWrite + Unpin + Send + 'static, opts: Options) -> Self {
+    fn new(
+        node: u32,
+        open: Opening,
+        mut w: impl AsyncWrite + Unpin + Send + 'static,
+        opts: Options,
+    ) -> Self {
         let (answers, mut rx) = mpsc::channel::<Answer>(2 * MAX_RECEIVERS + 16);
         tokio::spawn(async move {
             let mut done = false;
@@ -228,6 +238,11 @@ impl Upstream {
         Self {
             node,
             bytes: 0,
+            quarter: if opts.quic {
+                flight(open.block_size) / 4
+            } else {
+                u64::MAX
+            },
             ticks,
             answers,
         }
@@ -235,6 +250,15 @@ impl Upstream {
 
     fn here(&self) -> io::Result<()> {
         report(&self.answers, Answer::Here(self.node, self.bytes))
+    }
+
+    fn received(&mut self, record: &Record) -> io::Result<()> {
+        let before = self.bytes;
+        self.bytes += record.bytes.len() as u64;
+        if self.bytes / self.quarter != before / self.quarter {
+            self.here()?;
+        }
+        Ok(())
     }
 
     async fn alive<T>(&mut self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
@@ -268,7 +292,7 @@ where
     if !open.header.advance() {
         return Err(ErrorKind::InvalidData.into());
     }
-    let mut up = Upstream::new(node, write, options);
+    let mut up = Upstream::new(node, open, write, options);
     let next = up.alive(next).await?;
     let mut tree = Tree::new(open, next, options, Some(up.answers.clone()));
     for block in 0..open.blocks() {
@@ -282,7 +306,7 @@ where
         if block == 0 {
             tree.start();
         }
-        up.bytes += record.bytes.len() as u64;
+        up.received(&record)?;
         up.alive(tree.send(record)).await?;
     }
     up.alive(tree.finish()).await
