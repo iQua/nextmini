@@ -77,7 +77,7 @@ def test_the_max_port_is_open_only_in_max_mode(protocol, listens):
             assert bool(host.run("ss", "-Hlnt", "sport", "=", f":{MAX_PORT}")) == listens
 
 
-def check_lossless_used_shared_links(net, max_node):
+def check_lossless_skipped_max_port(net, max_node):
     def max_connections(host):
         return host.run("ss", "-Htn", "state", "established", "dport", "=", f":{net.max_port}")
 
@@ -89,7 +89,7 @@ def check_lossless_used_shared_links(net, max_node):
 
 def test_max_receiver_completes_lossless_unicast(monkeypatch):
     monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.setenv("RUST_LOG", "info,nextmini::node::session::receiver=debug")
+    monkeypatch.setenv("RUST_LOG", "info")
     modes = ("normal", "normal", "max")
     with Nextmini("tcp", 3, modes=modes, flow_transport="lossless_unicast") as net:
         size = 8_500_001
@@ -103,7 +103,7 @@ def test_max_receiver_completes_lossless_unicast(monkeypatch):
             lambda: net.query("SELECT count(*) FROM flows WHERE is_finished AND start_time IS NOT NULL") == "1",
             "sender finish",
         )
-        check_lossless_used_shared_links(net, 2)
+        check_lossless_skipped_max_port(net, 2)
 
 
 def test_max_source_delivers_lossless_over_two_trees(tmp_path):
@@ -142,4 +142,4 @@ edges = [[1, 3], [3, 4], [3, 5]]
         for receiver in (4, 5):
             data = (tmp_path / f"receiver-{receiver}.bin").read_bytes()
             assert hashlib.sha256(data).digest() == digest
-        check_lossless_used_shared_links(net, 0)
+        check_lossless_skipped_max_port(net, 0)

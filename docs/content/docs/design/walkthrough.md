@@ -1320,7 +1320,7 @@ rg -n 'process_run|send_run|write_run|RunFinder|try_reserve_many' dataplane/src/
 
 - The Max mode connector (`connector.rs`) assigns packets and incoming connections to flows. Each flow has a task that owns its connections, so the connector never waits for a node that is down. A relay's task joins two connections. The rules for closing them are under [Max mode](/docs/design/dataplane#max-mode).
 - Each endpoint of a controller-installed TCP flow runs in its own Tokio task.
-- Lossless runtime tracks session actors and reacts to topology readiness.
+- After topology readiness, the connector opens streams for controller-managed lossless flows. The session runtime handles Python transfers and file examples.
 
 #### User-space TCP
 
@@ -1363,7 +1363,13 @@ and their lockfile checksums against the same revision. Record the new
 revision in `tcp/README.md` and run the workspace tests, including the
 virtual-time recovery tests in `tcp/tests/`.
 
-#### Lossless runtime
+#### Controller-managed lossless flows
+
+1. In `controller/lossless_unicast.rs`, both endpoints receive the same `Flow`. They derive a lookup key from the controller ID, endpoints and length specification. For a duration they round the product of seconds and bytes per second.
+2. The receiver registers the key and byte count with `transfer/actor.rs`. The source uses a fresh transfer number and the connector's existing route table to open a [form 4 stream](/docs/design/dataplane#lossless-transfer-streams). It sends the same buffer of `0xaa` bytes repeatedly and trims the final record.
+3. In `transfer/tree.rs`, writers obtain byte grants from one task per rate-limited neighbor. The scheduler and flow weights have no effect. The sender reports a finish only after `Done`. A lost receiver leaves the database row unfinished.
+
+#### Packet sessions
 
 Start with `dataplane/src/node/session/runtime.rs`. The runtime owns the active sessions and delivers control and data to their respective inboxes. In both normal and max mode, lossless frames travel over the shared packet links.
 
@@ -1374,7 +1380,7 @@ pub struct TransportRoute {
 }
 ```
 
-1. In `controller/lossless_unicast.rs`, both endpoints derive the same 64-bit session ID from the controller flow. The sender uses both user-space addresses and that ID to pin the route and set the scheduler weight.
+1. For a Python transfer the source and receivers derive the same session ID from the source node and group.
 2. In `session/control.rs`, `FrameRoute` adds the session ID and an optional tree to the addresses. `build_block_packet` encodes the block directly into a frame. `build_control_packet` clears the tree so that control frames take the main link.
 3. In `route.rs`, the source chooses the path and sets the [link header](/docs/design/dataplane#link-records) kind to `0x88B5` and label to the session ID. A relay follows that path over the same link scope. Each processor uses the path endpoints and label to reconstruct the flow ID before scheduling.
 4. At a member, `Processor::send_packet` passes the frame bytes and source node ID to the runtime. The runtime checks the session ID in the frame against the label. If the runtime is absent the processor drops the frame. It never passes it to TUN, a Python packet receiver or user-space TCP.

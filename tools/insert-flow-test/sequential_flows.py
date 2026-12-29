@@ -11,8 +11,9 @@ import psycopg2
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
-from rich.text import Text
 from rich.live import Live
+
+FLOW_TIMEOUT = 60
 
 
 class FlowDatabase:
@@ -172,139 +173,47 @@ def display_flows(flows: List[Tuple], console: Console) -> Table:
     return table
 
 
+def wait_for_flow(db: FlowDatabase, flow_id: int, console: Console) -> bool:
+    # Failed flows stay unfinished in the database. Bound each wait independently.
+    start = time.monotonic()
+    with Live(console=console, refresh_per_second=2) as live:
+        while True:
+            if db.is_flow_finished(flow_id):
+                return True
+            elapsed = time.monotonic() - start
+            if elapsed >= FLOW_TIMEOUT:
+                return False
+            table = display_flows(db.get_all_flows(), console)
+            live.update(Panel.fit(
+                table, title=f"Waiting for flow {flow_id}", subtitle=f"Elapsed: {elapsed:.2f}s"
+            ))
+            time.sleep(min(0.5, FLOW_TIMEOUT - elapsed))
+
+
 def main():
     console = Console()
     db = FlowDatabase()
+    try:
+        console.clear()
+        console.print(Panel("Sequential Flow Test: node1->node2", style="bold green"))
+        console.print("The second flow starts after the first finishes.\n")
+        for size in (2_000_000_000, 3_000_000_000):
+            flow_id = db.insert_flow(**create_flow(1, 2, flow_len=size))
+            if not flow_id:
+                console.print("[bold red]Failed to insert flow.[/bold red]")
+                return 1
 
-    # Clear the console and show header
-    console.clear()
-    console.print(Panel("Sequential Flow Test: node1->node2", style="bold green"))
-    console.print("This script will insert two flows from node1 to node2 sequentially.\n")
-    console.print("First flow will be inserted immediately.\n")
-    console.print("Second flow will be inserted immediately after the first flow completes.\n")
+            console.print(f"Inserted flow {flow_id} from node 1 to node 2 ({size:,} bytes).")
+            if not wait_for_flow(db, flow_id, console):
+                console.print(f"[bold red]Flow {flow_id} did not finish within {FLOW_TIMEOUT} seconds.[/bold red]")
+                return 1
+            console.print(f"[bold green]Flow {flow_id} completed.[/bold green]")
 
-    # Define flow parameters - small enough to complete quickly
-    flow1_params = create_flow(
-        src_node_id=1,
-        dst_node_id=2,
-        is_bytes=True,
-        flow_len=2000000000,  # 2MB
-        flow_weight=1
-    )
-
-    # Insert the first flow
-    flow1_id = db.insert_flow(**flow1_params)
-
-    if not flow1_id:
-        console.print("\n[bold red]Failed to insert the first flow![/bold red]")
+        console.print(Panel.fit(display_flows(db.get_all_flows(), console), title="Final Flow Status"))
+        return 0
+    finally:
         db.close()
-        return
-
-    console.print(f"\n[bold green]First flow inserted with ID: {flow1_id}[/bold green]")
-    console.print(f"Source: 1 → Destination: 2")
-    console.print(f"Type: {flow1_params['flow_len_type']}, Size: {flow1_params['flow_len_bytes']} bytes")
-
-    # Wait for the first flow to complete while showing status
-    console.print("\n[bold yellow]Waiting for the first flow to complete...[/bold yellow]")
-
-    with Live(console=console, refresh_per_second=2) as live:
-        is_finished = False
-        start_time = time.time()
-        poll_interval = 0.5  # seconds
-
-        while not is_finished:
-            # Check if flow is finished
-            is_finished = db.is_flow_finished(flow1_id)
-
-            # Update display
-            flows = db.get_all_flows()
-            table = display_flows(flows, console)
-
-            elapsed = time.time() - start_time
-            status_text = Text()
-            status_text.append(f"Waiting for flow {flow1_id} to complete...\n", style="bold yellow")
-            status_text.append(f"Elapsed time: {elapsed:.2f} seconds\n", style="dim")
-
-            # Combine into a renderable group
-            live.update(Panel.fit(table, title=f"Flow Status (Updated: {time.strftime('%H:%M:%S')})",
-                              subtitle=f"Elapsed: {elapsed:.2f}s"))
-
-            if is_finished:
-                break
-
-            time.sleep(poll_interval)
-
-    # First flow is now complete
-    console.print(f"\n[bold green]First flow (ID: {flow1_id}) has completed![/bold green]")
-    console.print("\n[bold yellow]Inserting the second flow immediately...[/bold yellow]")
-
-    # Insert the second flow with the same parameters but a different size
-    flow2_params = create_flow(
-        src_node_id=1,
-        dst_node_id=2,
-        is_bytes=True,
-        flow_len=3000000000,  # (slightly different from first flow)
-        flow_weight=1
-    )
-
-    flow2_id = db.insert_flow(**flow2_params)
-
-    if not flow2_id:
-        console.print("\n[bold red]Failed to insert the second flow![/bold red]")
-        db.close()
-        return
-
-    console.print(f"\n[bold green]Second flow inserted with ID: {flow2_id}[/bold green]")
-    console.print(f"Source: 1 → Destination: 2")
-    console.print(f"Type: {flow2_params['flow_len_type']}, Size: {flow2_params['flow_len_bytes']} bytes")
-
-    # Monitor the second flow
-    console.print("\n[bold yellow]Monitoring the second flow...[/bold yellow]")
-
-    with Live(console=console, refresh_per_second=2) as live:
-        is_finished = False
-        start_time = time.time()
-        timeout = 60  # seconds
-        poll_interval = 0.5  # seconds
-
-        while not is_finished and (time.time() - start_time < timeout):
-            # Check if flow is finished
-            is_finished = db.is_flow_finished(flow2_id)
-
-            # Update display
-            flows = db.get_all_flows()
-            table = display_flows(flows, console)
-
-            elapsed = time.time() - start_time
-            status_text = Text()
-            status_text.append(f"Monitoring flow {flow2_id}...\n", style="bold yellow")
-            status_text.append(f"Elapsed time: {elapsed:.2f} seconds\n", style="dim")
-
-            # Combine into a renderable group
-            live.update(Panel.fit(table, title=f"Flow Status (Updated: {time.strftime('%H:%M:%S')})",
-                              subtitle=f"Elapsed: {elapsed:.2f}s"))
-
-            if is_finished:
-                break
-
-            time.sleep(poll_interval)
-
-    # Final status report
-    if is_finished:
-        console.print(f"\n[bold green]Second flow (ID: {flow2_id}) has completed successfully![/bold green]")
-    else:
-        console.print(f"\n[bold red]Second flow (ID: {flow2_id}) did not complete within the timeout period![/bold red]")
-        console.print("[bold yellow]This may indicate a problem with sequential flows between the same nodes.[/bold yellow]")
-
-    # Display all flows one last time
-    flows = db.get_all_flows()
-    final_table = display_flows(flows, console)
-    console.print(Panel.fit(final_table, title="Final Flow Status"))
-
-    # Clean up
-    db.close()
-    console.print("\n[dim]Test completed. Database connection closed.[/dim]")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

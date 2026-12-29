@@ -3,7 +3,11 @@ title: "Lossless Session Configuration"
 description: "Configure block transfers, forward error correction and Cloudcast striping."
 ---
 
-Lossless transfers always use the shared packet links. Senders, receivers and relays can each use normal or max mode.
+Controller flows with `flow_transport = "lossless_unicast"` use one [transfer stream](/docs/design/dataplane#lossless-transfer-streams) per hop over TCP or QUIC. Each flow has one receiver and one path. On TCP the sender, receiver and relays can each use normal or max mode.
+
+These flows use `default_block_size`, `queue_records`, `ready_grace_ms` and `data_bucket`. An explicit `flow_rate` replaces `data_bucket` with a per-flow bucket that starts with two seconds of credit. The other session settings, including `peer_report_timeout_ms`, have no effect on transfer streams.
+
+Python sends, the namespace file example, multiple receivers, FEC and Cloudcast still use packet sessions. The session protocol below applies to those transfers.
 
 Set these options in the dataplane's `[lossless_runtime_config]` table. Fields that you leave out, or the whole table, use the defaults below.
 
@@ -12,6 +16,7 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 | Field | Default | Description |
 |-------|---------|-------------|
 | `default_block_size` | `8500` | Block size in bytes for controller-managed transfers. |
+| `queue_records` | `4` | Records queued per outgoing transfer stream at a source or relay. Set an integer from 1 through 256. A full queue makes the producer wait. |
 | `session_mode` | `"plain"` | Cloudcast (`"cloudcast"`) stripes plain blocks across trees. With `"plain"` or `"fec"`, the `fec_enabled` flag selects the wire mode. |
 | `data_bucket` | Omitted | Optional pacing table with `rate` in bytes per second and `bucket_size` in bytes. |
 | `ready_grace_ms` | `15000` | Maximum time in milliseconds to wait for configured receivers to send `Ready`. |
@@ -25,7 +30,9 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 
 ## Block size limits
 
-The sender checks the configured block size at session start, even if the entire object is smaller than one block. A block must contain at least one byte. If the size is too large, the error gives the maximum for the selected mode.
+On a transfer stream the block size is 1 byte through 4 MiB. The total is at most 1 TiB and must fit in 4,294,967,295 blocks. A short final block carries only the remaining bytes.
+
+For packet sessions, the sender checks the configured block size at session start, even if the entire object is smaller than one block. A block must contain at least one byte. If the size is too large, the error gives the maximum for the selected mode.
 
 - Plain and Cloudcast send one block per packet. The limit is 65,451 bytes per block.
 - FEC sends one symbol per packet. Each symbol can carry up to 65,443 bytes, so the maximum block size is 65,443 times `fec_default_symbols_per_block`. With two source symbols, the limit is 130,886 bytes.
@@ -34,7 +41,7 @@ The encoded frame limit is 65,479 bytes, including 28 bytes for a plain block he
 
 ## Example
 
-To use FEC on a single tree, enable it on the sender and receivers. This example paces the sender at 50 million bytes per second. A controller-managed unicast flow with an explicit `flow_rate` uses that rate in place of `data_bucket`.
+To use FEC on a single tree in a packet session, enable it on the sender and receivers. This example paces the sender at 50 million bytes per second.
 
 ```toml
 [lossless_runtime_config]

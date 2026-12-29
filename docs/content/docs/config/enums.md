@@ -20,7 +20,7 @@ Transport for controller-managed flows.
 | Value | Description |
 |-------|-------------|
 | `tcp` | TCP-based flow transport (default). |
-| `lossless_unicast` | Lossless unicast with chunking and pacing. |
+| `lossless_unicast` | Controller-managed transfer on a dedicated TCP or QUIC stream at each hop. |
 
 ## SchedulingDiscipline
 

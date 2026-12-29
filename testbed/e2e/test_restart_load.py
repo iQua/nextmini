@@ -21,6 +21,7 @@ def received_sizes(receiver, lossless):
     if not lossless:
         return sorted(map(int, re.findall(r"User-space TCP server received (\d+) bytes", log)))
 
+    # The receiver logs this only after consuming every record. Failed flows have no finish time.
     return sorted(map(int, re.findall(r"Lossless transfer received .*?total_bytes=(\d+)", log)))
 
 
@@ -101,7 +102,7 @@ def exercise_flows(net):
 def test_controller_restart_under_load(protocol, flow_transport, monkeypatch):
     if flow_transport == "lossless_unicast":
         monkeypatch.setenv("NO_COLOR", "1")
-        monkeypatch.setenv("RUST_LOG", "info,nextmini::node::session::receiver=debug")
+        monkeypatch.setenv("RUST_LOG", "info")
     with (
         Nextmini(protocol, 3, delay_ms=2, flow_transport=flow_transport) as net,
         ThreadPoolExecutor(max_workers=1) as pool,
