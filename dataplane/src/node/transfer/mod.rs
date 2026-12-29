@@ -123,9 +123,7 @@ impl Options {
 
     fn check(self, open: Opening) -> io::Result<()> {
         open.check()?;
-        if open.symbols != 1
-            || open.trees != 1
-            || !(1..=256).contains(&self.queue_records)
+        if !(1..=256).contains(&self.queue_records)
             || self.here.is_zero()
             || self.here >= self.silence
         {
@@ -370,21 +368,54 @@ where
     let answers = up.answers.clone();
     let relay = tree.connected();
     let first = up.read(&mut tree, &mut read, open);
+    let mut joined = None;
     let (mut sink, first) = if let Some(actor) = local {
-        actor.admit(open, first, &answers, relay).await?
+        if open.striped() {
+            joined = Some(actor.join(open, &answers, options.silence).await?);
+            (None, first.await?)
+        } else {
+            actor.admit(open, first, &answers, relay).await?
+        }
     } else {
         (None, first.await?)
     };
     let Some(first) = first else { return Ok(()) };
-    if open.group() {
-        if first.block != u32::MAX {
+    if open.roster() {
+        if first.block != u32::MAX || first.bytes.is_empty() {
             return Err(ErrorKind::InvalidData.into());
         }
         tree.ready.retain(|node, _| first.includes(*node));
     }
+    tree.start(open);
+    if open.striped() {
+        if !first.includes(node) {
+            joined = None;
+        }
+        let mut record = first;
+        loop {
+            if let Some(inbox) = &joined
+                && up
+                    .alive(async { Ok(inbox.send(actor::Input::Data(record.clone())).await) })
+                    .await?
+                    .is_err()
+            {
+                joined = None;
+            }
+            tree.local = joined.is_some();
+            if record.block != u32::MAX || record.bytes.is_empty() {
+                up.alive(tree.send(record)).await?;
+            }
+            let Some(next) = up.read(&mut tree, &mut read, open).await? else {
+                return Ok(());
+            };
+            if next.block == u32::MAX && !next.bytes.is_empty() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            record = next;
+        }
+    }
     let mut data = (!open.group()).then_some(first);
     tree.local = sink.is_some();
-    tree.start(open);
     for block in 0..open.blocks() {
         let record = if let Some(first) = data.take() {
             first

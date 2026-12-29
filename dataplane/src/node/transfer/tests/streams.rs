@@ -1302,3 +1302,5 @@ async fn a_coded_writer_counts_tail_padding_and_repairs_beyond_the_object_length
         }
     }
 }
+
+mod joined;

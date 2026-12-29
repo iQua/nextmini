@@ -1,4 +1,6 @@
-use std::collections::VecDeque;
+mod collect;
+pub(super) use collect::Input;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, ErrorKind};
 
 use futures_util::FutureExt;
@@ -18,6 +20,12 @@ pub(super) struct Registration {
 
 enum Request {
     Sweep,
+    Join(
+        Actor,
+        Opening,
+        std::time::Duration,
+        oneshot::Sender<mpsc::Sender<Input>>,
+    ),
     Register(u64, Registration),
     Restore(u64, Registration),
     Open(u64, u64, oneshot::Sender<Registration>),
@@ -35,12 +43,45 @@ impl Actor {
         tokio::spawn(async move {
             let mut waiting = VecDeque::<(u64, Registration)>::new();
             let mut pending = VecDeque::<(u64, u64, oneshot::Sender<Registration>)>::new();
+            let mut active = HashMap::<_, (Opening, BTreeSet<u32>, mpsc::WeakSender<Input>)>::new();
             'requests: while let Some(request) = rx.recv().await {
                 waiting.retain(|(_, reg)| !reg.end.is_closed());
                 pending.retain(|(_, _, tx)| !tx.is_closed());
+                let request = if let Request::Join(actor, open, silence, reply) = request {
+                    active.retain(|_, (_, _, tx)| tx.strong_count() > 0);
+                    let key = (open.key, open.header.label);
+                    let path = open.header.path;
+                    if let Some((first, paths, tx)) = active.get_mut(&key)
+                        && let Some(tx) = tx.upgrade()
+                    {
+                        let mut normalized = open;
+                        normalized.header.path = first.header.path;
+                        normalized.header.hops = first.header.hops;
+                        if *first == normalized
+                            && paths.len() < open.trees as usize
+                            && paths.insert(path)
+                        {
+                            let _ = reply.send(tx);
+                        }
+                        continue;
+                    }
+                    if active.len() >= MAX_PENDING {
+                        continue;
+                    }
+                    let (tx, rx) = mpsc::channel(1);
+                    active.insert(key, (open, BTreeSet::from([path]), tx.downgrade()));
+                    if reply.send(tx).is_err() {
+                        continue;
+                    }
+                    let (offer, matched) = oneshot::channel();
+                    tokio::spawn(collect::run(actor, open, silence, rx, matched));
+                    Request::Open(open.key, open.total, offer)
+                } else {
+                    request
+                };
                 let restored = matches!(request, Request::Restore(..));
                 match request {
-                    Request::Sweep => {}
+                    Request::Sweep | Request::Join(..) => {}
                     Request::Register(key, mut reg) | Request::Restore(key, mut reg) => {
                         if reg.end.is_closed() {
                             continue;
@@ -115,6 +156,25 @@ impl Actor {
             .await
             .map_err(|_| ErrorKind::BrokenPipe)?;
         Ok(rx)
+    }
+
+    pub(super) async fn join(
+        &self,
+        open: Opening,
+        up: &mpsc::Sender<Answer>,
+        silence: std::time::Duration,
+    ) -> io::Result<mpsc::Sender<Input>> {
+        let (tx, rx) = oneshot::channel();
+        self.requests
+            .send(Request::Join(self.clone(), open, silence, tx))
+            .await
+            .map_err(|_| ErrorKind::BrokenPipe)?;
+        let inbox = rx.await.map_err(|_| ErrorKind::ConnectionRefused)?;
+        inbox
+            .send(Input::Path(up.downgrade()))
+            .await
+            .map_err(|_| ErrorKind::BrokenPipe)?;
+        Ok(inbox)
     }
 
     /// A receiver can join while children are already answering on this hop.

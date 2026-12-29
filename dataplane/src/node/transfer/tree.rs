@@ -90,7 +90,7 @@ impl Hop {
             };
             let send = async {
                 open.write(&mut write, opts.handshake).await?;
-                if open.group() {
+                if open.roster() {
                     let names = queue.recv().await.ok_or(ErrorKind::BrokenPipe)?;
                     Record::write_many(&[names], &mut write).await?;
                     write.flush().await?;
@@ -251,7 +251,7 @@ impl Tree {
         for (i, hop) in self.hops.iter_mut().enumerate() {
             if !self.ready.values().any(|&slot| slot == i) {
                 *hop = None;
-            } else if open.group()
+            } else if open.roster()
                 && let Some(hop) = hop
             {
                 // The queue is empty until this point. Confirm exactly which Ready
@@ -349,7 +349,7 @@ impl Tree {
             if let Some(Ok(())) = self.serve(tx.send(record.clone())).await?
                 && let Some(hop) = &mut self.hops[i]
             {
-                hop.sent_last = record.block + 1 == self.blocks;
+                hop.sent_last = record.block.checked_add(1) == Some(self.blocks);
             }
         }
         Ok(())

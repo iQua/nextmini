@@ -17,7 +17,7 @@ const FORM: u8 = 4;
 const MAX_TOTAL: u64 = 1 << 40;
 pub(super) const MAX_BLOCK: u32 = 4 << 20;
 const END_ROUND: u32 = u32::MAX;
-const MAX_MISSING: u32 = 1 << 16;
+pub(super) const MAX_MISSING: u32 = 1 << 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Opening {
@@ -31,6 +31,14 @@ pub struct Opening {
 }
 
 impl Opening {
+    pub fn striped(self) -> bool {
+        self.symbols > 1 || self.trees > 1
+    }
+
+    pub fn roster(self) -> bool {
+        self.group() || self.striped()
+    }
+
     pub fn group(self) -> bool {
         self.header.path as usize >= nextmini_messages::FIRST_TREE_PATH
     }
@@ -188,7 +196,7 @@ impl Record {
         let (block, symbol, len) = (fields.get_u32(), fields.get_u32(), fields.get_u32());
         let valid = if block == END_ROUND {
             (open.symbols > 1 && len == 0)
-                || (open.group()
+                || (open.roster()
                     && symbol == 0
                     && len.is_multiple_of(4)
                     && (1..=super::MAX_RECEIVERS as u32).contains(&(len / 4)))
