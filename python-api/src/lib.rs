@@ -44,6 +44,7 @@ type Snapshot = (Transfer, Option<Receipt>);
 
 enum Request {
     Store(Transfer, Option<Order>),
+    Waited(u64),
     Lookup(u64, bool, oneshot::Sender<Option<Snapshot>>),
 }
 
@@ -54,6 +55,7 @@ impl SessionRegistry {
     fn new() -> Self {
         let (tx, mut rx) = mpsc::channel(64);
         tokio::spawn(async move {
+            let mut recent = VecDeque::new();
             let mut sessions = VecDeque::<(Option<u64>, Transfer)>::new();
             while let Some(request) = rx.recv().await {
                 match request {
@@ -68,26 +70,36 @@ impl SessionRegistry {
                             let _ = start.send(earlier);
                             key
                         });
-                        // Keep recent outcomes, pending transfers and all unconsumed data.
-                        if sessions.len() >= 1024
-                            && let Some(i) = sessions
-                                .iter()
-                                .position(|(_, s)| s.result().is_some_and(|r| r.buffer.is_none()))
-                        {
-                            sessions.remove(i);
-                        }
                         sessions.push_back((key, t));
+                    }
+                    Request::Waited(id) => {
+                        // Pending results and unconsumed buffers stay in sessions.
+                        if let Some(i) = sessions.iter().position(|(_, t)| t.id == id)
+                            && sessions[i].1.result().is_some_and(|r| r.buffer.is_none())
+                        {
+                            recent.push_back(sessions.remove(i).unwrap().1);
+                            if recent.len() > 1024 {
+                                recent.pop_front();
+                            }
+                        }
                     }
                     Request::Lookup(id, consume, reply) => {
                         let found = sessions.iter().position(|(_, t)| t.id == id);
-                        let snapshot = found.map(|i| {
-                            let t = sessions[i].1.clone();
-                            let result = t.result();
-                            if consume && result.as_ref().is_some_and(|r| r.buffer.is_some()) {
-                                sessions.remove(i);
-                            }
-                            (t, result)
-                        });
+                        let snapshot = found
+                            .map(|i| {
+                                let t = sessions[i].1.clone();
+                                let result = t.result();
+                                if consume && result.as_ref().is_some_and(|r| r.buffer.is_some()) {
+                                    sessions.remove(i);
+                                }
+                                (t, result)
+                            })
+                            .or_else(|| {
+                                recent
+                                    .iter()
+                                    .find(|t| t.id == id)
+                                    .map(|t| (t.clone(), t.result()))
+                            });
                         let _ = reply.send(snapshot);
                     }
                 }
@@ -115,7 +127,9 @@ impl SessionRegistry {
         let Some((session, _)) = self.get(id, false).await else {
             return Ok(false);
         };
-        session.wait(ms).await.map_err(PyRuntimeError::new_err)
+        let result = session.wait(ms).await;
+        let _ = self.0.send(Request::Waited(id)).await;
+        result.map_err(PyRuntimeError::new_err)
     }
 
     async fn result(&self, id: u64, consume: bool) -> PyResult<Receipt> {
@@ -1057,6 +1071,49 @@ mod file_source_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_registry_keeps_every_unwaited_result_and_the_last_1024_waited_results() {
+        let processors = ProcessorHandle::new(LocalConfig {
+            node_id: 1,
+            n_nodes: 2,
+            num_packet_processors: 1,
+            ..Default::default()
+        });
+        let sessions = SessionRegistry::new();
+        let path = std::env::temp_dir().join(format!("nextmini-registry-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let buffered = transfer::receive(&processors, 1, None, None).await.unwrap();
+        let buffered = sessions.store(buffered, None).await.unwrap();
+        assert!(!sessions.wait(buffered, Some(0)).await.unwrap());
+
+        let mut ids = Vec::new();
+        for key in 2..=1026 {
+            let t = transfer::receive(&processors, key, Some(file.try_clone().unwrap()), None)
+                .await
+                .unwrap();
+            ids.push(sessions.store(t.clone(), None).await.unwrap());
+            // Finish the underlying task before the Python caller waits.
+            assert!(!t.wait(Some(0)).await.unwrap());
+        }
+        for &id in &ids {
+            assert!(sessions.result(id, false).await.is_ok());
+            assert!(!sessions.wait(id, None).await.unwrap());
+        }
+        assert!(sessions.get(ids[0], false).await.is_none());
+        for &id in &ids[1..] {
+            assert!(sessions.result(id, false).await.is_ok());
+        }
+        assert!(
+            sessions
+                .result(buffered, true)
+                .await
+                .unwrap()
+                .buffer
+                .is_some()
+        );
+    }
 
     #[tokio::test]
     async fn consuming_a_buffer_is_atomic_with_the_completion_check() {

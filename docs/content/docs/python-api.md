@@ -191,7 +191,7 @@ On the sender, `lossless_wait` and `lossless_wait_async` return `True` only when
 
 On a receiver, the wait returns `True` when the local transfer completes. A local allocation or write error raises `RuntimeError`. Either endpoint returns `False` for an abort, an unknown ID or an expired `timeout_ms`. There is no timeout by default. A timeout cancels the transfer. A file may contain partial data.
 
-Once a receive ends, `get_data_buffer` returns the available bytes even after failure. It raises `RuntimeError` while running and consumes the buffer unless you pass `consume=False`. Consuming a buffer removes its ID. If the registry already has at least 1,024 entries, a new transfer evicts the oldest completed entry without a buffer, if one exists.
+Once a receive ends, `get_data_buffer` returns the available bytes even after failure. It raises `RuntimeError` while running and consumes the buffer unless you pass `consume=False`. Consuming a buffer removes its ID. The registry keeps every result until you wait for it. After a wait it keeps unconsumed buffers and the 1,024 most recent results without a buffer.
 
 Ctrl-C during a synchronous `lossless_wait` raises `KeyboardInterrupt` and leaves the transfer running. Call `lossless_wait` again with the same session ID to resume waiting.
 
