@@ -668,3 +668,61 @@ async fn two_tcp_relays_keep_a_slow_sink_and_drop_only_the_hung_one() {
     .await
     .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn two_unclaimed_openings_with_one_key_wait_in_arrival_order() {
+    let actor = Actor::new(2);
+    let a = actor.offer(7, 12).await.unwrap();
+    let b = actor.offer(7, 12).await.unwrap();
+    let _first = actor.register(7, 12, sink()).await.unwrap();
+    assert!(timeout(SECOND, a).await.unwrap().is_ok());
+    let _second = actor.register(7, 12, sink()).await.unwrap();
+    assert!(timeout(SECOND, b).await.unwrap().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_different_length_does_not_consume_either_side_of_a_match() {
+    for register_first in [true, false] {
+        let actor = Actor::new(2);
+        let (a, _b) = if register_first {
+            let b = actor.register(7, 11, sink()).await.unwrap();
+            (actor.offer(7, 12).await.unwrap(), b)
+        } else {
+            let a = actor.offer(7, 12).await.unwrap();
+            (a, actor.register(7, 11, sink()).await.unwrap())
+        };
+        let b = actor.offer(7, 11).await.unwrap();
+        assert!(timeout(SECOND, b).await.unwrap().is_ok());
+        let _a = actor.register(7, 12, sink()).await.unwrap();
+        assert!(timeout(SECOND, a).await.unwrap().is_ok());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registration_that_misses_admission_waits_for_the_next_transfer() {
+    let actor = Actor::new(2);
+    let mut open = opening(11, 11);
+    let opts = Options::default();
+    let (mut prev, socket) = pipe(128);
+    let first = tokio::spawn(actor.clone().receive(open, socket, opts));
+    let (target, mut bytes) = duplex(16);
+    let end = actor.register(open.key, open.total, target).await.unwrap();
+    assert_eq!(
+        Answer::read(&mut prev.0, open).await.unwrap(),
+        Answer::Ready(2)
+    );
+    // The source's grace period expired while Ready was in flight.
+    drop(prev);
+    assert!(first.await.unwrap().is_err());
+    open.header.label += 1;
+    let (link, mut socket) = pipe(128);
+    let send = tokio::spawn(source(open, &[2], to(2, link), opts, synthetic(open)));
+    Opening::read(&mut socket.0, SECOND).await.unwrap();
+    let receive = tokio::spawn(actor.receive(open, socket, opts));
+    assert_eq!(send.await.unwrap().unwrap(), outcome(&[2], &[]));
+    receive.await.unwrap().unwrap();
+    assert_eq!(end.await.unwrap().unwrap(), open.header.label);
+    let mut content = vec![];
+    bytes.read_to_end(&mut content).await.unwrap();
+    assert_eq!(content, [0xaa; 11]);
+}

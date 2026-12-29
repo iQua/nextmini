@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 
 use futures_util::FutureExt;
@@ -30,39 +30,39 @@ impl Actor {
     pub fn new(node: u32) -> Self {
         let (requests, mut rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            let mut waiting = HashMap::<u64, Registration>::new();
-            let mut pending = HashMap::<u64, (u64, oneshot::Sender<Registration>)>::new();
-            while let Some(request) = rx.recv().await {
+            let mut waiting = VecDeque::<(u64, Registration)>::new();
+            let mut pending = VecDeque::<(u64, u64, oneshot::Sender<Registration>)>::new();
+            'requests: while let Some(request) = rx.recv().await {
+                waiting.retain(|(_, reg)| !reg.end.is_closed());
+                pending.retain(|(_, _, tx)| !tx.is_closed());
                 match request {
                     Request::Register(key, mut reg) => {
-                        if let Some((total, tx)) = pending.remove(&key)
-                            && total == reg.total
+                        if reg.end.is_closed() {
+                            continue;
+                        }
+                        while let Some(i) = pending
+                            .iter()
+                            .position(|&(k, n, _)| k == key && n == reg.total)
                         {
+                            let (_, _, tx) = pending.remove(i).unwrap();
                             match tx.send(reg) {
-                                Ok(()) => continue,
+                                Ok(()) => continue 'requests,
                                 Err(returned) => reg = returned,
                             }
                         }
-                        waiting.retain(|_, reg| !reg.end.is_closed());
-                        waiting.entry(key).or_insert(reg);
+                        waiting.push_back((key, reg));
                     }
                     Request::Open(key, total, tx) => {
-                        if tx.is_closed() {
-                            continue;
-                        }
-                        if let Some(reg) = waiting.remove(&key)
-                            && !reg.end.is_closed()
+                        if let Some(i) = waiting
+                            .iter()
+                            .position(|(k, reg)| *k == key && reg.total == total)
                         {
-                            if reg.total != total {
-                                waiting.insert(key, reg);
-                            } else if let Err(reg) = tx.send(reg) {
-                                waiting.insert(key, reg);
+                            let (_, reg) = waiting.remove(i).unwrap();
+                            if let Err(reg) = tx.send(reg) {
+                                waiting.insert(i, (key, reg));
                             }
-                            continue;
-                        }
-                        pending.retain(|_, (_, tx)| !tx.is_closed());
-                        if pending.len() < MAX_PENDING {
-                            pending.entry(key).or_insert((total, tx));
+                        } else if pending.len() < MAX_PENDING {
+                            pending.push_back((key, total, tx));
                         }
                     }
                 }
@@ -118,17 +118,30 @@ impl Actor {
     ) -> io::Result<()> {
         options.check(open)?;
         let mut up = Upstream::new(self.node, open, write, options);
-        let registration = self.offer(open.key, open.total).await?;
-        let Registration { mut sink, mut end, .. } = up.alive(async {
+        let mut offered = self.offer(open.key, open.total).await?;
+        let matched = up.alive(async {
             tokio::select! {
-                result = registration => result.map_err(|_| ErrorKind::ConnectionRefused.into()),
+                result = &mut offered => result.map_err(|_| ErrorKind::ConnectionRefused.into()),
                 _ = read.read_u8() => Err(ErrorKind::ConnectionAborted.into()),
             }
-        }).await?;
-        report(&up.answers, Answer::Ready(self.node))?;
+        }).await;
+        let mut reg = match matched {
+            Ok(reg) => reg,
+            Err(error) => {
+                offered.close();
+                if let Ok(reg) = offered.try_recv() {
+                    let _ = self.requests.send(Request::Register(open.key, reg)).await;
+                }
+                return Err(error);
+            }
+        };
+        let mut started = false;
+        let sink = &mut reg.sink;
         let consume = async {
+            report(&up.answers, Answer::Ready(self.node))?;
             for block in 0..open.blocks() {
                 let record = up.alive(Record::read(&mut read, open)).await?;
+                started = true;
                 if record.block != block {
                     return Err(ErrorKind::InvalidData.into());
                 }
@@ -151,14 +164,23 @@ impl Actor {
         };
         let result = tokio::select! {
             result = consume => result,
-            _ = end.closed() => Err(ErrorKind::Interrupted.into()),
+            _ = reg.end.closed() => Err(ErrorKind::Interrupted.into()),
         };
+        if !started
+            && result
+                .as_ref()
+                .is_err_and(|e| e.kind() != ErrorKind::InvalidData)
+        {
+            // Ready crossed the source deadline. The next opening may already be waiting.
+            let _ = self.requests.send(Request::Register(open.key, reg)).await;
+            return result;
+        }
         let answer = if result.is_ok() {
             Answer::Done(self.node)
         } else {
             Answer::Lost(self.node)
         };
-        let _ = end.send(
+        let _ = reg.end.send(
             result
                 .as_ref()
                 .map(|_| open.header.label)
