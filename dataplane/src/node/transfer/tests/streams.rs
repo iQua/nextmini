@@ -10,11 +10,33 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use super::super::actor::Actor;
-use super::super::{Options, Outcome, Peer, source, synthetic};
+use super::super::{Options, Outcome, Peer, synthetic};
 use super::{Answer, Opening, Record, SECOND, opening, peer};
 
 type Pair = (DuplexStream, DuplexStream);
 type Socket = (OwnedReadHalf, OwnedWriteHalf);
+
+async fn source<R, W>(
+    open: Opening,
+    receivers: &[u32],
+    next: Vec<(Peer, (R, W))>,
+    opts: Options,
+    data: impl Iterator<Item = bytes::Bytes>,
+) -> io::Result<Outcome>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    transfer::source(
+        open,
+        receivers,
+        next,
+        opts,
+        data,
+        std::future::pending::<()>(),
+    )
+    .await
+}
 
 fn pipe(cap: usize) -> (Pair, Pair) {
     let (down, read) = duplex(cap);
@@ -1143,4 +1165,38 @@ async fn a_receiving_relay_forwards_every_byte_after_its_disk_fills_or_its_reade
             .unwrap();
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_while_a_branch_is_still_waiting_keeps_confirmed_names() {
+    let mut open = group_opening();
+    open.total = 4;
+    let (one, (mut r1, mut w1)) = pipe(128);
+    let (two, (mut r2, mut w2)) = pipe(128);
+    let (stop, cancelled) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(transfer::source(
+        open,
+        &[2, 3],
+        vec![(peer(2), one), (peer(3), two)],
+        Options::default(),
+        synthetic(open),
+        cancelled,
+    ));
+    for (node, rx, tx) in [(2, &mut r1, &mut w1), (3, &mut r2, &mut w2)] {
+        Opening::read(rx, SECOND).await.unwrap();
+        Answer::Ready(node).write(tx).await.unwrap();
+    }
+    assert!(Record::read(&mut r1, open).await.unwrap().includes(2));
+    assert_eq!(
+        Record::read(&mut r1, open).await.unwrap().bytes.as_ref(),
+        &[0xaa; 4]
+    );
+    Answer::Done(2).write(&mut w1).await.unwrap();
+    // FIN proves that the source processed the acknowledgement.
+    assert_eq!(
+        r1.read_u8().await.unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    stop.send(()).unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), outcome(&[2], &[3]));
 }

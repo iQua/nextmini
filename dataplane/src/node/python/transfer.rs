@@ -62,7 +62,7 @@ impl Transfer {
         self.end.borrow().clone()
     }
 
-    pub async fn wait(&mut self, timeout_ms: Option<u64>) -> Result<bool, String> {
+    pub async fn wait(&self, timeout_ms: Option<u64>) -> Result<bool, String> {
         let mut end = self.end.clone();
         let done = end.wait_for(Option::is_some);
         tokio::pin!(done);
@@ -92,10 +92,10 @@ pub fn packet(
             result = session.wait_result() => result,
             _ = stop.recv() => { session.abort(); session.wait_result().await }
         };
-        let receivers: Vec<_> = session
-            .delivered
-            .map(|done| done.borrow().iter().copied().collect())
-            .unwrap_or_default();
+        let mut receivers = vec![];
+        if let Some(done) = session.delivered {
+            receivers.extend(done.borrow().iter().copied());
+        }
         let complete = matches!(result, Ok(SessionOutcome::Completed))
             && names.iter().all(|n| receivers.contains(n));
         let buffer = match buffer {
@@ -144,26 +144,29 @@ pub async fn send(
     let blocks =
         (0..plan.total_blocks()).map(move |i| src.block_payload(plan.block_span(i).unwrap()));
     Ok(Transfer::start(id, move |mut stop| async move {
-        let send = async {
+        let connect = async {
             if let Some(previous) = previous {
-                for mut earlier in previous.await.map_err(io::Error::other)? {
+                for earlier in previous.await.map_err(io::Error::other)? {
                     let _ = earlier.wait(None).await;
                 }
             }
-            let links = transfer::dial(next, opts).await?;
-            transfer::source(open, &names, links, opts, blocks).await
+            transfer::dial(next, opts).await
         };
         let mut receipt = Receipt::default();
-        tokio::select! {
-            result = send => match result {
-                Ok(outcome) => {
-                    tracing::info!(transfer=id, done=?outcome.done, lost=?outcome.lost, "Lossless transfer ended");
-                    receipt.complete = outcome.lost.is_empty();
-                    receipt.receivers = outcome.done.into_iter().map(|n| n as usize).collect();
-                }
-                Err(e) => receipt.error = Some(e.to_string()),
+        let result = tokio::select! {
+            links = connect => match links {
+                Ok(links) => transfer::source(open, &names, links, opts, blocks, stop.recv()).await,
+                Err(error) => Err(error),
             },
-            _ = stop.recv() => {}
+            _ = stop.recv() => return receipt,
+        };
+        match result {
+            Ok(outcome) => {
+                tracing::info!(transfer=id, done=?outcome.done, lost=?outcome.lost, "Lossless transfer ended");
+                receipt.complete = outcome.lost.is_empty();
+                receipt.receivers = outcome.done.into_iter().map(|n| n as usize).collect();
+            }
+            Err(e) => receipt.error = Some(e.to_string()),
         }
         receipt
     }))
@@ -181,15 +184,20 @@ pub async fn receive(
         .await
         .map_err(|_| "connector stopped")?;
     let actor = rx.await.map_err(|_| "connector stopped")?;
-    let (sink, data) = Capture::new(synthetic);
-    let memory = file.is_none();
-    let end = match file {
-        Some(file) => {
-            actor
-                .register(key, 0, tokio::fs::File::from_std(file))
-                .await
-        }
-        None => actor.register(key, 0, sink).await,
+    let (tx, mut data) = mpsc::channel(1);
+    let end = if let Some(file) = file {
+        drop(tx);
+        let writer = tokio::fs::File::from_std(file);
+        actor.register(key, 0, writer).await
+    } else {
+        let sink = Capture {
+            expected: synthetic,
+            tx,
+            start: None,
+            data: Vec::new(),
+            offset: 0,
+        };
+        actor.register(key, 0, sink).await
     };
     let mut end = end.map_err(|e| e.to_string())?;
     let id = rand::random();
@@ -206,7 +214,7 @@ pub async fn receive(
                 actor.sweep().await;
             }
         }
-        if memory && let Ok((bytes, elapsed)) = data.await {
+        if let Some((bytes, elapsed)) = data.recv().await {
             receipt.buffer = Some(bytes);
             receipt.elapsed = elapsed;
         }
@@ -220,30 +228,14 @@ struct Capture {
     expected: Option<u64>,
     offset: u64,
     start: Option<Instant>,
-    return_to: Option<oneshot::Sender<(Bytes, Duration)>>,
-}
-
-impl Capture {
-    fn new(expected: Option<u64>) -> (Self, oneshot::Receiver<(Bytes, Duration)>) {
-        let (tx, rx) = oneshot::channel();
-        let sink = Self {
-            expected,
-            return_to: Some(tx),
-            start: None,
-            offset: 0,
-            data: Vec::new(),
-        };
-        (sink, rx)
-    }
+    tx: mpsc::Sender<(Bytes, Duration)>,
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
         let elapsed = self.start.map_or(Duration::ZERO, |t| t.elapsed());
         let data = std::mem::take(&mut self.data);
-        if let Some(tx) = self.return_to.take() {
-            let _ = tx.send((data.into(), elapsed));
-        }
+        let _ = self.tx.try_send((data.into(), elapsed));
     }
 }
 

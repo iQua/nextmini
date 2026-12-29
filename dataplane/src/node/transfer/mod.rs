@@ -81,6 +81,7 @@ pub(crate) async fn send(
         links,
         opts,
         synthetic(open),
+        std::future::pending::<()>(),
     )
     .await
 }
@@ -152,7 +153,8 @@ pub(crate) async fn source<R, W>(
     receivers: &[u32],
     next: Vec<(Peer, (R, W))>,
     options: Options,
-    mut data: impl Iterator<Item = Bytes>,
+    data: impl Iterator<Item = Bytes>,
+    stop: impl Future,
 ) -> io::Result<Outcome>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -163,6 +165,28 @@ where
         return Err(ErrorKind::InvalidInput.into());
     }
     let mut tree = Tree::new(open, next, options, None);
+    tokio::select! {
+        result = distribute(&mut tree, open, receivers, options, data) => result?,
+        _ = stop => {}
+    }
+    let lost = receivers
+        .iter()
+        .filter(|n| !tree.done.contains(n))
+        .copied()
+        .collect();
+    Ok(Outcome {
+        done: tree.done,
+        lost,
+    })
+}
+
+async fn distribute(
+    tree: &mut Tree,
+    open: Opening,
+    receivers: &[u32],
+    options: Options,
+    mut data: impl Iterator<Item = Bytes>,
+) -> io::Result<()> {
     let deadline = Instant::now() + options.ready;
     while !receivers.iter().all(|node| tree.ready.contains_key(node)) && tree.connected() {
         match timeout_at(deadline, tree.answer()).await {
@@ -187,16 +211,7 @@ where
         })
         .await?;
     }
-    tree.finish().await?;
-    let lost = receivers
-        .iter()
-        .filter(|n| !tree.done.contains(n))
-        .copied()
-        .collect();
-    Ok(Outcome {
-        done: tree.done,
-        lost,
-    })
+    tree.finish().await
 }
 
 /// The reader drives the clock even while it waits for a branch. During local

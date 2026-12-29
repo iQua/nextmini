@@ -188,7 +188,7 @@ async fn run_source(
         peer_report_timeout_ms: config.lossless_runtime_config.peer_report_timeout_ms,
     };
 
-    let mut sender = transfer::send(&processors, &lossless_runtime, sender_cfg, None).await?;
+    let sender = transfer::send(&processors, &lossless_runtime, sender_cfg, None).await?;
     let session_id = sender.id;
     let transfer_started_at = Instant::now();
     if !sender.wait(Some(harness_cfg.receive_timeout_ms)).await? {
@@ -245,7 +245,7 @@ async fn run_receiver(
     let expected = harness_cfg
         .synthetic_payload
         .then_some(harness_cfg.payload_size);
-    let mut receiver = transfer::receive(&processors, key, None, expected).await?;
+    let receiver = transfer::receive(&processors, key, None, expected).await?;
     write_ready_marker(harness_cfg, config.node_id)?;
     if !receiver.wait(Some(harness_cfg.receive_timeout_ms)).await? {
         return Err(format!(

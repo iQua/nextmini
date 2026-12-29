@@ -43,10 +43,11 @@ static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static TRACING: OnceLock<()> = OnceLock::new();
 
 type Order = (u64, oneshot::Sender<Vec<Transfer>>);
+type Snapshot = (Transfer, Option<Receipt>);
 
 enum Request {
     Store(Transfer, Option<Order>),
-    Lookup(u64, bool, oneshot::Sender<Option<Transfer>>),
+    Lookup(u64, bool, oneshot::Sender<Option<Snapshot>>),
 }
 
 #[derive(Clone)]
@@ -81,15 +82,16 @@ impl SessionRegistry {
                         sessions.push_back((key, t));
                     }
                     Request::Lookup(id, consume, reply) => {
-                        let found = sessions.iter().position(|(_, s)| s.id == id).and_then(|i| {
-                            if consume && sessions[i].1.result().is_some_and(|r| r.buffer.is_some())
-                            {
-                                sessions.remove(i)
-                            } else {
-                                Some(sessions[i].clone())
+                        let found = sessions.iter().position(|(_, t)| t.id == id);
+                        let snapshot = found.map(|i| {
+                            let t = sessions[i].1.clone();
+                            let result = t.result();
+                            if consume && result.as_ref().is_some_and(|r| r.buffer.is_some()) {
+                                sessions.remove(i);
                             }
+                            (t, result)
                         });
-                        let _ = reply.send(found.map(|(_, t)| t));
+                        let _ = reply.send(snapshot);
                     }
                 }
             }
@@ -106,25 +108,25 @@ impl SessionRegistry {
         Ok(id)
     }
 
-    async fn get(&self, id: u64, consume: bool) -> Option<Transfer> {
+    async fn get(&self, id: u64, consume: bool) -> Option<Snapshot> {
         let (tx, rx) = oneshot::channel();
         self.0.send(Request::Lookup(id, consume, tx)).await.ok()?;
         rx.await.ok()?
     }
 
     async fn wait(&self, id: u64, ms: Option<u64>) -> PyResult<bool> {
-        let Some(mut session) = self.get(id, false).await else {
+        let Some((session, _)) = self.get(id, false).await else {
             return Ok(false);
         };
         session.wait(ms).await.map_err(PyRuntimeError::new_err)
     }
 
     async fn result(&self, id: u64, consume: bool) -> PyResult<Receipt> {
-        self.get(id, consume)
+        let (_, result) = self
+            .get(id, consume)
             .await
-            .ok_or_else(|| PyKeyError::new_err(id))?
-            .result()
-            .ok_or_else(|| PyRuntimeError::new_err("transfer is still running"))
+            .ok_or_else(|| PyKeyError::new_err(id))?;
+        result.ok_or_else(|| PyRuntimeError::new_err("transfer is still running"))
     }
 }
 
@@ -1103,6 +1105,33 @@ mod file_source_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn consuming_a_buffer_is_atomic_with_the_completion_check() {
+        let cfg = LocalConfig {
+            node_id: 1,
+            n_nodes: 2,
+            num_packet_processors: 1,
+            ..Default::default()
+        };
+        let processors = ProcessorHandle::new(cfg);
+        let receiver = transfer::receive(&processors, 7, None, None).await.unwrap();
+        let sessions = SessionRegistry::new();
+        let id = sessions.store(receiver.clone(), None).await.unwrap();
+
+        let mut early = std::pin::pin!(sessions.result(id, true));
+        std::future::poll_fn(|cx| {
+            assert!(early.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The registry handled the first lookup, but its caller hasn't resumed.
+        assert!(sessions.get(id, false).await.is_some());
+        assert!(!receiver.wait(Some(1)).await.unwrap());
+        assert!(early.await.is_err());
+        let (a, b) = tokio::join!(sessions.result(id, true), sessions.result(id, true));
+        assert_ne!(a.is_ok(), b.is_ok());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn timed_out_python_waiters_preserve_every_unmatched_event() {
