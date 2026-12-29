@@ -164,7 +164,7 @@ async fn open(config: &LocalConfig) -> Result<Socket, String> {
         Some(invite) => Either::Right(tls::connect(tcp, host, invite.pin).await?),
         None => Either::Left(tcp),
     };
-    client_async(&config.controller_addr, stream)
+    client_async(url.as_str(), stream)
         .await
         .map(|(socket, _)| socket)
         .map_err(|e| match config.invite {
@@ -488,6 +488,23 @@ mod invite_tests {
     }
 
     #[tokio::test]
+    async fn invited_node_at_a_plain_controller_explains_require_invite() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let part = "ab".repeat(32);
+        let config = LocalConfig {
+            controller_addr: format!("ws://{}", listener.local_addr().unwrap()),
+            invite: Some(Invite::try_from(format!("nminvite-{part}-{part}")).unwrap()),
+            ..LocalConfig::default()
+        };
+        let (result, server) = tokio::join!(attempt(&config, &[4; 65]), async {
+            tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await
+        });
+        assert!(server.is_err());
+        let error = result.unwrap_err();
+        assert!(error.contains("require_invite = true"), "{error}");
+    }
+
+    #[tokio::test]
     async fn wrong_certificate_gets_no_proof() {
         let s = test_signer();
         let other = test_signer();
@@ -519,7 +536,7 @@ mod invite_tests {
     #[tokio::test]
     async fn invite_authenticates_both_schemes_over_tls13() {
         let s = test_signer();
-        for scheme in ["ws", "wss"] {
+        for scheme in ["ws", "wss", "WS", "WSS"] {
             exchange(scheme, Some(&s), &s, &s, &TLS13).await.unwrap();
         }
     }

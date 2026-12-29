@@ -414,6 +414,7 @@ mod tests {
     use super::*;
     use crate::node::controller::interface::ControllerInterfaceHandle;
     use crate::node::controller::reporter::ControllerReporterHandle;
+    use crate::node::header::MAX_HOPS;
     use crate::node::network::{framing, tcp_max};
     use crate::node::processor::ProcessorHandle;
 
@@ -552,7 +553,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(form, PACKETS);
-        assert_eq!(header.hops, if header.source == 9 { 63 } else { 64 });
+        assert_eq!(header.hops, MAX_HOPS - u8::from(header.source == 9));
         (flow_id, stream)
     }
 

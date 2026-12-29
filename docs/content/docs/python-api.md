@@ -167,7 +167,7 @@ Register with `receive_data(group_id, source_node_id)` or `await receive_data_as
 
 ### Waiting for a transfer
 
-`lossless_wait` and `lossless_wait_async` return `True` on completion and `False` if the session aborts or the ID is unavailable. When `timeout_ms` expires, the wait aborts the transfer and returns `False`.
+`lossless_wait` and `lossless_wait_async` return `True` on completion and `False` if the session aborts or the ID is unavailable. On the sender, both return `False` if no receiver is ready within `ready_grace_ms` (15 seconds by default). Neither wait has a timeout by default. If you set `timeout_ms`, the wait aborts the transfer and returns `False` when that timeout expires, even while the sender is waiting for receivers.
 
 On the receiver, both waits raise `RuntimeError` with the cause if the dataplane cannot allocate the receive buffer, size the output file or write a block. The sender does not receive this error. A file created by `receive_data_to_file` may contain partial data.
 

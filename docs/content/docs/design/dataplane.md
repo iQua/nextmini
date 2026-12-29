@@ -55,7 +55,7 @@ The 28-byte header uses the Geneve format (RFC 8926) with one critical path opti
 | 4–6 | Path number |
 | 7 | Zero |
 | 8–11 | `FF 4E 81 04` |
-| 12 | Hops left, initially 64 |
+| 12 | Hops left, initially 255 |
 | 13–15 | Source node |
 | 16 | Zero |
 | 17–19 | Destination node or group |
@@ -71,20 +71,20 @@ Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/prob
 
 Max-mode TCP connections and split TCP streams start with 42 bytes in network byte order. Byte 0 is `06`. Bytes 1–28 hold the header above with kind `0x88B6` and a nonzero path. Byte 29 is the form. Bytes 30–37 hold the source and destination IPv4 addresses, followed by the two 16-bit ports in the same order. Upgrade all nodes together. The old 17-byte opening is rejected.
 
-The source chooses the path and writes 64 hops. A relay checks the path number and endpoints, subtracts one hop and copies the form, addresses and ports unchanged. It needs at least two hops left to forward. The last node checks the addresses against the path. Replies use the same connection even without a reverse route.
+The source chooses the path and sets the hop limit to 255. A relay checks the path number and endpoints, subtracts one hop and copies the form, addresses and ports unchanged. It needs at least two hops left to forward. The last node checks the addresses against the path. Replies use the same connection even without a reverse route.
 
 - Form 2 carries one TCP byte stream. The far end sends one byte before any payload, with `00` for connected, `01` for failure, `02` for denied, `04` for unreachable or `05` for refused. Each direction then carries plain bytes.
 - Form 3 carries IPv4 packets from a max-mode source to another node. Each packet has a four-byte length followed by the packet itself. There is no answer byte. A relay closes the connection if the next hop is an outside server or the path fails.
 
 ### QUIC threads on Linux
 
-A standalone Linux node uses one thread per QUIC socket. Each link the node dials runs its socket, reader, writer and scheduler together. Dialing 64 neighbors takes 64 threads, plus one thread per listening socket. All links accepted on one socket share its thread. The controller, sessions and connector stay on the ordinary Tokio workers.
+On Linux, standalone and namespace nodes use one thread per QUIC socket. Each link the node dials runs its socket, reader, writer and scheduler together. Dialing 64 neighbors takes 64 threads, plus one thread per listening socket. All links accepted on one socket share its thread. The controller, sessions and connector stay on the ordinary Tokio workers.
 
 Processor lanes start on the ordinary workers. Each established link, including a redial, moves all lanes to its socket's thread. Each lane finishes its current work before moving with its queue, routes and flow state. A sequential flow keeps the same lane and queue order. Packets already in flight over an old link can arrive after packets on its replacement. Concurrent processing can also reorder packets.
 
 A node with TUN enabled has one additional TUN thread. Each TUN reader or writer follows the lanes until it handles 64 packets within 1 ms. It then uses the TUN thread until it has handled fewer than 64 packets in the past 100 ms. It finishes its batch before moving.
 
-Namespace nodes, macOS, TCP and UDP links, and concurrent processing with `enforce_tcp_order` enabled keep the ordinary worker layout.
+Nodes on macOS, TCP and UDP links, and concurrent processing with `enforce_tcp_order` enabled keep the ordinary worker layout.
 
 ### Packet runs and queue limits
 
@@ -98,7 +98,7 @@ The QUIC reader checks lengths before passing on complete packets. It joins a pa
 
 Before writing a run to TUN, the node checks every packet's source and destination against the path. If any address fails the check, the node counts and drops the entire run.
 
-A run reserves one channel slot per eight packets, rounded up. A run of nine packets takes two slots. The first message holds the whole run and the rest hold its other slots. A full channel can therefore hold up to eight times `channel_capacity`, or 8,000 packets by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest.
+A run reserves one channel slot per eight packets, rounded up. A run of nine packets takes two slots. The first message holds the whole run and the rest hold its other slots. A full channel can therefore hold up to eight times `channel_capacity`, or 8,000 packets by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest. Each TUN writer or scheduler handle counts dropped packets and logs its running total at most once every 500 ms.
 
 With `channel_backpressure` enabled, each packet waits for a place in the processor and scheduler channels. Each remote hop also has a pending queue of `fanout_pending_capacity` packets per transport scope. Other hops can continue while that queue has space. Once it fills, the processor lane waits too. Lossless tree senders observe this delay as their own queue stops draining. With backpressure off, the processor sends directly to the scheduler.
 
@@ -132,7 +132,7 @@ For groups, the directory maps the destination address to a group ID. The source
 
 A receiving node looks up the path number and checks both endpoint IDs against the path entry. The relay keeps the label and follows this entry even if it would have chosen a different path itself. Replacing a route with a different number causes nodes that have removed the old entry to drop packets on the old path. TCP and lossless sessions can recover through retransmission.
 
-A packet can cross at most 64 links. The source writes 64. A relay forwards only when at least two hops remain, subtracting one before it sends. Local delivery still works with one or zero left, including at a group member that also has downstream neighbors.
+A path can have at most 255 hops. The source writes 255 into the one-byte hop field. A relay forwards only when at least two hops remain, subtracting one before it sends. Local delivery still works with one or zero left, including at a group member that also has downstream neighbors.
 
 At every hop, including the source, the lossless flow ID consists of the four-byte source address, four-byte destination address and eight-byte session ID in network byte order. The path identifies the nodes in the user-space subnet or the destination group in the group directory. All hops report the same ID in `metrics.flow_id` even if the sender supplied a TUN address. The monitor decodes this field and `app_flows.flow_id` the same way. The monitor displays a session ID when the last four bytes are nonzero. A session ending in four zero bytes displays as ports.
 
