@@ -92,6 +92,14 @@ same single-use key.
 
 A separate pair keeps pinging through a control server restart until both
 clients see a new node join. No packets may be lost.
+
+With Nextmini, a TCP client connects by address or MagicDNS name, directly
+and through the relay. The server checks the caller's machine and user with
+`tailscale whois`. It verifies each echoed message on the same connection
+while the controller and then PostgreSQL restart. A second connection must
+work while the controller is down. A machine owned by a different user
+must fail to connect.
+
 The tests use `tailscale debug derp` to try an unregistered identity and check
 the relay log for the admission decision.
 
