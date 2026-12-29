@@ -50,7 +50,8 @@ struct Peers {
     indices: HashMap<u32, (NodeId, bool)>, // peer, waiting for response
     peers: HashMap<NodeId, Peer>,
     order: VecDeque<NodeId>,
-    budget: u8,
+    incoming_budget: u8,
+    local_budget: u8,
 }
 
 impl Peers {
@@ -71,7 +72,8 @@ impl Peers {
             indices: HashMap::new(),
             peers: HashMap::new(),
             order: VecDeque::new(),
-            budget: 2,
+            incoming_budget: 1,
+            local_budget: 1,
         }
     }
 
@@ -114,16 +116,19 @@ impl Peers {
         })
     }
 
+    /// Call start_turn once, then receive, initiate and tick in that order.
+    /// If tick deferred work, yield and start a new turn before ticking again.
     fn start_turn(&mut self) {
-        self.budget = 2;
+        self.incoming_budget = 1;
+        self.local_budget = 1;
     }
 
     fn initiate(&mut self, id: NodeId) -> Option<Packet> {
-        if self.budget == 0 || self.peers.get(&id)?.retry.is_some() {
+        if self.local_budget == 0 || self.peers.get(&id)?.retry.is_some() {
             return None;
         }
         let packet = self.tunnel(id).format_handshake_initiation(false)?;
-        self.budget -= 1;
+        self.local_budget -= 1;
         self.indices.insert(packet.sender_idx.get(), (id, true));
         Some(packet.into())
     }
@@ -132,12 +137,16 @@ impl Peers {
         let now = Instant::now();
         self.limiter.try_reset_count();
         let mut left = self.order.len();
-        while left > 0 && self.budget > 0 {
-            left -= 1;
-            let id = self.order.pop_front().unwrap();
-            self.order.push_back(id);
+        while left > 0 {
+            let id = self.order[0];
             let p = self.peers.get_mut(&id).unwrap();
-            if p.hint.is_none() && p.tunnel.is_none() || p.retry.is_some_and(|t| t > now) {
+            let idle = p.hint.is_none() && p.tunnel.is_none() || p.retry.is_some_and(|t| t > now);
+            if !idle && self.local_budget == 0 {
+                break;
+            }
+            self.order.rotate_left(1);
+            left -= 1;
+            if idle {
                 continue;
             }
             p.retry = None;
@@ -148,7 +157,7 @@ impl Peers {
             p.confirmed &= active;
             match result {
                 Ok(Some(WgKind::HandshakeInit(init))) => {
-                    self.budget -= 1;
+                    self.local_budget -= 1;
                     self.indices.insert(init.sender_idx.get(), (id, true));
                     send(id, init.into());
                 }
@@ -207,7 +216,7 @@ impl Peers {
                 self.peers.get(&src)?;
             }
             // The initiator's static key is hidden. Charge anonymous DH to this turn.
-            self.budget = self.budget.checked_sub(1)?;
+            self.incoming_budget = self.incoming_budget.checked_sub(1)?;
             let WgKind::HandshakeInit(init) = packet.try_into_wg().ok()? else {
                 return None;
             };
@@ -230,7 +239,7 @@ impl Peers {
             return None;
         }
         if kind == 2 {
-            self.budget = self.budget.checked_sub(1)?;
+            self.local_budget = self.local_budget.checked_sub(1)?;
         }
         let verified = match self.limiter.verify_packet(from.1, packet) {
             Ok(wg) => wg,

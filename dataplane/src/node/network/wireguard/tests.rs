@@ -44,6 +44,7 @@ fn only_confirmed_sessions_send_and_only_fresh_direct_packets_roam() {
     ip[16..20].copy_from_slice(&LOCAL.octets());
     let packet = Packet::copy_from(&ip[..]);
     let packet = b.seal(1, packet).unwrap_err();
+    a.start_turn();
     let confirm = take(a.receive(addr(1), None, reply));
     assert_eq!(a.peers[&1].endpoint(), Some(addr(1)));
     assert_eq!(confirm.len(), 32);
@@ -74,8 +75,9 @@ fn replacing_a_key_invalidates_pending_responses_at_the_same_address() {
     let reply = take(b.receive(addr(0), None, init));
     let key = PublicKey::from(&StaticSecret::random());
     a.install(1, key, Some(addr(0)), vec![REMOTE]);
+    a.start_turn();
     assert!(a.receive(addr(0), None, reply).is_none());
-    assert_eq!(a.budget, 1);
+    assert_eq!(a.local_budget, 1);
     assert!(a.peers[&1].tunnel.is_none());
 }
 
@@ -94,6 +96,8 @@ fn malformed_and_unknown_handshakes_cannot_trigger_cookies() {
     stranger.install(1, b.public, Some(addr(0)), vec![]);
     let unknown = tick(&mut stranger).pop().unwrap();
     assert!(b.receive(addr(1), None, unknown).is_none());
+    assert!(b.receive(addr(1), None, init.clone()).is_none());
+    b.start_turn();
     assert_eq!(take(b.receive(addr(1), None, init.clone()))[0], 3);
     assert!(b.receive(addr(1), None, init).is_none());
     assert_eq!(b.peers[&1].endpoint(), Some(addr(0)));
@@ -106,13 +110,49 @@ async fn idle_peers_retry_after_expiry_in_bounded_turns() {
         let key = PublicKey::from(&StaticSecret::random());
         a.install(id, key, Some(addr(0)), vec![]);
     }
-    let turns = [(0, 2), (0, 1), (6, 2), (84, 0), (29, 0), (1, 2), (0, 1)];
-    for (seconds, count) in turns {
+    for (seconds, count) in [(0, 1), (6, 1), (84, 0), (29, 0), (1, 1)] {
         let d = Duration::from_secs(seconds);
         MockClock::advance(d);
         tokio::time::advance(d).await;
-        assert_eq!(tick(&mut a).len(), count);
+        for _ in 0..3 {
+            assert_eq!(tick(&mut a).len(), count);
+        }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn forged_requests_cannot_block_local_handshakes_or_expiry() {
+    let (mut a, mut b) = pair();
+    a.install(2, PublicKey::from(&StaticSecret::random()), None, vec![]);
+    let mut forged = Packet::copy_from(&[0; 148][..]);
+    forged[0] = 1;
+    let tag = a
+        .mac
+        .clone()
+        .chain_update(&forged[..116])
+        .finalize()
+        .into_bytes();
+    forged[116..132].copy_from_slice(&tag);
+    let flood = |a: &mut Peers| {
+        a.start_turn();
+        for _ in 0..2 {
+            assert!(a.receive(addr(1), None, forged.clone()).is_none());
+        }
+    };
+    let mut sent = vec![];
+    flood(&mut a);
+    assert!(a.tick(|_, p| sent.push(p)) > Instant::now());
+    let reply = take(b.receive(addr(0), None, sent.pop().unwrap()));
+    flood(&mut a);
+    let confirm = take(a.receive(addr(0), None, reply));
+    b.receive(addr(0), None, confirm).unwrap();
+    assert!(a.peers[&1].confirmed);
+    assert!(a.initiate(1).is_none());
+    MockClock::advance(Duration::from_secs(181));
+    flood(&mut a);
+    assert!(a.tick(|_, p| sent.push(p)) > Instant::now());
+    assert!(!a.peers[&1].confirmed);
+    assert_eq!(sent[0][0], 1);
 }
 
 fn batch(to: SocketAddr, n: u8) -> Vec<(SocketAddr, Packet)> {
@@ -241,6 +281,7 @@ async fn kernel_wireguard() -> std::io::Result<()> {
                     wire.send_to(&init, remote).await?;
                     let (n, from) = wire.recv_from(&mut buf).await?;
                     assert_eq!(buf[0], 2);
+                    peers.start_turn();
                     let confirm =
                         take(peers.receive((0, from), None, Packet::copy_from(&buf[..n])));
                     assert_eq!(confirm.len(), 32);
@@ -298,6 +339,7 @@ fn old_data_cannot_confirm_a_rekey_and_expired_sessions_stop_sending() {
     let empty = || Packet::copy_from(&[][..]);
     let init = tick(&mut a).pop().unwrap();
     let reply = take(b.receive(addr(0), None, init));
+    a.start_turn();
     b.receive(addr(0), None, take(a.receive(addr(0), None, reply)));
     let late = a.seal(1, empty()).unwrap();
     MockClock::advance(Duration::from_secs(25));
@@ -308,6 +350,7 @@ fn old_data_cannot_confirm_a_rekey_and_expired_sessions_stop_sending() {
     let reply = take(b.receive(addr(1), None, init));
     b.receive(addr(0), None, late);
     assert!(b.seal(1, empty()).is_err());
+    a.start_turn();
     let confirm = take(a.receive(addr(1), None, reply));
     b.receive(addr(1), None, confirm);
     assert!(b.seal(1, empty()).is_ok());
