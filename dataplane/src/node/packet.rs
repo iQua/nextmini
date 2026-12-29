@@ -245,6 +245,11 @@ impl Packet {
             .is_some_and(|flags| flags & (Self::TCP_FIN | Self::TCP_RST) != 0)
     }
 
+    pub(crate) fn tcp_reset_flow(&self) -> Option<FlowId> {
+        // The run's first packet may have different ports. Use the reset's own tuple.
+        (self.tcp_flags()? & Self::TCP_RST != 0).then(|| Self::get_flow_id_from_buf(self.bytes()))
+    }
+
     pub fn tcp_payload_len(&self) -> usize {
         self.tcp_payload().map_or(0, <[u8]>::len)
     }

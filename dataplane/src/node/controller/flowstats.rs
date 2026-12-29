@@ -74,6 +74,8 @@ pub enum FlowStatsMessage {
     RouteAssigned(RouteAssigned),
     FlowFinished(FlowFinished),
     FlowFinishedWithData(AppFlowStart),
+    TunSyn(FlowId),
+    PeerReset(FlowId, i64),
 }
 
 // Bound each reader's memory. Collisions cause extra reports, never a missed start.
@@ -96,7 +98,13 @@ impl TunReports {
         now: Instant,
     ) {
         let id = packet.flow_id;
-        let finished = packet.is_tcp_fin_or_rst();
+        // A peer reset ends the flow at the writer, outside this reader's cache.
+        let flags = packet.tcp_flags().unwrap_or(0);
+        if flags & Packet::TCP_SYN != 0 {
+            self.slots[id.hash(TUN_REPORT_SLOTS)] = None;
+            let _ = reporter.sender.send(FlowStatsMessage::TunSyn(id));
+        }
+        let finished = flags & (Packet::TCP_FIN | Packet::TCP_RST) != 0;
         // Consecutive packets of the same flow need no hash.
         if self.slots[self.last].is_none_or(|(flow, _)| flow != id) {
             if !finished && !packet.is_tcp_data() {
@@ -193,6 +201,14 @@ impl FlowStatsReporterHandle {
         }
     }
 
+    // A peer FIN leaves the local sender open. A reset ends both directions.
+    pub(crate) fn report_peer_resets(&self, packets: &[Packet]) {
+        for id in packets.iter().filter_map(Packet::tcp_reset_flow) {
+            let reset = FlowStatsMessage::PeerReset(id.reverse(), current_time_millis());
+            let _ = self.sender.send(reset);
+        }
+    }
+
     /// Report flow finished for a flow.
     pub fn report_flow_finished(&self, flow_id: FlowId, controller_id: Option<i32>) {
         if let Err(e) = self
@@ -247,6 +263,7 @@ struct AppFlowEntry {
     route_id: Option<usize>,
     controller_id: Option<i32>,
     stage: AppStage,
+    wait_for_syn: bool,
     pending: AppPending,
 }
 
@@ -316,6 +333,7 @@ impl AppFlowEntry {
             route_id: pending_route,
             controller_id: None,
             stage: AppStage::Active,
+            wait_for_syn: false,
             pending,
         }
     }
@@ -446,6 +464,7 @@ impl FlowStore {
         let pending_route = match self.entries.get_mut(&flow_id) {
             Some(FlowEntry::Pending(pending)) => pending.route_id,
             Some(FlowEntry::App(entry)) if entry.stage == AppStage::Active => return,
+            Some(FlowEntry::App(entry)) if entry.wait_for_syn => return,
             Some(FlowEntry::App(entry)) => {
                 // A short connection can end and reuse its ports between two flushes.
                 entry.flush_into(&mut self.replaced);
@@ -726,6 +745,19 @@ impl FlowStatsReporter {
 
     fn handle_message(&mut self, msg: FlowStatsMessage) {
         match msg {
+            FlowStatsMessage::TunSyn(id) => {
+                if let Some(FlowEntry::App(app)) = self.flows.entries.get_mut(&id) {
+                    app.wait_for_syn = false;
+                }
+            }
+            FlowStatsMessage::PeerReset(id, time) => {
+                // The reader can still have data queued for the old connection.
+                if let Some(FlowEntry::App(app)) = self.flows.entries.get_mut(&id)
+                    && let FlowFinishStatus::Accepted = app.mark_finished(time, None)
+                {
+                    app.wait_for_syn = true;
+                }
+            }
             FlowStatsMessage::AppFlowStart(app_flow) => {
                 self.flows.handle_app_flow_start(app_flow);
             }
@@ -817,6 +849,55 @@ mod tests {
         let mut bytes = packet.bytes().to_vec();
         bytes[33] = flags;
         Packet::from_vec(bytes)
+    }
+
+    #[tokio::test]
+    async fn peer_reset_finishes_only_the_matching_sender_once() {
+        let _guard = TEST_TIME_LOCK.lock().await;
+        let (sender, receiver) = unbounded_channel();
+        let config = LocalConfig::default();
+        let handle = FlowStatsReporterHandle { sender, config };
+        let mut reporter =
+            FlowStatsReporter::new(ControllerInterfaceHandle::test_handle().0, receiver);
+        let mut tun = TunReports::default();
+        let now = Instant::now();
+        let data = tun_packet(39789, b"data", 0x18);
+        let peer = |port, flags| {
+            let mut bytes = tun_packet(port, b"", flags).bytes().to_vec();
+            bytes[12..20].rotate_left(4);
+            bytes[20..24].rotate_left(2);
+            Packet::from_vec(bytes)
+        };
+        let mut replay = |at, sent: &[Packet], received: &[Packet]| {
+            set_current_time_millis_for_test(at);
+            for packet in sent {
+                tun.report(&handle, packet, now + Duration::from_millis(at as u64));
+            }
+            handle.report_peer_resets(received);
+            while let Ok(msg) = reporter.receiver.try_recv() {
+                reporter.handle_message(msg);
+            }
+            reporter.flows.flush(at)
+        };
+        let started = replay(10, &[data.clone(), tun_packet(40467, b"more", 0x18)], &[]);
+        assert_eq!(started.app_flows.len(), 2);
+        // The timed iperf3 run had both RST+ACK and a peer FIN followed by bare resets.
+        let end = replay(3010, &[], &[peer(40467, 0x11), peer(39789, 0x14)]);
+        assert_eq!(end.finishes.len(), 1);
+        assert_eq!(end.finishes[0].flow_id, data.flow_id.to_be_bytes());
+        assert_eq!(end.finishes[0].finish_time, 3010);
+        let mut reset = peer(40467, 0x04);
+        let second = reset.flow_id.reverse();
+        reset.flow_id = data.flow_id.reverse(); // A run carries its first packet's ID.
+        // A queued data segment can reach the reader just after the writer saw the reset.
+        let resets = [peer(39789, 0x04), reset];
+        let next = replay(3011, std::slice::from_ref(&data), &resets);
+        assert!(next.app_flows.is_empty());
+        assert_eq!(next.finishes.len(), 1);
+        assert_eq!(next.finishes[0].flow_id, second.to_be_bytes());
+        assert_eq!(next.finishes[0].finish_time, 3011);
+        let reused = replay(3020, &[tun_packet(39789, b"", 0x02), data], &[]);
+        assert_eq!(reused.app_flows.len(), 1);
     }
 
     #[tokio::test]
