@@ -64,3 +64,30 @@ async fn timeouts_cancel_and_wait_for_the_partial_buffer() {
     assert_eq!(t.result().unwrap().buffer.unwrap().as_ref(), b"partial");
     assert!(!t.wait(None).await.unwrap());
 }
+
+#[tokio::test(start_paused = true)]
+async fn stopping_the_node_ends_an_unbounded_wait_even_with_unmatched_flows() {
+    for expect in [false, true] {
+        let processors = ProcessorHandle::new(LocalConfig {
+            node_id: 1,
+            n_nodes: 2,
+            num_packet_processors: 1,
+            ..Default::default()
+        });
+        if expect {
+            processors
+                .connector_message_sender()
+                .send(ConnectorMessage::ExpectTransfer(3, 128))
+                .await
+                .unwrap();
+        }
+        let receiver = receive(&processors, 4, None, None).await.unwrap();
+        drop(processors);
+        let complete = timeout(Duration::from_secs(1), receiver.wait(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!complete);
+        assert!(receiver.result().unwrap().buffer.unwrap().is_empty());
+    }
+}

@@ -223,7 +223,9 @@ impl Connector {
             ConnectorMessage::ExpectTransfer(key, total_bytes) => {
                 let actor = self.transfers.clone();
                 tokio::spawn(async move {
-                    if let Ok(end) = actor.register(key, total_bytes, tokio::io::sink()).await
+                    let end = actor.register(key, total_bytes, tokio::io::sink()).await;
+                    drop(actor);
+                    if let Ok(end) = end
                         && let Ok(Ok(transfer)) = end.await
                     {
                         info!(transfer, total_bytes, "Lossless transfer received");

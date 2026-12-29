@@ -141,8 +141,13 @@ impl Actor {
     }
 
     /// Release a cancelled sink even if this node receives no more openings.
-    pub async fn sweep(&self) {
-        let _ = self.requests.send(Request::Sweep).await;
+    pub fn sweep(&self) -> impl Future<Output = ()> + use<> {
+        let requests = self.requests.downgrade();
+        async move {
+            if let Some(tx) = requests.upgrade() {
+                let _ = tx.send(Request::Sweep).await;
+            }
+        }
     }
 
     pub(super) async fn offer(

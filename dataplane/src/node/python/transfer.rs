@@ -193,6 +193,7 @@ pub async fn receive(
         actor.register(key, 0, sink).await
     };
     let mut end = end.map_err(|e| e.to_string())?;
+    let sweep = actor.sweep();
     let id = rand::random();
     Ok(Transfer::start(id, move |mut stop| async move {
         let mut receipt = Receipt::default();
@@ -204,7 +205,7 @@ pub async fn receive(
             },
             _ = stop.recv() => {
                 drop(end);
-                actor.sweep().await;
+                sweep.await;
             }
         }
         if let Some((bytes, elapsed)) = data.recv().await {
