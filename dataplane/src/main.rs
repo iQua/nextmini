@@ -17,7 +17,7 @@ use node::namespace::manager::NamespaceManager;
 fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt::init();
 
-    let config = LocalConfig::new();
+    let (config, program) = LocalConfig::from_cli();
 
     // checks if we should run in virtual network namespaces on the same machine
     if config.n_nodes > 1 {
@@ -27,12 +27,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "Started deploying {} dataplane nodes in isolated network namespaces.",
                 config.n_nodes
             );
-            deploy_multiple(config);
+            NamespaceManager::new(config, program).spawn_all_nodes();
             return Ok(());
         }
 
         #[cfg(not(target_os = "linux"))]
         {
+            drop(program);
             return Err(
                 "Running multiple dataplane nodes with network namespaces requires Linux.".into(),
             );
@@ -47,12 +48,4 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::process::exit(1);
     }
     Ok(())
-}
-
-// Deploys multiple dataplane nodes, each in its isolated network namespace.
-#[cfg(target_os = "linux")]
-fn deploy_multiple(config: LocalConfig) {
-    let mut manager = NamespaceManager::new(config);
-
-    manager.spawn_all_nodes();
 }

@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +7,8 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 
 use clap_serde_derive::ClapSerde;
 use clap_serde_derive::clap;
-use clap_serde_derive::clap::Parser;
+use clap_serde_derive::clap::error::ErrorKind;
+use clap_serde_derive::clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use serde::Deserialize;
 use serde::de::Deserializer;
@@ -115,7 +117,14 @@ pub struct Args {
     /// All other configuration options for the dataplane node.
     #[clap(flatten)]
     pub args: <LocalConfig as ClapSerde>::Opt,
+
+    /// Run this program and its arguments in each Linux network namespace (n_nodes > 1).
+    #[arg(last = true, value_name = "PROGRAM")]
+    pub program: Vec<OsString>,
 }
+
+// Keep the original settings, including the invite, out of the runtime config's debug output.
+pub type NamespaceProgram = (Vec<OsString>, toml::Table);
 
 pub struct QuicIdentity {
     pub key: String,
@@ -535,21 +544,32 @@ impl LocalConfig {
         (enforce, gap_timeout, backlog)
     }
 
-    fn from_args(mut args: Args) -> Result<Self, String> {
+    fn from_args(mut args: Args) -> Result<(Self, Option<NamespaceProgram>), String> {
         let path = args.config_path.as_deref().unwrap_or("config.toml");
-        let mut config = match std::fs::read_to_string(path) {
-            Ok(content) => Self::parse_file(&content).map_err(|e| format!("{path}: {e}"))?,
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
             Err(e) if args.config_path.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
-                Self::default()
+                String::new()
             }
             Err(e) => return Err(format!("Cannot read configuration file {path}: {e}")),
         };
+        let mut config = Self::parse_file(&content).map_err(|e| format!("{path}: {e}"))?;
         // Check each address with the file's invite, even if another flag overrides it.
         let addresses = [
             args.args.controller_addr.take(),
             args.controller_addr_override,
         ];
         config = config.merge(&mut args.args);
+        let program = if args.program.is_empty() {
+            None
+        } else {
+            if config.n_nodes <= 1 {
+                return Err("Running a program after -- requires n_nodes > 1".into());
+            }
+            let template = toml::from_str(&content)
+                .map_err(|_| format!("Cannot prepare namespace configs from {path}"))?;
+            Some((args.program, template))
+        };
         for addr in addresses.into_iter().flatten() {
             config.controller_addr = normalized_address(&addr);
             config.controller_url()?;
@@ -561,16 +581,38 @@ impl LocalConfig {
         }
         config.config_path = path.to_owned();
         config.normalize();
-        Ok(config)
+        Ok((config, program))
     }
 
-    /// Creates a new instance of LocalConfig.
-    pub fn new() -> LocalConfig {
-        let mut config = Self::from_args(Args::parse()).unwrap_or_else(|message| {
-            clap::Error::raw(clap::error::ErrorKind::ValueValidation, message).exit()
-        });
+    pub fn from_cli() -> (Self, Option<NamespaceProgram>) {
+        let mut command = Args::command();
+        let matches = command.get_matches_mut();
+        let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        if !args.program.is_empty() {
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                match id {
+                    "controller_addr_override" | "config_path" | "program" => {}
+                    "controller_addr" | "n_nodes" | "node_id_offset" => {}
+                    "auto_enable_ip_forward" | "auto_add_forward_rules" | "auto_add_nat" => {}
+                    _ if matches.value_source(id) == Some(ValueSource::CommandLine) => {
+                        let message = format!(
+                            "{arg} is a node option. With --, set it in the configuration file."
+                        );
+                        clap::Error::raw(ErrorKind::ArgumentConflict, message).exit();
+                    }
+                    _ => {}
+                }
+            }
+        } else if std::env::args_os().next_back() == Some("--".into()) {
+            // Clap treats a bare separator as if it had been omitted.
+            let message = "Expected a program after -- (requires n_nodes > 1)";
+            clap::Error::raw(ErrorKind::MissingRequiredArgument, message).exit();
+        }
+        let (mut config, program) = Self::from_args(args)
+            .unwrap_or_else(|message| clap::Error::raw(ErrorKind::ValueValidation, message).exit());
         config.populate_runtime_defaults();
-        config
+        (config, program)
     }
 
     /// Normalizes user-provided values that have runtime validity constraints.
@@ -1147,6 +1189,37 @@ mod tests {
     }
 
     #[test]
+    fn namespace_program_arguments_do_not_override_node_options() {
+        let args = Args::try_parse_from([
+            "nextmini",
+            "--n-nodes",
+            "3",
+            "localhost",
+            "--",
+            "python",
+            "worker.py",
+            "--n-nodes",
+            "1",
+        ])
+        .unwrap();
+        let (config, program) = LocalConfig::from_args(args).unwrap();
+        assert_eq!(
+            program.unwrap().0,
+            ["python", "worker.py", "--n-nodes", "1"]
+        );
+        assert_eq!(config.n_nodes, 3);
+        assert_eq!(config.controller_addr, "ws://localhost");
+        assert!(Args::try_parse_from(["nextmini", "localhost", "program"]).is_err());
+    }
+
+    #[test]
+    fn single_node_rejects_a_program_after_the_separator() {
+        let args = Args::try_parse_from(["nextmini", "localhost", "--", "true"]).unwrap();
+        let error = LocalConfig::from_args(args).unwrap_err();
+        assert!(error.contains("n_nodes"), "{error}");
+    }
+
+    #[test]
     fn rejects_ineffective_dataplane_flags() {
         for (flag, value) in [
             ("--invite", "private"),
@@ -1297,7 +1370,7 @@ mod tests {
         .unwrap();
         let result = LocalConfig::from_args(args);
         std::fs::remove_file(path).unwrap();
-        let config = result.unwrap();
+        let (config, _) = result.unwrap();
         assert!(!format!("{config:?}").contains(&part));
     }
 
