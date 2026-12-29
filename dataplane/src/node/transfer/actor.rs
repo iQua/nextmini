@@ -19,6 +19,7 @@ pub(super) struct Registration {
 enum Request {
     Sweep,
     Register(u64, Registration),
+    Restore(u64, Registration),
     Open(u64, u64, oneshot::Sender<Registration>),
 }
 
@@ -37,9 +38,10 @@ impl Actor {
             'requests: while let Some(request) = rx.recv().await {
                 waiting.retain(|(_, reg)| !reg.end.is_closed());
                 pending.retain(|(_, _, tx)| !tx.is_closed());
+                let restored = matches!(request, Request::Restore(..));
                 match request {
                     Request::Sweep => {}
-                    Request::Register(key, mut reg) => {
+                    Request::Register(key, mut reg) | Request::Restore(key, mut reg) => {
                         if reg.end.is_closed() {
                             continue;
                         }
@@ -53,7 +55,8 @@ impl Actor {
                                 Err(returned) => reg = returned,
                             }
                         }
-                        waiting.push_back((key, reg));
+                        let position = if restored { 0 } else { waiting.len() };
+                        waiting.insert(position, (key, reg));
                     }
                     Request::Open(key, total, tx) => {
                         if let Some(i) = waiting.iter().position(|(k, reg)| {
@@ -147,7 +150,7 @@ impl Actor {
         };
         // Ready crossed the source deadline. The next opening may already be waiting.
         if let Some(local) = local {
-            let _ = self.requests.send(Request::Register(open.key, local)).await;
+            let _ = self.requests.send(Request::Restore(open.key, local)).await;
         }
         Ok((None, result?))
     }

@@ -987,6 +987,32 @@ async fn a_failed_ready_write_keeps_the_receiver_for_the_next_opening() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_registration_returned_after_the_deadline_keeps_its_place_in_line() {
+    let actor = Actor::new(2);
+    let open = opening(5, 4);
+    let first = actor.register(open.key, 0, sink()).await.unwrap();
+    let mut second = actor.register(open.key, 0, sink()).await.unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let missed = async {
+        assert_eq!(rx.recv().await, Some(Answer::Ready(2)));
+        Err(io::ErrorKind::UnexpectedEof.into())
+    };
+    assert!(actor.admit(open, missed, &tx, false).await.is_err());
+
+    let next = actor.offer(open.key, open.total).await.unwrap();
+    let reg = timeout(SECOND, next).await.unwrap().unwrap();
+    reg.finish(open, Ok(&()));
+    assert_eq!(
+        timeout(SECOND, first).await.unwrap().unwrap().unwrap(),
+        open.header.label
+    );
+    assert!(matches!(
+        second.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_timeout_without_an_opening_releases_the_sink_immediately() {
     let actor = Actor::new(2);
     let (sink, mut reader) = duplex(8);
