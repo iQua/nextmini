@@ -190,7 +190,8 @@ async fn loopback_splits_gro_and_rechecks_a_full_batch_once() -> std::io::Result
     let to = raw.local_addr().unwrap();
     let socket = Socket::new(raw)?;
     let mut buffers = Default::default();
-    let batch = batch(to, 20);
+    let mut batch = batch(to, 20);
+    batch[9].1.truncate(35); // Three sendmmsg slots, with GSO on either side.
     let run = async {
         for packets in [1, 20] {
             let mut seen = vec![];

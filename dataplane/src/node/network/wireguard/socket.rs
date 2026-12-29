@@ -220,6 +220,8 @@ mod linux {
             v.iov_base = p.as_ptr().cast_mut().cast();
             v.iov_len = p.len();
         }
+        // Borrow the vectors once so later slots cannot invalidate earlier pointers.
+        let vectors = h.vectors[..packets.len()].as_mut_ptr();
         let (mut pos, mut slots) = (0, 0);
         while pos < packets.len() && slots < SLOTS {
             let (to, first) = &packets[pos];
@@ -235,7 +237,7 @@ mod linux {
                 1
             };
             let msg = &mut h.messages[slots].msg_hdr;
-            msg.msg_iov = h.vectors[pos..pos + count].as_mut_ptr();
+            msg.msg_iov = vectors.wrapping_add(pos);
             msg.msg_iovlen = count;
             msg.set_remote_address(&(*to).into());
             if count > 1 {
