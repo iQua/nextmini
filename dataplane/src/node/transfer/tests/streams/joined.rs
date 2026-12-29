@@ -354,3 +354,75 @@ async fn a_slow_tree_gets_the_round_marker_without_holding_up_repairs() {
 fn data_mark(symbol: u32) -> Record {
     data(u32::MAX, symbol, b"")
 }
+
+#[tokio::test]
+async fn each_extra_queue_slot_on_a_stalled_tree_costs_one_more_repair() {
+    for quic in [false, true] {
+        for depth in [1, 4, 8] {
+            timeout(5 * SECOND, repairs_behind_stalled_writer(quic, depth))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+async fn repairs_behind_stalled_writer(quic: bool, depth: usize) {
+    let opts = Options {
+        quic,
+        queue_records: depth,
+        ..Default::default()
+    };
+    let mut open = coded();
+    open.symbols = 16;
+    open.total = 1024;
+    open.block_size = 1024;
+    let (a, first) = hop(1, 2, quic).await;
+    let (b, second) = hop(1, 3, quic).await;
+    let (grants, mut pending) = mpsc::channel(1);
+    let mut slow = peer(2);
+    slow.rate = Some(grants);
+    let mut other = open;
+    other.header.path += 1;
+    let routes = vec![(open, vec![(slow, a)]), (other, to(3, b))];
+    let data = BlockSource::new(Bytes::from(vec![42; open.total as usize]), open.total);
+    let send = tokio::spawn(transfer::striped::send(
+        routes,
+        &[2],
+        opts,
+        data,
+        &[],
+        None,
+        std::future::pending::<()>(),
+    ));
+    let (_, mut slow) = incoming(first).await;
+    let (_, mut fast) = incoming(second).await;
+
+    // Hold the first writer at its rate grant. It now owns one symbol
+    // and the queue can retain exactly 'depth' more before the first mark.
+    Answer::Ready(2).write(&mut slow.1).await.unwrap();
+    slow.1.flush().await.unwrap();
+    let _grant = pending.recv().await.unwrap();
+    Answer::Ready(2).write(&mut fast.1).await.unwrap();
+    fast.1.flush().await.unwrap();
+    assert!(Record::read(&mut fast.0, open).await.unwrap().includes(2));
+    let missing = depth as u32 + 1;
+    for symbol in missing..open.k() {
+        let r = Record::read(&mut fast.0, open).await.unwrap();
+        assert_eq!((r.block, r.symbol), (0, symbol));
+    }
+    assert_eq!(Record::read(&mut fast.0, open).await.unwrap(), data_mark(1));
+    Answer::Missing(2, 1, vec![(0, missing)])
+        .write(&mut fast.1)
+        .await
+        .unwrap();
+    fast.1.flush().await.unwrap();
+    for symbol in open.k()..open.k() + missing {
+        let r = Record::read(&mut fast.0, open).await.unwrap();
+        assert_eq!((r.block, r.symbol), (0, symbol));
+    }
+    assert_eq!(Record::read(&mut fast.0, open).await.unwrap(), data_mark(2));
+    Answer::Done(2).write(&mut fast.1).await.unwrap();
+    fast.1.flush().await.unwrap();
+    assert_eq!(send.await.unwrap().unwrap(), outcome(&[2], &[]));
+}
+mod topologies;
