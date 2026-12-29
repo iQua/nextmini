@@ -16,16 +16,16 @@ The Rust workspace contains five crates.
 <figure className="my-6">
   <img
     src="/images/controller-arch-light.svg"
-    alt="Controller and dataplane architecture"
+    alt="Inside the controller: a registry sends updates to one connection task per node, a database task passes on changes from PostgreSQL, and an optional Tailscale control server talks to Tailscale clients."
     className="block w-full dark:hidden"
   />
   <img
     src="/images/controller-arch-dark.svg"
-    alt="Controller and dataplane architecture"
+    alt="Inside the controller: a registry sends updates to one connection task per node, a database task passes on changes from PostgreSQL, and an optional Tailscale control server talks to Tailscale clients."
     className="hidden w-full dark:block"
   />
   <figcaption className="mt-2 text-center text-sm text-fd-muted-foreground">
-    The control plane: an overview of the system architecture.
+    The controller, its database and its connections to the nodes.
   </figcaption>
 </figure>
 
