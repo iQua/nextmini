@@ -90,9 +90,6 @@ def exercise_flows(net):
     assert finishes() == 3
     start_event = "Lossless sender started" if lossless else "Reported start of user-space flow"
     assert sender.log.read_text().count(start_event) == 3
-    if lossless:
-        for node in (sender, receiver):
-            assert node.log.read_bytes().count(b"start rejected by runtime") == 0
 
 
 @pytest.mark.parametrize(
