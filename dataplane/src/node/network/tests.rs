@@ -255,7 +255,9 @@ async fn max_node(node_id: usize, next: usize, peer: Option<SocketAddr>) -> Sock
         ..Default::default()
     });
     if let Some(addr) = peer {
-        processors.add_node_address(next, addr.to_string()).await;
+        processors
+            .add_node_address(next, addr.to_string(), addr.to_string())
+            .await;
     }
     processors
         .update_routing_table(vec![RoutingTableEntry {
@@ -350,6 +352,8 @@ async fn max_rejects_wrong_endpoints_and_forms_before_dialing() {
     };
     for (addr, form, dst, h, expected) in [
         (local, 2, 1, header, Some(2)),
+        (exit, 1, 1, header, None),
+        (exit, 4, 1, header, None),
         (exit, 2, 9, header, Some(4)),
         (exit, 3, 1, header, None),
         (relay, 2, 1, Header { hops: 1, ..header }, Some(4)),
@@ -432,6 +436,149 @@ async fn quic_keeps_listening_after_a_short_handshake() {
 #[tokio::test]
 async fn quic_keeps_listening_after_an_invalid_scope() {
     quic_join_after(Some(&[0xff; TransportScope::ENCODED_LEN])).await;
+}
+
+#[tokio::test]
+async fn tcp_transfers_open_fresh_hops_close_on_done_and_reset_on_failure() {
+    use crate::node::transfer::{Opening, Options, route, send};
+
+    let (src, _) = Node::bind(1, Protocol::Tcp).await;
+    let (via, listen) = Node::bind(2, Protocol::Tcp).await;
+    let _server = AbortOnDropHandle::new(tokio::spawn(listen));
+    let end = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = Packet::lossless_flow_id(src.address(), [192, 168, 0, 3].into(), 87);
+    for (node, next, addr) in [(&src, 2, via.addr), (&via, 3, end.local_addr().unwrap())] {
+        node.processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 8,
+                src_node_id: 1,
+                dst_node_id: 3,
+                next_hops: vec![next],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        node.processors
+            .add_node_address(next, String::new(), addr.to_string())
+            .await;
+    }
+    timeout(WAIT, async {
+        let mut rejected = TcpStream::connect(via.addr).await.unwrap();
+        let (mut wrong, _) = route(&src.processors, id, Some(8), 12, 4).await.unwrap();
+        wrong.header.path += 1;
+        wrong.write(&mut rejected, WAIT).await.unwrap();
+        let error = rejected.read(&mut [0]).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+
+        for ok in [false, true] {
+            let (open, next) = route(&src.processors, id, Some(8), 13, 4).await.unwrap();
+            let task = tokio::spawn(send(open, next, Options::default()));
+            let mut peer = end.accept().await.unwrap().0;
+            let received = Opening::read(&mut peer, WAIT).await.unwrap();
+            let mut expected = open;
+            assert!(expected.header.advance());
+            assert_eq!(received, expected);
+            let mut answer = [0; 13];
+            if ok {
+                answer[0] = 2;
+                answer[4] = 3;
+                peer.write_all(&answer).await.unwrap();
+                let mut record = [0; 16];
+                peer.read_exact(&mut record).await.unwrap();
+                assert_eq!(&record[12..], &[0xaa; 4]);
+                answer[0] = 4;
+            }
+            peer.write_all(&answer).await.unwrap();
+            let result = task.await.unwrap().unwrap();
+            let eof = peer.read(&mut [0]).await;
+            if ok {
+                assert_eq!(eof.unwrap(), 0);
+                assert!(result.done.contains(&3));
+            } else {
+                assert_eq!(eof.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+                assert!(result.lost.contains(&3));
+            }
+        }
+        drop(end);
+        let (open, next) = route(&src.processors, id, None, 14, 4).await.unwrap();
+        for links in [next, vec![]] {
+            let result = send(open, links, Options::default()).await.unwrap();
+            assert!(result.lost.contains(&3));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn opening_burst(protocol: Protocol) {
+    use crate::node::header::{Header, TEST_HEADER};
+    use crate::node::transfer::Opening;
+
+    async fn burst(from: &Node, to: &Node) {
+        let (src, dst) = (from.config.node_id, to.config.node_id);
+        to.processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 1,
+                src_node_id: src,
+                dst_node_id: dst,
+                next_hops: vec![dst],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        let client = to.signer.as_ref().map(|ca| {
+            quic::client(None, Default::default(), Some(&test_identity(ca, src))).unwrap()
+        });
+        let id = Packet::lossless_flow_id(from.address(), to.address(), 42);
+        let header = Header {
+            source: src as u32,
+            destination: dst as u32,
+            ..TEST_HEADER
+        };
+        // Keep every opening pending at the receiver, including one past the limit.
+        let mut held = Vec::<Box<dyn tokio::io::AsyncRead + Unpin>>::new();
+        for key in 0..=MAX_PENDING_HANDSHAKES {
+            let open = Opening::plain(header, id, key as u64, 1, 1);
+            if let Some(client) = &client {
+                let mut conn = quic::dial(client, to.addr, dst).await.unwrap();
+                let mut stream = conn.open_bidirectional_stream().await.unwrap();
+                open.write(&mut stream, WAIT).await.unwrap();
+                held.push(Box::new(stream));
+                let mut second = conn.open_bidirectional_stream().await.unwrap();
+                let mut again = open;
+                again.key += 1000;
+                again.write(&mut second, WAIT).await.unwrap();
+                held.push(Box::new(second));
+            } else {
+                let mut stream = TcpStream::connect(to.addr).await.unwrap();
+                open.write(&mut stream, WAIT).await.unwrap();
+                held.push(Box::new(stream));
+            }
+        }
+        for stream in &mut held {
+            assert_eq!(stream.read_u8().await.unwrap(), 1); // Here
+            assert_eq!(stream.read_u32().await.unwrap(), dst as u32);
+            assert_eq!(stream.read_u64().await.unwrap(), 0);
+        }
+    }
+
+    let (a, first) = Node::bind(1, protocol.clone()).await;
+    let (b, second) = Node::bind(2, protocol).await;
+    let _a = AbortOnDropHandle::new(tokio::spawn(first));
+    let _b = AbortOnDropHandle::new(tokio::spawn(second));
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(burst(&a, &b), burst(&b, &a));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tcp_transfer_openings_free_slots_in_both_directions_without_a_hello() {
+    opening_burst(Protocol::Tcp).await;
+}
+
+#[tokio::test]
+async fn quic_transfer_openings_free_slots_in_both_directions_without_a_hello() {
+    opening_burst(Protocol::Quic).await;
 }
 
 struct Node {

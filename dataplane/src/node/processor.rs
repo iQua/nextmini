@@ -26,6 +26,7 @@ use crate::node::config::{Feature, LocalConfig};
 use crate::node::connector::Connector;
 use crate::node::connector::ConnectorMessage;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::{UserSpaceSender, UserSpaceServer};
 use crate::node::header::Header;
 use crate::node::home::{self, Changes, Homes};
@@ -407,7 +408,11 @@ impl ProcessorHandle {
 
     /// Each existing scope gets its own bucket. A new or replacement scheduler
     /// needs a fresh rate update and does not share other scopes' budgets.
-    pub fn limit_rate(&self, node_id: NodeId, spec: TokenBucketSpec) {
+    pub async fn limit_rate(&self, node_id: NodeId, spec: TokenBucketSpec) {
+        let _ = self
+            .connector_message_sender()
+            .send(ConnectorMessage::LimitRate(node_id, spec.clone()))
+            .await;
         if let Err(e) = self
             .broadcast_sender()
             .send(ProcessorMessage::RateLimit(node_id, spec))
@@ -568,7 +573,11 @@ impl ProcessorHandle {
         };
     }
 
-    pub async fn set_flowstats_reporter(&self, flowstats_reporter: FlowStatsReporterHandle) {
+    pub async fn set_flowstats_reporter(
+        &self,
+        flowstats_reporter: FlowStatsReporterHandle,
+        metrics: ControllerReporterHandle,
+    ) {
         let broadcast_reporter = flowstats_reporter.clone();
         if let Err(e) = self
             .broadcast_sender()
@@ -584,9 +593,10 @@ impl ProcessorHandle {
 
         if let Err(e) = self
             .connector_message_sender()
-            .send(ConnectorMessage::SetFlowStatsReporter(Box::new(
-                flowstats_reporter,
-            )))
+            .send(ConnectorMessage::SetFlowStatsReporter(
+                Box::new(flowstats_reporter),
+                metrics,
+            ))
             .await
         {
             error!(
@@ -596,10 +606,10 @@ impl ProcessorHandle {
         };
     }
 
-    pub async fn add_node_address(&self, node_id: NodeId, remote_addr: String) {
+    pub async fn add_node_address(&self, node_id: NodeId, max: String, link: String) {
         if let Err(e) = self
             .connector_message_sender()
-            .send(ConnectorMessage::AddNodeAddress(node_id, remote_addr))
+            .send(ConnectorMessage::AddNodeAddress(node_id, max, link))
             .await
         {
             error!(

@@ -42,6 +42,19 @@ impl TokenBucket {
         self.tokens -= packet.packet_size;
     }
 
+    /// Records can be larger than a bucket. Charge them in parts before sending.
+    pub(crate) async fn wait_for_record(&mut self, mut bytes: usize) -> std::io::Result<()> {
+        if self.spec.rate == 0 || self.spec.bucket_size == 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        while bytes > 0 {
+            let part = bytes.min(self.spec.bucket_size);
+            self.wait_for_bytes(part).await;
+            bytes -= part;
+        }
+        Ok(())
+    }
+
     /// Wait for enough tokens to send `bytes` worth of data and then
     /// consume those tokens.
     ///

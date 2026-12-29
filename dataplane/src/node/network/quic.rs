@@ -76,7 +76,7 @@ fn socket_io(addr: SocketAddr, home: Option<Home>) -> Result<impl io::Provider> 
     }
 }
 
-pub(super) type StartResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) type StartResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 struct NodeNames;
 
@@ -224,14 +224,14 @@ impl QuicServer {
             addr.parse()?,
             self.1.clone(),
             &self.0.config.quic_congestion_control,
-            Limits::default(),
+            crate::node::transfer::limits()?,
             self.0.config.quic.as_deref(),
         )
     }
 
     pub(super) async fn serve(&self, mut server: Server) {
         let mut pending = Handshakes::default();
-        while let Some((mut connection, id)) = accept(&mut server).await {
+        while let Some((mut connection, id)) = pending.accept(accept(&mut server)).await {
             let Ok(peer) = connection.remote_addr() else {
                 continue;
             };
@@ -246,22 +246,40 @@ impl QuicServer {
                     .ok_or_else(|| {
                         std::io::Error::other("connection closed before first stream")
                     })?;
-                links
+                let transfer = links
                     .clone()
                     .handshake(stream, NetworkStream::Quic, Some(id))
                     .await?;
-                if let Some(socket) = socket {
+                if transfer.is_some() {
+                    tokio::spawn(async move {
+                        let mut pending = Handshakes::default();
+                        while let Ok(Some(stream)) = pending
+                            .accept(connection.accept_bidirectional_stream())
+                            .await
+                        {
+                            pending.spawn(peer, links.clone().transfer(stream));
+                        }
+                    });
+                } else if let Some(socket) = socket {
                     socket.established(links.processors.homes().unwrap());
                 }
-                Ok(())
+                Ok(transfer)
             };
-            pending.spawn(peer, handshake).await;
+            pending.spawn(peer, handshake);
         }
     }
 }
 
 pub struct QuicClient {
     pub config: LocalConfig,
+}
+
+fn link_client_limits() -> Result<Limits> {
+    // The shared listener advertises a larger transfer window. Bound ordinary
+    // unacknowledged data to the default stream window at the sender instead.
+    Limits::default()
+        .with_max_send_buffer_size(3_750_000)
+        .map_err(Error::other)
 }
 
 impl QuicClient {
@@ -283,8 +301,8 @@ impl QuicClient {
         socket: Option<Home>,
     ) -> Result<BidirectionalStream> {
         let addr = remote_addr.parse().map_err(Error::other)?;
-        let client =
-            client(socket, Limits::default(), self.config.quic.as_deref()).map_err(Error::other)?;
+        let client = client(socket, link_client_limits()?, self.config.quic.as_deref())
+            .map_err(Error::other)?;
         let mut attempt = 1;
         let connection = loop {
             match dial(&client, addr, remote_node_id).await {
@@ -387,7 +405,7 @@ impl QuicWriter {
 }
 
 #[cfg(test)]
-pub(super) fn test_server(id: &QuicIdentity, socket: Option<Home>, limits: Limits) -> Server {
+pub(crate) fn test_server(id: &QuicIdentity, socket: Option<Home>, limits: Limits) -> Server {
     server(
         "127.0.0.1:0".parse().unwrap(),
         socket,
@@ -407,6 +425,14 @@ mod tests {
     use crate::node::config::{test_identity, test_signer};
 
     const WAIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn ordinary_quic_send_buffers_bound_both_directions() {
+        let buffer = |limits: Limits| limits.stream_limits().max_send_buffer_size.as_u32();
+        let client = link_client_limits().unwrap();
+        let listener = crate::node::transfer::limits().unwrap();
+        assert_eq!((buffer(client), buffer(listener)), (3_750_000, 4 << 20));
+    }
 
     #[tokio::test]
     async fn the_number_is_available_immediately_on_accept() -> StartResult<()> {

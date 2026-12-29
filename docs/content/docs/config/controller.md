@@ -167,11 +167,15 @@ rate = 100_000_000         # bytes per second
 bucket_size = 312_000_000  # token bucket size in bytes
 ```
 
+Each directed link has separate allowances for ordinary scheduled traffic and for [lossless transfer streams](/docs/design/dataplane#lossless-transfer-streams). Each can use the full configured rate, so together they can reach **twice the link rate**. In this example the two can carry 200,000,000 bytes per second in total if the network permits it. Each bucket can also allow a short burst.
+
 ## Flow Configuration
 
 Set `flow_transport` at the top of the controller file for all configured flows. The default `tcp` uses Netstack3. The separate `protocol` setting selects the link transport between nodes. The controller assigns IDs and routes. It rejects `controller_id`, `route_id` and `flow_spec.transport` in `[[flows]]`. Run separate experiments to compare `tcp` and `lossless_unicast`.
 
 With `flow_transport = "tcp"`, each receiving node accepts up to 256 simultaneous user-space TCP flows. The node logs a warning when it reaches the limit and ignores new connection requests until a slot opens. A sender can connect on a retry if a slot opens before it times out.
+
+With `flow_transport = "lossless_unicast"`, use TCP or QUIC links. Max mode requires TCP. On UDP the sender logs an error. The sender reports a finish only after receiver confirmation. A failed flow keeps `is_finished = false` and `finish_time` empty. The sequential flow test in `tools/insert-flow-test/sequential_flows.py` waits at most 60 seconds for each finish and stops before submitting the next flow if the first times out.
 
 ```toml
 [[flows]]
@@ -186,7 +190,7 @@ flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_we
 |-------|------|-------------|
 | `flow_len` | `FlowLen` | `{ Bytes = n }` or `{ Duration = seconds }` |
 | `flow_rate` | `Option<usize>` | Rate in bytes per second (required for Duration flows with lossless_unicast). |
-| `flow_weight` | `Option<usize>` | Weight for weighted round-robin scheduling. |
+| `flow_weight` | `Option<usize>` | Weight for weighted round-robin scheduling. Lossless transfer streams ignore weights. The controller warns once when it sees different weights. |
 
 ## Node Specifications
 

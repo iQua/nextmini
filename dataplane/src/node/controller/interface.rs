@@ -77,7 +77,7 @@ impl ControllerInterfaceHandle {
 
         // passes flowstats reporter to routing table for automatic route assignment reporting
         processors
-            .set_flowstats_reporter(flowstats_reporter.clone())
+            .set_flowstats_reporter(flowstats_reporter.clone(), reporter.clone())
             .await;
 
         // creates a TCP max client for the processor to use
@@ -174,12 +174,8 @@ impl ControllerToDataplaneReceiver {
         let processors = controller.processors.clone();
         let user_space_client =
             UserSpaceFlows::new(config.clone(), processors.clone(), flowstats.clone());
-        let lossless_unicast = LosslessUnicastFlowManager::new(
-            config.clone(),
-            processors.clone(),
-            flowstats,
-            lossless_runtime.clone(),
-        );
+        let lossless_unicast =
+            LosslessUnicastFlowManager::new(config.clone(), processors.clone(), flowstats);
         let (local_event_sender, local_event_receiver) = mpsc::unbounded_channel();
         Self {
             #[cfg(feature = "python-extension")]
@@ -266,7 +262,7 @@ impl ControllerToDataplaneReceiver {
                     self.config.node_id, node_id, spec.rate, spec.bucket_size,
                 );
 
-                self.processors.limit_rate(node_id, spec);
+                self.processors.limit_rate(node_id, spec).await;
             }
 
             ControllerToDataplane::InstallRoutes { routes } => {
@@ -328,7 +324,7 @@ impl ControllerToDataplaneReceiver {
                             lossless_flows.len(),
                             self.config.node_id
                         );
-                        self.lossless_unicast.add_flows(lossless_flows);
+                        self.lossless_unicast.add_flows(lossless_flows).await;
                     } else {
                         info!(
                             "Deferring {} lossless unicast flows on node {} until the topology is ready.",
@@ -584,7 +580,7 @@ impl ControllerToDataplaneReceiver {
         });
     }
 
-    /// Stores the address for links to a node, and the address of its max port for the connector.
+    /// The connector needs the link port even on a network without a max port.
     /// All nodes use the same max port.
     async fn set_node_address(&mut self, remote_node_id: usize, remote_addr: String) {
         if let Some(previous) = self.neighbor_addrs.get(&remote_node_id) {
@@ -592,9 +588,7 @@ impl ControllerToDataplaneReceiver {
                 self.connected_scopes
                     .retain(|(peer, _)| *peer != remote_node_id);
                 self.group_routes.clear();
-            } else if self.config.protocol != nextmini_messages::Protocol::Quic
-                || self.config.max_server_port == 0
-            {
+            } else if self.config.protocol != nextmini_messages::Protocol::Quic {
                 return;
             }
             // A restarted flow peer can have exactly the same address.
@@ -602,7 +596,7 @@ impl ControllerToDataplaneReceiver {
         if let Some((host, _)) = remote_addr.rsplit_once(':') {
             let max_addr = format!("{host}:{}", self.config.max_server_port);
             self.processors
-                .add_node_address(remote_node_id, max_addr)
+                .add_node_address(remote_node_id, max_addr, remote_addr.clone())
                 .await;
         }
         self.neighbor_addrs.insert(remote_node_id, remote_addr);
@@ -761,7 +755,7 @@ impl ControllerToDataplaneReceiver {
         }
     }
 
-    fn flush_pending_lossless_flows(&mut self) {
+    async fn flush_pending_lossless_flows(&mut self) {
         if !self.pending_lossless_flows.is_empty() {
             let pending = std::mem::take(&mut self.pending_lossless_flows);
 
@@ -771,7 +765,7 @@ impl ControllerToDataplaneReceiver {
                 pending.len()
             );
 
-            self.lossless_unicast.add_flows(pending);
+            self.lossless_unicast.add_flows(pending).await;
         }
     }
 
@@ -833,7 +827,7 @@ impl ControllerToDataplaneReceiver {
             "Publishing topology-ready to lossless runtime"
         );
         self.lossless_runtime.set_topology_ready(true).await;
-        self.flush_pending_lossless_flows();
+        self.flush_pending_lossless_flows().await;
     }
 
     async fn deactivate_lossless_topology(&mut self) {
@@ -969,6 +963,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_transfer_keeps_its_pinned_path_and_link_port_after_the_table_changes() {
+        use crate::node::transfer::route;
+        let mut node = state();
+        node.config.max_server_port = 0;
+        let addr = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let link = addr.local_addr().unwrap().to_string();
+        node.set_node_address(2, link.clone()).await;
+        let path = |next| RoutingTableEntry {
+            route_id: 10 * next,
+            src_node_id: 1,
+            dst_node_id: 4,
+            next_hops: vec![next],
+            forward_mode: nextmini_messages::RouteForwardingMode::Unicast,
+        };
+        let id = Packet::lossless_flow_id([192, 168, 0, 1].into(), [192, 168, 0, 4].into(), 99);
+        let p = &node.processors;
+        p.update_routing_table(vec![path(2), path(3)]).await;
+        let rate = nextmini_messages::TokenBucketSpec {
+            rate: 5000,
+            bucket_size: 500,
+        };
+        p.limit_rate(2, rate.clone()).await;
+        let (open, via_two) = route(p, id, Some(20), 7, 42).await.unwrap();
+        p.limit_rate(2, rate).await;
+        let (_, again) = route(p, id, Some(20), 7, 42).await.unwrap();
+        let first = via_two[0].0.rate.as_ref().unwrap();
+        assert!(first.same_channel(again[0].0.rate.as_ref().unwrap()));
+        let (other, absent) = route(p, id, Some(30), 8, 42).await.unwrap();
+        assert_eq!(other.header.path, 30);
+        assert!(absent.is_empty());
+        p.update_routing_table(vec![path(3)]).await;
+        assert!(route(p, id, Some(20), 9, 42).await.is_err());
+        assert_eq!(open.header.path, 20);
+        assert_eq!(open.header.label, 99);
+        assert!(
+            matches!(&via_two[..], [(peer, crate::node::transfer::Link::Tcp(addr))] if peer.id == 2 && *addr == link)
+        );
+    }
+
+    #[tokio::test]
     async fn equal_routes_preserve_a_running_flows_pin() {
         use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
         let mut receiver = state();
@@ -1095,6 +1129,7 @@ mod tests {
     async fn reannouncing_the_same_address_notifies_the_flow_connector_again() {
         let mut receiver = state();
         receiver.config.protocol = nextmini_messages::Protocol::Quic;
+        receiver.config.max_server_port = 0;
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = peer.local_addr().unwrap().to_string();
         receiver.set_node_address(2, addr.clone()).await;

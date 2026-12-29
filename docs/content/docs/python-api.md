@@ -93,7 +93,7 @@ Receivers use `join_group(group_id)` to become members, register a payload recei
 
 ## Lossless sessions
 
-Lossless sessions use a session ID derived from the group ID and the source node ID. All lossless sends and receives use the shared packet links, whether a node runs in normal or max mode.
+Python lossless sessions use a session ID derived from the group ID and the source node ID. They use shared packet links in both normal and max mode, even with one receiver. The [dedicated streams](/docs/design/dataplane#lossless-transfer-streams) and `queue_records` setting apply only to controller-managed lossless flows.
 
 **Breaking change.** Remove `src_port` and `dst_port` from calls to `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`. Passing either keyword raises `TypeError`. The packet methods `send_to_node`, `register_receiver_from_node` and `register_receiver_for_group` still accept both ports.
 

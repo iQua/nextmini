@@ -5,7 +5,7 @@ description: "Runs one lossless file transfer per invocation through namespace m
 
 This example is a small Linux-only harness for the lossless session subsystem. It starts the controller locally, runs the dataplane in namespace mode, sends a real file from one source to a generated receiver set, and verifies that every receiver wrote the same bytes as the sender.
 
-Unlike [Namespace Flow Example](/docs/examples/networking/ns-flow), this example is dedicated to one end-to-end lossless transfer per run. It does not modify the existing `ns-flow` workload or its Docker-driven workflow.
+This harness uses packet sessions even with one receiver. Processor and packet queue settings still apply here. The `queue_records` setting applies only to [controller-managed lossless flows](/docs/config/lossless), including those run in namespace mode. The [Namespace Flow Example](/docs/examples/networking/ns-flow) has its own workload and Docker workflow.
 
 ## Linux prerequisites
 

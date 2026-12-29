@@ -11,13 +11,13 @@ The `Conductor` owns one control-plane interface, one or more processor actors, 
 
 A packet never jumps directly into forwarding logic. It is first accepted by a `ProcessorHandle` and then either sent to processor lanes or to the connector path.
 
-Max mode applies to IPv4 packets that the node creates for a remote destination. The connector handles those packets. Packets arriving over a shared link stay on shared links at every relay, even in max mode. Local traffic and all lossless frames stay with the processors.
+Max mode applies to IPv4 packets that the node creates for a remote destination. The connector handles those packets. Packets arriving over a shared link stay on shared links at every relay, even in max mode. Local traffic and lossless session frames stay with the processors. Controller-managed [lossless transfer streams](#lossless-transfer-streams) bypass them.
 
 In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. Lossless frames on the main link hash the session label across those same lanes. A reader learns the endpoint addresses only after the path lookup. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
 
 ### Link hello
 
-A TCP or QUIC link starts with eight bytes in each direction. A UDP dialer sends the same bytes once as a datagram. All integers use network byte order.
+A shared TCP or QUIC packet link starts with eight bytes in each direction. A UDP dialer sends the same bytes once as a datagram. All integers use network byte order.
 
 | Bytes | Value |
 | --- | --- |
@@ -69,12 +69,39 @@ Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/prob
 
 ### Flow openings
 
-Max-mode TCP connections and split TCP streams start with 42 bytes in network byte order. Byte 0 is `06`. Bytes 1–28 hold the header above with kind `0x88B6` and a nonzero path. Byte 29 is the form. Bytes 30–37 hold the source and destination IPv4 addresses, followed by the two 16-bit ports in the same order. Upgrade all nodes together. The old 17-byte opening is rejected.
+Max-mode connections, split TCP streams and lossless transfer streams share a 42-byte prefix in network byte order. Byte 0 is `06`. Bytes 1–28 hold the header above with kind `0x88B6` and a nonzero path. Byte 29 is the form. Bytes 30–37 hold the source and destination IPv4 addresses, followed by the two 16-bit ports in the same order. Upgrade all nodes together. The old 17-byte opening is rejected.
 
 The source chooses the path and sets the hop limit to 255. A relay checks the path number and endpoints, subtracts one hop and copies the form, addresses and ports unchanged. It needs at least two hops left to forward. The last node checks the addresses against the path. Replies use the same connection even without a reverse route.
 
 - Form 2 carries one TCP byte stream. The far end sends one byte before any payload, with `00` for connected, `01` for failure, `02` for denied, `04` for unreachable or `05` for refused. Each direction then carries plain bytes.
 - Form 3 carries IPv4 packets from a max-mode source to another node. Each packet has a four-byte length followed by the packet itself. There is no answer byte. A relay closes the connection if the next hop is an outside server or the path fails.
+
+### Lossless transfer streams
+
+Form 4 opens one controller-managed `lossless_unicast` transfer on the link port. It gets no link hello. The max and split TCP listeners reject this form. TCP opens a fresh connection per transfer and hop. Over QUIC each sending node keeps a separate connection to each neighbor with up to 512 concurrent transfer streams. A stream waits at most 10 seconds to open. A broken connection loses its running transfers. The next transfer dials again.
+
+The opening is 66 bytes. Offsets below start at zero in each message. All integers use network byte order.
+
+| Message | Bytes | Fields |
+| --- | --- | --- |
+| Opening | 0, 1–28, 29 | Version `06`, control header, form `04`. The header carries the path number, remaining hops, source, destination and a fresh transfer number in the label. |
+| Opening | 30–33, 34–37, 38–41 | Source and destination user-space IPv4 addresses, then four zero bytes. A group destination uses its directory address. |
+| Opening | 42–49, 50–57 | Receiver lookup key, total payload bytes. |
+| Opening | 58–61, 62–63, 64–65 | Block size in bytes, symbols per block, tree count. Both counts are 1 for synthetic flows. |
+| Downstream record | 0–3, 4–7, 8–11, then data | Zero-based block number, symbol number (0), payload length, payload. The last block can be short. |
+| Upstream answer | 0, 1–4, 5–12 | Kind, node ID, value. `1 Here` names the adjacent node and gives its cumulative payload bytes read. `2 Ready`, `4 Done` and `5 Lost` name the receiver and carry zero. |
+
+The format reserves block `0xffffffff` for the end of a coded round, with the round number in the symbol field and a zero length. In a `3 Missing` answer the value holds a 32-bit round number and a 32-bit count followed by that many pairs of 32-bit block numbers and deficits in increasing block order. Coded transfers still use packet sessions.
+
+The listener releases its handshake slot before a relay dials. The connector looks up the next hops once, using the flow's fixed path when supplied. A route update applies to the next transfer. Each end of a stream has one reader and one writer task. The source or relay feeds a bounded queue of [`queue_records`](/docs/config/lossless) per next hop. It continues handling answers while waiting for room.
+
+Each QUIC transfer writer limits outstanding payload to 4 MiB or less so record headers also fit in its 5 MiB stream window. QUIC announces credit in batches. For 512 active streams the listener allows 576 bidirectional streams. A finished stream can still hold unread data, so the connection window allows another eighth on top of those 576 windows, or 648 × 5 MiB = 3,240 MiB.
+
+QUIC negotiates credit before the listener can read the form. The link listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. The send buffer per stream is 3,750,000 bytes on an ordinary client, 4 MiB on the link listener and 5 MiB on a transfer client. Split TCP uses a separate listener.
+
+The receiver actor matches the opening to a local request by key and length. The source waits up to `ready_grace_ms` (15 seconds by default) for `Ready`. A reader reports `Here` every second and on QUIC after each quarter of the outstanding byte limit. A relay keeps reporting while its next hop is slow. A receiver stuck in a write falls silent. After 10 seconds without an answer the previous node drops that branch and reports the missing receiver upstream.
+
+The transfer key is predictable. TCP does not authenticate it. Use trusted networks for TCP experiments.
 
 ### QUIC threads on Linux
 
@@ -134,7 +161,7 @@ A receiving node looks up the path number and checks both endpoint IDs against t
 
 A path can have at most 255 hops. The source writes 255 into the one-byte hop field. A relay forwards only when at least two hops remain, subtracting one before it sends. Local delivery still works with one or zero left, including at a group member that also has downstream neighbors.
 
-At every hop, including the source, the lossless flow ID consists of the four-byte source address, four-byte destination address and eight-byte session ID in network byte order. The path identifies the nodes in the user-space subnet or the destination group in the group directory. All hops report the same ID in `metrics.flow_id` even if the sender supplied a TUN address. The monitor decodes this field and `app_flows.flow_id` the same way. The monitor displays a session ID when the last four bytes are nonzero. A session ending in four zero bytes displays as ports.
+At every hop the lossless flow ID consists of the four-byte source address, four-byte destination address and eight-byte session ID or transfer number in network byte order. The path identifies the nodes in the user-space subnet or the destination group in the group directory. All hops report the same ID in `metrics.flow_id` even if the sender supplied a TUN address. Transfer streams count payload bytes at each hop. The monitor decodes this field and `app_flows.flow_id` the same way. It displays a session ID when the last four bytes are nonzero and ports otherwise.
 
 Before local IPv4 delivery, the node checks each inner address pair against the path's endpoints, including every packet in a run. It counts drops and limits warnings to twice per second per worker. A packet created here for this node needs no path. A packet read from a max-mode flow connection must also be for this node, so a reply on that connection needs no route back.
 
@@ -160,7 +187,7 @@ Once TCP reports a broken connection, both ends forget it. The next packet of th
 
 Max mode has these limits:
 
-- Lossless transfers use shared packet links in both modes. A max-mode sender, relay or receiver keeps lossless frames on those links.
+- In either mode, controller-managed lossless flows use form 4 on the link port. Python transfers and multi-tree sessions stay on shared packet links.
 - Relays do not see packets. Scheduling, packet dropping and link rates do not apply to spliced traffic, and neither do flow statistics on the relay or any hook or capture that works on packets. The source does not apply a scheduling discipline either.
 - A relay holds two sockets for each flow, and on Linux also two pipes. That is six file descriptors. Raise the limit on open files for thousands of flows.
 - The links must use TCP. The controller refuses a configuration that combines `operating_mode = "max"` with `udp` or `quic`.

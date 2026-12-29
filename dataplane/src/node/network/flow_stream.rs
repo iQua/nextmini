@@ -38,7 +38,7 @@ const FLOW_WINDOW: u32 = 512 * 1024;
 const MAX_FLOWS: u64 = 128;
 const COPY_SIZE: usize = 64 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(5);
-const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const FIN_GRACE: Duration = Duration::from_secs(3);
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
@@ -47,7 +47,7 @@ pub(crate) const DENIED: u8 = 2;
 pub(crate) const UNREACHABLE: u8 = 4;
 pub(crate) const REFUSED: u8 = 5;
 
-fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits> {
+pub(crate) fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits> {
     // s2n batches MAX_STREAMS and MAX_DATA updates in tenths. Without spare
     // credit, 127 stalled streams can strand the last one or its replacement.
     // The dialer's local QUIC limit still enforces the exact concurrency cap.
@@ -82,7 +82,7 @@ pub(crate) fn dial(
     dial_with(address, FLOW_WINDOW, MAX_FLOWS, peer, identity)
 }
 
-fn dial_with(
+pub(crate) fn dial_with(
     address: String,
     window: u32,
     count: u64,
@@ -198,7 +198,7 @@ impl Flows {
                 let client = Side::tcp(tcp)?;
                 // Release the five-second handshake slot before waiting for a dial or stream.
                 tokio::spawn(entry.route(id, None, client));
-                Ok(())
+                Ok(None)
             }
         })
         .await;
@@ -324,16 +324,20 @@ impl Flows {
 }
 
 impl FlowLink {
+    pub(crate) async fn stream(&mut self) -> io::Result<BidirectionalStream> {
+        // A cancelled s2n opener keeps its place in the wake queue. Re-poll
+        // this same handle if a timed-out flow took the only wakeup.
+        loop {
+            let open = self.connection.open_bidirectional_stream();
+            if let Ok(result) = timeout(Duration::from_millis(250), open).await {
+                return result.map_err(io::Error::other);
+            }
+        }
+    }
+
     async fn open(&mut self, header: Header, id: FlowId, deadline: Instant) -> Result<Side, u8> {
         let request = async {
-            // A cancelled s2n opener keeps its place in the wake queue. Re-poll
-            // this same handle if a timed-out flow took the only wakeup.
-            let stream = loop {
-                let open = self.connection.open_bidirectional_stream();
-                if let Ok(result) = timeout(Duration::from_millis(250), open).await {
-                    break result.map_err(|_| UNREACHABLE)?;
-                }
-            };
+            let stream = self.stream().await.map_err(|_| UNREACHABLE)?;
             let mut side = Side::quic(stream);
             let Some(Socket::Quic(stream)) = &mut side.0 else {
                 unreachable!()
@@ -831,7 +835,9 @@ mod tests {
         let (controller, reports) = ControllerInterfaceHandle::test_handle();
         let stats = FlowStatsReporterHandle::new(controller.clone(), config.clone());
         let metrics = ControllerReporterHandle::new(controller, 1);
-        processors.set_flowstats_reporter(stats.clone()).await;
+        processors
+            .set_flowstats_reporter(stats.clone(), metrics.clone())
+            .await;
         let route = |src, dst| RoutingTableEntry {
             route_id: src * 10 + dst,
             src_node_id: src,
@@ -952,7 +958,7 @@ mod tests {
         let (entry, _reports) = node(2).await;
         entry
             .processors
-            .add_node_address(1, "bad address".into())
+            .add_node_address(1, "bad address".into(), "bad link".into())
             .await;
         let (mut client, proxy) = tcp().await;
         entry.route(id(443), None, Side::tcp(proxy).unwrap()).await;

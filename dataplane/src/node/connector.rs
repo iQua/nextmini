@@ -12,18 +12,21 @@ use tokio::time::{Instant, timeout_at};
 use tokio_splice::zero_copy_bidirectional;
 use tracing::{debug, error, info, warn};
 
-use nextmini_messages::RoutingTableEntry;
+use nextmini_messages::{RoutingTableEntry, TokenBucketSpec};
 
 use crate::node::config::{LocalConfig, QuicIdentity};
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::Header;
 use crate::node::network::flow_stream::{self, DENIED, FAILED, FlowLink, REFUSED, UNREACHABLE};
 use crate::node::network::framing::Drops;
+use crate::node::network::interface::NetworkStream;
 use crate::node::network::socks5;
 use crate::node::network::tcp_max::{CONNECT_TIMEOUT, PACKETS, STREAM, TcpMaxClient};
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorPacket;
-use crate::node::route::RoutingTable;
+use crate::node::route::{HopBuffer, RoutingTable};
+use crate::node::transfer::{self, Limiter, Link, Opening, Options, Peer, Route, actor::Actor};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 /// How many packets the connector handles before it looks at its messages again.
@@ -36,16 +39,24 @@ pub enum FlowRoute {
 }
 
 pub enum ConnectorMessage {
-    AddNodeAddress(NodeId, String),
+    AddNodeAddress(NodeId, String, String),
     UpdateRoutingTable(Vec<RoutingTableEntry>),
     ConnectTcpMaxClient(Box<TcpMaxClient>),
     InboundMaxRequest(FlowId, Option<(Header, u8)>, TcpStream),
+    InboundTransfer(Opening, NetworkStream),
+    ExpectTransfer(u64, u64),
+    RouteTransfer(
+        FlowId,
+        Option<usize>,
+        oneshot::Sender<Result<Route, String>>,
+    ),
     RouteFlow(
         FlowId,
         Option<Header>,
         oneshot::Sender<(FlowRoute, Option<NodeId>)>,
     ),
-    SetFlowStatsReporter(Box<FlowStatsReporterHandle>),
+    SetFlowStatsReporter(Box<FlowStatsReporterHandle>, ControllerReporterHandle),
+    LimitRate(NodeId, TokenBucketSpec),
 }
 
 /// Assigns packets and incoming connections to flows in max mode. Each flow has a task that owns
@@ -63,12 +74,18 @@ pub struct Connector {
 
     /// the routing table
     routing_table: RoutingTable,
+    transfers: Actor,
 
-    /// the remote node addresses
+    /// Max and split TCP use the max port. Transfers use the link port.
     node_addresses: AHashMap<NodeId, String>,
+    link_addresses: AHashMap<NodeId, String>,
 
     /// One pending or established dial per neighbour, shared by the flows routed there.
     flow_links: AHashMap<NodeId, watch::Receiver<Option<FlowLink>>>,
+    transfer_links: AHashMap<NodeId, watch::Receiver<Option<FlowLink>>>,
+    options: Options,
+    limits: AHashMap<NodeId, Limiter>,
+    metrics: Option<(NodeId, ControllerReporterHandle)>,
     quic: Option<Arc<QuicIdentity>>,
 
     /// the queues of the flows that start or end at this node
@@ -97,9 +114,15 @@ impl Connector {
             tcp_max_client: None,
             backpressure: config.channel_backpressure,
             quic: config.quic.clone(),
+            options: Options::new(&config),
+            transfers: Actor::new(config.node_id as u32),
             routing_table: RoutingTable::new(config),
             node_addresses: AHashMap::new(),
+            link_addresses: AHashMap::new(),
             flow_links: AHashMap::new(),
+            transfer_links: AHashMap::new(),
+            limits: AHashMap::new(),
+            metrics: None,
             flows: AHashMap::new(),
             drops: Drops::default(),
             tasks: JoinSet::new(),
@@ -142,10 +165,12 @@ impl Connector {
             ConnectorMessage::ConnectTcpMaxClient(tcp_max_client) => {
                 self.tcp_max_client = Some(*tcp_max_client);
             }
-            ConnectorMessage::AddNodeAddress(node_id, address) => {
+            ConnectorMessage::AddNodeAddress(node_id, address, link) => {
                 // Even an unchanged address can be a restart. Old streams keep their handles.
                 self.flow_links.remove(&node_id);
+                self.transfer_links.remove(&node_id);
                 self.node_addresses.insert(node_id, address);
+                self.link_addresses.insert(node_id, link);
             }
             ConnectorMessage::UpdateRoutingTable(routes) => {
                 self.routing_table.install_routes(routes);
@@ -153,13 +178,117 @@ impl Connector {
             ConnectorMessage::InboundMaxRequest(flow_id, opening, stream) => {
                 self.handle_inbound_request(flow_id, opening, stream);
             }
+            ConnectorMessage::RouteTransfer(id, pin, reply) => {
+                let _ = reply.send(self.route_transfer(id, pin));
+            }
+            ConnectorMessage::ExpectTransfer(key, total_bytes) => {
+                let actor = self.transfers.clone();
+                tokio::spawn(async move {
+                    if let Ok(end) = actor.register(key, total_bytes, tokio::io::sink()).await
+                        && let Ok(Ok(transfer)) = end.await
+                    {
+                        info!(transfer, total_bytes, "Lossless transfer received");
+                    }
+                });
+            }
+            ConnectorMessage::InboundTransfer(open, stream) => {
+                let id = self.routing_table.local_id;
+                let Ok(hops) = open.follow(&self.routing_table) else {
+                    return;
+                };
+                let here = open.header.destination as usize == id;
+                if here != (hops.as_slice() == [id]) {
+                    return;
+                }
+                let actor = self.transfers.clone();
+                let next = if here {
+                    Vec::new()
+                } else {
+                    self.transfer_hops(hops)
+                };
+                let opts = self.options;
+                tokio::spawn(async move {
+                    let pair = match stream {
+                        NetworkStream::Tcp(stream) => transfer::tcp(stream),
+                        NetworkStream::Quic(stream) => transfer::quic(stream, None),
+                        _ => return,
+                    };
+                    let result = if here {
+                        actor.receive(open, pair, opts).await
+                    } else {
+                        let next = transfer::dial(next, opts);
+                        transfer::relay(id as u32, open, pair, next, opts).await
+                    };
+                    if let Err(error) = result {
+                        debug!(node_id = id, transfer = open.header.label, %error, "Transfer ended");
+                    }
+                });
+            }
             ConnectorMessage::RouteFlow(flow_id, header, reply) => {
                 let _ = reply.send(self.route_flow(flow_id, header));
             }
-            ConnectorMessage::SetFlowStatsReporter(flowstats_reporter) => {
+            ConnectorMessage::LimitRate(peer, spec) => {
+                let limit = self
+                    .limits
+                    .entry(peer)
+                    .or_insert_with(|| Limiter::new(spec.clone()));
+                if *limit.changes.borrow() != spec {
+                    limit.changes.send_replace(spec);
+                }
+            }
+            ConnectorMessage::SetFlowStatsReporter(flowstats_reporter, metrics) => {
                 self.flowstats_reporter = Some(*flowstats_reporter);
+                self.metrics = Some((self.routing_table.local_id, metrics));
             }
         }
+    }
+
+    fn route_transfer(&mut self, mut id: FlowId, pin: Option<usize>) -> Result<Route, String> {
+        let table = &mut self.routing_table;
+        if let Some(path) = pin {
+            table.pin_route_for_flow(id, path)?;
+        }
+        let (header, hops) = table.choose_lossless_path(&mut id, None)?;
+        Ok(Route {
+            id,
+            header,
+            next: self.transfer_hops(hops),
+        })
+    }
+
+    // Only reachable branches participate in admission. The source names
+    // missing receivers even when no branch can be opened.
+    fn transfer_hops(&mut self, hops: HopBuffer) -> Vec<(Peer, Link)> {
+        hops.into_iter()
+            .filter_map(|id| {
+                let addr = self.link_addresses.get(&id)?;
+                let link = if self.options.quic {
+                    let dial = || {
+                        flow_stream::dial_with(
+                            addr.clone(),
+                            transfer::WINDOW,
+                            transfer::STREAMS,
+                            id,
+                            self.quic.clone(),
+                        )
+                    };
+                    let link = self.transfer_links.entry(id).or_insert_with(dial);
+                    if link.has_changed().is_err() {
+                        *link = dial();
+                    }
+                    Link::Quic(link.clone())
+                } else {
+                    Link::Tcp(addr.clone())
+                };
+                let peer = Peer {
+                    id: id as u32,
+                    pacing: None,
+                    rate: self.limits.get(&id).map(|limit| limit.grants.clone()),
+                    metrics: self.metrics.clone(),
+                };
+                Some((peer, link))
+            })
+            .collect()
     }
 
     fn next_hop(
@@ -459,7 +588,11 @@ mod tests {
             };
             let mut routes = vec![route(92, 9, 1, 1)];
             for &(id, address) in neighbours {
-                setup.push(ConnectorMessage::AddNodeAddress(id, address.to_string()));
+                setup.push(ConnectorMessage::AddNodeAddress(
+                    id,
+                    address.to_string(),
+                    address.to_string(),
+                ));
                 routes.push(route(10 * id, 1, id, id));
                 routes.push(route(10 * id + 1, 9, id, id));
                 routes.push(route(10 * id + 2, id, 1, 1));
@@ -598,10 +731,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quic_transfers_lose_a_closed_hop_and_redial_with_512_streams() {
+        use crate::node::config::{test_identity, test_signer};
+        use crate::node::network::quic::test_server;
+        let ca = test_signer();
+        let mut server = test_server(&test_identity(&ca, 2), None, transfer::limits().unwrap());
+        let mut node = flow_connector();
+        node.options.quic = true;
+        node.quic = Some(test_identity(&ca, 1).into());
+        node.link_addresses
+            .insert(2, server.local_addr().unwrap().to_string());
+        let id = Packet::lossless_flow_id([192, 168, 0, 1].into(), [192, 168, 0, 2].into(), 9);
+        let route = node.route_transfer(id, None).unwrap();
+        let open = Opening::plain(route.header, id, 8, 1, 1);
+        let task = tokio::spawn(transfer::send(open, route.next, node.options));
+        let mut peer = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+        let mut stream = timeout(WAIT, peer.accept_bidirectional_stream())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(Opening::read(&mut stream, WAIT).await.unwrap(), open);
+        let mut old = node.transfer_links[&2].clone();
+        old.mark_unchanged();
+        peer.close(1u8.into());
+        assert!(timeout(WAIT, old.changed()).await.unwrap().is_err());
+        assert!(task.await.unwrap().unwrap().lost.contains(&2));
+
+        let next = node.route_transfer(id, None).unwrap().next;
+        let _peer = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+        let all = vec![next[0].clone(); 512];
+        let held = transfer::dial(all, node.options).await.unwrap();
+        assert_eq!(held.len(), 512);
+        let current = node.transfer_links[&2].clone();
+        let extra = node.route_transfer(id, None).unwrap().next;
+        assert!(current.same_channel(&node.transfer_links[&2]));
+        tokio::time::pause();
+        let start = Instant::now();
+        assert!(
+            transfer::dial(extra, node.options)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(start.elapsed().as_secs(), 10);
+    }
+
+    #[tokio::test]
     async fn route_flow_shares_a_pending_dial_but_retries_after_failure_or_an_address_message() {
         let mut connector = flow_connector();
         // A bad address fails deterministically. Both requests arrive before the task runs.
-        let address = || ConnectorMessage::AddNodeAddress(2, "bad address".into());
+        let address =
+            || ConnectorMessage::AddNodeAddress(2, "bad address".into(), "bad link".into());
         connector.handle_message(address());
         let ask = |connector: &mut Connector, port| {
             let (reply, mut result) = oneshot::channel();
@@ -641,8 +822,8 @@ mod tests {
         assert!(matches!(ask(1, 7), FlowRoute::None));
     }
 
-    #[test]
-    fn the_last_node_rejects_openings_with_inner_addresses_outside_the_path() {
+    #[tokio::test]
+    async fn the_last_node_rejects_openings_with_inner_addresses_outside_the_path() {
         let mut connector = flow_connector();
         let id = packet(2, 1, ACK, b"").flow_id;
         let (header, _) = connector.next_hop(id, None).unwrap();

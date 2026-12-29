@@ -21,6 +21,20 @@ pub fn spawn_db_sync(
     flow_transport: FlowTransport,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut weights = HashSet::new();
+        let mut observe = |weight: i32| {
+            if weights.len() < 2 && weights.insert(weight) && weights.len() == 2 {
+                warn!("Lossless transfers ignore different flow weights");
+            }
+        };
+        if flow_transport == FlowTransport::LosslessUnicast {
+            let sql =
+                "SELECT DISTINCT COALESCE(flow_weight, 1) FROM flows WHERE NOT is_finished LIMIT 2";
+            match sqlx::query_scalar(sql).fetch_all(db_pool.as_ref()).await {
+                Ok(initial) => initial.into_iter().for_each(&mut observe),
+                Err(e) => warn!(%e, "Could not check lossless flow weights"),
+            }
+        }
         while let Some(event) = receiver.recv().await {
             match event {
                 DbEvent::RoutesChanged => {
@@ -29,8 +43,12 @@ pub fn spawn_db_sync(
                     }
                 }
                 DbEvent::FlowInserted { flow_id } => {
-                    if let Err(e) = sync_flow(&db_pool, &nodes, flow_transport, flow_id).await {
-                        error!("Failed to sync flow {}: {}", flow_id, e);
+                    match sync_flow(&db_pool, &nodes, flow_transport, flow_id).await {
+                        Ok(weight) if flow_transport == FlowTransport::LosslessUnicast => {
+                            observe(weight)
+                        }
+                        Ok(_) => {}
+                        Err(e) => error!("Failed to sync flow {}: {}", flow_id, e),
                     }
                 }
                 DbEvent::GroupRoutesSync {
@@ -98,7 +116,7 @@ async fn sync_flow(
     nodes: &Nodes,
     flow_transport: FlowTransport,
     flow_id: i32,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i32> {
     let flow = sqlx::query_as::<_, DbFlow>("SELECT * FROM flows WHERE id = $1")
         .bind(flow_id)
         .fetch_one(db_pool)
@@ -115,7 +133,8 @@ async fn sync_flow(
     let msg = build_flows_for_node(vec![flow.clone()], &flow_routes, flow_transport);
     let frame = encode(&msg)?;
     nodes.send(flow.src_node_id as usize, frame.clone()).await?;
-    nodes.send(flow.dst_node_id as usize, frame).await
+    nodes.send(flow.dst_node_id as usize, frame).await?;
+    Ok(flow.flow_weight.unwrap_or(1))
 }
 
 async fn sync_group_routes(
