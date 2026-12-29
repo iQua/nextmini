@@ -46,6 +46,21 @@ use crate::node::network::{flow_stream, quic};
 use crate::node::transfer::{self, Link, link};
 use tokio::task::JoinHandle;
 
+impl Actor {
+    pub(crate) async fn receive(
+        self,
+        open: Opening,
+        socket: (
+            impl AsyncRead + Unpin,
+            impl AsyncWrite + Unpin + Send + 'static,
+        ),
+        options: Options,
+    ) -> io::Result<()> {
+        let next = std::future::ready(Ok(Vec::<(Peer, link::Socket)>::new()));
+        transfer::forward(self.node, open, socket, next, options, Some(self)).await
+    }
+}
+
 async fn hop(from: usize, to: usize, quic: bool) -> (Link, JoinHandle<link::Socket>) {
     if !quic {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -966,4 +981,166 @@ async fn a_timeout_without_an_opening_releases_the_sink_immediately() {
         io::ErrorKind::UnexpectedEof
     );
     drop(queued);
+}
+
+/// The server accepts two streams on one connection in QUIC mode, and two fresh TCP connections.
+async fn two_streams(quic: bool) -> (Link, mpsc::Receiver<link::Socket>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(2);
+    if !quic {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dial = Link::Tcp(listener.local_addr().unwrap().to_string());
+        let task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let stream = listener.accept().await.unwrap().0;
+                link::arm(&stream).unwrap();
+                tx.send(link::tcp(stream)).await.unwrap();
+            }
+        });
+        return (dial, rx, task);
+    }
+    let ca = test_signer();
+    let mut server = quic::test_server(&test_identity(&ca, 2), None, transfer::limits().unwrap());
+    let dial = flow_stream::dial_with(
+        server.local_addr().unwrap().to_string(),
+        transfer::WINDOW,
+        transfer::STREAMS,
+        2,
+        Some(test_identity(&ca, 1).into()),
+    );
+    let task = tokio::spawn(async move {
+        let mut conn = server.accept().await.unwrap();
+        for _ in 0..2 {
+            let stream = conn.accept_bidirectional_stream().await.unwrap().unwrap();
+            tx.send(link::quic(stream, None)).await.unwrap();
+        }
+    });
+    (Link::Quic(dial), rx, task)
+}
+
+#[tokio::test]
+async fn a_stuck_receiver_leaves_an_independent_transfer_running_on_the_same_link() {
+    for quic in [false, true] {
+        timeout(12 * SECOND, async {
+            let opts = Options {
+                quic,
+                queue_records: 1,
+                ..Default::default()
+            };
+            let (dial, mut sockets, accept) = two_streams(quic).await;
+            let receiver = Actor::new(2);
+            let first = opening(9 << 20, 65536);
+            let (sink, mut stuck) = duplex(1);
+            let cancelled = receiver.register(first.key, 0, sink).await.unwrap();
+            let slow = tokio::spawn(transfer::send(first, vec![(peer(2), dial.clone())], opts));
+            let mut socket = sockets.recv().await.unwrap();
+            let open = Opening::read(&mut socket.0, SECOND).await.unwrap();
+            let pending = tokio::spawn(receiver.clone().receive(open, socket, opts));
+            assert_eq!(stuck.read_u8().await.unwrap(), 0xaa);
+
+            let mut second = opening((5 << 20) + 7, 32768);
+            second.key += 1;
+            second.header.label += 1;
+            let fast = tokio::spawn(transfer::send(second, vec![(peer(2), dial)], opts));
+            let mut socket = sockets.recv().await.unwrap();
+            let open = Opening::read(&mut socket.0, SECOND).await.unwrap();
+            let receive = tokio::spawn(receiver.clone().receive(open, socket, opts));
+            let (sink, mut file) = duplex(open.total as usize);
+            let end = receiver.register(second.key, 0, sink).await.unwrap();
+            assert_eq!(end.await.unwrap().unwrap(), second.header.label);
+            assert_eq!(fast.await.unwrap().unwrap(), outcome(&[2], &[]));
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, vec![0xaa; second.total as usize]);
+            assert!(!slow.is_finished());
+            drop(cancelled);
+            assert!(pending.await.unwrap().is_err());
+            assert_eq!(slow.await.unwrap().unwrap(), outcome(&[], &[2]));
+            receive.await.unwrap().unwrap();
+            accept.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+struct FullDisk;
+
+impl AsyncWrite for FullDisk {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Err(io::ErrorKind::StorageFull.into()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+#[tokio::test]
+async fn a_receiving_relay_forwards_every_byte_after_its_disk_fills_or_its_reader_leaves() {
+    for quic in [false, true] {
+        for disk in [false, true] {
+            timeout(10 * SECOND, async {
+                let opts = Options {
+                    quic,
+                    ..Default::default()
+                };
+                let open = group_opening();
+                let (first, a) = hop(1, 2, quic).await;
+                let (second, b) = hop(2, 3, quic).await;
+                let local = Actor::new(2);
+                let (sink, mut read) = duplex(1);
+                let failed = if disk {
+                    local.register(open.key, 0, FullDisk).await.unwrap()
+                } else {
+                    local.register(open.key, 0, sink).await.unwrap()
+                };
+                let relay = tokio::spawn(async move {
+                    let (open, socket) = incoming(a).await;
+                    let next = transfer::dial(vec![(peer(3), second)], opts);
+                    transfer::forward(2, open, socket, next, opts, Some(local)).await
+                });
+                let leaf = tokio::spawn(async move {
+                    let (open, socket) = incoming(b).await;
+                    let leaf = Actor::new(3);
+                    let (sink, mut data) = duplex(open.total as usize);
+                    let done = leaf.register(open.key, 0, sink).await.unwrap();
+                    leaf.receive(open, socket, opts).await.unwrap();
+                    assert_eq!(done.await.unwrap().unwrap(), open.header.label);
+                    let mut bytes = vec![];
+                    data.read_to_end(&mut bytes).await.unwrap();
+                    assert_eq!(bytes, vec![0xaa; open.total as usize]);
+                });
+                let links = transfer::dial(vec![(peer(2), first)], opts).await.unwrap();
+                let send = tokio::spawn(source(open, &[2, 3], links, opts, synthetic(open)));
+                if disk {
+                    assert_eq!(
+                        failed.await.unwrap().unwrap_err().kind(),
+                        io::ErrorKind::StorageFull
+                    );
+                } else {
+                    assert_eq!(read.read_u8().await.unwrap(), 0xaa);
+                    drop(failed);
+                }
+                assert_eq!(send.await.unwrap().unwrap(), outcome(&[3], &[2]));
+                relay.await.unwrap().unwrap();
+                leaf.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
 }

@@ -2,10 +2,10 @@ use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 
 use futures_util::FutureExt;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Answer, Opening, Options, Record, Upstream, report};
+use super::{Answer, Opening, Record, Upstream, report};
 
 const MAX_PENDING: usize = 1024;
 
@@ -24,7 +24,7 @@ enum Request {
 
 #[derive(Clone)]
 pub struct Actor {
-    node: u32,
+    pub(super) node: u32,
     requests: mpsc::Sender<Request>,
 }
 
@@ -114,19 +114,6 @@ impl Actor {
         Ok(rx)
     }
 
-    pub(crate) async fn receive(
-        self,
-        open: Opening,
-        socket: (
-            impl AsyncRead + Unpin,
-            impl AsyncWrite + Unpin + Send + 'static,
-        ),
-        options: Options,
-    ) -> io::Result<()> {
-        let next = std::future::ready(Ok(Vec::<(super::Peer, super::link::Socket)>::new()));
-        super::forward(self.node, open, socket, next, options, Some(self)).await
-    }
-
     /// A receiver can join while children are already answering on this hop.
     pub(super) async fn admit(
         &self,
@@ -137,35 +124,29 @@ impl Actor {
     ) -> io::Result<(Option<Registration>, Option<Record>)> {
         let mut offered = self.offer(open.key, open.total).await?;
         tokio::pin!(first);
-        let mut reg;
-        let mut ready = false;
-        let result = tokio::select! {
+        let (local, result) = tokio::select! {
             matched = &mut offered => {
-                reg = matched.ok();
-                if reg.is_none() && !relay {
+                let Ok(local) = matched else {
+                    if relay { return Ok((None, first.await?)); }
                     return Err(ErrorKind::ConnectionRefused.into());
+                };
+                let mut sink = Some(local);
+                let result = async {
+                    report(answers, Answer::Ready(self.node))?;
+                    read_or_cancel(&mut sink, self.node, answers, relay, first).await
+                }.await;
+                if let Ok(Some(data)) = &result && (!open.group() || data.includes(self.node)) {
+                    return Ok((sink, result?));
                 }
-                ready = reg.is_some();
-                if ready && let Err(error) = report(answers, Answer::Ready(self.node)) {
-                    Err(error)
-                } else {
-                    read_or_cancel(&mut reg, self.node, answers, relay, first).await
-                }
+                (sink, result)
             },
             result = &mut first => {
                 offered.close();
-                reg = offered.try_recv().ok();
-                result
+                (offered.try_recv().ok(), result)
             }
         };
-        if let Some(local) = reg {
-            if ready
-                && let Ok(Some(record)) = &result
-                && (!open.group() || record.includes(self.node))
-            {
-                return Ok((Some(local), result?));
-            }
-            // Ready crossed the source deadline. The next opening may already be waiting.
+        // Ready crossed the source deadline. The next opening may already be waiting.
+        if let Some(local) = local {
             let _ = self.requests.send(Request::Register(open.key, local)).await;
         }
         Ok((None, result?))

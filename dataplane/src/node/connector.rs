@@ -227,13 +227,9 @@ impl Connector {
                         NetworkStream::Quic(stream) => transfer::quic(stream, None),
                         _ => return,
                     };
-                    let result = if here && next.is_empty() {
-                        actor.receive(open, pair, opts).await
-                    } else {
-                        let next = transfer::dial(next, opts);
-                        transfer::forward(id as u32, open, pair, next, opts, here.then_some(actor))
-                            .await
-                    };
+                    let next = transfer::dial(next, opts);
+                    let local = here.then_some(actor);
+                    let result = transfer::forward(id as u32, open, pair, next, opts, local).await;
                     if let Err(error) = result {
                         debug!(node_id = id, transfer = open.header.label, %error, "Transfer ended");
                     }

@@ -150,11 +150,8 @@ pub(super) struct Record {
 
 impl Record {
     pub fn includes(&self, node: u32) -> bool {
-        self.block == END_ROUND
-            && self
-                .bytes
-                .chunks_exact(4)
-                .any(|id| id == node.to_be_bytes())
+        let mut ids = self.bytes.chunks_exact(4);
+        self.block == END_ROUND && ids.any(|id| id == node.to_be_bytes())
     }
 
     pub async fn read(r: &mut (impl AsyncRead + Unpin), open: Opening) -> io::Result<Self> {

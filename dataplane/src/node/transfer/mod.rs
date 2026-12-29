@@ -322,33 +322,25 @@ where
         (None, first.await?)
     };
     let Some(first) = first else { return Ok(()) };
-    let mut data = if open.group() {
+    if open.group() {
         if first.block != u32::MAX {
             return Err(ErrorKind::InvalidData.into());
         }
         tree.ready.retain(|node, _| first.includes(*node));
-        None
-    } else {
-        Some(first)
-    };
+    }
+    let mut data = (!open.group()).then_some(first);
     tree.local = sink.is_some();
     tree.start(open);
     for block in 0..open.blocks() {
         let record = if let Some(first) = data.take() {
             first
-        } else if let Some(record) = actor::read_or_cancel(
-            &mut sink,
-            node,
-            &answers,
-            tree.connected(),
-            up.read(&mut tree, &mut read, open),
-        )
-        .await?
-        {
+        } else {
+            let relay = tree.connected();
+            let next = up.read(&mut tree, &mut read, open);
+            let next = actor::read_or_cancel(&mut sink, node, &answers, relay, next).await?;
+            let Some(record) = next else { return Ok(()) };
             tree.local = sink.is_some();
             record
-        } else {
-            return Ok(());
         };
         if record.block != block {
             return Err(ErrorKind::InvalidData.into());
