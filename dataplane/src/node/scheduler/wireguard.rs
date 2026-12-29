@@ -59,15 +59,20 @@ impl Queue {
     fn push(&mut self, packet: Packet) -> bool {
         let id = packet.flow_id;
         let reserve = !self.weighted && !self.backpressure && self.red.is_none();
-        // Match the FIFO reader's eight packets per small flow and 256 extra slots.
-        if self.len >= self.capacity
-            && (!reserve
-                || self.len - self.capacity >= 256
-                || self.counts.get(&id).is_some_and(|&n| n >= 8))
-        {
-            return false;
-        }
-        if !self.backpressure
+        if self.len >= self.capacity {
+            let extra = self.len - self.capacity;
+            let admit = if self.weighted && !self.backpressure {
+                // Share admission space equally. Weights govern service order.
+                let share = (self.capacity / self.flows.len().max(1)).max(8);
+                extra < self.capacity && self.flows.get(&id).is_none_or(|q| q.len() < share)
+            } else {
+                // Match the FIFO reader's eight packets per small flow and 256 extra slots.
+                reserve && extra < 256 && self.counts.get(&id).is_none_or(|&n| n < 8)
+            };
+            if !admit {
+                return false;
+            }
+        } else if !self.backpressure
             && let Some(red) = &mut self.red
             && red.should_drop(packet.packet_size, 0, self.len)
         {
@@ -308,12 +313,38 @@ mod tests {
         for flow in [1, 1, 1, 1, 1, 1, 2, 2, 2] {
             assert!(queue.push(packet(flow)));
         }
+        for _ in 0..8 {
+            assert!(queue.push(packet(3)));
+        }
         assert!(!queue.push(packet(3)));
-        for expected in [1, 1, 2, 1, 1, 2, 1, 1, 2] {
+        assert!(queue.push(packet(4)));
+        assert!(!queue.push(packet(5)));
+        for expected in [1, 1, 2, 3, 4, 1, 1, 2, 3, 1, 1, 2, 3, 3, 3, 3, 3, 3] {
             assert_eq!(queue.pop().unwrap().flow_id, expected);
         }
         assert!(queue.flows.is_empty());
         assert!(queue.round.is_empty());
+    }
+
+    #[test]
+    fn a_full_weighted_queue_preserves_four_to_one_service_under_overload() {
+        let mut queue = Queue {
+            capacity: 24,
+            weighted: true,
+            ..Default::default()
+        };
+        queue.weight(2, 4);
+        for (flow, share) in [(1, 24), (2, 12)] {
+            for _ in 0..share {
+                assert!(queue.push(packet(flow)));
+            }
+            assert!(!queue.push(packet(flow)));
+        }
+        for expected in [1, 2, 2, 2, 2].repeat(100) {
+            assert_eq!(queue.pop().unwrap().flow_id, expected);
+            queue.push(packet(1));
+            queue.push(packet(2));
+        }
     }
 
     #[test]
