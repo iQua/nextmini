@@ -1,7 +1,8 @@
 //! One owner applies committed changes, even when the reply can no longer be delivered.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -9,19 +10,32 @@ use sqlx::postgres::PgListener;
 use sqlx::{Executor, PgPool};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{error, info, warn};
 
 use super::keys::{MachineKey, NodeKey};
 use super::map::{Maps, StreamKey, Subscription};
 use super::messages::{DerpMap, MapRequest, MapResponse, RegisterRequest};
-use super::store::{self, Device, Registration, ReusableKey, StoreError};
+use super::store::{self, Device, LoginAttempt, Registration, ReusableKey, StoreError};
+
+const MAX_LOGINS: usize = 4;
 
 #[derive(Clone)]
-pub(super) struct Tailnet(mpsc::Sender<Command>);
+pub(super) struct Tailnet {
+    tx: mpsc::Sender<Command>,
+    pub operator: Option<Operator>,
+}
+
+#[derive(Clone)]
+pub(super) struct Operator {
+    pub prefix: String,
+    pub network: IpAddr,
+    pub pool: PgPool,
+}
 
 pub(super) enum Answer {
     Registered(String),
+    Link(String),
     LoggedOut,
     Stream(Subscription),
     Reported,
@@ -40,7 +54,7 @@ enum Command {
 }
 
 enum Operation {
-    Register(RegisterRequest),
+    Register(RegisterRequest, Option<LoginAttempt>),
     Logout(NodeKey),
     Map(MapRequest),
     Expire(i64),
@@ -53,29 +67,47 @@ struct Job {
     reply: Option<oneshot::Sender<Answer>>,
 }
 
+struct Pending {
+    hash: String,
+    check: Instant,
+    job: Job,
+}
+
 impl Job {
     fn cancelled(&self) -> bool {
         self.reply.as_ref().is_some_and(oneshot::Sender::is_closed)
     }
 
     fn committed(
-        &self,
+        self,
         change: Registration,
         maps: &mut Maps,
         counts: &mut HashMap<ReusableKey, u64>,
-    ) -> Answer {
+        waiting: &mut VecDeque<Pending>,
+    ) {
         use Registration::*;
         let node = match change {
             LoggedOut(id) => {
                 maps.remove(id);
                 info!(node_id = id, "Removed tailnet node");
-                return Answer::LoggedOut;
+                return self.answer(Answer::LoggedOut);
             }
-            Refused if matches!(&self.op, Operation::Register(r) if r.auth.is_none()) => {
-                return Answer::MissingKey;
+            Link(id) => return self.answer(Answer::Link(id)),
+            Waiting(hash) => {
+                // Recheck even if a notification raced the read or LISTEN was offline.
+                waiting.retain(|p| !p.job.cancelled() && p.job.machine != self.machine);
+                waiting.push_back(Pending {
+                    hash,
+                    check: Instant::now() + Duration::from_secs(10),
+                    job: self,
+                });
+                return;
             }
-            Refused => return Answer::Refused,
-            WrongMachine => return Answer::NotFound,
+            Refused if matches!(&self.op, Operation::Register(r, _) if r.auth.is_none()) => {
+                return self.answer(Answer::MissingKey);
+            }
+            Refused => return self.answer(Answer::Refused),
+            WrongMachine => return self.answer(Answer::NotFound),
             Known(node) | Renewed(node) => node,
             Created(node, key) => {
                 if let Some(key) = key {
@@ -86,6 +118,8 @@ impl Job {
                         count = *count,
                         "Registered tailnet node with reusable key"
                     );
+                } else if matches!(self.op, Operation::Register(_, Some(_))) {
+                    info!(node_id = node.id, "Operator approved tailnet registration");
                 } else {
                     info!(
                         node_id = node.id,
@@ -101,7 +135,7 @@ impl Job {
             Answer::Registered(node.user_name.clone())
         };
         maps.insert(node);
-        answer
+        self.answer(answer);
     }
 
     fn answer(self, answer: Answer) {
@@ -125,22 +159,43 @@ impl Tailnet {
         listener: Option<PgListener>,
     ) -> (Self, tokio::task::JoinHandle<BTreeMap<i64, Device>>) {
         let (tx, rx) = mpsc::channel(128);
-        (Self(tx), tokio::spawn(run(pool, rx, maps, listener)))
+        (
+            Self { tx, operator: None },
+            tokio::spawn(run(pool, rx, maps, listener)),
+        )
+    }
+
+    pub fn is_logout(req: &RegisterRequest) -> Option<bool> {
+        match &req.expiry {
+            None => Some(false),
+            Some(value) if value.len() <= 64 => {
+                Some(OffsetDateTime::parse(value, &Rfc3339).ok()? < OffsetDateTime::now_utc())
+            }
+            Some(_) => None,
+        }
     }
 
     pub async fn register(&self, machine: MachineKey, cap: u16, req: RegisterRequest) -> Answer {
-        let logout = match &req.expiry {
-            None => false,
-            Some(value) if value.len() <= 64 => match OffsetDateTime::parse(value, &Rfc3339) {
-                Ok(expiry) => expiry < OffsetDateTime::now_utc(),
-                Err(_) => return Answer::Invalid,
-            },
-            Some(_) => return Answer::Invalid,
+        let Some(logout) = Self::is_logout(&req) else {
+            return Answer::Invalid;
         };
         let op = if logout {
             Operation::Logout(req.node_key)
+        } else if let Some(op) = &self.operator
+            && req.auth.is_none()
+        {
+            let mut req = req;
+            let hash = match req.followup.take().as_deref() {
+                None | Some("") => None,
+                Some(url) => match url.strip_prefix(&op.prefix).and_then(store::login_hash) {
+                    Some(hash) => Some(hash),
+                    None => return Answer::NotFound,
+                },
+            };
+            let network = op.network;
+            Operation::Register(req, Some(LoginAttempt { network, hash }))
         } else {
-            Operation::Register(req)
+            Operation::Register(req, None)
         };
         self.request(machine, cap, op).await
     }
@@ -157,7 +212,7 @@ impl Tailnet {
             op,
             reply: Some(reply),
         };
-        if self.0.try_send(Command::Request(Box::new(job))).is_err() {
+        if self.tx.try_send(Command::Request(Box::new(job))).is_err() {
             return Answer::Busy;
         }
         result.await.unwrap_or(Answer::Failed)
@@ -165,12 +220,16 @@ impl Tailnet {
 
     pub async fn known(&self, key: NodeKey, machine: Option<MachineKey>) -> bool {
         let (tx, rx) = oneshot::channel();
-        self.0.send(Command::Verify(key, machine, tx)).await.is_ok() && rx.await.unwrap_or(false)
+        self.tx
+            .send(Command::Verify(key, machine, tx))
+            .await
+            .is_ok()
+            && rx.await.unwrap_or(false)
     }
 
     pub async fn changes(&self, key: StreamKey, since: Option<u64>) -> Option<(u64, MapResponse)> {
         let (tx, rx) = oneshot::channel();
-        self.0.send(Command::Changes(key, since, tx)).await.ok()?;
+        self.tx.send(Command::Changes(key, since, tx)).await.ok()?;
         rx.await.ok()
     }
 }
@@ -179,30 +238,38 @@ async fn subscribe(pool: &PgPool) -> sqlx::Result<PgListener> {
     let mut listener = PgListener::connect_with(pool).await?;
     // Learn of an outage before the pool starts waiting for a new connection.
     listener.eager_reconnect(false);
-    listener.listen(store::REMOVALS).await?;
+    listener
+        .listen_all([store::APPROVALS, store::REMOVALS])
+        .await?;
     Ok(listener)
 }
 
-async fn next_removal(pool: &PgPool, listener: Option<PgListener>) -> Option<PgListener> {
+async fn next_change(
+    pool: &PgPool,
+    listener: Option<PgListener>,
+) -> (Option<PgListener>, Option<String>) {
     if let Some(mut listener) = listener {
         let Ok(received) = timeout(Duration::from_secs(60), listener.try_recv()).await else {
             // A dead host may never close the socket. Probe the idle listener, then reload.
             let alive = timeout(Duration::from_secs(10), listener.execute("SELECT 1")).await;
-            return matches!(alive, Ok(Ok(_))).then_some(listener);
+            return (matches!(alive, Ok(Ok(_))).then_some(listener), None);
         };
         return match received {
-            Ok(Some(_)) => Some(listener),
-            Ok(None) => None,
+            Ok(Some(n)) if n.channel() == store::APPROVALS => {
+                (Some(listener), Some(n.payload().to_owned()))
+            }
+            Ok(Some(_)) => (Some(listener), None),
+            Ok(None) => (None, None),
             Err(e) => {
-                warn!(error = %e, "Lost the tailnet removal listener");
-                None
+                warn!(error = %e, "Lost the tailnet notification listener");
+                (None, None)
             }
         };
     }
     while !pool.is_closed() {
         match subscribe(pool).await {
-            Ok(listener) => return Some(listener),
-            Err(e) => warn!(error = %e, "Could not listen for tailnet removals"),
+            Ok(listener) => return (Some(listener), None),
+            Err(e) => warn!(error = %e, "Could not listen for tailnet changes"),
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -212,8 +279,8 @@ async fn next_removal(pool: &PgPool, listener: Option<PgListener>) -> Option<PgL
 async fn save(pool: &PgPool, job: &Job) -> Result<Option<Registration>, StoreError> {
     use Registration::*;
     let (result, tx) = match &job.op {
-        Operation::Register(req) => {
-            store::prepare_registration(pool, job.machine, job.cap, req).await?
+        Operation::Register(req, login) => {
+            store::prepare_registration(pool, job.machine, job.cap, req, *login).await?
         }
         Operation::Logout(key) => {
             let mut tx = pool.begin().await?;
@@ -256,6 +323,8 @@ async fn run(
 ) -> BTreeMap<i64, Device> {
     let mut counts = HashMap::new();
     let mut busy = HashSet::new();
+    let mut logins = 0;
+    let mut waiting = VecDeque::<Pending>::new();
     let mut writes = FuturesUnordered::new();
     let mut ended = FuturesUnordered::new();
     let mut closed = false;
@@ -263,25 +332,43 @@ async fn run(
     let listen = listener.is_some();
     let mut database_offline = false;
     let mut snapshot = std::pin::pin!(reload_nodes(&pool));
-    let mut removal = std::pin::pin!(next_removal(&pool, listener));
+    let mut changes = std::pin::pin!(next_change(&pool, listener));
     loop {
         let command = tokio::select! {
-            listener = &mut removal, if listen && !closed => {
-                if listener.is_some() {
+            (listener, approval) = &mut changes, if listen && !closed => {
+                if let Some(hash) = approval {
+                    if let Some(i) = waiting.iter().position(|p| p.hash == hash)
+                        && let Some(mut pending) = waiting.remove(i)
+                    {
+                        pending.check = Instant::now();
+                        waiting.push_front(pending);
+                    }
+                } else if listener.is_some() {
                     // Reload after LISTEN resumes too, to cover missed notifications.
                     reload = true;
                     snapshot.set(reload_nodes(&pool));
                 } else {
                     database_offline = true;
                 }
-                removal.set(next_removal(&pool, listener));
+                changes.set(next_change(&pool, listener));
                 continue;
+            }
+            Some(pending) = async {
+                sleep_until(waiting.front()?.check).await;
+                waiting.pop_front()
+            }, if !closed && !reload && !database_offline && busy.len() < 64 && logins < MAX_LOGINS => {
+                Command::Request(Box::new(pending.job))
             }
             // A broken COMMIT can have succeeded. Drain writes, then keep serving
             // the current list while the same reload progresses across requests.
             nodes = &mut snapshot, if !closed && reload && writes.is_empty() => {
                 maps.reconcile(nodes);
                 reload = false;
+                if database_offline {
+                    for pending in &mut waiting {
+                        pending.check = Instant::now();
+                    }
+                }
                 database_offline = false;
                 snapshot.set(reload_nodes(&pool));
                 continue;
@@ -297,12 +384,16 @@ async fn run(
             (id, machine) = maps.expired(&busy), if !closed && !reload && busy.len() < 64 => {
                 Command::Request(Box::new(Job { machine, cap: 0, op: Operation::Expire(id), reply: None }))
             }
-            Some((job, result)) = writes.next() => {
+            Some((job, result, login)) = writes.next() => {
                 let job: Job = job;
                 busy.remove(&job.machine);
+                logins -= login;
                 let answer = match result {
                     Ok(None) => continue,
-                    Ok(Some(change)) => job.committed(change, &mut maps, &mut counts),
+                    Ok(Some(change)) => {
+                        job.committed(change, &mut maps, &mut counts, &mut waiting);
+                        continue;
+                    }
                     Err(StoreError::InvalidHost) => Answer::Invalid,
                     Err(e) => {
                         reload |= matches!(e, StoreError::Commit(_));
@@ -319,7 +410,7 @@ async fn run(
             }
             else => break,
         };
-        let job = match command {
+        let mut job = match command {
             Command::Verify(key, machine, reply) => {
                 let _ = reply.send(
                     maps.find(key)
@@ -340,7 +431,7 @@ async fn run(
         if job.cancelled() {
             continue;
         }
-        if let Operation::Register(req) = &job.op
+        if let Operation::Register(req, _) = &job.op
             && !busy.contains(&job.machine)
             && let Some(node) = maps.find(req.node_key)
             && node.machine_key == job.machine
@@ -402,15 +493,26 @@ async fn run(
                 Ok(_) => {}
             }
         }
+        // Only the owner of a registered key can renew outside the login limit.
+        if let Operation::Register(req, login) = &mut job.op
+            && login.is_some()
+            && maps
+                .find(req.old_node_key)
+                .is_some_and(|n| n.machine_key == job.machine)
+        {
+            *login = None;
+        }
+        let login = usize::from(matches!(job.op, Operation::Register(_, Some(_))));
         // Do not let two commits from the same machine reach us out of order.
-        if reload || busy.len() >= 64 || !busy.insert(job.machine) {
+        if reload || busy.len() >= 64 || logins + login > MAX_LOGINS || !busy.insert(job.machine) {
             job.answer(Answer::Busy);
             continue;
         }
+        logins += login;
         let pool = &pool;
         writes.push(async move {
             let result = save(pool, &job).await;
-            (job, result)
+            (job, result, login)
         });
     }
     maps.nodes
@@ -805,7 +907,10 @@ mod tests {
             .finish();
         let task =
             tokio::spawn(run(pool.clone(), rx, Default::default(), None).with_subscriber(log));
-        let actor = Tailnet(send);
+        let actor = Tailnet {
+            tx: send,
+            operator: None,
+        };
         for (n, key) in [(1, &a), (1, &b), (2, &a), (3, &b), (3, &b)] {
             let Answer::Registered(user) = actor
                 .register(MachineKey([n; 32]), 148, request(n, key, None))

@@ -1,10 +1,13 @@
 """Exercise the control service through unmodified Tailscale clients."""
 
 import errno
+import http.client
 import json
 import os
+import re
 import signal
 import socket
+import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -296,8 +299,11 @@ def user_clients(request):
 
         for client in clients.values():
             client.wait_ready()
+        for client in clients.values():
             client.cli("set", "--accept-dns=true")
-            until(lambda: "100.100.100.100" in client.host.run("cat", "/etc/resolv.conf"), "DNS")
+            client.daemon.wait_for(
+                lambda: "100.100.100.100" in client.host.run("cat", "/etc/resolv.conf"), "Tailscale DNS"
+            )
 
         rows = [line.split() for line in net.control.nodes().splitlines()[2:]]
         assert {row[0]: row[3] for row in rows} == {f"node{i}": user for i, user in users.items()}
@@ -406,6 +412,104 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10) as s:
             net.lab.callback(net.control.stop)
             during(rename, server.name)
         assert echo.process.wait(timeout=10) == 0, echo.logs()
+
+
+class Operator(Nextmini):
+    login = 'login = "operator"'
+
+
+def login_id(net, up, previous=None):
+    pattern = re.escape(net.endpoint.url) + r"/login/([0-9a-f]{32,})\s"
+    return up.wait_for(
+        lambda: next((i for i in re.findall(pattern, up.log.read_text()) if i != previous), None),
+        "login link from tailscale up",
+    )
+
+
+def login_page(net, login):
+    endpoint = net.endpoint
+    context = ssl.create_default_context(cafile=endpoint.cert)
+    with context.wrap_socket(endpoint.host.bind(), server_hostname=endpoint.ip) as sock:
+        sock.settimeout(5)
+        sock.connect((endpoint.ip, endpoint.port))
+        sock.sendall(f"GET /login/{login} HTTP/1.1\r\nHost: {endpoint.ip}\r\n\r\n".encode())
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            return response.status, response.read().decode().replace(login, "[redacted]")
+
+
+@pytest.mark.parametrize(
+    "event", ["approve", "expired", "restart", "postgres", "other-machine", "lost-reply", "removed"]
+)
+def test_nextmini_login_link_joins_only_after_approval(event):
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Operator)
+        peer = net.client(host(net, 1), "node1")
+        peer.wait_ready()
+        client = tailscale.Client(net, host(net, 2), "node2", key=None, locked=False)
+        up = client.up()
+        login = login_id(net, up)
+        status, page = login_page(net, login)
+        assert status == 200 and "node2" in page
+        assert "controller tailnet-approve [redacted] --user NAME" in page
+        if event == "expired":
+            net.control.query("UPDATE tailnet_logins SET expires_at = now()")
+            assert login_page(net, login) == login_page(net, "0" * 64) == (404, "")
+            with pytest.raises(RuntimeError, match="unknown or expired"):
+                net.control.approve(login, net.user)
+            login = login_id(net, up, login)
+        elif event == "restart":
+            net.control.stop()
+            net.control.start(net.relay)
+        elif event == "postgres":
+            net.control.db.stop()
+            net.control.db.start()
+            lab.callback(net.control.stop)
+        elif event == "other-machine":
+            other = tailscale.Client(net, host(net, 3), "node3", key=None, locked=False)
+            other_up = other.up()
+            login_id(net, other_up)
+        elif event == "lost-reply":
+            block = ["INPUT", "-p", "tcp", "--sport", str(net.endpoint.port), "-j", "DROP"]
+            client.host.run("iptables", "-I", *block)
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
+        assert "node2" in net.control.approve(login, net.user)
+        if event == "lost-reply":
+            until(lambda: net.control.query("SELECT count(*) FROM tailnet_nodes") == "2", "commit")
+            assert not client.status().get("TailscaleIPs")
+            client.host.run("ss", "-K", "dst", net.endpoint.ip, "dport", "=", f":{net.endpoint.port}")
+            client.host.run("iptables", "-D", *block)
+        assert up.process.wait(timeout=15) == 0, up.logs()
+        client.wait_ready()
+        peer.wait_direct(client, "192.0.2.2")
+        if event == "removed":
+            net.control.nodes("--remove", client.name)
+            until(lambda: not peer.peer(client), "online removal", timeout=5)
+            up = client.up("--force-reauth")
+            login = login_id(net, up, login)
+            assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
+            assert "node2" in net.control.approve(login, net.user)
+            assert up.process.wait(timeout=15) == 0, up.logs()
+            client.wait_ready()
+            peer.wait_direct(client, "192.0.2.2")
+        if event == "other-machine":
+            assert other_up.running() and not other.status().get("TailscaleIPs")
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "2"
+        assert login_page(net, login) == (404, "")
+        with pytest.raises(RuntimeError, match="unknown or expired"):
+            net.control.approve(login, net.user)
+        if login in net.control.server.log.read_text():
+            pytest.fail("controller logged a login ID")
+
+
+def test_nextmini_login_link_is_off_by_default():
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
+        client = tailscale.Client(net, host(net, 1), "node1", key=None, locked=False)
+        up = client.up()
+        assert up.process.wait(timeout=10) != 0
+        assert "This server needs an auth key" in up.logs() and "/login/" not in up.logs()
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "0"
 
 
 def test_nextmini_keeps_the_same_row_until_logout():

@@ -1,6 +1,6 @@
 //! Tailscale registration and peer maps, following v1.104.7 (capability 148).
 //! The Noise server accepts capability 148 and up. Clients resolve MagicDNS
-//! names from their maps. Browser login is not served.
+//! names from their maps. Login links require an operator's approval.
 //!
 //! Limit HTTP/2 request bodies to 64 KiB. The store limits host names to
 //! 255 bytes and rejects NUL in host and user names. Streaming map requests
