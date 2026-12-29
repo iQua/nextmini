@@ -18,6 +18,10 @@ def local_dns(host):
     host.lab.callback(shutil.rmtree, etc)
     (etc / "hosts").write_text("127.0.0.1 localhost\n")
     (etc / "resolv.conf").write_text("nameserver 127.0.0.1\n")
+    # A starting tailscaled can remove another client's backup unless both paths are private.
+    backup = Path("/etc/resolv.pre-tailscale-backup.conf")
+    backup.touch()
+    (etc / backup.name).touch()
 
 
 class Relay:

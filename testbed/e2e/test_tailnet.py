@@ -299,8 +299,11 @@ def user_clients(request):
 
         for client in clients.values():
             client.wait_ready()
+        for client in clients.values():
             client.cli("set", "--accept-dns=true")
-            until(lambda: "100.100.100.100" in client.host.run("cat", "/etc/resolv.conf"), "DNS")
+            client.daemon.wait_for(
+                lambda: "100.100.100.100" in client.host.run("cat", "/etc/resolv.conf"), "Tailscale DNS"
+            )
 
         rows = [line.split() for line in net.control.nodes().splitlines()[2:]]
         assert {row[0]: row[3] for row in rows} == {f"node{i}": user for i, user in users.items()}
