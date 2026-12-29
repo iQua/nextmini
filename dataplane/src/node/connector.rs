@@ -12,7 +12,9 @@ use tokio::time::{Instant, timeout_at};
 use tokio_splice::zero_copy_bidirectional;
 use tracing::{debug, error, info, warn};
 
-use nextmini_messages::{RoutingTableEntry, TokenBucketSpec};
+use nextmini_messages::{
+    GroupDirectoryEntry, GroupRoutingTableEntry, RoutingTableEntry, TokenBucketSpec,
+};
 
 use crate::node::config::{LocalConfig, QuicIdentity};
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
@@ -41,6 +43,8 @@ pub enum FlowRoute {
 pub enum ConnectorMessage {
     AddNodeAddress(NodeId, String, String),
     UpdateRoutingTable(Vec<RoutingTableEntry>),
+    GroupDirectory(Vec<GroupDirectoryEntry>),
+    GroupRoutes(usize, NodeId, Vec<GroupRoutingTableEntry>),
     ConnectTcpMaxClient(Box<TcpMaxClient>),
     InboundMaxRequest(FlowId, Option<(Header, u8)>, TcpStream),
     InboundTransfer(Opening, NetworkStream),
@@ -174,6 +178,13 @@ impl Connector {
             }
             ConnectorMessage::UpdateRoutingTable(routes) => {
                 self.routing_table.install_routes(routes);
+            }
+            ConnectorMessage::GroupDirectory(groups) => {
+                self.routing_table.install_group_directory(groups)
+            }
+            ConnectorMessage::GroupRoutes(group, source, routes) => {
+                self.routing_table
+                    .install_group_routes(group, source, routes);
             }
             ConnectorMessage::InboundMaxRequest(flow_id, opening, stream) => {
                 self.handle_inbound_request(flow_id, opening, stream);

@@ -351,6 +351,10 @@ impl ProcessorHandle {
     }
 
     pub async fn update_group_directory(&self, groups: Vec<GroupDirectoryEntry>) {
+        let _ = self
+            .connector_message_sender()
+            .send(ConnectorMessage::GroupDirectory(groups.clone()))
+            .await;
         if let Err(e) = self
             .broadcast_sender()
             .send(ProcessorMessage::UpdateGroupDirectory(groups))
@@ -368,6 +372,14 @@ impl ProcessorHandle {
         src_node_id: NodeId,
         routes: Vec<GroupRoutingTableEntry>,
     ) {
+        let _ = self
+            .connector_message_sender()
+            .send(ConnectorMessage::GroupRoutes(
+                group_id,
+                src_node_id,
+                routes.clone(),
+            ))
+            .await;
         if let Err(e) = self
             .broadcast_sender()
             .send(ProcessorMessage::UpdateGroupRoutes {

@@ -1003,6 +1003,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transfer_connector_uses_the_directory_and_lowest_installed_tree() {
+        use crate::node::transfer::route;
+        let mut node = state();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        node.set_node_address(2, listener.local_addr().unwrap().to_string())
+            .await;
+        let group_ip = "239.1.2.3".parse().unwrap();
+        let table = &node.processors;
+        table
+            .update_group_directory(vec![GroupDirectoryEntry {
+                group_id: 17,
+                group_ip,
+            }])
+            .await;
+        let entry = |tree_id: u16, next| GroupRoutingTableEntry {
+            route_id: nextmini_messages::FIRST_TREE_PATH + 17 * 256 + usize::from(tree_id),
+            tree_id,
+            next_hops: vec![next],
+            src_node_id: 1,
+            group_id: 17,
+        };
+        table
+            .update_group_routes(17, 1, vec![entry(5, 3), entry(2, 2)])
+            .await;
+        let id = Packet::lossless_flow_id([192, 168, 0, 1].into(), group_ip, 123);
+        let (open, next) = route(table, id, None, 42, 103).await.unwrap();
+        assert_eq!(open.header.path as usize, entry(2, 2).route_id);
+        assert_eq!(open.header.destination, 17);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].0.id, 2);
+        table.update_group_routes(17, 1, vec![]).await;
+        assert!(route(table, id, None, 42, 103).await.is_err());
+    }
+
+    #[tokio::test]
     async fn equal_routes_preserve_a_running_flows_pin() {
         use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
         let mut receiver = state();
