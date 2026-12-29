@@ -16,7 +16,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
 use pyo3_async_runtimes::tokio::future_into_py;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
-use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use nextmini::node::conductor::Conductor;
@@ -31,8 +30,6 @@ use nextmini::node::python::interface::{
 use nextmini::node::python::transfer::{self, Receipt, Transfer};
 #[cfg(feature = "python-extension")]
 use nextmini::node::session;
-#[cfg(feature = "python-extension")]
-use nextmini::node::session::api::LosslessRuntimeHandle;
 use nextmini::node::{NodeId, NodeIdExt};
 #[cfg(feature = "python-extension")]
 use nextmini_messages::DataplaneToController;
@@ -314,8 +311,6 @@ struct Dataplane {
     controller: ControllerInterfaceHandle,
     _conductor_task: tokio::task::JoinHandle<()>,
     #[cfg(feature = "python-extension")]
-    lossless_runtime: Option<LosslessRuntimeHandle>,
-    #[cfg(feature = "python-extension")]
     session_registry: SessionRegistry,
     event_stash: EventStash,
 }
@@ -324,47 +319,16 @@ impl Dataplane {
     #[cfg(feature = "python-extension")]
     fn start_receiver(
         &self,
-        handle: &LosslessRuntimeHandle,
         sid: u64,
-        source_node_id: usize,
         file: Option<std::fs::File>,
     ) -> impl Future<Output = PyResult<u64>> + use<> {
-        let handle = handle.clone();
         let sessions = self.session_registry.clone();
         let p = self.processor.clone();
-        let plain = transfer::plain(&self.cfg);
-        let local_node_id = self.cfg.node_id;
-        let route = session::runtime::TransportRoute {
-            src_ip: self
-                .cfg
-                .node_id
-                .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-            dst_ip: source_node_id.ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-        };
         async move {
-            if plain.map_err(PyRuntimeError::new_err)? {
-                let t = transfer::receive(&p, sid, file, None)
-                    .await
-                    .map_err(PyRuntimeError::new_err)?;
-                return sessions.store(t, None).await;
-            }
-            let buffer = file.is_none().then(|| Arc::new(Mutex::new(Vec::new())));
-            let cfg = session::runtime::ReceiverRequest {
-                session_id: sid,
-                route,
-                local_node_id,
-                sink_buffer: buffer.clone(),
-                sink_file: file.map(|file| Arc::new(Mutex::new(file))),
-                progress: Some(Arc::new(session::runtime::ReceiverProgress::default())),
-            };
-            let session = handle.start_receiver(cfg).await.map_err(|err| {
-                PyRuntimeError::new_err(format!(
-                    "lossless receiver start rejected session {sid}: {err}"
-                ))
-            })?;
-            sessions
-                .store(transfer::packet(session, vec![], buffer), None)
+            let t = transfer::receive(&p, sid, file, None)
                 .await
+                .map_err(PyRuntimeError::new_err)?;
+            sessions.store(t, None).await
         }
     }
 
@@ -401,45 +365,44 @@ impl Dataplane {
         let sid = multicast_session_id(group_id, self.cfg.node_id);
         #[cfg(feature = "python-extension")]
         {
-            if let Some(handle) = &self.lossless_runtime {
-                let runtime_config = &self.cfg.lossless_runtime_config;
-                let session_cfg = session::runtime::SessionConfig {
-                    session_id: sid,
-                    block_size,
-                };
-                let route = session::runtime::TransportRoute {
-                    src_ip: self
-                        .cfg
-                        .node_id
-                        .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-                    dst_ip: dest_ip_addr,
-                };
-                let cfg = session::runtime::SenderRequest {
-                    session: session_cfg,
-                    route,
-                    pacing: runtime_config.data_bucket.clone(),
-                    receiver_ids,
-                    total_bytes,
-                    source_buffer: source,
-                    ready_grace_ms: runtime_config.ready_grace_ms,
-                    peer_report_timeout_ms: runtime_config.peer_report_timeout_ms,
-                };
-                return block_on(py, async {
-                    let (start, earlier) = oneshot::channel();
-                    let sender = transfer::send(&self.processor, handle, cfg, Some(earlier))
-                        .await
-                        .map_err(PyRuntimeError::new_err)?;
-                    self.session_registry
-                        .store(sender, Some((sid, start)))
-                        .await
-                })?;
-            }
+            let runtime_config = &self.cfg.lossless_runtime_config;
+            let session_cfg = session::runtime::SessionConfig {
+                session_id: sid,
+                block_size,
+            };
+            let route = session::runtime::TransportRoute {
+                src_ip: self
+                    .cfg
+                    .node_id
+                    .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
+                dst_ip: dest_ip_addr,
+            };
+            let cfg = session::runtime::SenderRequest {
+                session: session_cfg,
+                route,
+                pacing: runtime_config.data_bucket.clone(),
+                receiver_ids,
+                total_bytes,
+                source_buffer: source,
+                ready_grace_ms: runtime_config.ready_grace_ms,
+                peer_report_timeout_ms: runtime_config.peer_report_timeout_ms,
+            };
+            block_on(py, async {
+                let (start, earlier) = oneshot::channel();
+                let sender = transfer::send(&self.processor, cfg, Some(earlier))
+                    .await
+                    .map_err(PyRuntimeError::new_err)?;
+                self.session_registry
+                    .store(sender, Some((sid, start)))
+                    .await
+            })?
         }
 
         #[cfg(not(feature = "python-extension"))]
-        let _ = total_bytes;
-
-        Ok(sid)
+        {
+            let _ = total_bytes;
+            Ok(sid)
+        }
     }
 }
 
@@ -512,11 +475,9 @@ impl Dataplane {
         let sid = multicast_session_id(group_id, source_node_id);
         #[cfg(feature = "python-extension")]
         {
-            if let Some(handle) = &self.lossless_runtime {
-                return block_on(py, self.start_receiver(handle, sid, source_node_id, None))?;
-            }
+            block_on(py, self.start_receiver(sid, None))?
         }
-
+        #[cfg(not(feature = "python-extension"))]
         Ok(sid)
     }
 
@@ -531,42 +492,38 @@ impl Dataplane {
         let sid = multicast_session_id(group_id, source_node_id);
         #[cfg(feature = "python-extension")]
         {
-            if let Some(handle) = &self.lossless_runtime {
-                transfer::plain(&self.cfg).map_err(PyRuntimeError::new_err)?;
-                let output_path = output_path.to_owned();
-                let file = file_io(py, move || {
-                    let path = std::path::Path::new(&output_path);
-                    if let Some(parent) = path.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        std::fs::create_dir_all(parent).map_err(|err| {
-                            PyRuntimeError::new_err(format!(
-                                "failed to create receiver output directory {parent:?}: {err}"
-                            ))
-                        })?;
-                    }
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .truncate(true)
-                        .write(true)
-                        .open(path)
-                        .map_err(|err| {
-                            PyRuntimeError::new_err(format!(
-                                "failed to open receiver output file {output_path}: {err}"
-                            ))
-                        })
-                })?;
-                return block_on(
-                    py,
-                    self.start_receiver(handle, sid, source_node_id, Some(file)),
-                )?;
-            }
+            transfer::check_transport(&self.cfg).map_err(PyRuntimeError::new_err)?;
+            let output_path = output_path.to_owned();
+            let file = file_io(py, move || {
+                let path = std::path::Path::new(&output_path);
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        PyRuntimeError::new_err(format!(
+                            "failed to create receiver output directory {parent:?}: {err}"
+                        ))
+                    })?;
+                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(path)
+                    .map_err(|err| {
+                        PyRuntimeError::new_err(format!(
+                            "failed to open receiver output file {output_path}: {err}"
+                        ))
+                    })
+            })?;
+            block_on(py, self.start_receiver(sid, Some(file)))?
         }
 
         #[cfg(not(feature = "python-extension"))]
-        let _ = output_path;
-
-        Ok(sid)
+        {
+            let _ = output_path;
+            Ok(sid)
+        }
     }
 
     #[pyo3(signature = (group_id, source_node_id))]
@@ -580,14 +537,14 @@ impl Dataplane {
 
         #[cfg(feature = "python-extension")]
         {
-            if let Some(handle) = &self.lossless_runtime {
-                return future_into_py(py, self.start_receiver(handle, sid, source_node_id, None));
-            }
+            future_into_py(py, self.start_receiver(sid, None))
         }
 
-        // Fallback if feature disabled (immediate return)
+        #[cfg(not(feature = "python-extension"))]
         future_into_py(py, async move {
-            info!("receive_data_async: lossless runtime not available, returning immediate sid");
+            tracing::info!(
+                "receive_data_async: lossless runtime not available, returning immediate sid"
+            );
             Ok(sid)
         })
     }
@@ -657,9 +614,6 @@ impl Dataplane {
             cfg.config_path = config_path.to_string();
             let controller = conductor.controller_handle();
 
-            #[cfg(feature = "python-extension")]
-            let lossless_runtime = conductor.lossless_runtime_handle();
-
             let py_if = PythonInterfaceHandle::new(cfg.channel_capacity, cfg.channel_backpressure);
             processor.connect_python_interface(py_if.clone());
             controller.attach_python_interface(py_if.clone()).await;
@@ -677,8 +631,6 @@ impl Dataplane {
                 processor,
                 controller,
                 _conductor_task: conductor_task,
-                #[cfg(feature = "python-extension")]
-                lossless_runtime: Some(lossless_runtime),
                 #[cfg(feature = "python-extension")]
                 session_registry,
                 event_stash: EventStash::default(),

@@ -132,7 +132,7 @@ impl ReceiverProgress {
         self.object_ready.notify_one();
     }
 
-    #[cfg(feature = "python-extension")]
+    #[cfg(all(test, feature = "python-extension"))]
     pub(crate) fn for_synthetic_payload(size: u64) -> Self {
         Self {
             expected_synthetic_bytes: Some(size),
@@ -140,7 +140,7 @@ impl ReceiverProgress {
         }
     }
 
-    #[cfg(feature = "python-extension")]
+    #[cfg(all(test, feature = "python-extension"))]
     pub(crate) async fn wait_for_object(&self) {
         if self.object_complete_at().is_none() {
             self.object_ready.notified().await;
@@ -749,7 +749,10 @@ fn normalize_cloudcast_tree_weights(tree_count: usize, configured: &[f64]) -> Ve
         .collect()
 }
 
-fn derive_cloudcast_stripe_tree_ids(config: &LosslessConfig, tree_ids: &[u16]) -> Vec<u16> {
+pub(crate) fn derive_cloudcast_stripe_tree_ids(
+    config: &LosslessConfig,
+    tree_ids: &[u16],
+) -> Vec<u16> {
     let explicit = config
         .cloudcast_stripe_tree_ids
         .iter()
@@ -835,7 +838,7 @@ fn quantize_cloudcast_tree_weights(
     stripes
 }
 
-fn cloudcast_used_tree_ids(stripe_tree_ids: &[u16]) -> Vec<u16> {
+pub(crate) fn cloudcast_used_tree_ids(stripe_tree_ids: &[u16]) -> Vec<u16> {
     let mut tree_ids = stripe_tree_ids.to_vec();
     tree_ids.sort_unstable();
     tree_ids.dedup();

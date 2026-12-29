@@ -1,4 +1,4 @@
-//! Plain Python and integration transfers share the same registration and completion path.
+//! Python and integration transfers share the same registration and completion path.
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -14,18 +14,16 @@ use crate::node::config::LocalConfig;
 use crate::node::connector::ConnectorMessage;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
-use crate::node::session::api::{LosslessRuntimeHandle, LosslessSessionHandle, SessionOutcome};
-use crate::node::session::plan::BlockPlan;
 use crate::node::session::runtime::SenderRequest;
 use crate::node::session::sender::{BlockSource, synthetic_payload_byte};
+use crate::node::session::{fec_policy, runtime};
 use crate::node::transfer::{self, Options};
 
-pub fn plain(cfg: &LocalConfig) -> Result<bool, String> {
+pub fn check_transport(cfg: &LocalConfig) -> Result<(), String> {
     if cfg.protocol == Protocol::Udp {
         return Err("lossless transfers are unavailable on UDP".into());
     }
-    let cfg = &cfg.lossless_runtime_config;
-    Ok(!cfg.fec_enabled && !cfg.session_mode.is_cloudcast())
+    Ok(())
 }
 
 #[derive(Clone, Default)]
@@ -80,42 +78,13 @@ impl Transfer {
     }
 }
 
-/// Preserve packet completion reports while coded transfers still use the session runtime.
-pub fn packet(
-    mut session: LosslessSessionHandle,
-    names: Vec<usize>,
-    buffer: Option<std::sync::Arc<tokio::sync::Mutex<Vec<u8>>>>,
-) -> Transfer {
-    Transfer::start(rand::random(), move |mut stop| async move {
-        let result = tokio::select! {
-            result = session.wait_result() => result,
-            _ = stop.recv() => { session.abort(); Ok(session.wait().await) }
-        };
-        let mut receipt = Receipt::default();
-        if let Some(done) = session.delivered {
-            receipt.receivers.extend(done.borrow().iter().copied());
-        }
-        receipt.complete = matches!(result, Ok(SessionOutcome::Completed))
-            && names.iter().all(|n| receipt.receivers.contains(n));
-        receipt.error = result.err();
-        if let Some(data) = buffer {
-            receipt.buffer = Some(Bytes::from(std::mem::take(&mut *data.lock().await)));
-        }
-        receipt
-    })
-}
-
 pub async fn send(
     p: &ProcessorHandle,
-    runtime: &LosslessRuntimeHandle,
     req: SenderRequest,
     previous: Option<oneshot::Receiver<Vec<Transfer>>>,
 ) -> Result<Transfer, String> {
-    if !plain(p.config())? {
-        let names = req.receiver_ids.clone();
-        let handle = runtime.start_sender(req).await.map_err(|e| e.to_string())?;
-        return Ok(packet(handle, names, None));
-    }
+    check_transport(p.config())?;
+    let cfg = &p.config().lossless_runtime_config;
     let id = rand::random();
     let flow = Packet::lossless_flow_id(req.route.src_ip, req.route.dst_ip, id);
     let key = req.session.session_id;
@@ -126,33 +95,63 @@ pub async fn send(
         return Err("invalid lossless receiver list".into());
     }
     let size = req.session.block_size;
-    let plan = BlockPlan::new(req.total_bytes, size).map_err(|e| e.to_string())?;
-    let (open, mut next) = transfer::route(p, flow, None, key, req.total_bytes, size).await?;
-    for (peer, _) in &mut next {
-        peer.pacing = req.pacing.clone();
+    let cloud = cfg.session_mode.is_cloudcast();
+    let coded = cfg.fec_enabled && !cloud;
+    let mut ids = if coded || cloud {
+        fec_policy::derive_sender_tree_ids(cfg).map_err(|e| e.to_string())?
+    } else {
+        vec![0]
+    };
+    let mut stripes = Vec::new();
+    if cloud {
+        stripes = runtime::derive_cloudcast_stripe_tree_ids(cfg, &ids);
+        ids = runtime::cloudcast_used_tree_ids(&stripes);
+    }
+    let mut routes = Vec::new();
+    for &tree in &ids {
+        let choice = (coded || cloud).then_some(tree);
+        let (mut open, next) =
+            transfer::route(p, flow, None, choice, key, req.total_bytes, size).await?;
+        if coded {
+            open.symbols = match cfg.fec_default_symbols_per_block {
+                1 => u16::MAX,
+                k @ 2..=nextmini_messages::lossless_session::MAX_RAPTORQ_SOURCE_SYMBOLS => k as u16,
+                _ => return Err("invalid RaptorQ symbol count".into()),
+            };
+        }
+        if open.group() {
+            open.trees = ids.len() as u16;
+        }
+        open.check()
+            .map_err(|_| "invalid transfer geometry or symbol size")?;
+        routes.push((open, next));
+        if !open.group() || (!coded && !cloud) {
+            if !coded {
+                stripes = vec![(open.header.path & 255) as u16];
+            }
+            break;
+        }
     }
     let opts = Options::new(p.config());
     let names: Vec<_> = req.receiver_ids.iter().map(|&n| n as u32).collect();
     let src = BlockSource::new(req.source_buffer, req.total_bytes);
-    let blocks =
-        (0..plan.total_blocks()).map(move |i| src.block_payload(plan.block_span(i).unwrap()));
     Ok(Transfer::start(id, move |mut stop| async move {
-        let connect = async {
-            if let Some(previous) = previous {
+        let mut receipt = Receipt::default();
+        if let Some(previous) = previous {
+            let wait = async {
                 for earlier in previous.await.map_err(io::Error::other)? {
                     let _ = earlier.wait(None).await;
                 }
+                io::Result::Ok(())
+            };
+            tokio::select! {
+                result = wait => if result.is_err(){return receipt;},
+                _ = stop.recv() => return receipt,
             }
-            transfer::dial(next, opts).await
-        };
-        let mut receipt = Receipt::default();
-        let result = tokio::select! {
-            links = connect => match links {
-                Ok(links) => transfer::source(open, &names, links, opts, blocks, stop.recv()).await,
-                Err(error) => Err(error),
-            },
-            _ = stop.recv() => return receipt,
-        };
+        }
+        let result =
+            transfer::striped::send(routes, &names, opts, src, &stripes, req.pacing, stop.recv())
+                .await;
         match result {
             Ok(outcome) => {
                 tracing::info!(transfer=id, done=?outcome.done, lost=?outcome.lost, "Lossless transfer ended");
@@ -171,6 +170,7 @@ pub async fn receive(
     file: Option<std::fs::File>,
     synthetic: Option<u64>,
 ) -> Result<Transfer, String> {
+    check_transport(p.config())?;
     let (tx, rx) = oneshot::channel();
     p.connector_message_sender()
         .send(ConnectorMessage::TransferActor(tx))

@@ -102,12 +102,7 @@ impl Conductor {
             controller_interface
                 .attach_python_interface(py_if.clone())
                 .await;
-            integration_test::spawn(
-                config.clone(),
-                controller_interface.clone(),
-                lossless_runtime.clone(),
-                py_if,
-            );
+            integration_test::spawn(config.clone(), controller_interface.clone(), py_if);
         }
 
         Ok(Conductor {

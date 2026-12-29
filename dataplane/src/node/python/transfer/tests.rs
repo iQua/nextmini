@@ -23,7 +23,7 @@ fn udp_refuses_every_mode() {
     };
     for fec in [false, true] {
         cfg.lossless_runtime_config.fec_enabled = fec;
-        assert!(plain(&cfg).unwrap_err().contains("UDP"));
+        assert!(check_transport(&cfg).unwrap_err().contains("UDP"));
     }
 }
 

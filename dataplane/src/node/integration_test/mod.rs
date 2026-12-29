@@ -6,24 +6,18 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::Mutex;
 use tracing::{error, info};
 
 use nextmini_messages::GroupRouteTree;
 
-use crate::node::NodeIdExt;
 use crate::node::config::{IntegrationNodeRole, IntegrationTestConfig, LocalConfig};
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::python::interface::PythonInterfaceHandle;
 use crate::node::python::transfer;
-use crate::node::session::api::{LosslessRuntimeHandle, SessionOutcome};
-use crate::node::session::runtime::{
-    ReceiverProgress, ReceiverRequest, SenderRequest, SessionConfig, TransportRoute,
-};
+use crate::node::session::runtime::{SenderRequest, SessionConfig, TransportRoute};
 
 use self::controller_helpers::ControllerHarness;
 use self::hash::write_artifact_with_hash;
@@ -31,18 +25,16 @@ use self::hash::write_artifact_with_hash;
 pub fn spawn(
     config: LocalConfig,
     controller: ControllerInterfaceHandle,
-    lossless_runtime: LosslessRuntimeHandle,
     events: PythonInterfaceHandle,
 ) {
     tokio::spawn(async move {
-        run(config, controller, lossless_runtime, events).await;
+        run(config, controller, events).await;
     });
 }
 
 pub async fn run(
     config: LocalConfig,
     controller: ControllerInterfaceHandle,
-    lossless_runtime: LosslessRuntimeHandle,
     events: PythonInterfaceHandle,
 ) {
     let role = match config.integration_test.role_for_node(config.node_id) {
@@ -62,12 +54,8 @@ pub async fn run(
     }
 
     let result = match role {
-        IntegrationNodeRole::Source => {
-            run_source(config.clone(), controller, lossless_runtime, events).await
-        }
-        IntegrationNodeRole::Receiver => {
-            run_receiver(config.clone(), controller, lossless_runtime, events).await
-        }
+        IntegrationNodeRole::Source => run_source(config.clone(), controller, events).await,
+        IntegrationNodeRole::Receiver => run_receiver(config.clone(), controller, events).await,
         IntegrationNodeRole::Router => Ok(()),
     };
 
@@ -90,7 +78,6 @@ pub async fn run(
 async fn run_source(
     config: LocalConfig,
     controller: ControllerInterfaceHandle,
-    lossless_runtime: LosslessRuntimeHandle,
     events: PythonInterfaceHandle,
 ) -> Result<(), String> {
     let harness_cfg = &config.integration_test;
@@ -110,7 +97,7 @@ async fn run_source(
 
     match harness_cfg.trees.as_slice() {
         [] => return Err("integration_test.trees must contain at least one tree".to_string()),
-        [tree] => {
+        [tree] if tree.tree_id == 0 => {
             control
                 .set_group_routes(group_id, src_node_id, tree.edges.clone(), timeout)
                 .await?;
@@ -188,7 +175,7 @@ async fn run_source(
         peer_report_timeout_ms: config.lossless_runtime_config.peer_report_timeout_ms,
     };
 
-    let sender = transfer::send(&processors, &lossless_runtime, sender_cfg, None).await?;
+    let sender = transfer::send(&processors, sender_cfg, None).await?;
     let session_id = sender.id;
     let transfer_started_at = Instant::now();
     if !sender.wait(Some(harness_cfg.receive_timeout_ms)).await? {
@@ -224,7 +211,6 @@ async fn run_source(
 async fn run_receiver(
     config: LocalConfig,
     controller: ControllerInterfaceHandle,
-    lossless_runtime: LosslessRuntimeHandle,
     events: PythonInterfaceHandle,
 ) -> Result<(), String> {
     let harness_cfg = &config.integration_test;
@@ -238,9 +224,6 @@ async fn run_receiver(
 
     let (group_id, _, _) = wait_for_group_info(harness_cfg, timeout).await?;
     control.join_group(group_id, timeout).await?;
-    if !transfer::plain(&config)? {
-        return receive_group(&config, &lossless_runtime, group_id).await;
-    }
     let key = multicast_session_id(group_id as u64, harness_cfg.source_node_id);
     let expected = harness_cfg
         .synthetic_payload
@@ -253,64 +236,6 @@ async fn run_receiver(
     }
     let done = receiver.result().unwrap();
     finish_receiver(&config, receiver.id, done.buffer, Some(done.elapsed))
-}
-
-async fn receive_group(
-    config: &LocalConfig,
-    lossless_runtime: &LosslessRuntimeHandle,
-    group_id: usize,
-) -> Result<(), String> {
-    let harness_cfg = &config.integration_test;
-    let sink = (!harness_cfg.synthetic_payload).then(|| Arc::new(Mutex::new(Vec::new())));
-    let progress = Arc::new(if harness_cfg.synthetic_payload {
-        ReceiverProgress::for_synthetic_payload(harness_cfg.payload_size)
-    } else {
-        ReceiverProgress::default()
-    });
-    let sid = multicast_session_id(group_id as u64, harness_cfg.source_node_id);
-    let mut session = lossless_runtime
-        .start_receiver(ReceiverRequest {
-            session_id: sid,
-            route: TransportRoute {
-                src_ip: config.user_space_address,
-                dst_ip: harness_cfg
-                    .source_node_id
-                    .ip_addr(config.user_space_base_addr, config.local_netmask),
-            },
-            local_node_id: config.node_id,
-            sink_buffer: sink.clone(),
-            sink_file: None,
-            progress: Some(progress.clone()),
-        })
-        .await
-        .map_err(|err| format!("lossless receiver start rejected session {sid}: {err}"))?;
-    let session_id = session.id();
-
-    write_ready_marker(harness_cfg, config.node_id)?;
-
-    let receive_deadline =
-        tokio::time::Instant::now() + Duration::from_millis(harness_cfg.receive_timeout_ms);
-    tokio::select! {
-        biased;
-        _ = progress.wait_for_object() => {}
-        outcome = session.wait_result() => {
-            if outcome? != SessionOutcome::Completed || progress.object_complete_at().is_none() {
-                return Err(format!("receiver session {session_id} stopped before object completion"));
-            }
-        }
-        _ = tokio::time::sleep_until(receive_deadline) => {
-            return Err(format!("receiver session {session_id} timed out waiting for object completion"));
-        }
-    }
-    let elapsed = progress
-        .first_payload_unit_at()
-        .zip(progress.object_complete_at())
-        .map(|(start, end)| end.saturating_duration_since(start));
-    let data = match sink {
-        Some(sink) => Some(Bytes::from(std::mem::take(&mut *sink.lock().await))),
-        None => None,
-    };
-    finish_receiver(config, session_id, data, elapsed)
 }
 
 fn finish_receiver(
@@ -599,9 +524,72 @@ mod tests {
     use super::*;
     use crate::node::processor::ProcessorHandle;
     use crate::node::session::api::InboundFrame;
+    use crate::node::session::runtime::{ReceiverProgress, ReceiverRequest};
     use nextmini_messages::lossless_session::{
         self, LosslessSessionControl, LosslessSessionManifest, LosslessSessionMode,
     };
+
+    use crate::node::NodeIdExt;
+    use crate::node::session::api::{LosslessRuntimeHandle, SessionOutcome};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+    async fn receive_group(
+        config: &LocalConfig,
+        lossless_runtime: &LosslessRuntimeHandle,
+        group_id: usize,
+    ) -> Result<(), String> {
+        let harness_cfg = &config.integration_test;
+        let sink = (!harness_cfg.synthetic_payload).then(|| Arc::new(Mutex::new(Vec::new())));
+        let progress = Arc::new(if harness_cfg.synthetic_payload {
+            ReceiverProgress::for_synthetic_payload(harness_cfg.payload_size)
+        } else {
+            ReceiverProgress::default()
+        });
+        let sid = multicast_session_id(group_id as u64, harness_cfg.source_node_id);
+        let mut session = lossless_runtime
+            .start_receiver(ReceiverRequest {
+                session_id: sid,
+                route: TransportRoute {
+                    src_ip: config.user_space_address,
+                    dst_ip: harness_cfg
+                        .source_node_id
+                        .ip_addr(config.user_space_base_addr, config.local_netmask),
+                },
+                local_node_id: config.node_id,
+                sink_buffer: sink.clone(),
+                sink_file: None,
+                progress: Some(progress.clone()),
+            })
+            .await
+            .map_err(|err| format!("lossless receiver start rejected session {sid}: {err}"))?;
+        let session_id = session.id();
+
+        write_ready_marker(harness_cfg, config.node_id)?;
+
+        let receive_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(harness_cfg.receive_timeout_ms);
+        tokio::select! {
+            biased;
+            _ = progress.wait_for_object() => {}
+            outcome = session.wait_result() => {
+                if outcome? != SessionOutcome::Completed || progress.object_complete_at().is_none() {
+                    return Err(format!("receiver session {session_id} stopped before object completion"));
+                }
+            }
+            _ = tokio::time::sleep_until(receive_deadline) => {
+                return Err(format!("receiver session {session_id} timed out waiting for object completion"));
+            }
+        }
+        let elapsed = progress
+            .first_payload_unit_at()
+            .zip(progress.object_complete_at())
+            .map(|(start, end)| end.saturating_duration_since(start));
+        let data = match sink {
+            Some(sink) => Some(Bytes::from(std::mem::take(&mut *sink.lock().await))),
+            None => None,
+        };
+        finish_receiver(config, session_id, data, elapsed)
+    }
 
     #[tokio::test(start_paused = true)]
     async fn synthetic_receiver_checks_bytes_before_writing_success_marker() {

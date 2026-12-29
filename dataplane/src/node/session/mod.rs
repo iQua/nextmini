@@ -7,7 +7,7 @@
 pub mod api;
 pub mod control;
 pub mod fec;
-mod fec_policy;
+pub(crate) mod fec_policy;
 pub mod plan;
 pub mod receiver;
 pub mod runtime;
