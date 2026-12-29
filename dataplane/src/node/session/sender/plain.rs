@@ -409,7 +409,6 @@ mod tests {
             topology_ready: None,
             pacer: None,
             invalid_frames: 0,
-            delivered: None,
         }
     }
 }

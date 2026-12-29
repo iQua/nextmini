@@ -230,6 +230,7 @@ impl LosslessRuntimeHandle {
     }
 
     /// Start a sender task after deriving and validating its manifest.
+    #[allow(dead_code, reason = "packet session API kept for integration tests")]
     pub async fn start_sender(
         &self,
         cfg: SenderRequest,
@@ -254,6 +255,7 @@ impl LosslessRuntimeHandle {
     }
 
     /// Start a receiver task for a precomputed session identifier.
+    #[allow(dead_code, reason = "packet session API kept for integration tests")]
     pub async fn start_receiver(
         &self,
         cfg: ReceiverRequest,
@@ -484,13 +486,7 @@ impl LosslessRuntime {
             mpsc::channel(self.config.session_control_inbox_capacity);
         let (state_sender, state_receiver) = watch::channel(SessionState::Running);
 
-        let (ack, delivered) = watch::channel(Default::default());
-        let task = tokio::spawn(sender::run_with_receipts(
-            cfg,
-            control_inbox_receiver,
-            processors,
-            Some(ack),
-        ));
+        let task = tokio::spawn(sender::run(cfg, control_inbox_receiver, processors));
         let abort_handle = task.abort_handle();
         let message_sender = self.message_sender.clone();
         info!(
@@ -521,10 +517,11 @@ impl LosslessRuntime {
             },
         );
 
-        let mut handle =
-            LosslessSessionHandle::new(sid, state_receiver, self.message_sender.clone());
-        handle.delivered = Some(delivered);
-        Ok(handle)
+        Ok(LosslessSessionHandle::new(
+            sid,
+            state_receiver,
+            self.message_sender.clone(),
+        ))
     }
 
     /// Allocate an ingress channel and spawn the receiver task.
