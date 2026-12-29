@@ -61,6 +61,7 @@ pub struct Server {
     tls: Option<TlsAcceptor>,
     relays: DerpMap,
     policy: Option<Policy>,
+    key_days: Option<i32>,
     login_url: Option<String>,
 }
 
@@ -152,6 +153,7 @@ impl Server {
         let tls = config.tls()?;
         let relays = config.relays()?;
         let policy = config.policy()?;
+        let key_days = config.node_key_days()?;
         let key = Arc::new(ServerKey::load_or_create(&config.key_file)?);
         let listener = TcpListener::bind(config.listen)
             .await
@@ -162,6 +164,7 @@ impl Server {
             tls,
             relays,
             policy,
+            key_days,
             login_url: config.login_url(),
         })
     }
@@ -171,6 +174,7 @@ impl Server {
             pool.clone(),
             std::mem::take(&mut self.relays),
             self.policy.take(),
+            self.key_days,
         )
         .await?;
         info!(address = %self.listener.local_addr()?, "Listening for Tailscale clients");
@@ -518,6 +522,7 @@ async fn answer_for(answer: Answer, state: &Tailnet) -> Reply {
             })
         }
         Answer::LoggedOut => json(&serde_json::json!({})),
+        Answer::Expired => json(&serde_json::json!({"NodeKeyExpired": true})),
         Answer::Link(id) => match &state.operator {
             Some(op) => json(&serde_json::json!({"AuthURL": format!("{}{id}", op.prefix)})),
             None => unavailable(),
