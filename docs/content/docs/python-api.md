@@ -10,11 +10,13 @@ description: "User-facing nextmini_py documentation for Python applications."
 Install with CPython 3.13 and build either a develop wheel or a release wheel.
 
 ```bash
-pip install maturin
-maturin develop --release -m python-api/Cargo.toml
+uv venv --python 3.13
+source .venv/bin/activate
+uv pip install maturin
+maturin develop --locked --release -m python-api/Cargo.toml
 # or:
-maturin build --release -m python-api/Cargo.toml
-pip install target/wheels/nextmini_py-*.whl
+maturin build --locked --release -m python-api/Cargo.toml
+uv pip install --reinstall target/wheels/nextmini_py-*.whl
 ```
 
 ## Start a dataplane object
@@ -28,7 +30,7 @@ dp = nm.Dataplane("/abs/path/to/node-config.toml")
 print(dp.node_id)
 ```
 
-Keep the object alive while sending, receiving, or coordinating sessions.
+Keep the object alive while sending, receiving, or coordinating sessions. Each object is one node. The constructor always turns the TUN interface off, so other programs on the machine cannot use this node's virtual address.
 
 ## Core classes
 
@@ -39,16 +41,14 @@ Keep the object alive while sending, receiving, or coordinating sessions.
 
 ## Unicast send and receive
 
-Register a receiving flow, send a payload to a destination node, then wait for delivery.
+The sender and the receiver are two nodes. On node 2, register for the flow before node 1 sends.
 
 ```python
 import nextmini_py as nm
 
-dp = nm.Dataplane("/abs/path/to/node-config.toml")
+dp = nm.Dataplane("/abs/path/to/node2-config.toml")
 receiver = dp.register_receiver_from_node(src_node_id=1, src_port=40000, dst_port=50000)
-
-payload = nm.PacketView(b"hello")
-dp.send_to_node(dst_node_id=2, frozen=payload, src_port=40000, dst_port=50000)
+dp.wait_for_topology_ready(timeout_ms=30_000)
 
 delivery = receiver.recv(timeout_ms=5_000)
 if delivery is None:
@@ -57,7 +57,21 @@ else:
     print(delivery.src_ip, delivery.src_port, len(delivery.payload))
 ```
 
-`register_receiver_from_node` subscribes to a `(src_node_id, src_port, dst_port)` flow. `send_to_node` sends one `PacketView` as an IPv4/TCP payload. It raises `RuntimeError` before sending if the payload exceeds 65,495 bytes.
+On node 1, send to node 2 with the same pair of ports.
+
+```python
+import nextmini_py as nm
+
+dp = nm.Dataplane("/abs/path/to/node1-config.toml")
+dp.wait_for_topology_ready(timeout_ms=30_000)
+
+payload = nm.PacketView(b"hello")
+dp.send_to_node(dst_node_id=2, frozen=payload, src_port=40000, dst_port=50000)
+```
+
+`register_receiver_from_node` subscribes to a `(src_node_id, src_port, dst_port)` flow. If you omit the ports, both calls use `user_space_client_port` (45535) and `user_space_server_port` (8888) from the node file. `send_to_node` sends one `PacketView` as an IPv4/TCP payload. It raises `RuntimeError` before sending if the payload exceeds 65,495 bytes. The packet is not acknowledged or sent again if it is lost. Use a [lossless session](#lossless-sessions) when every byte must arrive.
+
+A `PayloadDelivery` has `payload` (bytes), `frozen_payload` (a `PacketView`), `flow_id`, `src_ip`, `dst_ip`, `src_port` and `dst_port`. The fields `message_id`, `total_len` and `fragment_count` are always `None` today.
 
 `recv(timeout_ms=None)` waits for a packet and returns `None` on timeout. Use `recv_async()` to await a packet. Blocking calls release the Python GIL so other threads can run.
 
@@ -87,7 +101,11 @@ Use this pattern for source-side orchestration:
 3. optionally set group routes
 4. wait until routes are visible locally
 
-Receivers use `join_group(group_id)` to become members, register a payload receiver with `register_receiver_for_group`, and optionally wait with `wait_for_local_membership`.
+Receivers use `join_group(group_id)` to become members after the source has created the group, register a payload receiver with `register_receiver_for_group`, and optionally wait with `wait_for_local_membership(group_id, timeout_ms=None)`. A member stops receiving after `leave_group(group_id)`. Joining a group that does not exist yet fails with an error in the controller log, and the Python call does not raise. The programs must therefore exchange the group ID first, for example with `send_to_node` as `examples/lp/toy/toy_demo.py` does.
+
+The node that creates a group is its only source. The controller ignores route changes from any other node. To install several trees, call `set_group_routes_multi(group_id, [(tree_id, edges), ...])` and pass the number of trees as `min_routes` when waiting.
+
+**Each label works once per database.** Creating a group with a label that already exists fails with an error in the controller log. The Python call does not raise. `group_is_ready` then returns `None` at its timeout, or waits forever without one. There is no call to delete a group. Use a new label for each run, or [reset the database](/docs/config/controller#restarts-and-new-experiments).
 
 `wait_for_topology_ready(timeout_ms=None)` gates control-plane readiness before traffic start.
 
@@ -138,6 +156,8 @@ send_sid = dp_src.send_data_from_file(
 print(dp_src.lossless_wait(send_sid, timeout_ms=60_000))
 ```
 
+On the receiver, join after the source has created the group. This example assumes that the source is node 1 and that its group got the ID 1.
+
 ```python
 import asyncio
 import nextmini_py as nm
@@ -145,7 +165,6 @@ import nextmini_py as nm
 dp_dst = nm.Dataplane("/abs/path/to/receiver-node.toml")
 dp_dst.wait_for_topology_ready(timeout_ms=30_000)
 dp_dst.join_group(group_id=1)
-dp_dst.set_group_routes(group_id=1, edges=[(1, 2), (2, 3)])
 
 recv_sid = dp_dst.receive_data(
     group_id=1,
@@ -164,13 +183,15 @@ payload_bytes = bytes(payload.read())
 print(len(payload_bytes), payload_bytes)
 ```
 
-Register with `receive_data(group_id, source_node_id)` or `await receive_data_async(group_id, source_node_id)`. The receiver learns the length and block size from the sender. Neither receive method accepts `expected_bytes` or `block_size`. To write directly to a file, use `receive_data_to_file(group_id, source_node_id, output_path)`.
+Register with `receive_data(group_id, source_node_id)` or `await receive_data_async(group_id, source_node_id)`. The receiver learns the length and block size from the sender. Neither receive method accepts `expected_bytes` or `block_size`. To write directly to a file, use `receive_data_to_file(group_id, source_node_id, output_path)`. It creates missing parent folders and empties an existing file.
 
 ### Waiting for a transfer
 
 On the sender, `lossless_wait` and `lossless_wait_async` return `True` only when every named receiver confirms delivery. After the wait, `lossless_receivers(session_id)` lists the confirmed node IDs in ascending order, even if the wait returned `False`. After `ready_grace_ms` (15 seconds by default), the sender continues with the receivers that are ready. If none are ready, it fails. In plain mode a late registration waits for the next matching transfer.
 
-On a receiver, the wait returns `True` when the local transfer completes. A local allocation or write error raises `RuntimeError`. Either endpoint returns `False` for an abort, an unknown ID or an expired `timeout_ms`. There is no timeout by default. A timeout cancels the transfer. Once a receive ends, `get_data_buffer` returns the available bytes even after failure. It raises `RuntimeError` while running and consumes the buffer unless you pass `consume=False`. A file may also contain partial data. Consuming a buffer removes its ID. The dataplane retains recent results, evicting the oldest completed entry without a buffer when a new transfer starts with 1,024 or more entries.
+On a receiver, the wait returns `True` when the local transfer completes. A local allocation or write error raises `RuntimeError`. Either endpoint returns `False` for an abort, an unknown ID or an expired `timeout_ms`. There is no timeout by default. A timeout cancels the transfer. A file may contain partial data.
+
+Once a receive ends, `get_data_buffer` returns the available bytes even after failure. It raises `RuntimeError` while running and consumes the buffer unless you pass `consume=False`. Consuming a buffer removes its ID. If the registry already has at least 1,024 entries, a new transfer evicts the oldest completed entry without a buffer, if one exists.
 
 Ctrl-C during a synchronous `lossless_wait` raises `KeyboardInterrupt` and leaves the transfer running. Call `lossless_wait` again with the same session ID to resume waiting.
 
@@ -181,11 +202,12 @@ Use `PacketBuilder` when assembling payload data in pieces.
 `PacketBuilder(size=4096)` creates a mutable staging buffer.  
 `write()` appends bytes, and `freeze()` creates a sendable `PacketView`.  
 `PacketView(data)` or `PacketView.from_buffer(data)` creates an immutable payload.  
-`slice()` returns a subview, while `read()` exposes bytes and `__len__()` reports length.
+`slice(start, length=None)` returns a subview, while `read()` exposes bytes and `__len__()` reports length.  
+`memoryview(view)` reads a `PacketView` without a copy.
 
 ## Troubleshooting
 
-`get_network_info()` returns resolved runtime networking details such as local node ID, controller address, and the active user-space address.
+`get_network_info()` returns the node ID, the private and public addresses and ports, the private interface, the controller address and the user-space address.
 
 If no packets arrive, confirm the following:
 - `Dataplane(...)` loaded a valid config

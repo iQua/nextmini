@@ -21,7 +21,7 @@ The probe tool triggers a bandwidth measurement between two dataplane nodes by i
 - Python 3 with `psycopg2-binary`:
 
 ```bash
-pip install psycopg2-binary
+uv pip install psycopg2-binary
 ```
 
 ## Usage
@@ -74,4 +74,5 @@ SELECT * FROM probe_results ORDER BY created_at DESC LIMIT 5;
 
 ## Limitations
 
+- Probes work only on TCP links. On a UDP or QUIC link the sender drops the probe records, so no result arrives and the tool times out.
 - Probing requires an established topology connection between the two dataplane nodes. The connection may have been initiated by either endpoint, so both directions can be measured once the topology is ready.

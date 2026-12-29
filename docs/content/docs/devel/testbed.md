@@ -56,6 +56,12 @@ Another test blocks one node's controller traffic for 40 seconds. Pings between
 nodes must keep working. A flow inserted during the cut must start after the
 node reconnects, with one control connection per node.
 
+The split TCP tests send checksummed data through the SOCKS5 proxy in both
+directions across one and two hops. They cover half-closed and reset
+connections, a stalled reader, nodes that die and a controller that is down.
+The namespace tests run two hops with TCP, QUIC and UDP links, max mode and
+split TCP, and a ping across a QUIC ring of 60 nodes.
+
 The suite also checks NAT mappings from two outside servers, traffic shaping,
 cleanup after failure, direct routing and WireGuard.
 

@@ -1,6 +1,6 @@
 ---
 title: "Architectural Design"
-description: "Nextmini: a High-Performance Network Emulation and Experimentation Testbed"
+description: "The five crates, what the controller and the nodes do, and how an experiment starts."
 ---
 
 The Rust workspace contains five crates.
@@ -29,11 +29,11 @@ The Rust workspace contains five crates.
   </figcaption>
 </figure>
 
-The controller accepts WebSocket connections from dataplane nodes, assigns startup parameters (`StartUp`), computes routes and pushes updates (`InstallRoutes`, `AddFlows`, multicast directory and route messages). The configuration schema lives in `controller/src/config.rs`. The modules in `controller/src/db/` handle PostgreSQL persistence and notifications. The helpers in `controller/src/utils.rs` derive route entries for each node.
+The controller accepts WebSocket connections from dataplane nodes, assigns startup parameters (`StartUp`), computes routes and pushes updates (`InstallRoutes`, `AddFlows`, multicast directory and route messages). The configuration schema lives in `controller/src/config.rs`. The modules in `controller/src/db/` handle PostgreSQL persistence and notifications. The helpers in `controller/src/utils.rs` derive route entries for each node. The optional [Tailscale control server](/docs/config/tailnet) is in `controller/src/tailnet/`. It shares the process and the database but has no part in routing between Nextmini nodes.
 
 ### Dataplane (`nextmini`)
 
-Each dataplane node runs an async actor-style runtime that coordinates transport servers and clients (`tcp`, `udp`, `quic`, and max-mode connection-on-demand), packet processing and scheduling, route table lookups with next-hop fan-out, and optional Python delivery plus lossless session execution. The runtime is assembled in `dataplane/src/node/conductor.rs`, uses protocol logic from `dataplane/src/node/network/*`, performs packet parsing and forwarding in `dataplane/src/node/processor.rs`, stores forwarding state in `dataplane/src/node/route.rs`, and owns session-sender/receiver runtime checks in `dataplane/src/node/session/*`.
+Each dataplane node runs an async actor-style runtime that coordinates transport servers and clients (`tcp`, `udp`, `quic`, and max-mode connection-on-demand), packet processing and scheduling, route table lookups with next-hop fan-out, and optional Python delivery plus lossless session execution. The runtime is assembled in `dataplane/src/node/conductor.rs`, uses protocol logic from `dataplane/src/node/network/*`, performs packet parsing and forwarding in `dataplane/src/node/processor.rs`, stores forwarding state in `dataplane/src/node/route.rs`, and runs lossless packet sessions in `dataplane/src/node/session/*`. Controller-managed lossless flows use streams of their own, in `dataplane/src/node/transfer/*`. On Linux, `dataplane/src/node/namespace/*` can start many nodes on one host.
 
 ### Shared protocol (`messages`)
 
@@ -53,4 +53,4 @@ From startup through operation, the end-to-end lifecycle is:
 - Nodes forward packets through local route tables using the selected transport stack.
 - Optional Python consumers consume those deliveries through `nextmini_py` receivers.
 
-For deployment workflows, use the examples under `/docs/examples/`.
+For deployment workflows, use the [examples](/docs/examples).

@@ -46,7 +46,7 @@ Named case presets:
 - `fec-2r-symbols` (RaptorQ)
 - `raptorq-2t-2r-k2400`
 
-Run one custom case without editing the script:
+Run one custom case without editing the script. Give both `--trees` and `--receivers`:
 
 ```bash
 ./examples/ns-lossless/run.sh --mode fec --trees 3 --receivers 20
@@ -55,7 +55,7 @@ Run one custom case without editing the script:
 For custom runs, `--mode` defaults to `fec` when omitted. FEC runs use RaptorQ. `plain` mode is only valid with `--trees 1`.
 Use `--packet-processors`, `--channel-capacity`, and `--queue-capacity` to exercise different namespace dataplane concurrency settings without editing the generated config.
 
-Run the two sweep families you asked for:
+Run both sweeps, one over the number of trees and one over the number of receivers:
 
 ```bash
 ./examples/ns-lossless/run.sh --tree-sweep-max 10 --receiver-sweep-max 100
@@ -65,7 +65,7 @@ That command runs in `fec` mode and uses the script defaults of `20` receivers f
 
 Use `--receive-timeout-ms` to override the generated integration session completion timeout (default: `120000`). This is separate from `--status-timeout-seconds`, which controls how long the shell runner waits for case status files.
 
-Run only one sweep family:
+Run only one sweep:
 
 ```bash
 ./examples/ns-lossless/run.sh --tree-sweep-max 10
@@ -107,7 +107,7 @@ On success, `examples/ns-lossless/verify_hashes.py` reports matching receiver ha
 - all five `artifacts/receiver-*.status` files contain `ok`
 - `python3 examples/ns-lossless/verify_hashes.py examples/ns-lossless/artifacts/custom-plain-1t-5r-b8192-s32-p1-c2048-q2048/artifacts` succeeds
 
-When a run fails or times out, inspect the per-run artifact directory without adding the namespace command to CI:
+When a run fails or times out, inspect its artifact directory. Use `RUST_LOG=debug` for details about a failed hop.
 
 ```bash
 case_dir=examples/ns-lossless/artifacts/custom-plain-1t-5r-b8192-s32-p1-c2048-q2048
@@ -125,6 +125,9 @@ The `*.status` files record success or the cause of a failure. The sender’s `L
 - tree count
 - `block_size`
 - symbol geometry through `symbols_per_block`
+- traffic control on the relay links through `--tc-profile` and the other `--tc-*` options
+
+`--solution-json` takes the trees from a solver's result. `--synthetic-payload` generates the data inside the dataplane and writes no large files. `--calibration` runs a case without traffic control. A run is marked invalid if the host's CPU use exceeds `--cpu-ceiling-pct` (75 by default). Run `./examples/ns-lossless/run.sh --help` for all options and defaults. A sweep ignores `--peer-report-timeout-ms`.
 
 ## Artifacts
 
@@ -139,6 +142,8 @@ Per-run outputs are written under `examples/ns-lossless/artifacts/<case-name>/`.
 - `artifacts/receiver-<node>.status`
 - `artifacts/source-1.metrics`
 - `artifacts/receiver-<node>.metrics`
+- `cpu-utilization.csv`
+- `cpu-validity.json`
 - `controller.log`
 - `dataplane.log`
 - `controller-config.toml`

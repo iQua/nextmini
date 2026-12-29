@@ -64,3 +64,5 @@ On the controller host, stop the two Compose services from `examples/pytorch`.
 ```bash
 docker compose -f controller-swarm.yml down
 ```
+
+The `postgres-data` volume keeps the database for the next run. Add `--volumes` to remove it.
