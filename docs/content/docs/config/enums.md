@@ -78,7 +78,7 @@ Congestion control on the accepting side of a QUIC link. The dialing side always
 
 ## RouteForwardingMode
 
-How routes forward traffic.
+How routes forward traffic. The controller sets this value in its route messages. No configuration file accepts it.
 
 | Value | Description |
 |-------|-------------|

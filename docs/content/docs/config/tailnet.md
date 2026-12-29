@@ -17,6 +17,18 @@ Use a separate test host if you already run Tailscale on this machine.
 Two clients with network interfaces can install conflicting routes for
 the same addresses.
 
+## What does not work
+
+- Tailscale clients cannot reach Nextmini's own nodes, routes or virtual
+  addresses. The two networks share only the controller process and its database.
+- Every machine needs a join key. There is no login through a browser.
+- A client can use only its own IPv4 and IPv6 addresses. The controller
+  offers no subnet routers or exit nodes.
+- The only access rule is the user. There are no rules for ports or groups.
+- Node keys do not expire. [Remove a machine](#list-and-remove-machines) to
+  withdraw its access.
+- Client requests for other features receive HTTP 501.
+
 ## Configure the controller
 
 In the controller's `config.toml`, check the [PostgreSQL settings](/docs/config/controller#database-configuration)

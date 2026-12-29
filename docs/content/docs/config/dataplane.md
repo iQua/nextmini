@@ -46,9 +46,11 @@ Restart the nodes after changing the topology or other controller settings. A ru
 
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
-| `node_id` | `usize` | `0` | `--node-id` | Unique node identifier (auto-assigned if 0). |
-| `n_nodes` | `usize` | `1` | `--n-nodes` | Total number of dataplane nodes. |
+| `node_id` | `usize` | `0` | `--node-id` | Unique node number, starting at 1. See below for the default. |
+| `n_nodes` | `usize` | `1` | `--n-nodes` | Number of nodes this process starts. A value above 1 selects [namespace mode](#namespace-mode-configuration), which requires Linux. The controller sets the size of the experiment. |
 | `node_id_offset` | `usize` | `0` | `--node-id-offset` | Offset added to computed node IDs (for namespace mode). |
+
+The controller does not assign node numbers. A single node with `node_id = 0` subtracts `external_base_addr` from its private IPv4 address. With the defaults, `172.16.8.4` becomes node 1 and `172.16.8.5` becomes node 2. The Docker examples without a `node_id` rely on this. The address must be above the base and in the same subnet under `local_netmask`. This only happens if `private_network_addr` is unset and the node finds the address itself. In every other case it registers as node 0, sometimes without a warning, so set `node_id` yourself on any other network.
 
 ## Network Interface Configuration
 
@@ -104,6 +106,8 @@ The node rejects the following fields in its configuration file. It also rejects
 | `user_space_base_addr` | Received from controller startup configuration. |
 | `user_space_address` | Computed from node identity and user-space base network. |
 | `operating_mode` | Updated from controller node specifications. |
+| `protocol`, `scheduler_type` | Received from the [controller configuration](/docs/config/controller#protocol-settings). |
+| `quic` | Holds the node's QUIC key and the certificates signed by the controller. |
 | `split_tcp` | Set per node in the [controller configuration](/docs/config/controller#node-specifications). The node rejects `proxy` unless the links use QUIC. |
 | `max_server_port` | The controller sends `0` to disable the listeners. With [split TCP](/docs/design/dataplane#split-tcp) enabled, every node accepts QUIC flow streams on this UDP port. Nodes set to `proxy` also accept SOCKS5 on loopback over TCP. |
 

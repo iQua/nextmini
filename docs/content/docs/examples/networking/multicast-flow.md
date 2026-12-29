@@ -19,14 +19,16 @@ CreateGroup { label: "job-42" }
 Controller responds to the source with:
 
 ```
-GroupCreated { group_id: 7, group_ip: 239.255.0.10, src_node_id: 1 }
+GroupCreated { group_id: 7, group_ip: 239.255.0.6, src_node_id: 1 }
 ```
+
+The controller takes the address from the [multicast pool](/docs/config/controller#multicast-configuration). With the default pool, group `1` gets `239.255.0.0` and group `7` gets `239.255.0.6`.
 
 It also broadcasts the allocation to every node:
 
 ```
 InstallGroupDirectory {
-    groups: [{ group_id: 7, group_ip: 239.255.0.10 }]
+    groups: [{ group_id: 7, group_ip: 239.255.0.6 }]
 }
 ```
 
@@ -98,13 +100,13 @@ InstallGroupRoutes {
 
 ## 4. Traffic Delivery
 
-The source application sends packets to `239.255.0.10`.
+The source application sends packets to `239.255.0.6`.
 
 - The dataplane recognizes the destination IP as a multicast group.
 - Node 1 chooses tree 0 and writes path number `8390400`, source `1` and group `7` in the header.
 - Each relay looks up `8390400`, checks the endpoints and sends one copy to each downstream hop while at least two hops remain.
 - An IPv4 receiver checks both inner addresses before local delivery, even if the packet has no hops left.
-- For a lossless transfer, the same path carries `0x88B5` frames. The processor delivers them directly to the session runtime using the 64-bit label. The flow ID combines the source user-space address, `239.255.0.10` and the session ID.
+- For a lossless transfer, the same path carries `0x88B5` frames. The processor delivers them directly to the session runtime using the 64-bit label. The flow ID combines the source user-space address, `239.255.0.6` and the session ID.
 
 ---
 
@@ -156,16 +158,9 @@ rx_dp.leave_group(group_id)
 
 ## Verification Checklist
 
-- `cargo check --workspace`
-- `cargo test -p controller build_group_routes_for_node_includes_local_delivery`
-- `cargo test -p controller build_routes_for_node_multicast_entries`
+- `cargo check --locked --workspace`
+- `cargo test --locked -p controller build_group_routes_for_node_includes_local_delivery`
+- `cargo test --locked -p controller build_routes_for_node_multicast_entries`
 - `cargo test --locked -p nextmini returns_multicast_next_hops_from_group_routes`
 
-- Follow the integration recipe in [`multicast`](/docs/devel/multicast) to exercise membership churn with the docker-compose harness.
-
----
-
-## Next Steps
-
-- Automate the Postgres-backed integration test so group membership churn runs in CI.
-- Add operational guidance (failover procedures, idle group garbage collection/ACLs) once exercised in dev clusters—track progress in [`multicast-groups`](/docs/design/multicast-groups#operational-notes).
+- Follow the integration recipe in [`multicast`](/docs/devel/multicast) to run two receivers with the docker-compose harness. See [multicast groups](/docs/design/multicast-groups#operational-notes) for the operating notes.

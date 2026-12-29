@@ -73,7 +73,7 @@ Stop the controller and database from the repository root.
 docker compose -f examples/namespace/docker-compose.yml down
 ```
 
-For the launcher’s default tmux session, `./examples/namespace/cleanup.sh` also stops the example. To spread nodes over two Linux hosts, see the [multi-host namespace example](/docs/examples/networking/ns-public).
+For the launcher’s default tmux session, `./examples/namespace/cleanup.sh` also stops the example. To register namespace nodes from two Linux hosts with one controller, see the [multi-host namespace example](/docs/examples/networking/ns-public). It does not set up links between the hosts.
 
 ## Historical measurements
 

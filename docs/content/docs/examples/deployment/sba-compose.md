@@ -3,7 +3,7 @@ title: "SBA Compose Deployment"
 description: "Deploy Nextmini across three Linux hosts with host-network dataplanes and explicit controller public-IP wiring."
 ---
 
-Use `examples/sba-compose/` when you want a manual, per-VM Compose deployment across separate public-networked machines.
+Use `examples/sba-compose/` when you want a manual, per-VM Compose deployment across separate public-networked machines. It works like the [public network example](/docs/examples/deployment/public-network). Only the interface names in the node files differ.
 
 The three-host deployment has not been run here. Use dedicated Linux test VMs and restrict the controller and dataplane listeners to your lab. Only the controller VM publishes PostgreSQL, on loopback. The example addresses in `192.0.2.0/24` are placeholders.
 
@@ -12,8 +12,8 @@ The three-host deployment has not been run here. Use dedicated Linux test VMs an
 | VM role | Runs | Files on that VM |
 | --- | --- | --- |
 | Controller VM | `controller` + `postgres` | `controller-docker-compose.yml`, `controller-config.toml` |
-| Node 1 VM (for example Sim) | `node1` dataplane | `node1-docker-compose.yml`, `node1-config.toml` |
-| Node 2 VM (for example Boston) | `node2` dataplane | `node2-docker-compose.yml`, `node2-config.toml` |
+| Node 1 VM | `node1` dataplane | `node1-docker-compose.yml`, `node1-config.toml` |
+| Node 2 VM | `node2` dataplane | `node2-docker-compose.yml`, `node2-config.toml` |
 
 ## Host Networking Requirement
 

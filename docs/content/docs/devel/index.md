@@ -100,7 +100,7 @@ The smoke test imports `nextmini_py`, writes and freezes a packet, and checks th
 
 ## Run the controller and dataplane
 
-Prepare a [controller configuration](/docs/config/controller) named `config.toml` in the working directory. Point `[db]` at a disposable PostgreSQL database. The development Compose files in `controller` and `dataplane/dev_env` publish PostgreSQL on IPv4 loopback (`127.0.0.1`). The controller keeps the experiment across restarts.
+Prepare a [controller configuration](/docs/config/controller) named `config.toml` in the working directory. Point `[db]` at a disposable PostgreSQL database. The development helper `./utils/start-database.sh` starts one that matches the default user, password and database name. The controller keeps the experiment across restarts.
 
 ```bash
 cargo run --locked -p controller
@@ -114,7 +114,7 @@ In a separate terminal, use a [dataplane configuration](/docs/config/dataplane) 
 cargo run --locked -p nextmini -- --config-path dataplane/config.toml 127.0.0.1:3000
 ```
 
-See [Testing Multicast and Membership Churn](/docs/devel/multicast) for an end-to-end Docker scenario.
+See [Testing multicast](/docs/devel/multicast) for an end-to-end Docker scenario.
 
 ## Check documentation
 
@@ -122,6 +122,7 @@ See [Testing Multicast and Membership Churn](/docs/devel/multicast) for an end-t
 cd docs
 bun install --frozen-lockfile
 bun run types:check
+bun run build
 ```
 
-Use `bun dev` to preview changes. The separate `bun run lint` command runs Biome.
+CI runs the first two commands. Use `bun dev` to preview changes. The separate `bun run lint` command runs Biome.

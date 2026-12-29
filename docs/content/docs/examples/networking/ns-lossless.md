@@ -46,7 +46,7 @@ Named case presets:
 - `fec-2r-symbols` (RaptorQ)
 - `raptorq-2t-2r-k2400`
 
-Run one custom case without editing the script:
+Run one custom case without editing the script. Give both `--trees` and `--receivers`:
 
 ```bash
 ./examples/ns-lossless/run.sh --mode fec --trees 3 --receivers 20
@@ -55,7 +55,7 @@ Run one custom case without editing the script:
 For custom runs, `--mode` defaults to `fec` when omitted. FEC runs use RaptorQ. `plain` mode is only valid with `--trees 1`.
 Use `--packet-processors`, `--channel-capacity`, and `--queue-capacity` to exercise different namespace dataplane concurrency settings without editing the generated config.
 
-Run the two sweep families you asked for:
+Run both sweeps, one over the number of trees and one over the number of receivers:
 
 ```bash
 ./examples/ns-lossless/run.sh --tree-sweep-max 10 --receiver-sweep-max 100
@@ -65,7 +65,7 @@ That command runs in `fec` mode and uses the script defaults of `20` receivers f
 
 Use `--receive-timeout-ms` to override the generated integration session completion timeout (default: `120000`). This is separate from `--status-timeout-seconds`, which controls how long the shell runner waits for case status files.
 
-Run only one sweep family:
+Run only one sweep:
 
 ```bash
 ./examples/ns-lossless/run.sh --tree-sweep-max 10
@@ -107,20 +107,20 @@ On success, `examples/ns-lossless/verify_hashes.py` reports matching receiver ha
 - all five `artifacts/receiver-*.status` files contain `ok`
 - `python3 examples/ns-lossless/verify_hashes.py examples/ns-lossless/artifacts/custom-plain-1t-5r-b8192-s32-p1-c2048-q2048/artifacts` succeeds
 
-When a run fails or times out, inspect the per-run artifact directory without adding the namespace command to CI:
+When a run fails or times out, inspect its artifact directory. The lines about feedback rounds and finished receivers appear only if you started the run with `RUST_LOG=debug`.
 
 ```bash
 case_dir=examples/ns-lossless/artifacts/custom-plain-1t-5r-b8192-s32-p1-c2048-q2048
 rg -n "^(ok|error:)" "$case_dir"/artifacts/*.status
-rg -n "Lossless plain sender processed round feedback|session dropped inbound frame|timed out waiting for completion" \
+rg -n "advanced to the next feedback-open round|completed after an all-complete feedback round|session dropped inbound frame|timed out waiting for (object )?completion" \
   "$case_dir"/dataplane.log
-rg -n "Integration test (source|receiver) finished successfully|timed out" \
-  "$case_dir"/controller.log
-perl -ne 'print if /Lossless sender|Lossless receiver|PlainStatus|timed out/' \
+rg -n "Integration test (source|receiver) finished successfully" \
+  "$case_dir"/dataplane.log
+perl -ne 'print if /Lossless sender|Lossless receiver|timed out/' \
   "$case_dir"/dataplane.log
 ```
 
-The `*.status` files tell you whether the source or any receiver timed out. The `dataplane.log` queries above isolate the plain-mode round-feedback path, late-frame replay warnings, and session timeout lines that are most useful when verifying convergence regressions.
+The `*.status` files tell you whether the source or any receiver timed out. The `dataplane.log` queries above isolate the plain-mode round-feedback path, late-frame replay warnings, and session timeout lines that are most useful when a transfer does not finish.
 
 ## What varies between cases
 
@@ -129,6 +129,9 @@ The `*.status` files tell you whether the source or any receiver timed out. The 
 - tree count
 - `block_size`
 - symbol geometry through `symbols_per_block`
+- traffic control on the relay links through `--tc-profile` and the other `--tc-*` options
+
+`--solution-json` takes the trees from a solver's result. `--synthetic-payload` generates the data inside the dataplane and writes no large files. `--calibration` runs a case without traffic control. A run is marked invalid if the host's CPU use exceeds `--cpu-ceiling-pct` (75 by default). Run `./examples/ns-lossless/run.sh --help` for all options and defaults. A sweep ignores `--peer-report-timeout-ms`.
 
 ## Artifacts
 
@@ -143,6 +146,8 @@ Per-run outputs are written under `examples/ns-lossless/artifacts/<case-name>/`.
 - `artifacts/receiver-<node>.status`
 - `artifacts/source-1.metrics`
 - `artifacts/receiver-<node>.metrics`
+- `cpu-utilization.csv`
+- `cpu-validity.json`
 - `controller.log`
 - `dataplane.log`
 - `controller-config.toml`

@@ -40,7 +40,7 @@ docker compose down --volumes
 
 ### Defining the Network Topology
 
-The network topology is defined in the `[topology]` section of the configuration file. Four types of topologies are supported: `full_mesh`, `ring`, `fat_tree`, and `torus`, each with its own configuration parameters:
+The network topology is defined in the `[topology]` section of the configuration file. Four preset topologies are supported: `full_mesh`, `ring`, `fat_tree`, and `torus`, each with its own configuration parameters:
 
 ```toml
 [topology]
@@ -66,14 +66,14 @@ type = "torus"
 torus_config = { dim = 3, n = 4 }
 ```
 
-For custom edges, the controller counts distinct node IDs. The following topology waits for four nodes. Set `n_nodes` to a larger value if additional nodes have no links.
+You can also list the edges yourself. The controller then counts distinct node IDs. The following topology waits for four nodes. Set `n_nodes` to a larger value if additional nodes have no links.
 
 ```toml
 [topology]
 edges = [[1, 2], [2, 4], [1, 3], [3, 4]]
 ```
 
-Nextmini's controller uses the network topology to determine which neighbouring nodes a new node should connect with when it joins. The dataplane only establishes TCP or QUIC connections between neighbouring nodes in the network topology.
+Nextmini's controller uses the network topology to determine which neighboring nodes a new node should connect with when it joins. The dataplane only sets up links (TCP, UDP or QUIC) between neighboring nodes in the network topology.
 
 ### Defining the Routing Protocol or Custom Routes
 
@@ -102,7 +102,7 @@ Nextmini's controller will read these routes, and automatically compute the node
 
 ### Example: Defining a Ring Topology with the Shortest Path Protocol
 
-After taking down the previous run, replace the contents of `examples/routes/controller-config.toml` with the following configuration.
+After taking down the previous run, replace the contents of `examples/routes/controller-config.toml` with the following configuration. The same settings are in `examples/routes/ring-controller-config.toml`.
 
 ```toml
 protocol = "tcp"
@@ -122,7 +122,7 @@ docker compose up -d
 docker compose logs -f controller
 ```
 
-When the controller reports that it is listening, press `Ctrl+C` to leave the log viewer. The ring has 12 routes between distinct nodes.
+When the controller reports that it is listening, press `Ctrl+C` to leave the log viewer. The ring has 12 routes between distinct nodes. Opposite nodes have two paths of equal length, and the controller can choose either one each time it fills an empty database. Your two-hop routes can therefore differ from the ones below.
 
 Query the routes from the same directory.
 
