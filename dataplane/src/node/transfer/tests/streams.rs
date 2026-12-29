@@ -288,6 +288,79 @@ where
 }
 
 #[tokio::test(start_paused = true)]
+async fn batches_ready_quic_records_only_without_pacing_or_link_rate() {
+    use nextmini_messages::TokenBucketSpec;
+    use std::io::IoSlice;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct Writes(mpsc::UnboundedSender<Vec<usize>>);
+
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            assert_eq!(buf.len(), 66);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            slices: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let lengths = slices.iter().map(|s| s.len()).collect::<Vec<_>>();
+            let total = lengths.iter().sum();
+            self.0.send(lengths).unwrap();
+            Poll::Ready(Ok(total))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    for (paced, limited, records) in [(true, false, 1), (false, true, 1), (false, false, 4)] {
+        let open = opening(301, 100);
+        let opts = Options {
+            quic: true,
+            ..Default::default()
+        };
+        let spec = TokenBucketSpec {
+            rate: 1000,
+            bucket_size: 1000,
+        };
+        let limiter = super::super::Limiter::new(spec.clone());
+        let mut target = peer(2);
+        target.pacing = paced.then_some(spec);
+        target.rate = limited.then(|| limiter.grants.clone());
+        let (send, mut writes) = mpsc::unbounded_channel();
+        let (read, mut replies) = duplex(128);
+        let sender = tokio::spawn(source(
+            open,
+            &[2],
+            vec![(target, (read, Writes(send)))],
+            opts,
+            synthetic(open),
+        ));
+        Answer::Ready(2).write(&mut replies).await.unwrap();
+        for expected in [12, 100, 12, 100, 12, 100, 12, 1].chunks(2 * records) {
+            assert_eq!(writes.recv().await.unwrap(), expected);
+        }
+        Answer::Done(2).write(&mut replies).await.unwrap();
+        assert!(sender.await.unwrap().unwrap().done.contains(&2));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn transfers_share_the_link_rate_and_report_each_payload_once() {
     use crate::node::controller::{
         interface::ControllerInterfaceHandle, reporter::ControllerReporterHandle,

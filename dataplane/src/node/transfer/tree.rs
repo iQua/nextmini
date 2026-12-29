@@ -97,8 +97,25 @@ impl Hop {
                 };
                 let mut read = 0;
                 let mut pacing = target.pacing.map(TokenBucket::new);
-                while let Some(record) = queue.recv().await {
-                    let end = sent + record.bytes.len() as u64;
+                // Never combine grants or save up records for a later burst.
+                let depth = if opts.quic && pacing.is_none() && target.rate.is_none() {
+                    opts.queue_records
+                } else {
+                    1
+                };
+                let mut batch = Vec::with_capacity(depth);
+                loop {
+                    // Send the records that fit now. If the next full block
+                    // would not fit, check that record (possibly a short tail)
+                    // against Here on its own.
+                    let room = (read + limit - sent) / u64::from(open.block_size);
+                    let take = room.clamp(1, depth as u64) as usize;
+                    batch.clear();
+                    if queue.recv_many(&mut batch, take).await == 0 {
+                        break;
+                    }
+                    let size = batch.iter().map(|r| r.bytes.len()).sum::<usize>();
+                    let end = sent + size as u64;
                     if end > read + limit {
                         read = *progress
                             .wait_for(|n| end <= n + limit)
@@ -109,16 +126,16 @@ impl Hop {
                         }
                     }
                     if let Some(bucket) = &mut pacing {
-                        bucket.wait_for_record(record.bytes.len()).await?;
+                        bucket.wait_for_record(size).await?;
                     }
                     if let Some(rate) = &target.rate {
                         let (grant, ready) = oneshot::channel();
-                        rate.send((record.bytes.len(), grant))
+                        rate.send((size, grant))
                             .await
                             .map_err(|_| ErrorKind::BrokenPipe)?;
                         ready.await.map_err(io::Error::other)?;
                     }
-                    record.write(&mut write).await?;
+                    Record::write_many(&batch, &mut write).await?;
                     sent = end;
                     if target.metrics.is_some() && last.elapsed() >= Duration::from_secs(1) {
                         flush(sent);

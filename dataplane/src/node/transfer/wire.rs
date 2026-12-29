@@ -4,6 +4,7 @@ use std::time::Duration;
 use bytes::{Buf, BufMut, Bytes};
 use nextmini_messages::MAX_WIRE_ID;
 use nextmini_messages::lossless_session::{MAX_RAPTORQ_SOURCE_SYMBOLS, MAX_RAPTORQ_SYMBOL_ID};
+use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
@@ -171,13 +172,27 @@ impl Record {
         })
     }
 
-    pub async fn write(&self, w: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+    fn prefix(&self) -> [u8; 12] {
         let mut prefix = [0; 12];
         let mut dst = &mut prefix[..];
         dst.put_u32(self.block);
         dst.put_u32(self.symbol);
         dst.put_u32(self.bytes.len() as u32);
-        let mut parts = [IoSlice::new(&prefix), IoSlice::new(&self.bytes)];
+        prefix
+    }
+
+    #[cfg(test)]
+    pub async fn write(&self, w: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        Self::write_many(std::slice::from_ref(self), w).await
+    }
+
+    pub async fn write_many(batch: &[Self], w: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        let prefixes: SmallVec<_, 4> = batch.iter().map(Self::prefix).collect();
+        let mut parts = SmallVec::<_, 8>::with_capacity(2 * batch.len());
+        for (prefix, record) in prefixes.iter().zip(batch) {
+            parts.push(IoSlice::new(prefix));
+            parts.push(IoSlice::new(&record.bytes));
+        }
         let mut rest = parts.as_mut_slice();
         while !rest.is_empty() {
             let n = w.write_vectored(rest).await?;
