@@ -5,7 +5,7 @@ description: "What Nextmini is, what it can do today and where to start."
 
 *Nextmini* is a network emulation testbed for experiments with real applications, written in Rust. It mainly runs in Docker containers, but it can also run directly on Linux hosts in one or several datacenters. Similar to conventional Virtual Private Networks (VPNs), Nextmini leverages the cross-platform [TUN interface](https://en.wikipedia.org/wiki/TUN/TAP) and behaves as a virtual network device to distributed workloads. Distributed applications, such as machine learning jobs, can use it without changes. As the name suggests, it covers many of the same uses as [Mininet](https://mininet.org), and an experiment can span several machines.
 
-Though Nextmini runs natively on Linux, the easiest way to get started with Nextmini is to run it within Docker containers. The Docker images are based on Alpine Linux and contain everything needed to run Nextmini. You can build and test the code on macOS too.
+Though Nextmini runs natively on Linux, the easiest way to get started with Nextmini is to run it within Docker containers. The controller and dataplane images are based on Alpine Linux and contain everything needed to run Nextmini. You can build and test the code on macOS too.
 
 ### Bird's-eye architecture
 
