@@ -56,7 +56,9 @@ impl super::ModeHooks for CloudcastSender {
             return;
         }
 
-        if !need_is_complete(&report) {
+        if need_is_complete(&report) {
+            shared.confirm(peer_id);
+        } else {
             warn!(
                 session_id = shared.session.session_id,
                 peer_id,

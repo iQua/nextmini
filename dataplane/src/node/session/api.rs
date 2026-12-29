@@ -127,6 +127,7 @@ pub struct LosslessSessionHandle {
     // abort remains part of the public session API can be called
     #[allow(dead_code)]
     abort_handle: SessionAbortHandle,
+    pub(crate) delivered: Option<watch::Receiver<std::collections::BTreeSet<usize>>>,
 }
 
 impl LosslessSessionHandle {
@@ -139,6 +140,7 @@ impl LosslessSessionHandle {
             session_id,
             state_receiver,
             abort_handle: SessionAbortHandle::new(abort_sender),
+            delivered: None,
         }
     }
 

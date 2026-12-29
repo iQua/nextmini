@@ -602,7 +602,7 @@ impl super::ModeHooks for FecSender {
             .quorum_liveness
             .note_feedback_progress(tokio::time::Instant::now());
         match report {
-            NeedReport::Complete => {}
+            NeedReport::Complete => shared.confirm(peer_id),
             NeedReport::Fec { blocks } => {
                 self.record_requested_repairs(&blocks);
             }
@@ -925,7 +925,12 @@ mod tests {
             "speculative repair should stop once the partial window is exhausted"
         );
 
+        let (ack, delivered) = tokio::sync::watch::channel(Default::default());
+        shared.delivered = Some(ack);
+        sender.on_need(&mut shared, 23, 1, NeedReport::Complete);
+        assert!(delivered.borrow().is_empty());
         sender.on_need(&mut shared, 23, 0, NeedReport::Complete);
+        assert_eq!(delivered.borrow().iter().copied().collect::<Vec<_>>(), [23]);
 
         assert_eq!(
             sender.next_extra_symbol(),
@@ -1027,6 +1032,7 @@ mod tests {
             topology_ready: None,
             pacer: None,
             invalid_frames: 0,
+            delivered: None,
         }
     }
 }

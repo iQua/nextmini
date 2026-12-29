@@ -38,8 +38,17 @@ const MANIFEST_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Run one sender session until completion or channel shutdown.
 pub async fn run(
     cfg: SenderConfig,
+    ctrl_rx: mpsc::Receiver<InboundFrame>,
+    processors: ProcessorHandle,
+) -> SessionOutcome {
+    run_with_receipts(cfg, ctrl_rx, processors, None).await
+}
+
+pub(super) async fn run_with_receipts(
+    cfg: SenderConfig,
     mut ctrl_rx: mpsc::Receiver<InboundFrame>,
     processors: ProcessorHandle,
+    delivered: Option<watch::Sender<std::collections::BTreeSet<usize>>>,
 ) -> SessionOutcome {
     let mut sender = match SessionSender::new(cfg, processors) {
         Ok(sender) => sender,
@@ -49,6 +58,7 @@ pub async fn run(
         }
     };
 
+    sender.shared.delivered = delivered;
     sender.run(&mut ctrl_rx).await
 }
 
@@ -95,6 +105,7 @@ pub(super) struct SenderShared {
     pub(super) ready_grace: Duration,
     pub(super) topology_ready: Option<watch::Receiver<bool>>,
     pub(super) pacer: Option<TokenBucket>,
+    delivered: Option<watch::Sender<std::collections::BTreeSet<usize>>>,
     invalid_frames: u64,
 }
 
@@ -232,6 +243,7 @@ impl SessionSender {
                 topology_ready: cfg.topology_ready,
                 pacer,
                 invalid_frames: 0,
+                delivered: None,
             },
             mode,
         })
@@ -274,6 +286,12 @@ impl SessionSender {
 }
 
 impl SenderShared {
+    fn confirm(&self, peer: usize) {
+        if let Some(tx) = &self.delivered {
+            tx.send_if_modified(|done| done.insert(peer));
+        }
+    }
+
     /// Wait for the runtime-level topology gate before beginning the handshake.
     async fn wait_topology_ready(&mut self) {
         let Some(rx) = self.topology_ready.as_mut() else {
@@ -1031,6 +1049,7 @@ mod tests {
             topology_ready: None,
             pacer: None,
             invalid_frames: 0,
+            delivered: None,
         }
     }
 
