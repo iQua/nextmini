@@ -137,10 +137,13 @@ impl Sender {
                 }
         });
         for p in &mut self.paths {
+            let before = p.tree.ready.len();
             p.tree.ready.retain(|node, _| self.live.contains(node));
-            if !p.tree.started
-                && (expired || !p.tree.connected() || p.tree.ready.len() == self.live.len())
-            {
+            if p.tree.started {
+                if p.tree.ready.len() < before {
+                    p.tree.prune();
+                }
+            } else if expired || !p.tree.connected() || p.tree.ready.len() == self.live.len() {
                 p.tree.start(p.open);
             }
         }

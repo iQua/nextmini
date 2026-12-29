@@ -251,14 +251,23 @@ impl Tree {
         self.hops.iter().any(Option::is_some)
     }
 
+    /// A receiver lost on another stripe may no longer need this branch.
+    /// Drop its writer even when it is still waiting for a rate grant.
+    pub fn prune(&mut self) {
+        for (i, hop) in self.hops.iter_mut().enumerate() {
+            if !self.ready.values().any(|&slot| slot == i) {
+                *hop = None;
+            }
+        }
+    }
+
     /// The first record closes admission. A branch still waiting for a
     /// registration must never hold up the receivers that joined in time.
     pub fn start(&mut self, open: Opening) {
         self.started = true;
+        self.prune();
         for (i, hop) in self.hops.iter_mut().enumerate() {
-            if !self.ready.values().any(|&slot| slot == i) {
-                *hop = None;
-            } else if open.roster()
+            if open.roster()
                 && let Some(hop) = hop
             {
                 // The queue is empty until this point. Confirm exactly which Ready

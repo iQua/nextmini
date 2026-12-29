@@ -426,3 +426,83 @@ async fn repairs_behind_stalled_writer(quic: bool, depth: usize) {
     assert_eq!(send.await.unwrap().unwrap(), outcome(&[2], &[]));
 }
 mod topologies;
+
+#[tokio::test]
+async fn losing_a_cloudcast_stripe_releases_the_failed_receivers_other_branches() {
+    for quic in [false, true] {
+        timeout(4 * SECOND, cloudcast_loss(quic)).await.unwrap();
+    }
+}
+
+async fn cloudcast_loss(quic: bool) {
+    let opts = Options {
+        quic,
+        queue_records: 1,
+        ..Default::default()
+    };
+    let mut open = group_opening();
+    open.trees = 2;
+    open.total = 47;
+    open.block_size = 4;
+    let mut second = open;
+    second.header.path += 1;
+    let (a, in_a) = hop(1, 2, quic).await;
+    let (b, in_b) = hop(1, 2, quic).await;
+    let (c, in_c) = hop(1, 3, quic).await;
+    let (d, in_d) = hop(1, 3, quic).await;
+    let (grants, mut pending) = mpsc::channel(1);
+    let mut slow = peer(3);
+    slow.rate = Some(grants);
+    let routes = vec![
+        (open, vec![(peer(2), a), (slow, c)]),
+        (second, vec![(peer(2), b), (peer(3), d)]),
+    ];
+    let payload = Bytes::from_iter(0..47u8);
+    let data = BlockSource::new(payload.clone(), open.total);
+    let send = tokio::spawn(transfer::striped::send(
+        routes,
+        &[2, 3],
+        opts,
+        data,
+        &[0, 1],
+        None,
+        std::future::pending::<()>(),
+    ));
+    let mut paths = [
+        incoming(in_a).await.1,
+        incoming(in_b).await.1,
+        incoming(in_c).await.1,
+        incoming(in_d).await.1,
+    ];
+    for (path, node) in paths.iter_mut().zip([2, 2, 3, 3]) {
+        Answer::Ready(node).write(&mut path.1).await.unwrap();
+        path.1.flush().await.unwrap();
+    }
+    for (path, node) in paths.iter_mut().zip([2, 2, 3, 3]) {
+        assert!(
+            Record::read(&mut path.0, open)
+                .await
+                .unwrap()
+                .includes(node)
+        );
+    }
+    // Node 3 has stopped reading stripe 0 and just lost stripe 1.
+    // Giving it more bandwidth must not be necessary for node 2.
+    let (_, mut grant) = pending.recv().await.unwrap();
+    assert_eq!(Record::read(&mut paths[3].0, open).await.unwrap().block, 1);
+    Answer::Lost(3).write(&mut paths[3].1).await.unwrap();
+    paths[3].1.flush().await.unwrap();
+    grant.closed().await;
+    let mut bytes = Vec::new();
+    for block in 0..open.blocks() {
+        let r = Record::read(&mut paths[block as usize % 2].0, open)
+            .await
+            .unwrap();
+        assert_eq!((r.block, r.symbol), (block, 0));
+        bytes.extend_from_slice(&r.bytes);
+    }
+    assert_eq!(bytes, payload);
+    Answer::Done(2).write(&mut paths[0].1).await.unwrap();
+    paths[0].1.flush().await.unwrap();
+    assert_eq!(send.await.unwrap().unwrap(), outcome(&[2], &[3]));
+}
