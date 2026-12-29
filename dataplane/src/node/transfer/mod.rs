@@ -174,7 +174,7 @@ where
         }
     }
     tree.ready.retain(|node, _| receivers.contains(node));
-    tree.start();
+    tree.start(open);
     for block in 0..open.blocks() {
         if tree.ready.is_empty() {
             break;
@@ -269,6 +269,17 @@ impl Upstream {
         Ok(())
     }
 
+    async fn read(
+        &mut self,
+        tree: &mut Tree,
+        read: &mut (impl AsyncRead + Unpin),
+        open: Opening,
+    ) -> io::Result<Option<Record>> {
+        self.alive(tree.serve(Record::read(read, open)))
+            .await?
+            .transpose()
+    }
+
     async fn alive<T>(&mut self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         tokio::pin!(work);
         loop {
@@ -282,7 +293,7 @@ impl Upstream {
     }
 }
 
-pub(crate) async fn relay<R, W>(
+pub(crate) async fn forward<R, W>(
     node: u32,
     mut open: Opening,
     (mut read, write): (
@@ -291,30 +302,80 @@ pub(crate) async fn relay<R, W>(
     ),
     next: impl Future<Output = io::Result<Vec<(Peer, (R, W))>>>,
     options: Options,
+    local: Option<actor::Actor>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     options.check(open)?;
-    if !open.header.advance() {
-        return Err(ErrorKind::InvalidData.into());
-    }
     let mut up = Upstream::new(node, open, write, options);
     let next = up.alive(next).await?;
+    if !next.is_empty() && !open.header.advance() {
+        return Err(ErrorKind::InvalidData.into());
+    }
     let mut tree = Tree::new(open, next, options, Some(up.answers.clone()));
+    tree.local = local.is_some();
+    let answers = up.answers.clone();
+    let relay = tree.connected();
+    let first = up.read(&mut tree, &mut read, open);
+    let (mut sink, first) = if let Some(actor) = local {
+        actor.admit(open, first, &answers, relay).await?
+    } else {
+        (None, first.await?)
+    };
+    let Some(first) = first else { return Ok(()) };
+    let mut data = if open.group() {
+        if first.block != u32::MAX {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        tree.ready.retain(|node, _| first.includes(*node));
+        None
+    } else {
+        Some(first)
+    };
+    tree.local = sink.is_some();
+    tree.start(open);
     for block in 0..open.blocks() {
-        let Some(record) = up.alive(tree.serve(Record::read(&mut read, open))).await? else {
+        let record = if let Some(first) = data.take() {
+            first
+        } else if let Some(record) = actor::read_or_cancel(
+            &mut sink,
+            node,
+            &answers,
+            tree.connected(),
+            up.read(&mut tree, &mut read, open),
+        )
+        .await?
+        {
+            tree.local = sink.is_some();
+            record
+        } else {
             return Ok(());
         };
-        let record = record?;
         if record.block != block {
             return Err(ErrorKind::InvalidData.into());
         }
-        if block == 0 {
-            tree.start();
-        }
         up.received(&record)?;
+        if let Some(reg) = &mut sink {
+            let last = block + 1 == open.blocks();
+            let result = reg
+                .write(&mut up, &record, last, tree.connected(), options.silence)
+                .await;
+            if last || result.is_err() {
+                let answer = if result.is_ok() {
+                    Answer::Done(node)
+                } else {
+                    Answer::Lost(node)
+                };
+                tree.local = false;
+                sink.take().unwrap().finish(open, result.as_ref());
+                report(&up.answers, answer)?;
+                if !tree.connected() {
+                    return result;
+                }
+            }
+        }
         up.alive(tree.send(record)).await?;
     }
     up.alive(tree.finish()).await

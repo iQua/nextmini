@@ -26,10 +26,11 @@ pub(crate) fn limits() -> StartResult<Limits> {
 }
 
 // Leave a tenth for batched stream credit, plus the 66-byte opening
-// and one unused byte. Count every 12-byte prefix even for tiny blocks.
+// and one unused byte. Allow for one roster and every record prefix.
 pub(super) fn flight(block: u32) -> u64 {
     let block = u64::from(block);
-    let records = (u64::from(WINDOW) * 9 / 10 - 67) / (block + 12);
+    let roster = 12 + 4 * super::MAX_RECEIVERS as u64;
+    let records = (u64::from(WINDOW) * 9 / 10 - 67 - roster) / (block + 12);
     (records * block).min(4 << 20)
 }
 

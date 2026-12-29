@@ -26,7 +26,8 @@ fn quic_leaves_credit_for_all_stalled_streams_and_batched_updates() {
         let bytes = super::flight(block);
         let records = bytes.div_ceil(u64::from(block));
         assert!((u64::from(block)..=4 << 20).contains(&bytes));
-        assert!(66 + bytes + records * 12 + w / 10 < w);
+        let roster = 12 + 4 * super::MAX_RECEIVERS as u64;
+        assert!(66 + roster + bytes + records * 12 + w / 10 < w);
     }
 }
 

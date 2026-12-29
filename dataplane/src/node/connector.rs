@@ -204,19 +204,18 @@ impl Connector {
             }
             ConnectorMessage::InboundTransfer(open, stream) => {
                 let id = self.routing_table.local_id;
-                let Ok(hops) = open.follow(&self.routing_table) else {
+                let Ok(mut hops) = open.follow(&self.routing_table) else {
                     return;
                 };
-                let here = open.header.destination as usize == id;
-                if here != (hops.as_slice() == [id]) {
+                let here = hops.contains(&id);
+                if !open.group()
+                    && (open.header.destination as usize == id) != (hops.as_slice() == [id])
+                {
                     return;
                 }
                 let actor = self.transfers.clone();
-                let next = if here {
-                    Vec::new()
-                } else {
-                    self.transfer_hops(hops)
-                };
+                hops.retain(|hop| *hop != id);
+                let next = self.transfer_hops(hops);
                 let opts = self.options;
                 tokio::spawn(async move {
                     let pair = match stream {
@@ -224,11 +223,12 @@ impl Connector {
                         NetworkStream::Quic(stream) => transfer::quic(stream, None),
                         _ => return,
                     };
-                    let result = if here {
+                    let result = if here && next.is_empty() {
                         actor.receive(open, pair, opts).await
                     } else {
                         let next = transfer::dial(next, opts);
-                        transfer::relay(id as u32, open, pair, next, opts).await
+                        transfer::forward(id as u32, open, pair, next, opts, here.then_some(actor))
+                            .await
                     };
                     if let Err(error) = result {
                         debug!(node_id = id, transfer = open.header.label, %error, "Transfer ended");

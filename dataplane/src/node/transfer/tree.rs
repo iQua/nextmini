@@ -90,6 +90,11 @@ impl Hop {
             };
             let send = async {
                 open.write(&mut write, opts.handshake).await?;
+                if open.group() {
+                    let names = queue.recv().await.ok_or(ErrorKind::BrokenPipe)?;
+                    Record::write_many(&[names], &mut write).await?;
+                    write.flush().await?;
+                }
                 let limit = if opts.quic {
                     super::flight(open.block_size)
                 } else {
@@ -185,6 +190,7 @@ pub(super) struct Tree {
     parent: Option<mpsc::Sender<Answer>>,
     pub ready: BTreeMap<u32, usize>,
     pub done: BTreeSet<u32>,
+    pub local: bool,
     started: bool,
     blocks: u32,
 }
@@ -212,6 +218,7 @@ impl Tree {
             parent,
             ready: BTreeMap::new(),
             done: BTreeSet::new(),
+            local: false,
             started: false,
             blocks: open.blocks(),
         }
@@ -223,11 +230,28 @@ impl Tree {
 
     /// The first record closes admission. A branch still waiting for a
     /// registration must never hold up the receivers that joined in time.
-    pub fn start(&mut self) {
+    pub fn start(&mut self, open: Opening) {
         self.started = true;
         for (i, hop) in self.hops.iter_mut().enumerate() {
             if !self.ready.values().any(|&slot| slot == i) {
                 *hop = None;
+            } else if open.group()
+                && let Some(hop) = hop
+            {
+                // The queue is empty until this point. Confirm exactly which Ready
+                // answers reached the source before any payload goes down the tree.
+                let names = self
+                    .ready
+                    .iter()
+                    .filter(|(_, slot)| **slot == i)
+                    .flat_map(|(node, _)| node.to_be_bytes())
+                    .collect::<Vec<_>>();
+                // A closed writer reports its own loss through events.
+                let _ = hop.records.try_send(Record {
+                    block: u32::MAX,
+                    symbol: 0,
+                    bytes: names.into(),
+                });
             }
         }
     }
@@ -291,9 +315,9 @@ impl Tree {
     /// Keep processing answers while a read or a place in a queue is pending.
     pub async fn serve<T>(&mut self, work: impl Future<Output = T>) -> io::Result<Option<T>> {
         tokio::pin!(work);
-        while self.connected() {
+        while self.connected() || self.local {
             tokio::select! {
-                result = self.answer() => result?,
+                result = self.answer(), if self.connected() => result?,
                 result = &mut work => return Ok(Some(result)),
             }
         }

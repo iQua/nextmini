@@ -31,6 +31,10 @@ pub struct Opening {
 }
 
 impl Opening {
+    pub fn group(self) -> bool {
+        self.header.path as usize >= nextmini_messages::FIRST_TREE_PATH
+    }
+
     /// Keep the path, hop budget and unique transfer number chosen at the source.
     pub fn plain(header: Header, id: FlowId, key: u64, total: u64, block_size: u32) -> Self {
         Self {
@@ -145,13 +149,28 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub fn includes(&self, node: u32) -> bool {
+        self.block == END_ROUND
+            && self
+                .bytes
+                .chunks_exact(4)
+                .any(|id| id == node.to_be_bytes())
+    }
+
     pub async fn read(r: &mut (impl AsyncRead + Unpin), open: Opening) -> io::Result<Self> {
         let mut prefix = [0; 12];
         r.read_exact(&mut prefix).await?;
         let mut fields = &prefix[..];
         let (block, symbol, len) = (fields.get_u32(), fields.get_u32(), fields.get_u32());
         let valid = if block == END_ROUND {
-            open.symbols > 1 && len == 0
+            if open.symbols > 1 {
+                len == 0
+            } else {
+                open.group()
+                    && symbol == 0
+                    && len.is_multiple_of(4)
+                    && (1..=super::MAX_RECEIVERS as u32).contains(&(len / 4))
+            }
         } else if block >= open.blocks() {
             false
         } else if open.symbols == 1 {
@@ -165,6 +184,16 @@ impl Record {
         }
         let mut bytes = vec![0; len as usize];
         r.read_exact(&mut bytes).await?;
+        if block == END_ROUND {
+            let mut previous = None;
+            for mut id in bytes.chunks_exact(4) {
+                let node = id.get_u32();
+                if node as usize > MAX_WIRE_ID || previous.is_some_and(|p| node <= p) {
+                    return Err(InvalidData.into());
+                }
+                previous = Some(node);
+            }
+        }
         Ok(Self {
             block,
             symbol,
