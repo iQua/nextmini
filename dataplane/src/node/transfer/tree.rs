@@ -1,14 +1,50 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
+use nextmini_messages::TokenBucketSpec;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::time::{Duration, Instant, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{Answer, MAX_RECEIVERS, Opening, Options, Record, report};
+use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
+use crate::node::scheduler::token_bucket::TokenBucket;
 
 type Event = (usize, Option<Answer>);
+type Grants = mpsc::Sender<(usize, oneshot::Sender<()>)>;
+
+pub(crate) struct Limiter {
+    pub grants: Grants,
+    pub changes: watch::Sender<TokenBucketSpec>,
+}
+
+impl Limiter {
+    pub fn new(spec: TokenBucketSpec) -> Self {
+        let (changes, mut updates) = watch::channel(spec.clone());
+        let (grants, mut requests) = mpsc::channel::<(usize, oneshot::Sender<()>)>(64);
+        tokio::spawn(async move {
+            let mut bucket = TokenBucket::new(spec);
+            while let Some((bytes, mut reply)) = requests.recv().await {
+                if matches!(updates.has_changed(), Ok(true)) {
+                    bucket = TokenBucket::new(updates.borrow_and_update().clone());
+                }
+                tokio::select! {
+                    _ = reply.closed() => {}
+                    result = bucket.wait_for_record(bytes) => if result.is_ok() { let _ = reply.send(()); }
+                }
+            }
+        });
+        Self { grants, changes }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Peer {
+    pub id: u32,
+    pub rate: Option<Grants>,
+    pub metrics: Option<(usize, ControllerReporterHandle)>,
+}
 
 struct Hop {
     records: mpsc::Sender<Record>,
@@ -20,7 +56,7 @@ struct Hop {
 impl Hop {
     fn start(
         slot: usize,
-        peer: u32,
+        target: Peer,
         (mut read, mut write): (
             impl AsyncRead + Unpin + Send + 'static,
             impl AsyncWrite + Unpin + Send + 'static,
@@ -32,8 +68,25 @@ impl Hop {
         let (records, mut queue) = mpsc::channel::<Record>(opts.queue_records);
         let (close, end) = oneshot::channel();
         let (here, mut progress) = watch::channel(0u64);
+        let peer = target.id;
         let failed = events.clone();
         tokio::spawn(async move {
+            let mut sent = 0;
+            let mut reported = 0;
+            let mut last = Instant::now();
+            let mut flush = |total: u64| {
+                if let Some((local, reporter)) = &target.metrics
+                    && total > reported
+                {
+                    reporter.send(vec![FlowMetric {
+                        flow_id: open.endpoints | u128::from(open.header.label),
+                        local_node_id: *local,
+                        remote_node_id: peer as usize,
+                        bytes: (total - reported) as usize,
+                    }]);
+                    reported = total;
+                }
+            };
             let send = async {
                 open.write(&mut write, opts.handshake).await?;
                 let limit = if opts.quic {
@@ -41,7 +94,6 @@ impl Hop {
                 } else {
                     open.total
                 };
-                let mut sent = 0;
                 let mut read = 0;
                 while let Some(record) = queue.recv().await {
                     let end = sent + record.bytes.len() as u64;
@@ -54,8 +106,19 @@ impl Hop {
                             return Err(ErrorKind::InvalidData.into());
                         }
                     }
+                    if let Some(rate) = &target.rate {
+                        let (grant, ready) = oneshot::channel();
+                        rate.send((record.bytes.len(), grant))
+                            .await
+                            .map_err(|_| ErrorKind::BrokenPipe)?;
+                        ready.await.map_err(io::Error::other)?;
+                    }
                     record.write(&mut write).await?;
                     sent = end;
+                    if target.metrics.is_some() && last.elapsed() >= Duration::from_secs(1) {
+                        flush(sent);
+                        last = Instant::now();
+                    }
                     if queue.is_empty() {
                         write.flush().await?;
                     }
@@ -70,6 +133,7 @@ impl Hop {
                 },
                 Err(_) = send => { let _ = failed.send((slot, None)).await; }
             }
+            flush(sent);
         });
         let reader = tokio::spawn(async move {
             while let Ok(Ok(answer)) = timeout(opts.silence, Answer::read(&mut read, open)).await {
@@ -106,7 +170,7 @@ pub(super) struct Tree {
 impl Tree {
     pub fn new<R, W>(
         open: Opening,
-        next: Vec<(u32, (R, W))>,
+        next: Vec<(Peer, (R, W))>,
         opts: Options,
         parent: Option<mpsc::Sender<Answer>>,
     ) -> Self

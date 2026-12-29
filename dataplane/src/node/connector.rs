@@ -12,10 +12,11 @@ use tokio::time::{Instant, timeout_at};
 use tokio_splice::zero_copy_bidirectional;
 use tracing::{debug, error, info, warn};
 
-use nextmini_messages::RoutingTableEntry;
+use nextmini_messages::{RoutingTableEntry, TokenBucketSpec};
 
 use crate::node::config::{LocalConfig, QuicIdentity};
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::Header;
 use crate::node::network::flow_stream::{self, DENIED, FAILED, FlowLink, REFUSED, UNREACHABLE};
 use crate::node::network::framing::Drops;
@@ -25,7 +26,7 @@ use crate::node::network::tcp_max::{CONNECT_TIMEOUT, PACKETS, STREAM, TcpMaxClie
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorPacket;
 use crate::node::route::{HopBuffer, RoutingTable};
-use crate::node::transfer::{self, Link, Opening, Options, Route, actor::Actor};
+use crate::node::transfer::{self, Limiter, Link, Opening, Options, Peer, Route, actor::Actor};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 /// How many packets the connector handles before it looks at its messages again.
@@ -53,7 +54,8 @@ pub enum ConnectorMessage {
         Option<Header>,
         oneshot::Sender<(FlowRoute, Option<NodeId>)>,
     ),
-    SetFlowStatsReporter(Box<FlowStatsReporterHandle>),
+    SetFlowStatsReporter(Box<FlowStatsReporterHandle>, ControllerReporterHandle),
+    LimitRate(NodeId, TokenBucketSpec),
 }
 
 /// Assigns packets and incoming connections to flows in max mode. Each flow has a task that owns
@@ -81,6 +83,8 @@ pub struct Connector {
     flow_links: AHashMap<NodeId, watch::Receiver<Option<FlowLink>>>,
     transfer_links: AHashMap<NodeId, watch::Receiver<Option<FlowLink>>>,
     options: Options,
+    limits: AHashMap<NodeId, Limiter>,
+    metrics: Option<(NodeId, ControllerReporterHandle)>,
     quic: Option<Arc<QuicIdentity>>,
 
     /// the queues of the flows that start or end at this node
@@ -119,6 +123,8 @@ impl Connector {
             link_addresses: AHashMap::new(),
             flow_links: AHashMap::new(),
             transfer_links: AHashMap::new(),
+            limits: AHashMap::new(),
+            metrics: None,
             flows: AHashMap::new(),
             drops: Drops::default(),
             tasks: JoinSet::new(),
@@ -213,8 +219,18 @@ impl Connector {
             ConnectorMessage::RouteFlow(flow_id, header, reply) => {
                 let _ = reply.send(self.route_flow(flow_id, header));
             }
-            ConnectorMessage::SetFlowStatsReporter(flowstats_reporter) => {
+            ConnectorMessage::LimitRate(peer, spec) => {
+                let limit = self
+                    .limits
+                    .entry(peer)
+                    .or_insert_with(|| Limiter::new(spec.clone()));
+                if *limit.changes.borrow() != spec {
+                    limit.changes.send_replace(spec);
+                }
+            }
+            ConnectorMessage::SetFlowStatsReporter(flowstats_reporter, metrics) => {
                 self.flowstats_reporter = Some(*flowstats_reporter);
+                self.metrics = Some((self.routing_table.local_id, metrics));
             }
         }
     }
@@ -234,7 +250,7 @@ impl Connector {
 
     // Only reachable branches participate in admission. The source names
     // missing receivers even when no branch can be opened.
-    fn transfer_hops(&mut self, hops: HopBuffer) -> Vec<(u32, Link)> {
+    fn transfer_hops(&mut self, hops: HopBuffer) -> Vec<(Peer, Link)> {
         hops.into_iter()
             .filter_map(|id| {
                 let addr = self.link_addresses.get(&id)?;
@@ -256,7 +272,12 @@ impl Connector {
                 } else {
                     Link::Tcp(addr.clone())
                 };
-                Some((id as u32, link))
+                let peer = Peer {
+                    id: id as u32,
+                    rate: self.limits.get(&id).map(|limit| limit.grants.clone()),
+                    metrics: self.metrics.clone(),
+                };
+                Some((peer, link))
             })
             .collect()
     }

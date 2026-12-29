@@ -827,7 +827,9 @@ mod tests {
         let (controller, reports) = ControllerInterfaceHandle::test_handle();
         let stats = FlowStatsReporterHandle::new(controller.clone(), config.clone());
         let metrics = ControllerReporterHandle::new(controller, 1);
-        processors.set_flowstats_reporter(stats.clone()).await;
+        processors
+            .set_flowstats_reporter(stats.clone(), metrics.clone())
+            .await;
         let route = |src, dst| RoutingTableEntry {
             route_id: src * 10 + dst,
             src_node_id: src,

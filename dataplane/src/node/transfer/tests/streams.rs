@@ -10,8 +10,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use super::super::actor::Actor;
-use super::super::{Options, Outcome, relay, source, synthetic};
-use super::{Answer, Opening, Record, SECOND, opening};
+use super::super::{Options, Outcome, Peer, relay, source, synthetic};
+use super::{Answer, Opening, Record, SECOND, opening, peer};
 
 type Pair = (DuplexStream, DuplexStream);
 type Socket = (OwnedReadHalf, OwnedWriteHalf);
@@ -49,7 +49,7 @@ async fn a_quic_writer_waits_for_here_after_four_mib() {
     };
     let open = opening(5 << 20, 1 << 20);
     let (link, (mut read, mut write)) = pipe(64 << 10);
-    let task = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    let task = tokio::spawn(source(open, &[2], to(2, link), opts, synthetic(open)));
     Opening::read(&mut read, SECOND).await.unwrap();
     Answer::Ready(2).write(&mut write).await.unwrap();
     for i in 0..4 {
@@ -73,7 +73,7 @@ async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
         let (link, (mut read, mut write)) = pipe(256);
         let (tx, mut produced) = mpsc::unbounded_channel();
         let blocks = synthetic(open).inspect(move |b| tx.send(b.len()).unwrap());
-        let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, blocks));
+        let sender = tokio::spawn(source(open, &[2], to(2, link), opts, blocks));
         assert_eq!(Opening::read(&mut read, SECOND).await.unwrap(), open);
         Answer::Ready(2).write(&mut write).await.unwrap();
         // The writer holds one record, the source is trying to enqueue one more.
@@ -97,7 +97,7 @@ async fn late_registration_keeps_the_same_opening_and_reports_its_number() {
     let opts = Options::default();
     let actor = Actor::new(2);
     let (link, mut prev) = pipe(32);
-    let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    let sender = tokio::spawn(source(open, &[2], to(2, link), opts, synthetic(open)));
     let incoming = Opening::read(&mut prev.0, SECOND).await.unwrap();
     let receiver = tokio::spawn(actor.clone().receive(incoming, prev, opts));
     let (target, mut data) = duplex(256);
@@ -119,7 +119,7 @@ async fn missing_registration_lasts_fifteen_seconds_and_releases_the_opening() {
     let actor = Actor::new(2);
     let (link, mut prev) = pipe(128);
     let start = Instant::now();
-    let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    let sender = tokio::spawn(source(open, &[2], to(2, link), opts, synthetic(open)));
     Opening::read(&mut prev.0, SECOND).await.unwrap();
     let receiver = tokio::spawn(actor.clone().receive(open, prev, opts));
     assert_eq!(sender.await.unwrap().unwrap(), outcome(&[], &[2]));
@@ -129,7 +129,7 @@ async fn missing_registration_lasts_fifteen_seconds_and_releases_the_opening() {
     let mut next = open;
     next.header.label += 1;
     let (link, mut prev) = pipe(256);
-    let sender = tokio::spawn(source(next, &[2], vec![(2, link)], opts, synthetic(next)));
+    let sender = tokio::spawn(source(next, &[2], to(2, link), opts, synthetic(next)));
     Opening::read(&mut prev.0, SECOND).await.unwrap();
     actor.receive(next, prev, opts).await.unwrap();
     assert_eq!(end.await.unwrap().unwrap(), next.header.label);
@@ -163,7 +163,7 @@ async fn one_silent_hop_loses_every_receiver_it_reported_ready() {
     let sender = tokio::spawn(source(
         open,
         &[8, 9],
-        vec![(2, link)],
+        to(2, link),
         Options::default(),
         synthetic(open),
     ));
@@ -179,7 +179,11 @@ async fn one_silent_hop_loses_every_receiver_it_reported_ready() {
     assert_eq!(bytes.len(), 128);
 }
 
-async fn exchange<R, W>(from: Actor, open: Opening, (link, mut prev): ((R, W), (R, W)))
+fn to<T>(id: u32, link: T) -> Vec<(Peer, T)> {
+    vec![(peer(id), link)]
+}
+
+async fn exchange<R, W>(from: Actor, open: Opening, peer: Peer, (link, mut prev): ((R, W), (R, W)))
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -188,7 +192,7 @@ where
     let end = from.register(open.key, open.total, sink()).await.unwrap();
     let node = open.header.destination;
     let send = async {
-        source(open, &[node], vec![(node, link)], opts, synthetic(open))
+        source(open, &[node], vec![(peer, link)], opts, synthetic(open))
             .await
             .unwrap()
     };
@@ -199,6 +203,41 @@ where
     let (result, ()) = tokio::join!(send, recv);
     assert_eq!(result, outcome(&[node], &[]));
     assert_eq!(end.await.unwrap().unwrap(), open.header.label);
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfers_share_the_link_rate_and_report_each_payload_once() {
+    use crate::node::controller::{
+        interface::ControllerInterfaceHandle, reporter::ControllerReporterHandle,
+    };
+    use nextmini_messages::{DataplaneToController::Metrics, TokenBucketSpec};
+    let (controller, mut reports) = ControllerInterfaceHandle::test_handle();
+    let mut to = peer(2);
+    let limit = super::super::Limiter::new(TokenBucketSpec {
+        rate: 1000,
+        bucket_size: 500,
+    });
+    to.rate = Some(limit.grants.clone());
+    to.metrics = Some((1, ControllerReporterHandle::new(controller, 1)));
+    let open = opening(1500, 750);
+    let start = Instant::now();
+    let send = |p| exchange(Actor::new(2), open, p, pipe(1024));
+    tokio::join!(send(to.clone()), send(to));
+    assert!((2500..2600).contains(&start.elapsed().as_millis()));
+    assert!(!reports.is_empty(), "no metric before the final flush");
+    let mut bytes = 0;
+    while bytes < 3000 {
+        let Metrics { metrics } = timeout(2 * SECOND, reports.recv()).await.unwrap().unwrap()
+        else {
+            panic!()
+        };
+        for m in metrics {
+            assert_eq!(m.flow_id, (open.endpoints | 42).to_be_bytes());
+            assert_eq!((m.local_node_id, m.remote_node_id), (1, 2));
+            bytes += m.bytes;
+        }
+    }
+    assert_eq!(bytes, 3000);
 }
 
 #[tokio::test]
@@ -220,9 +259,9 @@ async fn sixty_four_openings_each_way_can_progress_at_once_on_tcp_and_pipes() {
                 jobs.spawn(async move {
                     ready.wait_for(|&v| v).await.unwrap();
                     if let Some(link) = tcp_link {
-                        exchange(actor, open, link).await;
+                        exchange(actor, open, peer(dst), link).await;
                     } else {
-                        exchange(actor, open, pipe(73)).await;
+                        exchange(actor, open, peer(dst), pipe(73)).await;
                     }
                 });
             }
@@ -251,6 +290,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let open = Opening::read(&mut prev.0, opts.handshake).await?;
+    let next = next
+        .into_iter()
+        .map(|(id, link)| (peer(id), link))
+        .collect();
     relay(node, open, prev, std::future::ready(Ok(next)), opts).await
 }
 
@@ -291,13 +334,7 @@ async fn two_relays(rate: u32, fast_start: bool, stuck: bool) {
     let first_relay = tokio::spawn(forward(3, r1, vec![(4, second)], opts));
     let last_relay = tokio::spawn(forward(4, r2, vec![(2, to_a), (5, to_b)], opts));
     let start = Instant::now();
-    let sender = tokio::spawn(source(
-        open,
-        &[2, 5],
-        vec![(3, first)],
-        opts,
-        synthetic(open),
-    ));
+    let sender = tokio::spawn(source(open, &[2, 5], to(3, first), opts, synthetic(open)));
     let (actor_a, actor_b) = (Actor::new(2), Actor::new(5));
     let end_a = actor_a
         .register(open.key, open.total, sink())
@@ -371,7 +408,7 @@ async fn the_opening_is_flushed_even_on_a_buffered_writer() {
     let ((answers, write), mut prev) = pipe(512);
     let link = (answers, tokio::io::BufWriter::new(write));
     let opts = Options::default();
-    let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    let sender = tokio::spawn(source(open, &[2], to(2, link), opts, synthetic(open)));
     let actor = Actor::new(2);
     let end = actor.register(open.key, open.total, sink()).await.unwrap();
     let received = Opening::read(&mut prev.0, SECOND).await.unwrap();
@@ -388,7 +425,7 @@ async fn a_sink_taking_one_record_in_small_writes_over_thirteen_seconds_is_alive
     let actor = Actor::new(2);
     let (target, mut file) = duplex(5000);
     let end = actor.register(open.key, open.total, target).await.unwrap();
-    let sender = tokio::spawn(source(open, &[2], vec![(2, link)], opts, synthetic(open)));
+    let sender = tokio::spawn(source(open, &[2], to(2, link), opts, synthetic(open)));
     let incoming = Opening::read(&mut prev.0, SECOND).await.unwrap();
     let receiver = tokio::spawn(actor.receive(incoming, prev, opts));
     let mut data = [0; 5000];
@@ -410,13 +447,7 @@ async fn a_late_ready_cannot_cut_off_a_receiver_on_the_same_hop() {
         ..Default::default()
     };
     let (link, (mut read, mut write)) = pipe(256);
-    let sender = tokio::spawn(source(
-        open,
-        &[2, 5],
-        vec![(3, link)],
-        opts,
-        synthetic(open),
-    ));
+    let sender = tokio::spawn(source(open, &[2, 5], to(3, link), opts, synthetic(open)));
     Opening::read(&mut read, SECOND).await.unwrap();
     Answer::Ready(2).write(&mut write).await.unwrap();
     Record::read(&mut read, open).await.unwrap();
@@ -449,7 +480,7 @@ async fn two_tcp_relays_keep_a_slow_sink_and_drop_only_the_hung_one() {
     let two = tokio::spawn(forward(4, r2, vec![(2, to_a), (5, to_b)], opts));
     let (count, sent) = tokio::sync::watch::channel(0);
     let blocks = synthetic(open).inspect(move |b| count.send_modify(|n| *n += b.len()));
-    let sender = tokio::spawn(source(open, &[2, 5], vec![(3, first)], opts, blocks));
+    let sender = tokio::spawn(source(open, &[2, 5], to(3, first), opts, blocks));
     let (actor_a, actor_b) = (Actor::new(2), Actor::new(5));
     let (slow, mut file) = duplex(4096);
     let (hung, mut blocked) = duplex(1);

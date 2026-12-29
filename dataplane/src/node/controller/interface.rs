@@ -77,7 +77,7 @@ impl ControllerInterfaceHandle {
 
         // passes flowstats reporter to routing table for automatic route assignment reporting
         processors
-            .set_flowstats_reporter(flowstats_reporter.clone())
+            .set_flowstats_reporter(flowstats_reporter.clone(), reporter.clone())
             .await;
 
         // creates a TCP max client for the processor to use
@@ -266,7 +266,7 @@ impl ControllerToDataplaneReceiver {
                     self.config.node_id, node_id, spec.rate, spec.bucket_size,
                 );
 
-                self.processors.limit_rate(node_id, spec);
+                self.processors.limit_rate(node_id, spec).await;
             }
 
             ControllerToDataplane::InstallRoutes { routes } => {
@@ -986,7 +986,16 @@ mod tests {
         let id = Packet::lossless_flow_id([192, 168, 0, 1].into(), [192, 168, 0, 4].into(), 99);
         let p = &node.processors;
         p.update_routing_table(vec![path(2), path(3)]).await;
+        let rate = nextmini_messages::TokenBucketSpec {
+            rate: 5000,
+            bucket_size: 500,
+        };
+        p.limit_rate(2, rate.clone()).await;
         let (open, via_two) = route(p, id, Some(20), 7, 42).await.unwrap();
+        p.limit_rate(2, rate).await;
+        let (_, again) = route(p, id, Some(20), 7, 42).await.unwrap();
+        let first = via_two[0].0.rate.as_ref().unwrap();
+        assert!(first.same_channel(again[0].0.rate.as_ref().unwrap()));
         let (other, absent) = route(p, id, Some(30), 8, 42).await.unwrap();
         assert_eq!(other.header.path, 30);
         assert!(absent.is_empty());
@@ -995,7 +1004,7 @@ mod tests {
         assert_eq!(open.header.path, 20);
         assert_eq!(open.header.label, 99);
         assert!(
-            matches!(&via_two[..], [(2, crate::node::transfer::Link::Tcp(addr))] if *addr == link)
+            matches!(&via_two[..], [(peer, crate::node::transfer::Link::Tcp(addr))] if peer.id == 2 && *addr == link)
         );
     }
 

@@ -22,13 +22,14 @@ use crate::node::processor::ProcessorHandle;
 use link::flight;
 pub(crate) use link::{Link, STREAMS, WINDOW, arm, limits, quic, tcp};
 use tree::Tree;
+pub(crate) use tree::{Limiter, Peer};
 pub(crate) use wire::Opening;
 use wire::{Answer, Record};
 
 pub struct Route {
     pub header: crate::node::header::Header,
     pub id: FlowId,
-    pub(crate) next: Vec<(u32, Link)>,
+    pub(crate) next: Vec<(Peer, Link)>,
 }
 
 pub(crate) async fn route(
@@ -37,7 +38,7 @@ pub(crate) async fn route(
     pin: Option<usize>,
     key: u64,
     total: u64,
-) -> Result<(Opening, Vec<(u32, Link)>), String> {
+) -> Result<(Opening, Vec<(Peer, Link)>), String> {
     let (reply, route) = oneshot::channel();
     let request = ConnectorMessage::RouteTransfer(flow, pin, reply);
     processors
@@ -59,13 +60,13 @@ pub(crate) async fn route(
 const MAX_RECEIVERS: usize = 1024;
 
 pub(crate) async fn dial(
-    next: Vec<(u32, Link)>,
+    next: Vec<(Peer, Link)>,
     opts: Options,
-) -> io::Result<Vec<(u32, link::Socket)>> {
+) -> io::Result<Vec<(Peer, link::Socket)>> {
     let dials = next.into_iter().map(|(peer, link)| async move {
         match link::connect(link, opts).await {
             Ok(pair) => return Some((peer, pair)),
-            Err(error) => tracing::warn!(peer, %error, "Failed to open transfer hop"),
+            Err(error) => tracing::warn!(peer = peer.id, %error, "Failed to open transfer hop"),
         }
         None
     });
@@ -74,7 +75,7 @@ pub(crate) async fn dial(
 
 pub(crate) async fn send(
     open: Opening,
-    next: Vec<(u32, Link)>,
+    next: Vec<(Peer, Link)>,
     opts: Options,
 ) -> io::Result<Outcome> {
     let links = dial(next, opts).await?;
@@ -145,7 +146,7 @@ pub(crate) fn synthetic(open: Opening) -> impl Iterator<Item = Bytes> {
 pub(crate) async fn source<R, W>(
     open: Opening,
     receivers: &[u32],
-    next: Vec<(u32, (R, W))>,
+    next: Vec<(Peer, (R, W))>,
     options: Options,
     mut data: impl Iterator<Item = Bytes>,
 ) -> io::Result<Outcome>
@@ -281,7 +282,7 @@ pub(crate) async fn relay<R, W>(
         impl AsyncRead + Unpin,
         impl AsyncWrite + Unpin + Send + 'static,
     ),
-    next: impl Future<Output = io::Result<Vec<(u32, (R, W))>>>,
+    next: impl Future<Output = io::Result<Vec<(Peer, (R, W))>>>,
     options: Options,
 ) -> io::Result<()>
 where

@@ -4,6 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
+use super::Peer;
 use super::wire::{Answer, Opening, Record};
 use crate::node::header::{CONTROL, TEST_HEADER};
 use crate::node::network::tcp_max;
@@ -31,7 +32,7 @@ fn quic_leaves_credit_for_all_stalled_streams_and_batched_updates() {
 async fn three_unanswered_dials_cost_one_timeout() {
     let (_pending, link) = tokio::sync::watch::channel(None);
     let next = (2..=4)
-        .map(|i| (i, super::Link::Quic(link.clone())))
+        .map(|i| (peer(i), super::Link::Quic(link.clone())))
         .collect();
     let start = tokio::time::Instant::now();
     assert!(
@@ -41,6 +42,13 @@ async fn three_unanswered_dials_cost_one_timeout() {
             .is_empty()
     );
     assert!((10 * SECOND..11 * SECOND).contains(&start.elapsed()));
+}
+
+fn peer(id: u32) -> Peer {
+    Peer {
+        id,
+        ..Default::default()
+    }
 }
 
 fn opening(total: u64, block_size: u32) -> Opening {
