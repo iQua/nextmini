@@ -21,6 +21,11 @@ mod tests;
 
 type Endpoint = (usize, SocketAddr);
 
+/// GotaTun sends on the session of the last data packet, or on a newer confirmed one, until
+/// answers fill its ring of eight and overwrite it. Beyond this many in a row, only data on
+/// the newest session shows that the peer has the keys. Expiry must not clear the count.
+const MAX_UNCONFIRMED: u8 = 4;
+
 #[derive(Default)]
 struct Peer {
     key: [u8; 32],
@@ -261,10 +266,8 @@ impl Peers {
         match &result {
             TunnResult::WriteToNetwork(WgKind::HandshakeResp(reply)) => {
                 peer.session = reply.sender_idx.get();
-                // GotaTun keeps sending on the current slot until eight new
-                // responder sessions have wrapped around and overwritten it.
                 peer.unconfirmed_answers = peer.unconfirmed_answers.saturating_add(1);
-                peer.confirmed &= peer.unconfirmed_answers < 8;
+                peer.confirmed &= peer.unconfirmed_answers <= MAX_UNCONFIRMED;
                 self.indices.insert(peer.session, (id, false));
             }
             TunnResult::WriteToTunnel(_) | TunnResult::WriteToNetwork(WgKind::Data(_)) => {
@@ -272,11 +275,10 @@ impl Peers {
                     peer.session = index;
                     self.indices.insert(index, (id, false));
                 }
-                // A late packet on an older session cannot confirm a new responder key.
                 if peer.session == index {
-                    peer.confirmed = true;
                     peer.unconfirmed_answers = 0;
                 }
+                peer.confirmed |= peer.unconfirmed_answers <= MAX_UNCONFIRMED;
                 peer.retry = None;
                 if source.is_none() {
                     peer.learned = Some(from);

@@ -44,8 +44,7 @@ fn only_confirmed_sessions_send_and_only_fresh_direct_packets_roam() {
     ip[16..20].copy_from_slice(&LOCAL.octets());
     let packet = Packet::copy_from(&ip[..]);
     let packet = b.seal(1, packet).unwrap_err();
-    a.start_turn();
-    let confirm = take(a.receive(addr(1), None, reply));
+    let confirm = answer(&mut a, reply);
     assert_eq!(a.peers[&1].endpoint(), Some(addr(1)));
     assert_eq!(confirm.len(), 32);
     b.receive(addr(2), None, confirm);
@@ -103,6 +102,11 @@ fn malformed_and_unknown_handshakes_cannot_trigger_cookies() {
     assert_eq!(b.peers[&1].endpoint(), Some(addr(0)));
 }
 
+async fn advance(ms: u64) {
+    MockClock::advance(Duration::from_millis(ms));
+    tokio::time::advance(Duration::from_millis(ms)).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_peers_retry_after_expiry_in_bounded_turns() {
     let (mut a, _) = pair();
@@ -111,28 +115,28 @@ async fn idle_peers_retry_after_expiry_in_bounded_turns() {
         a.install(id, key, Some(addr(0)), vec![]);
     }
     for (seconds, count) in [(0, 1), (6, 1), (84, 0), (29, 0), (1, 1)] {
-        let d = Duration::from_secs(seconds);
-        MockClock::advance(d);
-        tokio::time::advance(d).await;
+        advance(seconds * 1000).await;
         for _ in 0..3 {
             assert_eq!(tick(&mut a).len(), count);
         }
     }
 }
 
+/// Everybody knows the public key, so mac1 is right.
+fn forged<const N: usize>(to: &Peers, kind: u8, index: u32) -> Packet {
+    let mut packet = [0; N];
+    packet[0] = kind;
+    packet[8..12].copy_from_slice(&index.to_le_bytes());
+    let tag = to.mac.clone().chain_update(&packet[..N - 32]).finalize();
+    packet[N - 32..N - 16].copy_from_slice(&tag.into_bytes());
+    Packet::copy_from(&packet[..])
+}
+
 #[tokio::test(start_paused = true)]
 async fn forged_requests_cannot_block_local_handshakes_or_expiry() {
     let (mut a, mut b) = pair();
     a.install(2, PublicKey::from(&StaticSecret::random()), None, vec![]);
-    let mut forged = Packet::copy_from(&[0; 148][..]);
-    forged[0] = 1;
-    let tag = a
-        .mac
-        .clone()
-        .chain_update(&forged[..116])
-        .finalize()
-        .into_bytes();
-    forged[116..132].copy_from_slice(&tag);
+    let forged = forged::<148>(&a, 1, 0);
     let flood = |a: &mut Peers| {
         a.start_turn();
         for _ in 0..2 {
@@ -160,36 +164,27 @@ async fn forged_replies_cannot_block_local_handshakes_or_expiry() {
     let offline = PublicKey::from(&StaticSecret::random());
     a.install(2, offline, Some(addr(2)), vec![]);
     let mut reply = None;
-    let mut expired = false;
-    for _ in 0..210 {
-        let d = Duration::from_secs(1);
-        MockClock::advance(d);
-        tokio::time::advance(d).await;
+    for _ in 0..220 {
+        advance(1000).await;
         a.start_turn();
         let mut pending = a.indices.iter().filter(|(_, v)| **v == (2, true));
         if let Some(reply) = reply.take() {
             let confirm = take(a.receive(addr(1), None, reply));
             b.receive(addr(1), None, confirm).unwrap();
         } else if let Some((index, _)) = pending.next() {
-            let mut forged = Packet::copy_from(&[0; 92][..]);
-            forged[0] = 2;
-            forged[8..12].copy_from_slice(&index.to_le_bytes());
-            let tag = a.mac.clone().chain_update(&forged[..60]).finalize();
-            forged[60..76].copy_from_slice(&tag.into_bytes());
+            let forged = forged::<92>(&a, 2, *index);
             assert!(a.receive(addr(2), None, forged).is_none());
         }
         let mut sent = vec![];
         let next = a.tick(|id, p| sent.push((id, p)));
         assert!(next > Instant::now() || !sent.is_empty(), "spinning");
-        expired |= a.peers[&2].retry.is_some();
         // b stays silent, so its session expires and a asks for a new one.
         if let Some((_, init)) = sent.into_iter().find(|(id, p)| *id == 1 && p[0] == 1) {
             assert!(!a.peers[&1].confirmed);
-            b.start_turn();
-            reply = Some(take(b.receive(addr(1), None, init)));
+            reply = Some(answer(&mut b, init));
         }
     }
-    assert!(expired && a.peers[&1].confirmed);
+    assert!(a.peers[&2].retry.is_some() && a.peers[&1].confirmed);
 }
 
 fn batch(to: SocketAddr, n: u8) -> Vec<(SocketAddr, Packet)> {
@@ -377,11 +372,14 @@ async fn kernel_wireguard() -> std::io::Result<()> {
     timeout(Duration::from_secs(25), run).await?
 }
 
+fn answer(peers: &mut Peers, packet: Packet) -> Packet {
+    peers.start_turn();
+    take(peers.receive(addr(1), None, packet))
+}
+
 fn confirmation(a: &mut Peers, b: &mut Peers, init: Packet) -> Packet {
-    b.start_turn();
-    let reply = take(b.receive(addr(1), None, init));
-    a.start_turn();
-    take(a.receive(addr(1), None, reply))
+    let reply = answer(b, init);
+    answer(a, reply)
 }
 
 fn connected() -> (Peers, Peers) {
@@ -426,23 +424,6 @@ async fn an_expired_relay_stays_idle_until_needed() {
 }
 
 #[test]
-fn losing_a_crossed_response_keeps_the_confirmed_sender() {
-    let (mut a, mut b) = pair();
-    let delayed = tick(&mut a).pop().unwrap();
-    let init = tick(&mut b).pop().unwrap();
-    let confirm = confirmation(&mut b, &mut a, init);
-    a.receive(addr(1), None, confirm).unwrap();
-    let _lost = take(b.receive(addr(1), None, delayed));
-    for _ in 0..6 {
-        MockClock::advance(Duration::from_secs(25));
-        b.receive(addr(1), None, tick(&mut a).pop().unwrap())
-            .unwrap();
-        let data = b.seal(1, Packet::default()).unwrap();
-        a.receive(addr(1), None, data).unwrap();
-    }
-}
-
-#[test]
 fn a_timer_rekey_keeps_sending_until_confirmation_and_expires_in_time() {
     let (mut a, mut b) = connected();
     MockClock::advance(Duration::from_secs(25));
@@ -455,8 +436,7 @@ fn a_timer_rekey_keeps_sending_until_confirmation_and_expires_in_time() {
     let reply = take(b.receive(addr(1), None, init));
     let old = b.seal(1, Packet::default()).unwrap();
     a.receive(addr(1), None, old).unwrap();
-    a.start_turn();
-    let confirm = take(a.receive(addr(1), None, reply));
+    let confirm = answer(&mut a, reply);
     b.receive(addr(1), None, confirm).unwrap();
     assert!(b.seal(1, Packet::default()).is_ok());
     MockClock::advance(Duration::from_secs(181));
@@ -465,21 +445,163 @@ fn a_timer_rekey_keeps_sending_until_confirmation_and_expires_in_time() {
     assert!(b.seal(1, Packet::default()).is_err());
 }
 
+fn request(a: &mut Peers) -> Packet {
+    MockClock::advance(Duration::from_secs(6));
+    a.start_turn();
+    a.initiate(1).or_else(|| tick(a).pop()).unwrap()
+}
+
 #[test]
-fn old_data_cannot_confirm_the_replacement_when_the_ring_wraps() {
-    let (mut a, mut b) = connected();
+fn a_delayed_reply_confirms_an_older_session() {
+    let (mut a, mut b) = pair();
+    let delayed = answer(&mut b, request(&mut a));
+    let _lost = answer(&mut b, request(&mut a));
+    let confirm = answer(&mut a, delayed);
+    b.receive(addr(1), None, confirm).unwrap();
+    let data = b.seal(1, Packet::default()).unwrap();
+    a.receive(addr(1), None, data).unwrap();
+}
+
+#[test]
+fn after_four_unconfirmed_answers_only_the_newest_session_confirms() {
+    let (mut a, mut b) = pair();
+    let init = tick(&mut b).pop().unwrap();
+    let reply = answer(&mut b, tick(&mut a).pop().unwrap());
+    let confirm = confirmation(&mut b, &mut a, init);
+    a.receive(addr(1), None, confirm).unwrap();
+    // Both sessions have one time stamp, so the library goes back to the older one.
+    let confirm = answer(&mut a, reply);
+    b.receive(addr(1), None, confirm).unwrap();
     let mut held = vec![];
     for n in 1..=8 {
-        MockClock::advance(Duration::from_secs(1));
-        a.start_turn();
-        let init = a.initiate(1).unwrap();
+        if n == 6 {
+            // An expiry keeps the slots. The seventh answer takes the one b sends from.
+            request(&mut b);
+            MockClock::advance(Duration::from_secs(90));
+        }
+        let init = request(&mut a);
+        tick(&mut b);
         held.push(confirmation(&mut a, &mut b, init));
-        assert_eq!(b.seal(1, Packet::default()).is_ok(), n < 8);
+        let data = b.seal(1, Packet::default());
+        assert_eq!(data.is_ok(), n <= 4);
+        data.map(|p| a.receive(addr(1), None, p).unwrap()).ok();
     }
-    b.receive(addr(1), None, held.remove(0)).unwrap();
+    b.receive(addr(1), None, held.remove(5)).unwrap();
     assert!(b.seal(1, Packet::default()).is_err());
     b.receive(addr(1), None, held.pop().unwrap()).unwrap();
     assert!(b.seal(1, Packet::default()).is_ok());
+}
+
+#[test]
+fn recorded_requests_stay_refused_after_lost_answers_or_an_expiry() {
+    for expiry in [false, true] {
+        let (mut a, mut b) = connected();
+        let recorded: Vec<_> = (0..5).map(|_| request(&mut a)).collect();
+        for init in &recorded {
+            let _lost = answer(&mut b, init.clone());
+        }
+        if expiry {
+            request(&mut b);
+            MockClock::advance(Duration::from_secs(90));
+            tick(&mut b);
+            assert!(b.peers[&1].retry.is_some());
+        }
+        for old in recorded {
+            b.start_turn();
+            assert!(b.receive(addr(1), None, old).is_none());
+        }
+    }
+}
+
+/// (a) The other side can open data at once. It must have stored the session at some time, and
+/// may refuse only if it has lost all its sessions at once since, or this one after 180 seconds
+/// or to eight newer ones, which fill the library's ring.
+/// (b) Opening data allows sending, unless more than four answers in a row are unconfirmed.
+async fn random_exchange(seed: u64) {
+    use rand::{RngExt, SeedableRng};
+    println!("seed {seed}");
+    let word = |p: &Packet, at: usize| u32::from_le_bytes(*p[at..].first_chunk().unwrap());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let (mut a, b) = pair();
+    let hint = (!seed.is_multiple_of(4)).then_some(addr(0));
+    a.install(1, b.public, hint, vec![REMOTE]);
+    let (mut sides, mut wire, mut loss) = ([a, b], [vec![], vec![]], [0.0; 2]);
+    // Every session a side ever stored, by its own index: its number and the last tick before it,
+    // where the library starts its age. None once the side has lost all its sessions at once.
+    let mut stored = [(); 2].map(|_| HashMap::<u32, (usize, Option<Instant>)>::new());
+    let mut ticked = [Instant::now(); 2];
+    let expired = |t: Instant| t.elapsed() > Duration::from_secs(180);
+    for step in 0..60 {
+        if step % 30 == 0 {
+            loss = loss.map(|_| [0.0, 0.3, 1.0][rng.random_range(0..3)]);
+        }
+        let ms = [0, 0, 1000, 5400, 5400, 5400][rng.random_range(0..6)];
+        advance(if rng.random_bool(0.03) { 200_000 } else { ms }).await;
+        let me = rng.random_range(0..2);
+        let (side, len, mut out) = (&mut sides[me], wire[me].len(), vec![]);
+        side.start_turn();
+        out.extend(rng.random_bool(0.2).then(|| side.initiate(1)).flatten());
+        if rng.random_bool(0.8) {
+            let next = side.tick(|_, p| out.push(p));
+            // Deferred work and a peer waiting to retry leave the library's clock alone.
+            if next > Instant::now() && side.peers[&1].retry.is_none() {
+                ticked[me] = Instant::now();
+            }
+            if !stored[me].keys().any(|&i| side.table.in_use(i)) {
+                stored[me].values_mut().for_each(|(_, t)| *t = None);
+            }
+        }
+        out.extend(side.seal(1, Packet::default()));
+        let mut queue: Vec<_> = out.into_iter().map(|p| (1 - me, p, false)).collect();
+        if len > 0 && rng.random_bool(0.9) {
+            let delay = rng.random_range(0..len) * rng.random_range(0..2);
+            let packet = wire[me].swap_remove(len - 1 - delay);
+            queue.extend((!rng.random_bool(loss[me])).then_some((me, packet, true)));
+        }
+        while let Some((to, packet, delayed)) = queue.pop() {
+            let since = (packet[0] == 4).then(|| stored[to][&word(&packet, 4)]);
+            if !delayed && (since.is_none() || rng.random()) {
+                wire[to].push(packet);
+                continue;
+            }
+            let (side, mut own) = (&mut sides[to], word(&packet, 8));
+            side.start_turn();
+            let source = side.peers[&1].hint.is_none().then_some(1);
+            match side.receive(addr(1), source, packet) {
+                Some((_, TunnResult::WriteToNetwork(answer))) => {
+                    let answer = Packet::from(answer);
+                    if answer[0] == 2 {
+                        own = word(&answer, 4);
+                    }
+                    let number = stored[to].len();
+                    stored[to].insert(own, (number, Some(ticked[to])));
+                    queue.push((1 - to, answer, false));
+                }
+                Some(_) => {
+                    let data = side.seal(1, Packet::default()).ok();
+                    assert!(data.is_some() || side.peers[&1].unconfirmed_answers > 4);
+                    queue.extend(data.map(|p| (1 - to, p, false)));
+                }
+                None if delayed => {}
+                None => {
+                    let (number, since) = since.unwrap();
+                    let displaced = stored[to].len() > number + 8;
+                    assert!(displaced || since.is_none_or(expired));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn random_loss_delay_and_reordering_never_strand_a_sender() {
+    let run = |first: u64| {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_time().start_paused(true).build().unwrap();
+        let seeds = (first..200).step_by(4);
+        seeds.for_each(|seed| runtime.block_on(random_exchange(seed)));
+    };
+    std::thread::scope(|s| (0..4).for_each(|n| drop(s.spawn(move || run(n)))));
 }
 
 #[tokio::test]
