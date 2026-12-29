@@ -219,6 +219,11 @@ impl Maps {
         if self.history.len() == HISTORY {
             self.history.pop_front();
         }
+        if let Some(policy) = &mut self.policy
+            && previous.as_ref() != self.nodes.get(&id).map(|node| &node.user_name)
+        {
+            policy.membership_changed();
+        }
         self.history.push_back((id, previous));
         for (&peer, wake) in &self.online {
             if peer != id {
@@ -228,7 +233,7 @@ impl Maps {
     }
 
     pub fn changes(
-        &self,
+        &mut self,
         StreamKey(id, sender): StreamKey,
         since: Option<u64>,
     ) -> Option<(u64, MapResponse)> {
@@ -330,7 +335,7 @@ impl Maps {
             refresh = true;
         }
         if refresh {
-            let rules = match &self.policy {
+            let rules = match &mut self.policy {
                 None => vec![FilterRule::allow_all()],
                 Some(policy) => policy.filters(me, &self.nodes),
             };
@@ -451,41 +456,72 @@ mod tests {
     }
 
     #[test]
+    fn policy_ranges_exclude_the_recipient_and_never_bridge_missing_or_reserved_addresses() {
+        let mut maps = with_grants(json!([{"src":["alice"],"dst":["alice"],"ip":["tcp:7"]}]));
+        for id in 2_384_992..=2_384_999 {
+            maps.insert(device(id, "alice"));
+        }
+        let stream = maps.open(2_384_996, oneshot::channel().0);
+        let (rev, full) = maps.changes(stream.key.clone(), None).unwrap();
+        let sources = |answer: &MapResponse| answer.packet_filters["base"][0].src_ips.clone();
+        assert_eq!(
+            sources(&full),
+            [
+                "100.100.100.96-100.100.100.99",
+                "fd7a:115c:a1e0:ab12:4843:cd96:6264:6460-fd7a:115c:a1e0:ab12:4843:cd96:6264:6463",
+                "100.100.100.102-100.100.100.104",
+                "fd7a:115c:a1e0:ab12:4843:cd96:6264:6466-fd7a:115c:a1e0:ab12:4843:cd96:6264:6468"
+            ]
+        );
+        maps.remove(2_384_993);
+        let (_, change) = maps.changes(stream.key, Some(rev)).unwrap();
+        assert_eq!(
+            sources(&change).iter().step_by(2).collect::<Vec<_>>(),
+            [
+                "100.100.100.96",
+                "100.100.100.98",
+                "100.100.100.99",
+                "100.100.100.102-100.100.100.104"
+            ]
+        );
+    }
+
+    #[test]
     fn policy_deltas_hide_unrelated_removals_and_clear_the_last_inbound_rule() {
         let mut maps = with_grants(json!([{"src":["alice"],"dst":["bob"],"ip":["tcp:443"]}]));
         maps.insert(device(2, "bob"));
         let bob = maps.open(2, oneshot::channel().0);
         let (before, full) = maps.changes(bob.key.clone(), None).unwrap();
         assert_eq!(json!(full.packet_filters), json!({"base":[]}));
-        let delta = |maps: &Maps, since| maps.changes(bob.key.clone(), Some(since)).unwrap();
+        let delta = |maps: &mut Maps, since| maps.changes(bob.key.clone(), Some(since)).unwrap();
         maps.insert(device(1, "alice"));
-        let (joined, added) = delta(&maps, before);
+        let (joined, added) = delta(&mut maps, before);
         assert_eq!(added.peers_changed[0].id, 1);
         assert_eq!(added.user_profiles[0].login_name, "alice");
         assert_eq!(added.packet_filters["base"].len(), 1);
         let mut alice = device(1, "alice");
         alice.name = "renamed".into();
         maps.insert(alice.clone());
-        let (renamed, change) = delta(&maps, joined);
+        let (renamed, change) = delta(&mut maps, joined);
         assert_eq!(change.peers_changed[0].name, "renamed.tailnet.internal.");
         assert!(change.packet_filters.is_empty());
         alice.node_key = NodeKey([99; 32]);
         maps.insert(alice);
-        let (renewed, change) = delta(&maps, renamed);
+        let (renewed, change) = delta(&mut maps, renamed);
         assert!(change.peers_changed[0].key == NodeKey([99; 32]));
         assert!(change.packet_filters.is_empty());
         maps.insert(device(3, "carol"));
-        let (joined, change) = delta(&maps, renewed);
+        let (joined, change) = delta(&mut maps, renewed);
         assert_eq!(json!(change), json!({}));
         maps.remove(3);
-        let (hidden, change) = delta(&maps, joined);
+        let (hidden, change) = delta(&mut maps, joined);
         assert_eq!(json!(change), json!({}));
         maps.insert(device(4, "alice"));
         maps.remove(4);
-        assert_eq!(json!(delta(&maps, hidden).1), json!({}));
+        assert_eq!(json!(delta(&mut maps, hidden).1), json!({}));
         maps.remove(1);
         assert_eq!(
-            json!(delta(&maps, hidden).1),
+            json!(delta(&mut maps, hidden).1),
             json!({"PeersRemoved":[1],"PacketFilters":{"base":[]}})
         );
     }

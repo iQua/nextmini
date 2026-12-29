@@ -1,7 +1,7 @@
 //! Only the state task needs the grants. Resolve names against current registrations,
 //! so a user can be named before their first machine joins.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 
 use anyhow::{Context, Result, ensure};
@@ -25,8 +25,11 @@ struct Grant {
     ip: Vec<String>,
 }
 
+type Sources = BTreeMap<Service, Vec<(i64, i64)>>;
+
 #[derive(Default)]
 pub(super) struct Policy {
+    inbound: HashMap<String, Sources>,
     sources: HashMap<String, Vec<usize>>,
     grants: Vec<(Vec<String>, Vec<Service>)>,
 }
@@ -147,34 +150,71 @@ impl Policy {
         self.services(src, dst).next().is_some()
     }
 
-    pub fn filters(&self, me: &Device, nodes: &BTreeMap<i64, Device>) -> Vec<FilterRule> {
-        // Group by protocol and port range. Combining ports across different
-        // source sets would let each source reach the other sources' ports.
-        let mut groups = BTreeMap::new();
-        for node in nodes.values().filter(|n| n.id != me.id) {
-            for service in self.services(&node.user_name, &me.user_name) {
-                groups
-                    .entry(service)
-                    .or_insert_with(BTreeSet::new)
-                    .insert(node.addresses);
+    pub fn membership_changed(&mut self) {
+        self.inbound.clear();
+    }
+
+    // All machines of an owner have the same possible senders. Keep exact runs of
+    // adjacent addresses, split at holes (including the allocator's reservations).
+    fn sources_for(&self, owner: &str, nodes: &BTreeMap<i64, Device>) -> Sources {
+        let mut groups = Sources::new();
+        for node in nodes.values() {
+            for service in self.services(&node.user_name, owner) {
+                let ranges = groups.entry(*service).or_default();
+                if let Some((_, last)) = ranges.last_mut()
+                    && node.addresses.0.to_bits() <= nodes[last].addresses.0.to_bits() + 1
+                {
+                    *last = node.id;
+                } else {
+                    ranges.push((node.id, node.id));
+                }
             }
         }
         groups
-            .into_iter()
-            .map(|(service, sources)| FilterRule {
-                src_ips: sources
-                    .into_iter()
-                    .flat_map(|(v4, v6)| [v4.to_string(), v6.to_string()])
-                    .collect(),
-                dst_ports: [me.addresses.0.to_string(), me.addresses.1.to_string()]
-                    .into_iter()
-                    .map(|ip| NetPortRange {
-                        ip,
-                        ports: service.ports,
-                    })
-                    .collect(),
-                ip_proto: service.protocols.to_vec(),
-            })
-            .collect()
+    }
+
+    pub fn filters(&mut self, me: &Device, nodes: &BTreeMap<i64, Device>) -> Vec<FilterRule> {
+        if !self.inbound.contains_key(&me.user_name) {
+            let groups = self.sources_for(&me.user_name, nodes);
+            self.inbound.insert(me.user_name.clone(), groups);
+        }
+        let mut rules = Vec::new();
+        for (service, ranges) in &self.inbound[&me.user_name] {
+            let mut src_ips = Vec::new();
+            let mut add = |first: i64, last: i64| {
+                if last - first < 2 {
+                    for id in first..=last {
+                        let (v4, v6) = nodes[&id].addresses;
+                        src_ips.extend([v4.to_string(), v6.to_string()]);
+                    }
+                } else {
+                    let (a, b) = nodes[&first].addresses;
+                    let (c, d) = nodes[&last].addresses;
+                    src_ips.extend([format!("{a}-{c}"), format!("{b}-{d}")]);
+                }
+            };
+            for &(first, last) in ranges {
+                if (first..=last).contains(&me.id) {
+                    add(first, me.id - 1);
+                    add(me.id + 1, last);
+                } else {
+                    add(first, last);
+                }
+            }
+            if !src_ips.is_empty() {
+                rules.push(FilterRule {
+                    src_ips,
+                    dst_ports: [me.addresses.0.to_string(), me.addresses.1.to_string()]
+                        .into_iter()
+                        .map(|ip| NetPortRange {
+                            ip,
+                            ports: service.ports,
+                        })
+                        .collect(),
+                    ip_proto: service.protocols.to_vec(),
+                });
+            }
+        }
+        rules
     }
 }
