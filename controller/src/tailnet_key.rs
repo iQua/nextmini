@@ -72,6 +72,31 @@ pub async fn issue(args: &[std::ffi::OsString]) -> Result<()> {
 }
 
 #[derive(Parser)]
+#[command(name = "controller tailnet-approve")]
+struct Approval {
+    id: String,
+    #[arg(long)]
+    user: String,
+}
+
+pub async fn approve(args: &[std::ffi::OsString]) -> Result<()> {
+    let cmd = Approval::parse_from(args);
+    let config = get_config("config.toml")?;
+    config
+        .tailnet
+        .as_ref()
+        .and_then(|tailnet| tailnet.login_url())
+        .context("Enable operator login under [tailnet] first")?;
+    let mut db = connect(&config).await?;
+    store::create_tables(&mut db).await?;
+    let host = store::approve(&mut db, &cmd.id, &cmd.user)
+        .await?
+        .context("Login ID is unknown or expired")?;
+    writeln!(std::io::stdout().lock(), "Approved login for {host:?}")?;
+    Ok(())
+}
+
+#[derive(Parser)]
 #[command(
     name = "controller tailnet-nodes",
     about = "List or remove registered Tailscale machines"

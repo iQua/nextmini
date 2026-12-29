@@ -22,6 +22,7 @@ pub struct RegisterRequest {
     pub old_node_key: NodeKey,
     #[serde(default, deserialize_with = "auth")]
     pub auth: Option<RegisterAuth>,
+    pub followup: Option<String>,
     #[serde(default, deserialize_with = "expiry")]
     pub expiry: Option<String>,
     pub hostinfo: Option<Hostinfo>,

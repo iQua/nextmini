@@ -134,7 +134,7 @@ mod tests {
             "NodeKey": NodeKey([1;32]), "Auth": {"AuthKey":key.into_string()}
         }))?;
         let (result, tx) =
-            store::prepare_registration(&pool, MachineKey([1; 32]), 148, &req).await?;
+            store::prepare_registration(&pool, MachineKey([1; 32]), 148, &req, None).await?;
         assert!(matches!(result, Registration::Created(..)));
         tx.commit().await?;
         let counts = || {

@@ -11,6 +11,14 @@ use tokio_rustls::rustls::pki_types::ServerName;
 
 use super::messages::{DerpMap, DerpNode};
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Login {
+    #[default]
+    Off,
+    Operator,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TailnetConfig {
@@ -20,6 +28,8 @@ pub struct TailnetConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub relays: Option<PathBuf>,
+    #[serde(default)]
+    login: Login,
 }
 
 impl std::fmt::Debug for TailnetConfig {
@@ -31,6 +41,11 @@ impl std::fmt::Debug for TailnetConfig {
 }
 
 impl TailnetConfig {
+    pub fn login_url(&self) -> Option<String> {
+        (self.login == Login::Operator)
+            .then(|| format!("{}/login/", self.server_url.trim_end_matches('/')))
+    }
+
     pub(super) fn relays(&self) -> Result<DerpMap> {
         let Some(path) = &self.relays else {
             tracing::info!("No tailnet.relays configured. Clients have no relay or STUN");
@@ -88,6 +103,10 @@ impl TailnetConfig {
         ensure!(!self.server_url.contains(['@', '#']), invalid);
         let authority = url.authority().context(invalid)?;
         let host = authority.host();
+        ensure!(
+            self.login == Login::Off || url.scheme_str() == Some("https"),
+            "Operator login requires HTTPS for tailnet.server_url"
+        );
         ensure!(
             !host.is_empty()
                 && (authority.as_str() == host || authority.port_u16().is_some())
@@ -237,6 +256,18 @@ mod tests {
         fs::remove_dir_all(dir)?;
         assert_eq!(rejected, [true, true], "duplicate and oversized region IDs");
         Ok(())
+    }
+
+    #[test]
+    fn operator_login_requires_https_and_rejects_unknown_modes() {
+        let parse = |mode: &str| {
+            toml::from_str::<TailnetConfig>(&format!(
+                "listen='127.0.0.1:0'\nserver_url='http://localhost'\nkey_file='noise'\nlogin='{mode}'"
+            ))
+        };
+        assert!(parse("off").unwrap().tls().is_ok());
+        assert!(parse("operator").unwrap().tls().is_err());
+        assert!(parse("other").is_err());
     }
 
     #[test]

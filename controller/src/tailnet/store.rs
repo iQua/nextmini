@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 use std::fmt::{self, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use chacha20poly1305::aead::common::getrandom;
+use data_encoding::HEXLOWER;
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,6 +38,15 @@ pub async fn create_tables(db: impl PgExecutor<'_>) -> Result<()> {
             reusable BOOLEAN NOT NULL,
             expires_at TIMESTAMPTZ NOT NULL,
             used_at TIMESTAMPTZ
+        );
+        CREATE TABLE IF NOT EXISTS tailnet_logins (
+            id_hash BYTEA PRIMARY KEY,
+            machine_key BYTEA NOT NULL UNIQUE,
+            node_key BYTEA NOT NULL,
+            hostname TEXT NOT NULL,
+            network TEXT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL DEFAULT (clock_timestamp() + interval '5 minutes'),
+            approved_user TEXT
         )",
     )
     .execute(db)
@@ -45,7 +55,7 @@ pub async fn create_tables(db: impl PgExecutor<'_>) -> Result<()> {
 }
 
 pub async fn drop_tables(db: impl PgExecutor<'_>) -> Result<()> {
-    sqlx::query("DROP TABLE IF EXISTS tailnet_nodes, tailnet_auth_keys")
+    sqlx::query("DROP TABLE IF EXISTS tailnet_nodes, tailnet_auth_keys, tailnet_logins")
         .execute(db)
         .await?;
     Ok(())
@@ -86,8 +96,7 @@ impl fmt::Debug for JoinKey {
 // Avoid the client's OAuth, file and parameter store prefixes and --TL suffix.
 const KEY_PREFIX: &str = "nmjoin-";
 
-pub async fn create_key(db: impl PgExecutor<'_>, options: KeyOptions<'_>) -> Result<JoinKey> {
-    let user = options.user_name;
+fn check_user(user: &str) -> Result<()> {
     ensure!(
         user.len() <= 128
             && !user.contains(char::is_control)
@@ -96,6 +105,12 @@ pub async fn create_key(db: impl PgExecutor<'_>, options: KeyOptions<'_>) -> Res
                 .any(|c| c.is_alphanumeric() || c.is_ascii_graphic()),
         "expected a visible user name of at most 128 bytes"
     );
+    Ok(())
+}
+
+pub async fn create_key(db: impl PgExecutor<'_>, options: KeyOptions<'_>) -> Result<JoinKey> {
+    let user = options.user_name;
+    check_user(user)?;
     let mut secret = [0; 32];
     getrandom::fill(&mut secret)?;
     let mut text = String::from(KEY_PREFIX);
@@ -114,6 +129,82 @@ pub async fn create_key(db: impl PgExecutor<'_>, options: KeyOptions<'_>) -> Res
     .execute(db)
     .await?;
     Ok(JoinKey(text))
+}
+
+pub(super) const APPROVALS: &str = "tailnet_approved";
+
+pub(super) fn login_hash(id: &str) -> Option<[u8; 32]> {
+    (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Sha256::digest(id).into())
+}
+
+pub async fn approve(db: impl PgExecutor<'_>, id: &str, user: &str) -> Result<Option<String>> {
+    check_user(user)?;
+    Ok(sqlx::query_scalar(
+        "UPDATE tailnet_logins SET approved_user = $2
+         WHERE id_hash = $1 AND approved_user IS NULL AND expires_at > clock_timestamp()
+         RETURNING hostname, pg_notify($3, encode(id_hash, 'hex'))",
+    )
+    .bind(login_hash(id))
+    .bind(user)
+    .bind(APPROVALS)
+    .fetch_optional(db)
+    .await?)
+}
+
+pub(super) async fn login_name(pool: &PgPool, id: &str) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT hostname FROM tailnet_logins
+         WHERE id_hash = $1 AND approved_user IS NULL AND expires_at > clock_timestamp()",
+    )
+    .bind(login_hash(id))
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub struct LoginAttempt {
+    pub(super) network: IpAddr,
+    pub(super) hash: Option<[u8; 32]>,
+}
+
+async fn new_login(
+    db: &mut PgConnection,
+    network: IpAddr,
+    machine: MachineKey,
+    req: &RegisterRequest,
+) -> Result<String, StoreError> {
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret).map_err(anyhow::Error::from)?;
+    let id = HEXLOWER.encode(&secret);
+    // Serialize admissions so simultaneous first requests cannot exceed the cap.
+    sqlx::query("LOCK TABLE tailnet_logins IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "DELETE FROM tailnet_logins WHERE machine_key = $1 OR expires_at <= clock_timestamp()",
+    )
+    .bind(machine.0)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "DELETE FROM tailnet_logins WHERE (SELECT count(*) FROM tailnet_logins) >= 200
+         AND id_hash = (SELECT id_hash FROM tailnet_logins
+                        ORDER BY count(*) OVER (PARTITION BY network) DESC, expires_at, id_hash LIMIT 1)",
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO tailnet_logins (id_hash, machine_key, node_key, hostname, network)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Sha256::digest(&id).as_slice())
+    .bind(machine.0)
+    .bind(req.node_key.0)
+    .bind(req.hostinfo.as_ref().map_or("", |host| &host.hostname))
+    .bind(network.to_string())
+    .execute(db)
+    .await?;
+    Ok(id)
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
@@ -300,6 +391,8 @@ pub enum Registration {
     Known(Device),
     Renewed(Device),
     Created(Device, Option<ReusableKey>),
+    Link(String),
+    Waiting(String),
     LoggedOut(i64),
     Refused,
     WrongMachine,
@@ -311,6 +404,7 @@ pub async fn prepare_registration(
     machine: MachineKey,
     cap: u16,
     req: &RegisterRequest,
+    login: Option<LoginAttempt>,
 ) -> Result<(Registration, Transaction<'static, Postgres>), StoreError> {
     use Registration::*;
     if let Some(host) = &req.hostinfo {
@@ -358,18 +452,50 @@ pub async fn prepare_registration(
                 return Ok((Renewed(device(row)?), tx));
             }
         }
-        let Some(hash) = hash else {
-            return Ok((Refused, tx));
-        };
-        let grant: Option<(String, bool, bool)> = sqlx::query_as(
-            "UPDATE tailnet_auth_keys SET used_at = now()
-             WHERE hash = $1 AND (reusable OR used_at IS NULL) AND expires_at > now()
-             RETURNING user_name, ephemeral, reusable",
-        )
-        .bind(hash)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((user, ephemeral, reusable)) = grant else {
+        let (user, ephemeral, reusable) = if let Some(hash) = hash {
+            let grant: Option<(String, bool, bool)> = sqlx::query_as(
+                "UPDATE tailnet_auth_keys SET used_at = now()
+                 WHERE hash = $1 AND (reusable OR used_at IS NULL) AND expires_at > now()
+                 RETURNING user_name, ephemeral, reusable",
+            )
+            .bind(hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((user, ephemeral, reusable)) = grant else {
+                return Ok((Refused, tx));
+            };
+            (user, ephemeral, reusable.then_some(ReusableKey(hash)))
+        } else if let Some(login) = login
+            && req.auth.is_none()
+        {
+            if let Some(hash) = login.hash
+                && let Some((bound, approved)) = sqlx::query_as::<_, (bool, bool)>(
+                    "SELECT id_hash = $1 AND machine_key = $2 AND node_key = $3, approved_user IS NOT NULL
+                     FROM tailnet_logins WHERE (id_hash = $1 OR machine_key = $2)
+                     AND expires_at > clock_timestamp()",
+                )
+                .bind(hash).bind(machine.0).bind(req.node_key.0)
+                .fetch_optional(&mut *tx).await?
+            {
+                if !bound {
+                    return Ok((WrongMachine, tx));
+                }
+                if !approved {
+                    return Ok((Waiting(HEXLOWER.encode(&hash)), tx));
+                }
+                let user = sqlx::query_scalar(
+                    "DELETE FROM tailnet_logins WHERE id_hash = $1 AND machine_key = $2 AND node_key = $3
+                     AND approved_user IS NOT NULL AND expires_at > clock_timestamp() RETURNING approved_user",
+                )
+                .bind(hash).bind(machine.0).bind(req.node_key.0)
+                .fetch_optional(&mut *tx).await?;
+                let Some(user) = user else { continue };
+                (user, false, None)
+            } else {
+                let id = new_login(&mut tx, login.network, machine, req).await?;
+                return Ok((Link(id), tx));
+            }
+        } else {
             return Ok((Refused, tx));
         };
         let mut reported = Reported {
@@ -396,7 +522,7 @@ pub async fn prepare_registration(
             continue;
         }
         let node = device(row?)?;
-        return Ok((Created(node, reusable.then_some(ReusableKey(hash))), tx));
+        return Ok((Created(node, reusable), tx));
     }
 }
 
@@ -543,6 +669,7 @@ mod postgres_tests {
     fn request(n: u8, key: &str) -> RegisterRequest {
         RegisterRequest {
             node_key: NodeKey([n; 32]),
+            followup: None,
             old_node_key: NodeKey::default(),
             auth: Some(RegisterAuth {
                 auth_key: key.into(),
@@ -557,7 +684,7 @@ mod postgres_tests {
     }
 
     async fn join(pool: &PgPool, n: u8, req: &RegisterRequest) -> Result<Registration, StoreError> {
-        let (result, tx) = prepare_registration(pool, MachineKey([n; 32]), 148, req).await?;
+        let (result, tx) = prepare_registration(pool, MachineKey([n; 32]), 148, req, None).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -1017,7 +1144,36 @@ mod postgres_tests {
     }
 
     #[sqlx::test]
-    async fn bootstrap_is_repeatable_and_reset_drops_both_tables(pool: PgPool) -> Result<()> {
+    async fn logins_replace_one_machine_then_the_busiest_networks_oldest(
+        pool: PgPool,
+    ) -> Result<()> {
+        create_tables(&pool).await?;
+        for n in (1..=200).chain([2, 201]) {
+            let mut req = request(n, "");
+            req.auth = None;
+            let network = IpAddr::from([192, 0, 2, u8::from(n == 1)]);
+            let login = Some(LoginAttempt {
+                network,
+                hash: None,
+            });
+            let (result, tx) =
+                prepare_registration(&pool, MachineKey([n; 32]), 148, &req, login).await?;
+            assert!(matches!(result, Link(_)));
+            tx.commit().await?;
+        }
+        let machines: Vec<[u8; 32]> = sqlx::query_scalar("SELECT machine_key FROM tailnet_logins")
+            .fetch_all(&pool)
+            .await?;
+        assert_eq!(machines.len(), 200);
+        assert!(machines.contains(&[1; 32]) && machines.contains(&[2; 32]));
+        assert!(!machines.contains(&[3; 32]) && machines.contains(&[201; 32]));
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn bootstrap_is_repeatable_and_reset_drops_all_tailnet_tables(
+        pool: PgPool,
+    ) -> Result<()> {
         let mut tx = pool.begin().await?;
         create_tables(&mut *tx).await?;
         create_key(&mut *tx, KeyOptions::new("alice")).await?;
@@ -1030,7 +1186,8 @@ mod postgres_tests {
         drop_tables(&mut *tx).await?;
         drop_tables(&mut *tx).await?;
         let gone: bool = sqlx::query_scalar(
-            "SELECT to_regclass('tailnet_nodes') IS NULL AND to_regclass('tailnet_auth_keys') IS NULL",
+            "SELECT to_regclass('tailnet_nodes') IS NULL AND to_regclass('tailnet_auth_keys') IS NULL
+             AND to_regclass('tailnet_logins') IS NULL",
         )
         .fetch_one(&mut *tx)
         .await?;

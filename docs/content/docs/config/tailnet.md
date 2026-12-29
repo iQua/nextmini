@@ -21,7 +21,8 @@ the same addresses.
 
 - Tailscale clients cannot reach Nextmini's own nodes, routes or virtual
   addresses. The two networks share only the controller process and its database.
-- Every machine needs a join key. There is no login through a browser.
+- There is no sign-in with an outside account. A new machine needs a join
+  key or [approval from the operator](#join-with-a-login-link).
 - A client can use only its own IPv4 and IPv6 addresses. The controller
   offers no subnet routers or exit nodes.
 - The only access rule is the user. There are no rules for ports or groups.
@@ -45,6 +46,7 @@ key_file = "/var/lib/nextmini/tailnet.key"
 tls_cert = "/etc/nextmini/cert.pem"
 tls_key = "/etc/nextmini/key.pem"
 relays = "relays.json"
+login = "off"
 ```
 
 Keep the controller and relay names outside `tailnet.internal`, which
@@ -66,8 +68,8 @@ PostgreSQL and keep it across restarts. Restrict access with `chmod 600`.
 Restore a damaged file from a trusted backup. Delete an empty file only
 if no client has joined yet.
 
-For an isolated, trusted network, you can omit both TLS settings and use
-an HTTP URL with a private IP address, a loopback address or `localhost`.
+With `login = "off"` on an isolated, trusted network, you can omit both TLS
+settings and use HTTP with a private IP address, loopback or `localhost`.
 A DNS name that resolves to a private address does not qualify. After an
 outage, the client can switch to HTTPS on port 443 for other hosts. On
 plain HTTP, anyone who can alter the initial key lookup can impersonate
@@ -169,8 +171,7 @@ its hash. By default the key admits one node and expires in one hour.
 or an ephemeral client, the controller deletes the node after 30 minutes
 without an open map stream. Reconnecting before then cancels removal.
 Restarting the controller starts a fresh 30-minute interval for offline
-nodes. After removal the client needs a fresh key or a still-valid reusable
-key.
+nodes. After removal, join again with a valid key or a new login link.
 
 Choose a separate user for each owner. Anyone holding a key for a user can
 join as that user. A known machine keeps its original user when it presents
@@ -184,9 +185,37 @@ of the key file.
 tailscale up --login-server=https://control.example.com:8443 --auth-key=file:/path/to/alice.join
 ```
 
+## Join with a login link
+
+Set `login = "operator"` under `[tailnet]` and restart `controller`. Links
+require HTTPS. Join keys work in both modes and are required by default
+(`"off"`). Invalid keys never produce a link. On the new machine, start
+`tailscaled` and leave this command running.
+
+```sh
+tailscale up --login-server=https://control.example.com:8443
+```
+
+**Opening the link grants no access.** Use a browser that trusts the
+controller certificate. Anyone can claim the displayed machine name.
+As the operator, verify the requester and the ID over a trusted channel.
+In the directory containing `config.toml`, run the command on the page
+with the full hexadecimal ID and the owner's name, such as `alice`.
+
+```sh
+controller tailnet-approve ID --user NAME
+```
+
+The command prints the reported name. The client joins automatically.
+Keep client logs private as they can contain the link.
+
+Links work once and expire in five minutes. Verify any replacement link.
+At most one login per machine and 200 in total can wait. At capacity
+the oldest request from the busiest [network](#listener-limits) goes first.
+
 ## Reach a machine by name
 
-Issue a second key for the same `--user` and join a second client.
+Join a second client under the same `--user`.
 Run `tailscale ip -4` on the second client. On the first, check
 `tailscale status` and run `tailscale ping` with the second client's
 address. A direct path shows an IP address and port. A relayed path
@@ -207,7 +236,7 @@ that machine.
 
 ## Use Rex between machines
 
-Join both machines with separate keys issued for the same `--user`.
+Join both machines under the same `--user`.
 Nextmini makes the two machines peers only if their users match.
 Rex accepts that owner's machines by default. **Anyone who can join as
 that user can run commands on the user's Rex servers.**
@@ -283,21 +312,23 @@ If the controller itself is down, a restarted client must wait for it.
 Nextmini omits `cache-network-maps` so a client cannot restart with a
 saved peer list that still trusts a removed machine.
 
-A client with a saved machine and node identity can reconnect with its
-spent join key. A fresh Tailscale 1.104.7 client needs its first map to save
-the node identity. Restarting it before that map arrives generates a new
-node key. The same thing can happen if the connection breaks after the
-database commit but before the reply. **Issue a new join key** in either
-case. The original registration remains in the database.
+A pending login retries after either service restarts. If the approval
+reply is lost, the client reconnects to the same registration.
 
-A logout request deletes the node. Restarting the controller retains both
-nodes and join keys. Running `controller --reset-db` clears both tables
-along with the experiment. All clients must then join again.
+A client with a saved machine and node identity can reconnect with its
+spent join key. A fresh Tailscale 1.104.7 client saves that identity on
+its first map. **Issue a new join key** if it restarts before that map
+or loses the initial key-based registration reply. The original row remains.
+
+A logout request deletes the node. Restarting the controller retains
+nodes, join keys and pending logins. Running `controller --reset-db` clears
+all three tables along with the experiment. All clients must then join again.
 
 ## Listener limits
 
-The listener allows 600 connections, including at most 200 unregistered
-ones. **At most 600 machines can be online at once.** At either limit a
+The listener allows 600 connections, of which at most 200 can be
+unregistered. Clients waiting for approval count as unregistered.
+**At most 600 machines can be online at once.** At either limit a
 new connection displaces the oldest unregistered connection from the IPv4
 address or IPv6 /64 with the most unregistered connections. If all 600
 connections are registered, the listener closes the newcomer.
@@ -310,4 +341,5 @@ The listener allows 10 seconds through the handshake, 8 KiB of headers,
 64 KiB per request body and 16 simultaneous HTTP/2 streams per connection.
 It pings idle connections every 30 seconds. Failed or cancelled registrations
 and map requests with an unknown or mismatched node key incur a one-second
-delay. A busy registry returns HTTP 503 with `Retry-After: 1`.
+delay. A busy registry returns HTTP 503. It omits `Retry-After: 1` during
+login by link so that `tailscale up` keeps trying.
