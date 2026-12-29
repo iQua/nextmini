@@ -181,7 +181,6 @@ impl Tailnet {
             Operation::Logout(req.node_key)
         } else if let Some(op) = &self.operator
             && req.auth.is_none()
-            && req.old_node_key == NodeKey::default()
         {
             let mut req = req;
             let hash = match req.followup.take().as_deref() {

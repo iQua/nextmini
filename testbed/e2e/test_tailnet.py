@@ -438,7 +438,9 @@ def login_page(net, login):
             return response.status, response.read().decode().replace(login, "[redacted]")
 
 
-@pytest.mark.parametrize("event", ["approve", "expired", "restart", "postgres", "other-machine", "lost-reply"])
+@pytest.mark.parametrize(
+    "event", ["approve", "expired", "restart", "postgres", "other-machine", "lost-reply", "removed"]
+)
 def test_nextmini_login_link_joins_only_after_approval(event):
     with Lab() as lab:
         net = tailscale.Tailnet(lab, lab.segment("lan"), server=Operator)
@@ -480,6 +482,16 @@ def test_nextmini_login_link_joins_only_after_approval(event):
         assert up.process.wait(timeout=15) == 0, up.logs()
         client.wait_ready()
         peer.wait_direct(client, "192.0.2.2")
+        if event == "removed":
+            net.control.nodes("--remove", client.name)
+            until(lambda: not peer.peer(client), "online removal", timeout=5)
+            up = client.up("--force-reauth")
+            login = login_id(net, up, login)
+            assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
+            assert "node2" in net.control.approve(login, net.user)
+            assert up.process.wait(timeout=15) == 0, up.logs()
+            client.wait_ready()
+            peer.wait_direct(client, "192.0.2.2")
         if event == "other-machine":
             assert other_up.running() and not other.status().get("TailscaleIPs")
         assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "2"

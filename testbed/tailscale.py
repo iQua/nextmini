@@ -125,11 +125,11 @@ class Client:
     def cli(self, *args):
         return self.host.run("tailscale", f"--socket={self.sock}", *args)
 
-    def up(self):
+    def up(self, *args):
         self.daemon.wait_for(self.sock.is_socket, "tailscaled socket")
         return self.host.start(
             f"up-{self.name}", "tailscale", f"--socket={self.sock}", "up",
-            f"--login-server={self.net.endpoint.url}", f"--hostname={self.name}", "--accept-dns=false",
+            f"--login-server={self.net.endpoint.url}", f"--hostname={self.name}", "--accept-dns=false", *args,
         )
 
     def status(self):

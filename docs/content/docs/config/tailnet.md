@@ -171,7 +171,8 @@ its hash. By default the key admits one node and expires in one hour.
 or an ephemeral client, the controller deletes the node after 30 minutes
 without an open map stream. Reconnecting before then cancels removal.
 Restarting the controller starts a fresh 30-minute interval for offline
-nodes. After removal, join again with a valid key or a new login link.
+nodes. After [removal](#list-and-remove-machines), join again with a valid
+key or a new login link.
 
 Choose a separate user for each owner. Anyone holding a key for a user can
 join as that user. A known machine keeps its original user when it presents
@@ -284,7 +285,12 @@ it. New map requests with the old node key receive HTTP 404. The relay
 refuses new connections from that machine. **An existing relay connection
 stays open until the client or relay disconnects.** Removal leaves reusable
 join keys valid until expiry. Joining again creates a new registration
-with new addresses.
+with new addresses. If the client still has its old registration, request
+a new [login link](#join-with-a-login-link) with this command.
+
+```sh
+tailscale up --login-server=https://control.example.com:8443 --force-reauth
+```
 
 ## Restarts and outages
 

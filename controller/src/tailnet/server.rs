@@ -365,8 +365,7 @@ async fn serve(
         let mut registered = false;
         while let Some((req, mut reply)) = calls.recv().await {
             let interactive = matches!(&req, Action::Register(r) if state.operator.is_some()
-                && r.auth.is_none() && r.old_node_key == NodeKey::default()
-                && Tailnet::is_logout(r) == Some(false));
+                && r.auth.is_none() && Tailnet::is_logout(r) == Some(false));
             if registered
                 && interactive
                 && matches!(&req, Action::Register(r) if r.followup.as_deref().is_some_and(|s| !s.is_empty()))
