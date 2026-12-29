@@ -209,7 +209,7 @@ def run_source(args: argparse.Namespace) -> nm.Dataplane:
 
     sid = dp.send_data(group_id, group_ip, receiver_ids, view, block_size=args.chunk_size)
     ok = dp.lossless_wait(sid, timeout_ms=60_000)
-    print(f"[src] send done ok={ok} sid={sid}", flush=True)
+    print(f"[src] send done ok={ok} sid={sid} delivered={dp.lossless_receivers(sid)}", flush=True)
     return dp
 
 

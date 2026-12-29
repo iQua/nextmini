@@ -324,6 +324,8 @@ class Worker:
                         block_size=config.CHUNK_SIZE,
                     )
                     ok = await self.dataplane.lossless_wait_async(sid, timeout_ms=config.MULTICAST_TIMEOUT_MS)
+                    if not ok:
+                        raise RuntimeError(f"Rollout transfer {sid} failed to reach node {self.trainer_node_id}")
                 except Exception as e:
                     print(f"Worker {self.rank}: error sending lossless rollout data: {e}", flush=True)
                     continue

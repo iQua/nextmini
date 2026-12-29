@@ -348,7 +348,8 @@ class Trainer:
         multicast_transfer_start = time.time()
         ok = self.dataplane.lossless_wait(sid, timeout_ms=config.MULTICAST_TIMEOUT_MS)
         multicast_transfer_end = time.time()
-        print(f"Multicast completion: {ok}")
+        if not ok:
+            raise RuntimeError(f"Weight broadcast incomplete. Delivered to {self.dataplane.lossless_receivers(sid)}")
         
         # ============ TIMING: Weight Broadcast End ============
         weight_broadcast_end = time.time()
@@ -523,7 +524,7 @@ class Trainer:
         
         ok = self.dataplane.lossless_wait(sid, timeout_ms=config.MULTICAST_TIMEOUT_MS)
         if not ok:
-            raise RuntimeError(f"Failed to send shard {name}")
+            raise RuntimeError(f"Shard {name} incomplete. Delivered to {self.dataplane.lossless_receivers(sid)}")
 
     def train_step(self, batch):
         """Execute one training step"""

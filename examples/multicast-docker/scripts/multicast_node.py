@@ -435,6 +435,9 @@ def run_source(args: argparse.Namespace) -> None:
     send_end_time = time.perf_counter()
     elapsed = send_end_time - send_start_time
 
+    if not ok:
+        missing = sorted(set(receiver_ids).difference(dataplane.lossless_receivers(sid)))
+        raise RuntimeError(f"Transfer {sid} missing receivers {missing}")
     log(f"Send completion: {ok}.", args.quiet)
     log(
         f"Transfer completed in {elapsed:.3f} seconds. Throughput: {format_throughput(total_bytes, elapsed)}",
@@ -508,6 +511,8 @@ def run_receiver(args: argparse.Namespace) -> None:
         sink_path.parent.mkdir(parents=True, exist_ok=True)
         sink_path.write_bytes(payload_bytes)
         log(f"Wrote payload to {sink_path}.", args.quiet)
+    if not ok:
+        raise RuntimeError(f"Transfer {sid} stopped after {len(payload_bytes)} bytes")
 
 
 def main() -> int:
