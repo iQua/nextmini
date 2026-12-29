@@ -302,6 +302,8 @@ impl Maps {
                     map.peers_changed.push(describe(node));
                 } else if before.is_some_and(is_peer) {
                     map.peers_removed.push(peer);
+                } else {
+                    continue;
                 }
                 // Addresses follow the ID. Renames and key renewals with the
                 // same owner leave the compiled filter unchanged.

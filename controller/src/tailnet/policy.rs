@@ -31,6 +31,7 @@ type Sources = BTreeMap<Service, Vec<(i64, i64)>>;
 pub(super) struct Policy {
     inbound: HashMap<String, Sources>,
     sources: HashMap<String, Vec<usize>>,
+    everyone: Vec<usize>,
     grants: Vec<(Vec<String>, Vec<Service>)>,
 }
 
@@ -117,13 +118,15 @@ impl Policy {
                         .with_context(|| format!("invalid grants[{i}].ip[{j}]"))?,
                 );
             }
-            for name in src {
-                let source = if name == "autogroup:member" {
-                    "*".into()
-                } else {
-                    name
-                };
-                policy.sources.entry(source).or_default().push(i);
+            if src
+                .iter()
+                .any(|s| matches!(s.as_str(), "*" | "autogroup:member"))
+            {
+                policy.everyone.push(i);
+            } else {
+                for user in src {
+                    policy.sources.entry(user).or_default().push(i);
+                }
             }
             policy.grants.push((dst, services));
         }
@@ -131,10 +134,11 @@ impl Policy {
     }
 
     fn services<'a>(&'a self, src: &'a str, dst: &'a str) -> impl Iterator<Item = &'a Service> {
-        [src, "*"]
+        self.sources
+            .get(src)
             .into_iter()
-            .filter_map(|name| self.sources.get(name))
             .flatten()
+            .chain(&self.everyone)
             .map(|&i| &self.grants[i])
             .filter(move |(targets, _)| {
                 targets.iter().any(|target| match target.as_str() {
