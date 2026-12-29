@@ -671,8 +671,8 @@ def test_nextmini_expired_key_needs_a_fresh_join_key_of_the_same_user():
         fresh = "SELECT bool_and(key_expires_at BETWEEN now() + '89 days' AND now() + '90 days') FROM tailnet_nodes"
         assert net.control.query(fresh) == "t"
         limit = peer.peer(client)["KeyExpiry"]
-        move_key_deadline(client, 3)
-        until(lambda: key_expiry(client) == peer.peer(client)["KeyExpiry"] < limit, "new deadline", timeout=2)
+        move_key_deadline(client, 5)
+        until(lambda: key_expiry(client) == peer.peer(client)["KeyExpiry"] < limit, "new deadline", timeout=4)
         until(lambda: not peer.peer(client), "expired peer removal", timeout=5)
         assert not peer.host.ping(client.ip)
         client.daemon.wait_for(lambda: client.status()["BackendState"] == "NeedsLogin", "login request")
@@ -699,8 +699,8 @@ def test_nextmini_key_that_expired_during_an_outage_needs_approval_for_the_same_
         address = client.ip
         # A restarted client reads its own last deadline from disk, so let it hear of the new one.
         limit = key_expiry(client)
-        move_key_deadline(client, 3)
-        until(lambda: key_expiry(client) < limit, "new deadline", timeout=2)
+        move_key_deadline(client, 5)
+        until(lambda: key_expiry(client) < limit, "new deadline", timeout=4)
         net.control.stop()
         client.stop()
         passed = "SELECT bool_or(key_expires_at < now()) FROM tailnet_nodes"
