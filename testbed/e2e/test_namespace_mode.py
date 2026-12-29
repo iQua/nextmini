@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import signal
 import sys
 from pathlib import Path
@@ -38,7 +39,7 @@ class Namespaces:
             "all namespace nodes ready", timeout=30,
         )
 
-    def start(self, controller, nodes, *, require_invite=False):
+    def start(self, controller, nodes, *, require_invite=False, program=()):
         if require_invite:
             controller = "require_invite = true\n" + controller
         (self.path / "config.toml").write_text(
@@ -51,10 +52,12 @@ class Namespaces:
         config = self.path / "nodes.toml"
         config.touch(mode=0o600)
         config.write_text(nodes)
+        args = ("--", *program) if program else ()
         self.launcher = self.host.start(
-            "launcher", "nextmini", "--config-path", config, RUST_LOG="info", NO_COLOR="1"
+            "launcher", "nextmini", "--config-path", config, *args, RUST_LOG="info", NO_COLOR="1"
         )
-        self.ready()
+        if not program:
+            self.ready()
 
     def tun(self, mode, count=3):
         protocol = {"max": "tcp", "split": "quic"}.get(mode, mode)
@@ -134,6 +137,87 @@ def test_two_hops_across_controller_restart(net, mode):
 
 
 @pytest.mark.parametrize("protocol", ["tcp", "quic"])
+def test_python_program_transfers_buffer_through_relay(net, protocol):
+    extension = Path(shutil.which("nextmini")).with_name("libnextmini_py.so")
+    (net.path / "nextmini_py.so").symlink_to(extension)
+    # Only rendezvous information crosses the pipes. The buffer must travel over node 2.
+    for name in ("group", "ready", "sent", "received"):
+        os.mkfifo(net.path / name)
+    (net.path / "worker.py").write_text("""
+import os
+import signal
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import nextmini_py
+
+signal.alarm(40)
+assert sys.argv[1:] == ["--label", "two hops"] and os.environ["NO_COLOR"] == "1"
+node = int(os.environ["NEXTMINI_NODE_ID"])
+path = Path(os.environ["NEXTMINI_CONFIG"]).resolve(strict=True)
+assert path.parent.stat().st_mode & 0o777 == 0o700
+Path(f"dir-{node}").write_text(str(path.parent))
+expected = tomllib.loads(Path("nodes.toml").read_text())
+addr = f"172.16.8.{node + 1}"
+expected.update(node_id=node, n_nodes=1, subnet=22, private_network_addr=addr, public_network_addr=addr,
+                controller_addr=expected["controller_addr"].replace("127.0.0.1", "172.16.8.1"))
+assert tomllib.loads(path.read_text()) == expected
+if node != 2:
+    peer = {1: "172.16.8.4", 3: "172.16.8.2"}[node]
+    subprocess.run(["iptables", "-A", "OUTPUT", "-d", peer, "-j", "DROP"], check=True, timeout=5)
+
+dp = nextmini_py.Dataplane(str(path))
+assert dp.node_id == node and dp.wait_for_topology_ready(timeout_ms=15000)
+payload = bytes(range(256)) * 257
+if node == 1:
+    dp.create_group(sys.argv[2])
+    group, ip, _ = dp.group_is_ready(timeout_ms=5000)
+    dp.set_group_routes(group, [(1, 2), (2, 3)])
+    assert dp.wait_for_group_routes(group, 1, timeout_ms=5000)
+    Path("group").write_text(str(group))
+    assert Path("ready").read_text() == "ok"
+    session = dp.send_data(group, ip, [3], nextmini_py.PacketView(payload))
+    assert dp.lossless_wait(session, timeout_ms=15000)
+    Path("sent").write_text("ok")
+elif node == 3:
+    group = int(Path("group").read_text())
+    dp.join_group(group)
+    assert dp.wait_for_local_membership(group, timeout_ms=5000)
+    session = dp.receive_data(group, 1)
+    Path("ready").write_text("ok")
+    assert dp.lossless_wait(session, timeout_ms=15000)
+    assert dp.get_data_buffer(session).read() == payload
+    assert Path("sent").read_text() == "ok"
+    Path("received").write_text("ok")
+else:
+    assert Path("received").read_text() == "ok"
+""")
+    with net.host.bind() as sock:
+        port = sock.getsockname()[1]
+    net.start(f'''protocol = "{protocol}"
+[topology]
+n_nodes = 3
+edges = [[1, 2], [2, 3]]
+[routing]
+protocol = "shortest_path"
+''', f'''n_nodes = 3
+controller_addr = "wss://127.0.0.1:{net.port}/"
+private_network_name = "ns"
+private_network_port = "{port}"
+public_network_port = "{port}"
+num_packet_processors = 1
+[lossless_runtime_config]
+ready_grace_ms = 3000
+''', require_invite=True, program=(sys.executable, "worker.py", "--label", "two hops"))
+    assert net.launcher.process.wait(timeout=45) == 0, net.logs()
+    assert "exited with code 0" not in net.launcher.log.read_text()
+    directory, = {Path((net.path / f"dir-{node}").read_text()) for node in (1, 2, 3)}
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize("protocol", ["tcp", "quic"])
 @pytest.mark.parametrize("trees", [1, 2])
 def test_lossless_without_default_route(net, protocol, trees):
     case, mode, block, size = (
@@ -209,3 +293,100 @@ def test_ping_across_sixty_node_quic_ring(net):
 
 def test_namespace_manager_lifecycle():
     run(sys.executable, "utils/test-namespace.py", timeout=60, env=os.environ | {"NEXTMINI_BIN": "nextmini"})
+
+
+def start_program(lab, *program, count=3):
+    host = lab.host("launcher")
+    with host.bind() as sock:
+        controller = f"localhost:{sock.getsockname()[1]}"
+    return host.start("launcher", "nextmini", controller, "--n-nodes", str(count),
+                      "--node-id-offset", "10", "--", *program, RUST_LOG="info", TMPDIR=str(lab.path))
+
+
+@pytest.mark.parametrize("program", [("true",), ()])
+def test_program_requires_namespace_mode(program):
+    with Lab() as lab:
+        launcher = start_program(lab, *program, count=1)
+        assert launcher.process.wait(timeout=5) > 0
+        assert "n_nodes" in launcher.logs()
+
+
+@pytest.mark.parametrize("status", [0, 7])
+def test_short_lived_programs_finish_after_interface_setup(status):
+    with Lab() as lab:
+        launcher = start_program(lab, "sh", "-ec", """
+            test -f "$NEXTMINI_CONFIG"
+            echo "$NEXTMINI_CONFIG" > "path-$NEXTMINI_NODE_ID"
+            if [ "$NEXTMINI_NODE_ID" = 12 ]; then exit "$1"; fi
+        """, "worker", str(status))
+        assert (launcher.process.wait(timeout=10) == 0) == (status == 0), launcher.logs()
+        if status:
+            assert "node 12 exited with code 7" in launcher.logs()
+        assert "exited with code 0" not in launcher.logs()
+        for node in (11, 12, 13):
+            path = Path((lab.path / f"path-{node}").read_text().strip())
+            assert not path.parent.exists()
+
+
+def test_dead_program_is_reported_and_ctrl_c_stops_the_others():
+    with Lab() as lab:
+        launcher = start_program(lab, sys.executable, "-c", """
+import os
+import signal
+from pathlib import Path
+
+assert not signal.pthread_sigmask(signal.SIG_BLOCK, [])
+Path(os.environ["NEXTMINI_NODE_ID"]).write_text(os.environ["NEXTMINI_CONFIG"])
+signal.pause()
+""")
+        paths = [lab.path / str(node) for node in (11, 12, 13)]
+        launcher.wait_for(lambda: all(p.exists() and p.stat().st_size for p in paths), "three workers")
+        directory, = {Path(p.read_text()).parent for p in paths}
+        assert directory.is_dir()
+        supervisor, = children(launcher.process.pid)
+        pids = children(supervisor)
+        assert len(pids) == 3
+        os.kill(int(pids[1]), signal.SIGKILL)
+        launcher.wait_for(lambda: "node 12 exited on signal SIGKILL" in launcher.logs(), "worker death")
+        assert children(supervisor) == [pids[0], pids[2]]
+        launcher.process.send_signal(signal.SIGINT)
+        assert launcher.process.wait(timeout=5) == 0, launcher.logs()
+        assert not directory.exists()
+        assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
+
+
+def test_wrapper_children_are_stopped():
+    with Lab() as lab:
+        launcher = start_program(lab, sys.executable, "-c", """
+import os
+import signal
+from pathlib import Path
+
+node = os.environ["NEXTMINI_NODE_ID"]
+reader, writer = os.pipe()
+if os.fork():
+    os.read(reader, 1)
+else:
+    signal.alarm(20)
+    signal.signal(signal.SIGTERM, lambda *_: Path(f"term-{node}").touch())
+    Path(node).write_text(str(os.getpid()))
+    if node == "11":  # This wrapper exits on its own. The other waits for shutdown.
+        os.write(writer, b"1")
+    while True:
+        signal.pause()
+""", count=2)
+        paths = [lab.path / str(node) for node in (11, 12)]
+        launcher.wait_for(lambda: all(p.exists() and p.stat().st_size for p in paths), "wrapper children")
+        pids = [int(p.read_text()) for p in paths]
+        try:
+            launcher.wait_for(lambda: (lab.path / "term-11").exists(), "first wrapper cleanup", 5)
+            launcher.process.terminate()
+            assert launcher.process.wait(timeout=6) == 0, launcher.logs()
+            assert (lab.path / "term-12").exists()
+            until(lambda: all(not Path(f"/proc/{pid}").exists() for pid in pids), "wrapper cleanup", 1)
+        finally:
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass

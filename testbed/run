@@ -13,6 +13,8 @@ case $mode in
     e2e)
         # The two-tree lossless case uses the dataplane's integration harness.
         build+=(--features nextmini/python-extension)
+        # Build the binding separately so its env-filter feature stays out of nextmini.
+        build=(sh -ec '"$@"; PYO3_BUILD_EXTENSION_MODULE=1 cargo build --release -p nextmini_py' _ "${build[@]}")
         mounts+=(-v "$PWD/examples/ns-lossless/generate.py:/src/examples/ns-lossless/generate.py:ro"
                  -v "$PWD/utils/test-namespace.py:/src/utils/test-namespace.py:ro")
         args=(-m pytest -p no:cacheprovider -ra testbed)
