@@ -159,9 +159,3 @@ relays = "relays.json"
 
     def nodes(self, *args):
         return self.host.run("controller", "tailnet-nodes", *args, cwd=self.host.lab.path)
-
-    def stop_database(self):
-        self.host.run(
-            "setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups",
-            "pg_ctl", "stop", "-D", self.host.lab.path / "db", "-m", "fast",
-        )

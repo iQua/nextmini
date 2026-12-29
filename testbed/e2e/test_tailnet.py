@@ -1,9 +1,12 @@
 """Exercise the control service through unmodified Tailscale clients."""
 
+import errno
+import json
 import os
 import signal
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -275,8 +278,9 @@ def test_stopped_ephemeral_client_disappears(members):
     assert all(c.peer(peer) for c, peer in [(a, b), (b, a)])
 
 
-@pytest.mark.parametrize("relay", [False, True], ids=["direct", "relay"])
-def test_nextmini_only_connects_machines_of_the_same_user(relay):
+@pytest.fixture(params=[False, True], ids=["direct", "relay"])
+def user_clients(request):
+    relay = request.param
     with Lab() as lab:
         net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
         clients = {}
@@ -297,21 +301,111 @@ def test_nextmini_only_connects_machines_of_the_same_user(relay):
 
         rows = [line.split() for line in net.control.nodes().splitlines()[2:]]
         assert {row[0]: row[3] for row in rows} == {f"node{i}": user for i, user in users.items()}
-        for i, j in [(1, 2), (2, 1), (3, 4), (4, 3)]:
-            a, b = clients[i], clients[j]
-            if relay:
-                a.wait_relay(b)
-            else:
-                a.wait_direct(b, f"192.0.2.{j}")
-            assert a.host.ping(b.name)
-            names = [peer["DNSName"] for peer in a.status()["Peer"].values()]
-            assert names == [f"{b.name}.tailnet.internal."]
-            for k, other in clients.items():
-                if users[k] != users[i]:
-                    for name in (other.name, f"{other.name}.tailnet.internal."):
-                        with pytest.raises(RuntimeError, match="exited 2"):
-                            a.host.run("getent", "ahostsv4", name)
-                    assert not a.host.ping(other.ip)
+        yield users, clients, relay
+
+
+def test_nextmini_only_connects_machines_of_the_same_user(user_clients):
+    users, clients, relay = user_clients
+    for i, j in [(1, 2), (2, 1), (3, 4), (4, 3)]:
+        a, b = clients[i], clients[j]
+        if relay:
+            a.wait_relay(b)
+        else:
+            a.wait_direct(b, f"192.0.2.{j}")
+        assert a.host.ping(b.name)
+        names = [peer["DNSName"] for peer in a.status()["Peer"].values()]
+        assert names == [f"{b.name}.tailnet.internal."]
+        for k, other in clients.items():
+            if users[k] != users[i]:
+                for name in (other.name, f"{other.name}.tailnet.internal."):
+                    with pytest.raises(RuntimeError, match="exited 2"):
+                        a.host.run("getent", "ahostsv4", name)
+                assert not a.host.ping(other.ip)
+
+
+@pytest.mark.parametrize("by_name", [False, True], ids=["address", "magicdns"])
+def test_nextmini_keeps_tcp_connected_across_restarts(user_clients, by_name):
+    users, clients, relay = user_clients
+    caller, server, stranger = clients[1], clients[2], clients[3]
+    net = caller.net
+    if relay:
+        caller.wait_relay(server)
+    else:
+        caller.wait_direct(server, "192.0.2.2")
+
+    with server.host.bind(server.ip) as listener:
+        listener.settimeout(10)
+        listener.listen()
+        address = listener.getsockname()
+        # Resolve the name inside the caller's namespace, using its own resolv.conf.
+        echo = caller.host.start(
+            "echo", "python3", "-c", """
+import socket, sys
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10) as s:
+    s.settimeout(None)
+    while data := s.recv(4096):
+        s.sendall(data)
+""", server.name if by_name else server.ip, str(address[1]),
+        )
+        conn, peer = listener.accept()
+        with conn, conn.makefile("rb") as replies, ThreadPoolExecutor(max_workers=1) as worker:
+            conn.settimeout(10)
+            assert peer[0] == caller.ip
+            who = json.loads(server.cli("whois", "--json", f"{peer[0]}:{peer[1]}"))
+            assert who["UserProfile"]["LoginName"] == users[1]
+            assert who["Node"]["Name"] == f"{caller.name}.tailnet.internal."
+
+            def exchange():
+                payload = os.urandom(1024)
+                conn.sendall(payload)
+                reply = replies.read(len(payload))
+                if len(reply) < len(payload):
+                    echo.process.wait(timeout=10)  # EOF can precede the traceback.
+                assert reply == payload, echo.logs()
+
+            def during(operation, *args):
+                # Keep sending during each transition and require progress in each new state.
+                task = worker.submit(operation, *args)
+                while not task.done():
+                    exchange()
+                    time.sleep(0.05)
+                task.result()
+                exchange()
+
+            def new_connection():
+                with caller.host.bind(caller.ip) as fresh:
+                    fresh.settimeout(10)
+                    fresh.connect(address)
+                    fresh.sendall(b"x")
+                    with listener.accept()[0] as accepted:
+                        accepted.settimeout(10)
+                        assert accepted.recv(1) == b"x"
+
+            def refused():
+                stranger.daemon.wait_for(
+                    lambda: stranger.host.ping(clients[4].ip), "other user's own peer reachable"
+                )
+                with stranger.host.bind(stranger.ip) as other:
+                    other.settimeout(3)
+                    assert other.connect_ex(address) in (errno.ENETUNREACH, errno.EAGAIN)
+
+            def rename(name):
+                # A new name reaching the caller proves that both map streams recovered.
+                server.cli("set", f"--hostname={name}")
+                until(lambda: caller.peer(server)["DNSName"] == f"{name}.tailnet.internal.", "rename")
+
+            exchange()
+            during(refused)
+            during(net.control.stop)
+            during(new_connection)
+            during(net.control.start, net.relay)
+            during(rename, "renamed")
+            during(net.control.db.stop)
+            during(net.control.db.start)
+            # Close the controller's connections before the restarted database shuts down.
+            net.lab.callback(net.control.stop)
+            during(rename, server.name)
+        assert echo.process.wait(timeout=10) == 0, echo.logs()
 
 
 def test_nextmini_keeps_the_same_row_until_logout():
@@ -368,7 +462,7 @@ def test_nextmini_lists_and_removes_machines_by_name():
 def test_nextmini_restarts_a_known_client_without_postgres():
     with tailscale.Tailscale(server=Nextmini) as network:
         a, b = network.clients
-        network.net.control.stop_database()
+        network.net.control.db.stop()
         a.restart()
         a.wait_direct(b, "192.0.2.2")
 
