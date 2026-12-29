@@ -5,7 +5,7 @@ description: "Join Tailscale clients to Nextmini, reach machines by name, use Re
 
 The controller lets standard Tailscale clients find and reach one another.
 It accepts capability 148 or later. The [testbed](/docs/devel/testbed) uses
-Tailscale 1.104.7.
+Tailscale 1.104.7 on pull requests and checks the latest stable clients weekly.
 
 **A machine can see and reach only machines joined under the same `--user`.**
 They can reach each other on all ports, so join only machines you trust.
