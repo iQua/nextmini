@@ -20,7 +20,7 @@ jobs:
         shell: bash
         run: |
           # The Docker stable tag can lag behind the release feed.
-          version=$(curl -fsSL 'https://pkgs.tailscale.com/stable/?mode=json' |
+          version=$(curl -fsSL --max-time 30 'https://pkgs.tailscale.com/stable/?mode=json' |
             jq -er '.ContainersVersion | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))')
           echo "Testing Tailscale $version"
           TESTBED_TAILSCALE_VERSION="$version" ./testbed/run e2e -k test_tailnet -v

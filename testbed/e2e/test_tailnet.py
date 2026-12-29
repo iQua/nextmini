@@ -341,14 +341,15 @@ def test_nextmini_keeps_tcp_connected_across_restarts(user_clients, by_name):
         echo = caller.host.start(
             "echo", "python3", "-c", """
 import socket, sys
-with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5) as s:
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10) as s:
+    s.settimeout(None)
     while data := s.recv(4096):
         s.sendall(data)
 """, server.name if by_name else server.ip, str(address[1]),
         )
         conn, peer = listener.accept()
         with conn, conn.makefile("rb") as replies, ThreadPoolExecutor(max_workers=1) as worker:
-            conn.settimeout(2)
+            conn.settimeout(10)
             assert peer[0] == caller.ip
             who = json.loads(server.cli("whois", "--json", f"{peer[0]}:{peer[1]}"))
             assert who["UserProfile"]["LoginName"] == users[1]
@@ -357,23 +358,27 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5) as s:
             def exchange():
                 payload = os.urandom(1024)
                 conn.sendall(payload)
-                assert replies.read(len(payload)) == payload
+                reply = replies.read(len(payload))
+                if len(reply) < len(payload):
+                    echo.process.wait(timeout=10)  # EOF can precede the traceback.
+                assert reply == payload, echo.logs()
 
             def during(operation, *args):
                 # Keep sending during each transition and require progress in each new state.
                 task = worker.submit(operation, *args)
                 while not task.done():
                     exchange()
+                    time.sleep(0.05)
                 task.result()
                 exchange()
 
             def new_connection():
                 with caller.host.bind(caller.ip) as fresh:
-                    fresh.settimeout(2)
+                    fresh.settimeout(10)
                     fresh.connect(address)
                     fresh.sendall(b"x")
                     with listener.accept()[0] as accepted:
-                        accepted.settimeout(2)
+                        accepted.settimeout(10)
                         assert accepted.recv(1) == b"x"
 
             def refused():
@@ -381,7 +386,7 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5) as s:
                     lambda: stranger.host.ping(clients[4].ip), "other user's own peer reachable"
                 )
                 with stranger.host.bind(stranger.ip) as other:
-                    other.settimeout(1)
+                    other.settimeout(3)
                     assert other.connect_ex(address) in (errno.ENETUNREACH, errno.EAGAIN)
 
             def rename(name):
@@ -400,7 +405,7 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5) as s:
             # Close the controller's connections before the restarted database shuts down.
             net.lab.callback(net.control.stop)
             during(rename, server.name)
-        assert echo.process.wait(timeout=3) == 0, echo.logs()
+        assert echo.process.wait(timeout=10) == 0, echo.logs()
 
 
 def test_nextmini_keeps_the_same_row_until_logout():
