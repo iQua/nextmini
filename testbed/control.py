@@ -122,7 +122,7 @@ derp:
 class Nextmini(Control):
     used_key_error = "Invalid or expired auth key"
     db = None
-    login = ""
+    tailnet_settings = ""
 
     def start(self, relay):
         if self.db is None:
@@ -143,7 +143,7 @@ key_file = "tailnet.key"
 tls_cert = "{self.endpoint.cert}"
 tls_key = "tls.key"
 relays = "relays.json"
-{self.login}
+{self.tailnet_settings}
 """)
         self.server = self.host.start("controller", "controller", NEXTMINI_TEST_SHORT_EPHEMERAL="1")
         self.server.wait_for(

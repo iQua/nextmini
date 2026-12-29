@@ -96,7 +96,7 @@ impl fmt::Debug for JoinKey {
 // Avoid the client's OAuth, file and parameter store prefixes and --TL suffix.
 const KEY_PREFIX: &str = "nmjoin-";
 
-fn check_user(user: &str) -> Result<()> {
+pub(super) fn check_user(user: &str) -> Result<()> {
     ensure!(
         user.len() <= 128
             && !user.contains(char::is_control)
@@ -900,7 +900,7 @@ mod postgres_tests {
         map.disco_key = DiscoKey([8; 32]);
         map.hostinfo.as_mut().unwrap().hostname = "stale".into();
         map.endpoints.clear();
-        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None).await?;
         let Answer::Stream(mut stream) = actor.map(second.machine_key, 149, map).await else {
             panic!("stream refused")
         };
@@ -971,7 +971,7 @@ mod postgres_tests {
             sqlx::query_scalar::<_, String>("SELECT xmin::text FROM tailnet_nodes").fetch_one(&pool)
         };
         let before = revision().await?;
-        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None).await?;
         assert!(matches!(
             actor.map(node.machine_key, 148, report).await,
             Answer::Reported

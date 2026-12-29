@@ -36,6 +36,7 @@ use super::messages::{
     DerpMap, KeyResponse, Login, MapRequest, RegisterRequest, RegisterResponse, User,
 };
 use super::noise::{Handshake, handshake};
+use super::policy::Policy;
 use super::state::{Answer, Operator, Tailnet};
 use super::store;
 use super::stream::NoiseStream;
@@ -59,6 +60,7 @@ pub struct Server {
     key: Arc<ServerKey>,
     tls: Option<TlsAcceptor>,
     relays: DerpMap,
+    policy: Option<Policy>,
     login_url: Option<String>,
 }
 
@@ -149,6 +151,7 @@ impl Server {
     pub async fn bind(config: &TailnetConfig) -> Result<Self> {
         let tls = config.tls()?;
         let relays = config.relays()?;
+        let policy = config.policy()?;
         let key = Arc::new(ServerKey::load_or_create(&config.key_file)?);
         let listener = TcpListener::bind(config.listen)
             .await
@@ -158,12 +161,18 @@ impl Server {
             key,
             tls,
             relays,
+            policy,
             login_url: config.login_url(),
         })
     }
 
     pub async fn start(mut self, pool: PgPool) -> Result<()> {
-        let state = Tailnet::start(pool.clone(), std::mem::take(&mut self.relays)).await?;
+        let state = Tailnet::start(
+            pool.clone(),
+            std::mem::take(&mut self.relays),
+            self.policy.take(),
+        )
+        .await?;
         info!(address = %self.listener.local_addr()?, "Listening for Tailscale clients");
         tokio::spawn(self.run(state, pool, MAX_CONNECTIONS));
         Ok(())
