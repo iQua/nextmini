@@ -253,6 +253,9 @@ start a connection to Alice, add a grant in the other direction.
   inclusive range, or `"*"` for all TCP and UDP ports and ICMP.
   Port numbers must be between 1 and 65535.
 
+To name a user in a rule, choose a user name without `:`, `/` or `*`.
+An IP address cannot serve as a user name in a rule.
+
 Grants add up. If either direction is allowed, both machines receive each
 other's public key, name, addresses and user profile. Other machines stay
 out of the peer list and MagicDNS.
