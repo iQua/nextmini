@@ -97,7 +97,7 @@ The listener releases its handshake slot before a relay dials. The connector loo
 
 Each QUIC transfer writer limits outstanding payload to 4 MiB or less so record headers also fit in its 5 MiB stream window. QUIC announces credit in batches. For 512 active streams the listener allows 576 bidirectional streams. A finished stream can still hold unread data, so the connection window allows another eighth on top of those 576 windows, or 648 × 5 MiB = 3,240 MiB.
 
-QUIC negotiates credit before the listener can read the form. The link listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. Split TCP uses a separate listener.
+QUIC negotiates credit before the listener can read the form. The link listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. The send buffer per stream is 3,750,000 bytes on an ordinary client, 4 MiB on the link listener and 5 MiB on a transfer client. Split TCP uses a separate listener.
 
 The receiver actor matches the opening to a local request by key and length. The source waits up to `ready_grace_ms` (15 seconds by default) for `Ready`. A reader reports `Here` every second and on QUIC after each quarter of the outstanding byte limit. A relay keeps reporting while its next hop is slow. A receiver stuck in a write falls silent. After 10 seconds without an answer the previous node drops that branch and reports the missing receiver upstream.
 

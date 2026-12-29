@@ -21,7 +21,8 @@ pub(crate) type Socket = (Box<dyn AsyncRead + Unpin + Send>, Writer);
 type Dial = watch::Receiver<Option<flow_stream::FlowLink>>;
 
 pub(crate) fn limits() -> StartResult<Limits> {
-    flow_stream::limits(WINDOW, 0, STREAMS)
+    // This listener also sends ordinary traffic. Transfers send only answers here.
+    Ok(flow_stream::limits(WINDOW, 0, STREAMS)?.with_max_send_buffer_size(4 << 20)?)
 }
 
 // Leave a tenth for batched stream credit, plus the 66-byte opening

@@ -274,6 +274,14 @@ pub struct QuicClient {
     pub config: LocalConfig,
 }
 
+fn link_client_limits() -> Result<Limits> {
+    // The shared listener advertises a larger transfer window. Bound ordinary
+    // unacknowledged data to the default stream window at the sender instead.
+    Limits::default()
+        .with_max_send_buffer_size(3_750_000)
+        .map_err(Error::other)
+}
+
 impl QuicClient {
     pub async fn connect(
         &self,
@@ -293,8 +301,8 @@ impl QuicClient {
         socket: Option<Home>,
     ) -> Result<BidirectionalStream> {
         let addr = remote_addr.parse().map_err(Error::other)?;
-        let client =
-            client(socket, Limits::default(), self.config.quic.as_deref()).map_err(Error::other)?;
+        let client = client(socket, link_client_limits()?, self.config.quic.as_deref())
+            .map_err(Error::other)?;
         let mut attempt = 1;
         let connection = loop {
             match dial(&client, addr, remote_node_id).await {
@@ -417,6 +425,14 @@ mod tests {
     use crate::node::config::{test_identity, test_signer};
 
     const WAIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn ordinary_quic_send_buffers_bound_both_directions() {
+        let buffer = |limits: Limits| limits.stream_limits().max_send_buffer_size.as_u32();
+        let client = link_client_limits().unwrap();
+        let listener = crate::node::transfer::limits().unwrap();
+        assert_eq!((buffer(client), buffer(listener)), (3_750_000, 4 << 20));
+    }
 
     #[tokio::test]
     async fn the_number_is_available_immediately_on_accept() -> StartResult<()> {
