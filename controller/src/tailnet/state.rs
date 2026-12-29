@@ -14,7 +14,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{error, info, warn};
 
 use super::keys::{MachineKey, NodeKey};
-use super::map::{Maps, StreamKey, Subscription};
+use super::map::{Deadline, Maps, StreamKey, Subscription};
 use super::messages::{DerpMap, MapRequest, MapResponse, RegisterRequest};
 use super::policy::Policy;
 use super::store::{self, Device, LoginAttempt, Registration, ReusableKey, StoreError};
@@ -38,6 +38,7 @@ pub(super) enum Answer {
     Registered(String),
     Link(String),
     LoggedOut,
+    Expired,
     Stream(Subscription),
     Reported,
     MissingKey,
@@ -108,8 +109,13 @@ impl Job {
                 return self.answer(Answer::MissingKey);
             }
             Refused => return self.answer(Answer::Refused),
+            Expired => return self.answer(Answer::Expired),
             WrongMachine => return self.answer(Answer::NotFound),
             Known(node) | Renewed(node) => node,
+            Approved(node) => {
+                info!(node_id = node.id, "Approved an expired tailnet node again");
+                node
+            }
             Created(node, key) => {
                 if let Some(key) = key {
                     let count = counts.entry(key).or_default();
@@ -151,11 +157,14 @@ impl Tailnet {
         pool: PgPool,
         relays: DerpMap,
         policy: Option<Policy>,
+        key_days: Option<i32>,
     ) -> Result<Self, StoreError> {
         // Listen before reading so a removal cannot slip between the two.
         let listener = subscribe(&pool).await?;
         let nodes = store::load_nodes(&pool).await?;
-        Ok(Self::spawn(pool, Maps::new(nodes, relays, policy), Some(listener)).0)
+        let mut maps = Maps::new(nodes, relays, policy);
+        maps.key_days = key_days;
+        Ok(Self::spawn(pool, maps, Some(listener)).0)
     }
 
     pub(super) fn spawn(
@@ -281,9 +290,13 @@ async fn next_change(
     std::future::pending().await
 }
 
-async fn save(pool: &PgPool, job: &Job) -> Result<Option<Registration>, StoreError> {
+async fn save(
+    pool: &PgPool,
+    job: &Job,
+    key_days: Option<i32>,
+) -> Result<Option<Registration>, StoreError> {
     use Registration::*;
-    let (result, tx) = match &job.op {
+    let (mut result, mut tx) = match &job.op {
         Operation::Register(req, login) => {
             store::prepare_registration(pool, job.machine, job.cap, req, *login).await?
         }
@@ -302,6 +315,9 @@ async fn save(pool: &PgPool, job: &Job) -> Result<Option<Registration>, StoreErr
             return Ok(Some(updated.map_or(WrongMachine, Known)));
         }
     };
+    if let Created(node, _) | Approved(node) = &mut result {
+        store::limit_key(&mut tx, node, key_days).await?;
+    }
     // After this point only the registry can cancel COMMIT, never the socket.
     if job.cancelled() {
         return Ok(None);
@@ -386,8 +402,14 @@ async fn run(
                 maps.close(key);
                 continue;
             }
-            (id, machine) = maps.expired(&busy), if !closed && !reload && busy.len() < 64 => {
-                Command::Request(Box::new(Job { machine, cap: 0, op: Operation::Expire(id), reply: None }))
+            (kind, node) = maps.expired((!reload && busy.len() < 64).then_some(&busy)), if !closed => {
+                if kind == Deadline::Key {
+                    info!(node_id = node.id, "The key of a tailnet node expired");
+                    maps.lapse(node);
+                    continue;
+                }
+                let op = Operation::Expire(node.id);
+                Command::Request(Box::new(Job { machine: node.machine_key, cap: 0, op, reply: None }))
             }
             Some((job, result, login)) = writes.next() => {
                 let job: Job = job;
@@ -415,7 +437,7 @@ async fn run(
             }
             else => break,
         };
-        let mut job = match command {
+        let job = match command {
             Command::Verify(key, machine, reply) => {
                 let _ = reply.send(
                     maps.find(key)
@@ -448,6 +470,12 @@ async fn run(
                 continue;
             }
             job.answer(Answer::Registered(node.user_name.clone()));
+            continue;
+        }
+        if let Operation::Register(req, _) = &job.op
+            && maps.has_lapsed(req.node_key, job.machine)
+        {
+            job.answer(Answer::Expired);
             continue;
         }
         if let Operation::Map(req) = &job.op {
@@ -499,24 +527,17 @@ async fn run(
             }
         }
         // Only the owner of a registered key can renew outside the login limit.
-        if let Operation::Register(req, login) = &mut job.op
-            && login.is_some()
-            && maps
-                .find(req.old_node_key)
-                .is_some_and(|n| n.machine_key == job.machine)
-        {
-            *login = None;
-        }
-        let login = usize::from(matches!(job.op, Operation::Register(_, Some(_))));
+        let login = usize::from(matches!(&job.op, Operation::Register(req, Some(_))
+            if maps.find(req.old_node_key).is_none_or(|n| n.machine_key != job.machine)));
         // Do not let two commits from the same machine reach us out of order.
         if reload || busy.len() >= 64 || logins + login > MAX_LOGINS || !busy.insert(job.machine) {
             job.answer(Answer::Busy);
             continue;
         }
         logins += login;
-        let pool = &pool;
+        let (pool, key_days) = (&pool, maps.key_days);
         writes.push(async move {
-            let result = save(pool, &job).await;
+            let result = save(pool, &job, key_days).await;
             (job, result, login)
         });
     }
@@ -542,7 +563,7 @@ mod tests {
         pool: PgPool,
     ) -> anyhow::Result<()> {
         store::create_tables(&pool).await?;
-        let actor = Tailnet::start(pool.clone(), Default::default(), None).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, None).await?;
         let owner = MachineKey([1; 32]);
         let other = MachineKey([2; 32]);
         let key = store::create_key(&pool, KeyOptions::new("alice"))
@@ -601,7 +622,7 @@ mod tests {
 
     async fn members(pool: &PgPool, total: u8) -> anyhow::Result<Tailnet> {
         store::create_tables(pool).await?;
-        let actor = Tailnet::start(pool.clone(), Default::default(), None).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, None).await?;
         let mut options = KeyOptions::new("alice");
         options.reusable = true;
         let key = store::create_key(pool, options).await?.into_string();
@@ -800,7 +821,7 @@ mod tests {
         drop((observer, actor));
         tokio::time::resume();
 
-        let actor = Tailnet::start(pool.clone(), Default::default(), None).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, None).await?;
         let mut observer = open(&actor, 1).await;
         assert_eq!(
             observer.fetch(&actor).await.unwrap().peers[0].online,
@@ -815,6 +836,81 @@ mod tests {
         assert_eq!(observer.fetch(&actor).await.unwrap().peers_removed, [2]);
         assert!(!actor.known(NodeKey([2; 32]), None).await);
         assert_eq!(store::load_nodes(&pool).await?.len(), 1);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn keys_expire_while_postgres_blocks_and_offline_ephemeral_rows_still_leave(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        drop(members(&pool, 3).await?);
+        sqlx::query(
+            "UPDATE tailnet_nodes SET key_expires_at = now() + interval '1 hour' WHERE id > 1",
+        )
+        .execute(&pool)
+        .await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, Some(90)).await?;
+        let mut observer = open(&actor, 1).await;
+        let mut stream = open(&actor, 3).await;
+        let map = observer.fetch(&actor).await.unwrap();
+        let own = stream.fetch(&actor).await.unwrap().node.unwrap();
+        assert!(map.node.unwrap().key_expiry.is_empty() && !own.key_expiry.is_empty());
+        assert!(map.peers.iter().all(|p| p.key_expiry == own.key_expiry));
+
+        let mut tx = pool.begin().await?;
+        tx.execute("LOCK TABLE tailnet_nodes").await?;
+        pool.execute("SELECT pg_notify('tailnet_removed', '')")
+            .await?;
+        store::wait_for_blocked_query(&mut tx).await?;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        tokio::time::resume();
+        let limit = Duration::from_secs(5);
+        let mut removed = Vec::new();
+        while removed.len() < 2 {
+            timeout(limit, observer.wake.recv()).await?;
+            removed.extend(observer.fetch(&actor).await.unwrap().peers_removed);
+        }
+        removed.sort();
+        assert_eq!(removed, [2, 3]);
+        assert!(stream.fetch(&actor).await.is_none());
+        let (key, machine) = (NodeKey([3; 32]), MachineKey([3; 32]));
+        assert!(!actor.known(key, None).await);
+        assert!(matches!(
+            actor.register(machine, 148, request(3, "", None)).await,
+            Answer::Expired
+        ));
+        // Only the timer of the task jumped ahead. Let the database agree before the reload.
+        tx.execute("UPDATE tailnet_nodes SET key_expires_at = now() WHERE id > 1")
+            .await?;
+        tx.commit().await?;
+        // Node 2 went offline long before its key expired.
+        timeout(limit, async {
+            while store::load_nodes(&pool).await?.len() != 2 {}
+            Ok::<_, StoreError>(())
+        })
+        .await??;
+
+        let grant = store::create_key(&pool, KeyOptions::new("alice")).await?;
+        let mut req = request(4, &grant.into_string(), None);
+        req.old_node_key = key;
+        assert!(matches!(
+            actor.register(machine, 148, req).await,
+            Answer::Registered(_)
+        ));
+        let fresh: bool = sqlx::query_scalar(
+            "SELECT key_expires_at - now() BETWEEN '89 days' AND '90 days' FROM tailnet_nodes WHERE id = 3",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(fresh);
+        for limited in [true, false] {
+            timeout(limit, observer.wake.recv()).await?;
+            let peer = &observer.fetch(&actor).await.unwrap().peers_changed[0];
+            assert!(peer.id == 3 && peer.key == NodeKey([4; 32]));
+            assert_eq!(peer.key_expiry.is_empty(), !limited);
+            assert!(store::never_expire(&pool, "node3").await?);
+        }
         Ok(())
     }
 

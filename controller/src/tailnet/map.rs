@@ -78,23 +78,33 @@ impl Subscription {
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) enum Deadline {
+    Offline,
+    Key,
+}
+
 pub(super) struct Maps {
     pub nodes: BTreeMap<i64, Device>,
+    // Their rows and addresses stay for a new approval. Nothing else may see them.
+    lapsed: BTreeMap<i64, Device>,
     keys: HashMap<NodeKey, i64>,
     online: HashMap<i64, mpsc::Sender<()>>,
-    deadlines: HashMap<i64, Instant>,
+    deadlines: HashMap<(i64, Deadline), Instant>,
     limit: Duration,
     revision: u64,
     // The previous owner lets a delta hide removals even after the row is gone.
     history: VecDeque<(i64, Option<String>)>,
     relays: DerpMap,
     policy: Option<Policy>,
+    pub key_days: Option<i32>,
 }
 
 impl Maps {
     pub fn new(nodes: Vec<Device>, relays: DerpMap, policy: Option<Policy>) -> Self {
         let mut maps = Self {
             nodes: BTreeMap::new(),
+            lapsed: BTreeMap::new(),
             keys: HashMap::new(),
             online: HashMap::new(),
             deadlines: HashMap::new(),
@@ -107,6 +117,7 @@ impl Maps {
             history: VecDeque::with_capacity(HISTORY),
             relays,
             policy,
+            key_days: None,
         };
         for node in nodes {
             maps.insert(node);
@@ -118,6 +129,12 @@ impl Maps {
         self.nodes.get(self.keys.get(&key)?)
     }
 
+    pub fn has_lapsed(&self, key: NodeKey, machine: MachineKey) -> bool {
+        let id = self.keys.get(&key);
+        id.and_then(|id| self.lapsed.get(id))
+            .is_some_and(|node| node.machine_key == machine)
+    }
+
     pub fn insert(&mut self, node: Device) {
         let id = node.id;
         // A reload may see a rejoin before we learned of the old row's removal.
@@ -126,6 +143,16 @@ impl Maps {
         {
             self.remove(old);
         }
+        if node.expired() {
+            return self.lapse(node);
+        }
+        if self.lapsed.contains_key(&id) {
+            self.remove(id);
+        }
+        match node.key_limit {
+            Some(limit) => self.deadlines.insert((id, Deadline::Key), limit.deadline),
+            None => self.deadlines.remove(&(id, Deadline::Key)),
+        };
         if let Some(old) = self.nodes.get(&id) {
             if *old == node {
                 return;
@@ -142,7 +169,7 @@ impl Maps {
         self.keys.insert(node.node_key, id);
         if node.ephemeral && !self.online.contains_key(&id) {
             self.deadlines
-                .entry(id)
+                .entry((id, Deadline::Offline))
                 .or_insert_with(|| Instant::now() + self.limit);
         }
         let previous = self.nodes.insert(id, node);
@@ -150,16 +177,33 @@ impl Maps {
     }
 
     pub fn remove(&mut self, id: i64) {
+        self.deadlines.remove(&(id, Deadline::Offline));
+        self.deadlines.remove(&(id, Deadline::Key));
+        if let Some(old) = self.lapsed.remove(&id) {
+            self.keys.remove(&old.node_key);
+        }
         if let Some(old) = self.nodes.remove(&id) {
             self.keys.remove(&old.node_key);
             self.online.remove(&id);
-            self.deadlines.remove(&id);
             self.changed(id, Some(old.user_name));
         }
     }
 
+    pub fn lapse(&mut self, node: Device) {
+        let offline = (node.id, Deadline::Offline);
+        let limit = self.deadlines.get(&offline).copied();
+        self.remove(node.id);
+        if node.ephemeral {
+            let limit = limit.unwrap_or_else(|| Instant::now() + self.limit);
+            self.deadlines.insert(offline, limit);
+        }
+        self.keys.insert(node.node_key, node.id);
+        self.lapsed.insert(node.id, node);
+    }
+
     pub fn reconcile(&mut self, nodes: Vec<Device>) {
-        let mut missing: HashSet<_> = self.nodes.keys().copied().collect();
+        let known = self.nodes.keys().chain(self.lapsed.keys());
+        let mut missing: HashSet<_> = known.copied().collect();
         for node in nodes {
             missing.remove(&node.id);
             self.insert(node);
@@ -172,7 +216,7 @@ impl Maps {
     pub fn open(&mut self, id: i64, alive: oneshot::Sender<()>) -> Subscription {
         let (tx, wake) = mpsc::channel(1);
         let key = StreamKey(id, tx.downgrade());
-        self.deadlines.remove(&id);
+        self.deadlines.remove(&(id, Deadline::Offline));
         if self.online.insert(id, tx).is_none() {
             self.changed(id, Some(self.nodes[&id].user_name.clone()));
         }
@@ -190,26 +234,29 @@ impl Maps {
         if sender.upgrade().is_some() {
             self.online.remove(&id);
             if self.nodes.get(&id).is_some_and(|node| node.ephemeral) {
-                self.deadlines.insert(id, Instant::now() + self.limit);
+                self.deadlines
+                    .insert((id, Deadline::Offline), Instant::now() + self.limit);
             }
             self.changed(id, Some(self.nodes[&id].user_name.clone()));
         }
     }
 
-    pub async fn expired(&self, busy: &HashSet<MachineKey>) -> (i64, MachineKey) {
-        let next = self.deadlines.iter().filter_map(|(&id, &at)| {
-            let node = self.nodes.get(&id)?;
-            (!busy.contains(&node.machine_key)).then_some((at, node))
+    // Only removing an offline machine writes to the database. A key ends without it.
+    pub async fn expired(&self, busy: Option<&HashSet<MachineKey>>) -> (Deadline, Device) {
+        let next = self.deadlines.iter().filter_map(|(&(id, kind), &at)| {
+            let node = self.nodes.get(&id).or_else(|| self.lapsed.get(&id))?;
+            let free = busy.is_some_and(|busy| !busy.contains(&node.machine_key));
+            (kind == Deadline::Key || free).then_some((at, kind, node))
         });
-        let Some((at, node)) = next.min_by_key(|(at, _)| *at) else {
+        let Some((at, kind, node)) = next.min_by_key(|(at, ..)| *at) else {
             return std::future::pending().await;
         };
         sleep_until(at).await;
-        (node.id, node.machine_key)
+        (kind, node.clone())
     }
 
     pub fn retry_expiry(&mut self, id: i64) {
-        if let Some(at) = self.deadlines.get_mut(&id) {
+        if let Some(at) = self.deadlines.get_mut(&(id, Deadline::Offline)) {
             *at = Instant::now() + Duration::from_secs(1);
         }
     }
@@ -276,6 +323,10 @@ impl Maps {
                 home_derp: report.home_derp(),
                 hostinfo: report.hostinfo.clone(),
                 created: device.created_at.format(&Rfc3339).unwrap_or_default(),
+                key_expiry: device
+                    .key_limit
+                    .and_then(|limit| limit.at.format(&Rfc3339).ok())
+                    .unwrap_or_default(),
                 cap: report.cap,
                 online: Some(self.online.contains_key(&device.id)),
                 machine_authorized: true,
@@ -376,6 +427,7 @@ mod tests {
             name: format!("node{id}"),
             ephemeral: false,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
+            key_limit: None,
             reported: Default::default(),
         }
     }
@@ -526,6 +578,48 @@ mod tests {
             json!(delta(&mut maps, hidden).1),
             json!({"PeersRemoved":[1],"PacketFilters":{"base":[]}})
         );
+    }
+
+    #[test]
+    fn only_peers_hear_of_an_expired_key_and_a_reload_repeats_nothing() {
+        let mut maps = with_grants(json!([{"src":["alice"],"dst":["bob"],"ip":["tcp:443"]}]));
+        let now = Instant::now();
+        let limited = |at, deadline| {
+            let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(at);
+            let mut node = device(1, "alice");
+            node.key_limit = Some(super::super::store::KeyLimit { at, deadline });
+            node
+        };
+        maps.insert(limited(1, now + Duration::from_hours(1)));
+        maps.insert(device(2, "bob"));
+        maps.insert(device(3, "carol"));
+        let [alice, bob, carol] = [1, 2, 3].map(|id| maps.open(id, oneshot::channel().0).key);
+        let (before, full) = maps.changes(bob.clone(), None).unwrap();
+        assert_eq!(full.peers[0].key_expiry, "1970-01-02T00:00:00Z");
+        maps.insert(limited(1, now + Duration::from_hours(2)));
+        assert_eq!(maps.revision, before);
+
+        maps.insert(limited(2, now));
+        let gone = json!({"PeersRemoved":[1],"PacketFilters":{"base":[]}});
+        let (after, delta) = maps.changes(bob.clone(), Some(before)).unwrap();
+        assert_eq!(json!(delta), gone);
+        assert_eq!(
+            json!(maps.changes(carol, Some(before)).unwrap().1),
+            json!({})
+        );
+        assert!(maps.changes(alice, None).is_none() && maps.find(NodeKey([1; 32])).is_none());
+        maps.insert(limited(2, now));
+        assert_eq!(maps.revision, after);
+        let (_, full) = maps.changes(bob.clone(), None).unwrap();
+        assert!(full.peers.is_empty() && full.user_profiles.len() == 1);
+
+        maps.insert(device(1, "alice"));
+        let (_, delta) = maps.changes(bob, Some(after)).unwrap();
+        assert_eq!(delta.peers_changed[0].id, 1);
+        assert!(delta.peers_removed.is_empty() && !delta.packet_filters["base"].is_empty());
+        maps.insert(limited(2, now));
+        maps.reconcile(Vec::new());
+        assert!(maps.keys.is_empty() && maps.deadlines.is_empty());
     }
 
     #[test]

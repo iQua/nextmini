@@ -207,6 +207,8 @@ pub struct Node {
     pub hostinfo: Hostinfo,
     #[serde(skip_serializing_if = "zero_time")]
     pub created: String,
+    #[serde(skip_serializing_if = "zero_time")]
+    pub key_expiry: String,
     pub cap: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,

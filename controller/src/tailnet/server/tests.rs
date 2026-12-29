@@ -30,7 +30,7 @@ async fn listen_with_login(
     let addr = listener.local_addr().unwrap();
     let key = Arc::new(ServerKey::generate().unwrap());
     let public = key.public();
-    let state = Tailnet::start(pool.clone(), Default::default(), None)
+    let state = Tailnet::start(pool.clone(), Default::default(), None, None)
         .await
         .unwrap();
     tokio::spawn(
@@ -40,6 +40,7 @@ async fn listen_with_login(
             key,
             relays: Default::default(),
             policy: None,
+            key_days: None,
             login_url: login.map(str::to_owned),
         }
         .run(state, pool.clone(), capacity),
@@ -906,6 +907,67 @@ async fn approval_binds_both_keys_and_retries_without_another_node(pool: PgPool)
     let retry = client(endpoint, 1).await;
     assert_eq!(register(&retry, req, ok).await, first);
     assert_eq!(store::load_nodes(&pool).await?.len(), 1);
+    Ok(())
+}
+
+#[sqlx::test]
+async fn an_expired_key_loses_its_stream_and_relay_until_approved_for_its_owner(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen_with_login(&pool, MAX_CONNECTIONS, Some("https://local/login/")).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let b = join(&pool, endpoint, 2, "alice").await;
+    let mut stream = maps(&b, 2).await;
+    let old = read_map(&mut stream).await;
+    sqlx::raw_sql(
+        "UPDATE tailnet_nodes SET key_expires_at = now() WHERE id = 2;
+         SELECT pg_notify('tailnet_removed', '')",
+    )
+    .execute(&pool)
+    .await?;
+    while let Some(chunk) = timeout(Duration::from_secs(5), stream.data()).await? {
+        chunk?;
+    }
+    let relay = json!({"NodePublic":NodeKey([2;32])}).to_string();
+    verify(endpoint.0, relay, false).await;
+    let map = json!({"NodeKey":NodeKey([2;32]), "Stream":true});
+    assert_eq!(
+        post(&b, MAP, serde_json::to_vec(&map)?).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let ok = StatusCode::OK;
+    let expired = json!({"NodeKey":NodeKey([2;32])});
+    assert_eq!(
+        register(&b, expired.clone(), ok).await,
+        json!({"NodeKeyExpired":true})
+    );
+    register(&a, expired, StatusCode::NOT_FOUND).await;
+    let mut req = json!({"NodeKey":NodeKey([3;32]), "OldNodeKey":NodeKey([2;32])});
+    let mut link = register(&b, req.clone(), ok).await["AuthURL"].clone();
+    for user in ["bob", "alice"] {
+        let id = link
+            .as_str()
+            .and_then(|url| url.strip_prefix("https://local/login/"));
+        assert!(
+            store::approve(&pool, id.context("missing link")?, user)
+                .await?
+                .is_some()
+        );
+        req["Followup"] = link.clone();
+        let reply = register(&b, req.clone(), ok).await;
+        if user == "alice" {
+            assert_eq!(reply["Login"]["LoginName"], user);
+        } else {
+            assert_ne!(reply["AuthURL"], link);
+            link = reply["AuthURL"].clone();
+        }
+    }
+    let new = read_map(&mut maps(&b, 3).await).await;
+    for field in ["ID", "Name", "Addresses"] {
+        assert_eq!(new["Node"][field], old["Node"][field]);
+    }
+    assert_eq!(store::load_nodes(&pool).await?.len(), 2);
     Ok(())
 }
 

@@ -30,6 +30,7 @@ pub struct TailnetConfig {
     pub tls_key: Option<PathBuf>,
     pub relays: Option<PathBuf>,
     policy: Option<PathBuf>,
+    node_key_days: Option<i32>,
     #[serde(default)]
     login: Login,
 }
@@ -52,6 +53,14 @@ impl TailnetConfig {
         Policy::parse(&text)
             .map(Some)
             .with_context(|| format!("Invalid tailnet.policy {}", path.display()))
+    }
+
+    pub(super) fn node_key_days(&self) -> Result<Option<i32>> {
+        ensure!(
+            self.node_key_days.is_none_or(|n| (1..=3650).contains(&n)),
+            "Set tailnet.node_key_days to a number of days from 1 to 3650"
+        );
+        Ok(self.node_key_days)
     }
 
     pub fn login_url(&self) -> Option<String> {
@@ -276,6 +285,22 @@ mod tests {
         }
         fs::remove_file(path)?;
         Ok(())
+    }
+
+    #[test]
+    fn node_keys_last_forever_or_between_one_day_and_ten_years() {
+        let mut config = settings("http://localhost");
+        assert_eq!(config.node_key_days().unwrap(), None);
+        for (days, valid) in [
+            (-1, false),
+            (0, false),
+            (1, true),
+            (3650, true),
+            (3651, false),
+        ] {
+            config.node_key_days = Some(days);
+            assert_eq!(config.node_key_days().is_ok(), valid, "{days}");
+        }
     }
 
     #[test]
