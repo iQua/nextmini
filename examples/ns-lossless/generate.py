@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
-import sys
 from typing import Any
 
 
@@ -46,7 +45,7 @@ def parse_args() -> argparse.Namespace:
         "--peer-report-timeout-ms",
         type=int,
         default=15_000,
-        help="Sender timeout for receiver feedback after SourceDone.",
+        help="Legacy packet feedback timeout. Transfer streams ignore this setting.",
     )
     parser.add_argument(
         "--controller-addr",
@@ -198,26 +197,6 @@ def total_nodes(tree_count: int, receiver_count: int) -> int:
     return 1 + (tree_count * 2) + receiver_count
 
 
-def worker_feasibility(packet_processors: int, tree_ids: list[int]) -> dict[str, Any]:
-    max_tree_id = max(tree_ids)
-    required_minimum = max_tree_id + 2
-    feasible = packet_processors >= required_minimum
-    warning = None
-    if not feasible:
-        warning = (
-            "degraded ingress contract: num_packet_processors must be greater than "
-            f"max_tree_id + 1 ({max_tree_id + 1}); tree-visible steering may collapse "
-            "to SharedQueue"
-        )
-    return {
-        "num_packet_processors": packet_processors,
-        "max_tree_id": max_tree_id,
-        "required_minimum": required_minimum,
-        "feasible": feasible,
-        "warning": warning,
-    }
-
-
 def render_controller_config(args: argparse.Namespace) -> str:
     edges = ",\n    ".join(
         f"[{src}, {dst}]" for src, dst in topology_edges(args.trees, args.receivers)
@@ -347,17 +326,6 @@ def main() -> None:
             + "\n",
             encoding="utf-8",
         )
-        feasibility = worker_feasibility(
-            args.packet_processors,
-            [tree_id for tree_id, _ in IMPORTED_TOPOLOGY["trees"]],
-        )
-        (out_dir / "run-ledger.json").write_text(
-            json.dumps({"worker_feasibility": feasibility}, indent=2, sort_keys=True)
-            + "\n",
-            encoding="utf-8",
-        )
-        if feasibility["warning"] is not None:
-            print(f"WARNING: {feasibility['warning']}", file=sys.stderr)
 
     print(f"Wrote {out_dir / 'controller-config.toml'}")
     print(f"Wrote {out_dir / 'dataplane-config.toml'}")

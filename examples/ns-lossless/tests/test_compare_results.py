@@ -40,7 +40,7 @@ def complementary_solution() -> dict:
 
 
 class CompareResultsTests(unittest.TestCase):
-    def test_metrics_and_structured_log_counters_are_reported(self) -> None:
+    def test_metrics_and_per_tree_summaries_are_reported(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             for receiver in (4, 5):
@@ -51,8 +51,14 @@ class CompareResultsTests(unittest.TestCase):
                 )
             log = root / "dataplane.log"
             log.write_text(
-                "admitted_packets=7 stall_entries=2 "
-                "Child-scoped fan-out dispatcher statistics\n",
+                "admitted_packets=7 stall_entries=2\n"
+                "INFO Lossless transfer tree node_id=1 transfer=53 tree=2 records=17 "
+                "extra_symbols=3 seconds_without_room=0.125\n"
+                "INFO Lossless transfer tree node_id=1 transfer=53 tree=4 records=9 "
+                "extra_symbols=0 seconds_without_room=1.3e-5\n"
+                "INFO Lossless transfer tree \x1b[2mnode_id\x1b[0m=1 transfer=54 tree=2 records=2 "
+                "extra_symbols=0 seconds_without_room=0.0\n"
+                "INFO Lossless transfer tree node_id=1 transfer=54 tree=7 records=\n",
                 encoding="utf-8",
             )
 
@@ -61,8 +67,38 @@ class CompareResultsTests(unittest.TestCase):
         self.assertAlmostEqual(report["min_receiver_achieved_mbit"], 1.0)
         self.assertAlmostEqual(report["pi_star_mbit"], 0.2)
         self.assertAlmostEqual(report["achieved_to_pi_star"], 5.0)
-        self.assertEqual(report["log_counters"]["maxima"]["admitted_packets"], 7)
-        self.assertEqual(report["log_counters"]["event_counts"]["fanout_statistics"], 1)
+        self.assertEqual(
+            report["log_counters"]["trees"],
+            [
+                dict(
+                    node_id=1,
+                    transfer=53,
+                    tree=2,
+                    records=17,
+                    extra_symbols=3,
+                    seconds_without_room=0.125,
+                ),
+                dict(
+                    node_id=1,
+                    transfer=53,
+                    tree=4,
+                    records=9,
+                    extra_symbols=0,
+                    seconds_without_room=1.3e-5,
+                ),
+                dict(
+                    node_id=1,
+                    transfer=54,
+                    tree=2,
+                    records=2,
+                    extra_symbols=0,
+                    seconds_without_room=0.0,
+                ),
+            ],
+        )
+        self.assertEqual(
+            compare_results.collect_log_counters([]), {"files": [], "trees": []}
+        )
 
 
 if __name__ == "__main__":

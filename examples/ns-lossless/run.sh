@@ -60,10 +60,10 @@ Options:
   --payload-size N           Custom run payload size bytes (default: 262144).
   --synthetic-payload        Use deterministic in-dataplane payload generation and skip large artifact files.
   --receive-timeout-ms N     Session completion timeout in ms (default: 120000).
-  --peer-report-timeout-ms N Sender feedback timeout after SourceDone in ms (default: 15000).
-  --packet-processors N      Dataplane packet processor lanes (default: 1).
+  --peer-report-timeout-ms N Legacy packet feedback timeout in ms. Streams ignore it.
+  --packet-processors N      Packet processors (default: 1). One suffices for any tree count.
   --channel-capacity N       Dataplane channel capacity (default: 2048).
-  --queue-capacity N         Dataplane queue capacity (default: 2048).
+  --queue-capacity N         Packet queue capacity (default: 2048). Streams use queue_records.
   --tc-profile PROFILE       Namespace traffic-control profile: none | tree-skew | solution-edge-rates | solution-two-edge-rates (default: none).
   --tc-target TARGET         Tree node to shape for tree-skew: relay-a | relay-b (default: relay-b).
   --tc-slow-rate-mbit N      Rate limit for shaped tree veths in Mbit/s (default: 100).

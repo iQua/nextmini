@@ -160,7 +160,7 @@ def main() -> None:
             "125000",
             "--synthetic-payload",
             "--packet-processors",
-            str(tree_count + 1),
+            "1",
             "--out-dir",
             str(generated),
         )
@@ -194,13 +194,13 @@ def main() -> None:
         )
 
         final_ledger = json.loads(ledger.read_text(encoding="utf-8"))
-        expected_sections = {"worker_feasibility", "laminarity", "benchmark_comparison"}
+        expected_sections = {"laminarity", "benchmark_comparison"}
         if not expected_sections <= final_ledger.keys():
             raise RuntimeError(
                 f"smoke ledger missing sections: {expected_sections - final_ledger.keys()}"
             )
-        if not final_ledger["worker_feasibility"]["feasible"]:
-            raise RuntimeError("smoke worker contract was unexpectedly degraded")
+        if "worker_feasibility" in final_ledger:
+            raise RuntimeError("unexpected packet worker contract in transfer ledger")
         print(
             json.dumps(
                 {
