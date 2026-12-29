@@ -21,15 +21,17 @@ def received_sizes(receiver, lossless):
     if not lossless:
         return sorted(map(int, re.findall(r"User-space TCP server received (\d+) bytes", log)))
 
-    # A failed lossless sender can report a finish too. Check the receiver itself.
-    sizes = dict(
-        re.findall(r"Lossless receiver installed manifest .*?session_id=(\d+).*?total_bytes=(\d+)", log)
-    )
-    completed = re.findall(
-        r"Lossless receiver entered passive-complete state .*?session_id=(\d+).*?object_complete=true",
-        log,
-    )
-    return sorted(int(sizes[session]) for session in completed)
+    return sorted(map(int, re.findall(r"Lossless transfer received .*?total_bytes=(\d+)", log)))
+
+
+def test_udp_refuses_lossless_flows_and_different_weights_warn_once():
+    with Nextmini("udp", flow_transport="lossless_unicast") as net:
+        net.query("INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes, flow_weight) "
+                  "VALUES (1,2,'bytes',100,1), (1,2,'bytes',100,2), (1,2,'bytes',100,3)")
+        src = net.nodes[0]
+        src.wait_for(lambda: src.logs().count("Lossless transfers cannot use UDP") == 3, "three UDP errors")
+        assert net.controller.logs().count("Lossless transfers ignore different flow weights") == 1
+        assert net.query("SELECT count(*) FROM flows WHERE is_finished OR finish_time IS NOT NULL") == "0"
 
 
 def exercise_flows(net):

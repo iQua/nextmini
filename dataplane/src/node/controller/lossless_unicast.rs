@@ -3,20 +3,18 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use bytes::Bytes;
-use tracing::{debug, warn};
+use tracing::{error, info, warn};
 
-use nextmini_messages::{Flow, FlowLen, TokenBucketSpec};
+use nextmini_messages::{Flow, FlowLen, Protocol, TokenBucketSpec};
 
 use crate::node::config::LocalConfig;
+use crate::node::connector::ConnectorMessage;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
-use crate::node::session::api::{LosslessRuntimeHandle, SessionId, SessionOutcome};
-use crate::node::session::runtime::{
-    ReceiverRequest, SenderRequest, SessionConfig, TransportRoute,
-};
-use crate::node::{FlowId, NodeId, NodeIdExt};
+use crate::node::session::api::SessionId;
+use crate::node::transfer::{self, Options};
+use crate::node::{FlowId, NodeIdExt};
 
 /// Manages controller-assigned lossless unicast flows on a dataplane node.
 #[derive(Clone)]
@@ -24,192 +22,87 @@ pub struct LosslessUnicastFlowManager {
     cfg: LocalConfig,
     processors: ProcessorHandle,
     flowstats: FlowStatsReporterHandle,
-    lossless_runtime: LosslessRuntimeHandle,
 }
 
 impl LosslessUnicastFlowManager {
-    /// Construct a flow manager backed by the shared lossless runtime.
     pub fn new(
         cfg: LocalConfig,
         processors: ProcessorHandle,
         flowstats: FlowStatsReporterHandle,
-        lossless_runtime: LosslessRuntimeHandle,
     ) -> Self {
         Self {
             cfg,
             processors,
             flowstats,
-            lossless_runtime,
         }
     }
 
-    /// Install controller-assigned flows that involve the local node.
-    pub fn add_flows(&self, flows: Vec<Flow>) {
+    /// Both ends receive the same Flow, including its controller ID and length.
+    pub async fn add_flows(&self, flows: Vec<Flow>) {
+        let connector = self.processors.connector_message_sender();
         for flow in flows {
-            let session_id = session_id_for_flow(&flow);
-
-            // Spin up whichever side matches the local node.
-            if flow.src_node_id == self.cfg.node_id {
-                self.run_sender_flow(flow.clone(), session_id);
+            let Some(total) = flow_bytes(&flow).filter(|n| *n > 0) else {
+                continue;
+            };
+            let key = session_id_for_flow(&flow);
+            let sender = flow.src_node_id == self.cfg.node_id;
+            if self.cfg.protocol == Protocol::Udp {
+                if sender {
+                    let controller_id = flow.controller_id;
+                    error!(controller_id, "Lossless transfers cannot use UDP");
+                }
+                continue;
             }
             if flow.dst_node_id == self.cfg.node_id {
-                self.run_receiver_flow(flow, session_id);
+                let request = ConnectorMessage::ExpectTransfer(key, total);
+                if connector.send(request).await.is_err() {
+                    error!(key, "Receiver connector stopped");
+                }
+            }
+            if sender {
+                self.run_sender_flow(flow, key, total);
             }
         }
     }
 
-    /// Start the sender side of one controller-assigned lossless flow.
-    fn run_sender_flow(&self, flow: Flow, session_id: SessionId) {
-        // The controller might hand us duration-based flows that do not resolve
-        // to a byte count; we skip those early so we do not start half-baked
-        // sessions.
-        let Some(total_bytes) = flow_bytes(&flow) else {
-            return;
-        };
-        if total_bytes == 0 {
-            warn!("LosslessUnicastFlow: sender received zero-byte flow; skipping");
-            return;
-        }
-
+    fn run_sender_flow(&self, flow: Flow, key: u64, total: u64) {
         let cfg = self.cfg.clone();
         let processors = self.processors.clone();
         let flowstats = self.flowstats.clone();
-        let lossless_runtime = self.lossless_runtime.clone();
 
         tokio::spawn(async move {
-            let runtime_config = cfg.lossless_runtime_config.clone();
-            let src_ip =
-                (cfg.node_id as NodeId).ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
-            let dst_ip =
-                (flow.dst_node_id as NodeId).ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
-            let data_bucket =
-                bucket_from_flow_rate(flow.flow_spec.flow_rate, &runtime_config.data_bucket);
-            let flow_id = flow_id_for_unicast(&cfg, &flow, session_id);
-
-            if let Some(route_id) = flow.route_id {
-                processors.pin_route_for_flow(flow_id, route_id);
-            }
-
-            // We currently inject a fixed pattern; higher-level APIs fill the
-            // buffer before the flow is scheduled. Build the exact payload here
-            // so the session sender remains a straightforward block slicer.
-            let Ok(source_len) = usize::try_from(total_bytes) else {
-                warn!(
-                    flow_id = flow_id,
-                    total_bytes, "LosslessUnicastFlow: flow too large for explicit source buffer"
-                );
-                return;
-            };
-            let source_buffer = Bytes::from(vec![0xAAu8; source_len]);
-
-            let session = SessionConfig {
-                session_id,
-                block_size: runtime_config.default_block_size,
-            };
-            let route = TransportRoute { src_ip, dst_ip };
-
-            let sender_cfg = SenderRequest {
-                session,
-                route,
-                pacing: data_bucket,
-                receiver_ids: vec![flow.dst_node_id],
-                total_bytes,
-                source_buffer,
-                ready_grace_ms: runtime_config.ready_grace_ms,
-                peer_report_timeout_ms: runtime_config.peer_report_timeout_ms,
-            };
-
-            if let Some(weight) = flow.flow_spec.flow_weight {
-                // Update the processor scheduler before any packets leave the
-                // node so the control plane's prioritization takes effect
-                // immediately.
-                processors.set_flow_weight(flow_id, weight);
-            }
-
-            let mut session = match lossless_runtime.start_sender(sender_cfg).await {
-                Ok(session) => session,
-                Err(err) => {
-                    warn!(
-                        flow_id = flow_id,
-                        reason = %err,
-                        "LosslessUnicastFlow: sender start rejected by runtime preflight"
-                    );
-                    return;
-                }
-            };
-            let session_id = session.id();
-
+            let flow_id = flow_id_for_unicast(&cfg, &flow, rand::random());
+            let dst = flow.dst_node_id;
             if let Some(controller_id) = flow.controller_id {
                 flowstats.report_user_flow_start(flow_id, controller_id);
-            } else {
-                warn!(
-                    "LosslessUnicastFlow: flow {:?}->{:?} missing controller_id; start not reported",
-                    flow.src_node_id, flow.dst_node_id
-                );
             }
-
-            let outcome = session.wait().await;
-            match outcome {
-                SessionOutcome::Completed => {
+            info!(%flow_id, dst, total, "Lossless sender started");
+            let send = async {
+                let (open, mut next) =
+                    transfer::route(&processors, flow_id, flow.route_id, key, total).await?;
+                let rate = flow.flow_spec.flow_rate;
+                let default = &cfg.lossless_runtime_config.data_bucket;
+                for (peer, _) in &mut next {
+                    peer.pacing = bucket_from_flow_rate(rate, default);
+                }
+                transfer::send(open, next, Options::new(&cfg))
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            match send.await {
+                Ok(outcome) if outcome.lost.is_empty() => {
                     flowstats.report_flow_finished(flow_id, flow.controller_id);
-                    debug!(session_id, "LosslessUnicastFlow: sender finished");
                 }
-                SessionOutcome::Aborted => flowstats.forget_user_flow(flow_id),
+                failure => {
+                    flowstats.forget_user_flow(flow_id);
+                    warn!(%flow_id, dst, ?failure, "Lossless transfer failed");
+                }
             }
-        });
-    }
-
-    /// Start the receiver side of one controller-assigned lossless flow.
-    fn run_receiver_flow(&self, flow: Flow, session_id: SessionId) {
-        let Some(_total_bytes) = flow_bytes(&flow) else {
-            return;
-        };
-        if _total_bytes == 0 {
-            warn!("LosslessUnicastFlow: receiver received zero-byte flow; skipping");
-            return;
-        }
-
-        let cfg = self.cfg.clone();
-        let lossless_runtime = self.lossless_runtime.clone();
-
-        tokio::spawn(async move {
-            let src_ip =
-                (cfg.node_id as NodeId).ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
-            let dst_ip =
-                (flow.src_node_id as NodeId).ip_addr(cfg.user_space_base_addr, cfg.local_netmask);
-            let route = TransportRoute { src_ip, dst_ip };
-
-            let receiver_cfg = ReceiverRequest {
-                session_id,
-                route,
-                local_node_id: cfg.node_id,
-                sink_buffer: None,
-                sink_file: None,
-                progress: None,
-            };
-
-            // Register receiver directly with the pre-computed session_id.
-            // Both sender and receiver compute the same session_id from Flow fields,
-            // so packets will be routed correctly.
-            let mut session = match lossless_runtime.start_receiver(receiver_cfg).await {
-                Ok(session) => session,
-                Err(err) => {
-                    warn!(
-                        session_id,
-                        reason = %err,
-                        "LosslessUnicastFlow: receiver start rejected by runtime"
-                    );
-                    return;
-                }
-            };
-            let _ = session.wait().await;
         });
     }
 }
 
-/// Generates a deterministic session ID from Flow fields.
-/// Both sender and receiver compute the same session_id, enabling direct matching
-/// without needing the pending receiver mechanism.
+/// The receiver key is stable. Each new send chooses a fresh transfer number.
 fn session_id_for_flow(flow: &Flow) -> SessionId {
     let mut hasher = DefaultHasher::new();
     flow.controller_id.hash(&mut hasher);
@@ -301,10 +194,10 @@ mod tests {
         cfg.node_id = flow.src_node_id;
         cfg.num_packet_processors = 1;
         let processors = ProcessorHandle::new(cfg.clone());
-        let runtime = LosslessRuntimeHandle::new(processors.clone(), Default::default());
-        runtime.set_topology_ready(true).await;
         let stats = FlowStatsReporterHandle::new(controller, cfg.clone());
-        LosslessUnicastFlowManager::new(cfg, processors, stats, runtime).add_flows(vec![flow]);
+        LosslessUnicastFlowManager::new(cfg, processors, stats)
+            .add_flows(vec![flow])
+            .await;
         assert!(matches!(reports.recv().await, Some(UserFlowStart { .. })));
         let next = timeout(Duration::from_secs(17), reports.recv()).await;
         assert!(next.is_err());

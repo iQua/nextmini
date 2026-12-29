@@ -174,12 +174,8 @@ impl ControllerToDataplaneReceiver {
         let processors = controller.processors.clone();
         let user_space_client =
             UserSpaceFlows::new(config.clone(), processors.clone(), flowstats.clone());
-        let lossless_unicast = LosslessUnicastFlowManager::new(
-            config.clone(),
-            processors.clone(),
-            flowstats,
-            lossless_runtime.clone(),
-        );
+        let lossless_unicast =
+            LosslessUnicastFlowManager::new(config.clone(), processors.clone(), flowstats);
         let (local_event_sender, local_event_receiver) = mpsc::unbounded_channel();
         Self {
             #[cfg(feature = "python-extension")]
@@ -328,7 +324,7 @@ impl ControllerToDataplaneReceiver {
                             lossless_flows.len(),
                             self.config.node_id
                         );
-                        self.lossless_unicast.add_flows(lossless_flows);
+                        self.lossless_unicast.add_flows(lossless_flows).await;
                     } else {
                         info!(
                             "Deferring {} lossless unicast flows on node {} until the topology is ready.",
@@ -761,7 +757,7 @@ impl ControllerToDataplaneReceiver {
         }
     }
 
-    fn flush_pending_lossless_flows(&mut self) {
+    async fn flush_pending_lossless_flows(&mut self) {
         if !self.pending_lossless_flows.is_empty() {
             let pending = std::mem::take(&mut self.pending_lossless_flows);
 
@@ -771,7 +767,7 @@ impl ControllerToDataplaneReceiver {
                 pending.len()
             );
 
-            self.lossless_unicast.add_flows(pending);
+            self.lossless_unicast.add_flows(pending).await;
         }
     }
 
@@ -833,7 +829,7 @@ impl ControllerToDataplaneReceiver {
             "Publishing topology-ready to lossless runtime"
         );
         self.lossless_runtime.set_topology_ready(true).await;
-        self.flush_pending_lossless_flows();
+        self.flush_pending_lossless_flows().await;
     }
 
     async fn deactivate_lossless_topology(&mut self) {

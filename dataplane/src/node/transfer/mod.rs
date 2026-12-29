@@ -1,5 +1,4 @@
 //! A transfer owns its streams for the lifetime of one path.
-#![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod actor;
 mod link;
@@ -113,6 +112,14 @@ impl Default for Options {
 }
 
 impl Options {
+    pub fn new(cfg: &crate::node::config::LocalConfig) -> Self {
+        Self {
+            quic: cfg.protocol == nextmini_messages::Protocol::Quic,
+            ready: Duration::from_millis(cfg.lossless_runtime_config.ready_grace_ms),
+            ..Default::default()
+        }
+    }
+
     fn check(self, open: Opening) -> io::Result<()> {
         open.check()?;
         if open.symbols != 1

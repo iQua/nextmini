@@ -43,6 +43,7 @@ impl Limiter {
 pub(crate) struct Peer {
     pub id: u32,
     pub rate: Option<Grants>,
+    pub pacing: Option<TokenBucketSpec>,
     pub metrics: Option<(usize, ControllerReporterHandle)>,
 }
 
@@ -95,6 +96,7 @@ impl Hop {
                     open.total
                 };
                 let mut read = 0;
+                let mut pacing = target.pacing.map(TokenBucket::new);
                 while let Some(record) = queue.recv().await {
                     let end = sent + record.bytes.len() as u64;
                     if end > read + limit {
@@ -105,6 +107,9 @@ impl Hop {
                         if read > sent {
                             return Err(ErrorKind::InvalidData.into());
                         }
+                    }
+                    if let Some(bucket) = &mut pacing {
+                        bucket.wait_for_record(record.bytes.len()).await?;
                     }
                     if let Some(rate) = &target.rate {
                         let (grant, ready) = oneshot::channel();

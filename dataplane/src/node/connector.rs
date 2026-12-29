@@ -44,6 +44,7 @@ pub enum ConnectorMessage {
     ConnectTcpMaxClient(Box<TcpMaxClient>),
     InboundMaxRequest(FlowId, Option<(Header, u8)>, TcpStream),
     InboundTransfer(Opening, NetworkStream),
+    ExpectTransfer(u64, u64),
     RouteTransfer(
         FlowId,
         Option<usize>,
@@ -113,10 +114,7 @@ impl Connector {
             tcp_max_client: None,
             backpressure: config.channel_backpressure,
             quic: config.quic.clone(),
-            options: Options {
-                quic: config.protocol == nextmini_messages::Protocol::Quic,
-                ..Default::default()
-            },
+            options: Options::new(&config),
             transfers: Actor::new(config.node_id as u32),
             routing_table: RoutingTable::new(config),
             node_addresses: AHashMap::new(),
@@ -182,6 +180,16 @@ impl Connector {
             }
             ConnectorMessage::RouteTransfer(id, pin, reply) => {
                 let _ = reply.send(self.route_transfer(id, pin));
+            }
+            ConnectorMessage::ExpectTransfer(key, total_bytes) => {
+                let actor = self.transfers.clone();
+                tokio::spawn(async move {
+                    if let Ok(end) = actor.register(key, total_bytes, tokio::io::sink()).await
+                        && let Ok(Ok(transfer)) = end.await
+                    {
+                        info!(transfer, total_bytes, "Lossless transfer received");
+                    }
+                });
             }
             ConnectorMessage::InboundTransfer(open, stream) => {
                 let id = self.routing_table.local_id;
@@ -274,6 +282,7 @@ impl Connector {
                 };
                 let peer = Peer {
                     id: id as u32,
+                    pacing: None,
                     rate: self.limits.get(&id).map(|limit| limit.grants.clone()),
                     metrics: self.metrics.clone(),
                 };
