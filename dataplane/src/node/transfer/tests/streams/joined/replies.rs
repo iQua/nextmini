@@ -103,3 +103,67 @@ async fn a_parent_that_never_ends_the_stream_holds_a_finished_receiver_only_unti
     node.await.unwrap().unwrap();
     assert_eq!(start.elapsed(), Options::default().silence);
 }
+
+#[tokio::test]
+async fn a_burst_of_missing_answers_does_not_stop_a_relay_or_its_other_receiver() {
+    let mut open = group_opening();
+    open.symbols = 8;
+    let opts = Options::default();
+    let src = Bytes::from_iter((0..open.total).map(|n| (n % 251) as u8));
+    let blocks = BlockSource::new(src.clone(), open.total);
+    let (link, accept) = hop(1, 2, false).await;
+    let (routes, stop) = (vec![(open, to(2, link))], std::future::pending::<()>());
+    let send = transfer::striped::send(routes, &[3, 4], opts, blocks, &[], None, stop);
+    let send = tokio::spawn(send);
+    let (got, (read, mut up)) = incoming(accept).await;
+    let (answers, mut held) = duplex(64);
+    let (three, mut leaf) = pipe(1024);
+    let (four, (mut input, mut hostile)) = pipe(1024);
+    let next = std::future::ready(Ok(vec![(peer(3), three), (peer(4), four)]));
+    tokio::spawn(transfer::forward(2, got, (read, answers), next, opts, None));
+    let (actor, (sink, mut file)) = (Actor::new(3), duplex(1024));
+    let done = actor.register(open.key, open.total, sink).await.unwrap();
+    let got = Opening::read(&mut leaf.0, SECOND).await.unwrap();
+    tokio::spawn(actor.receive(got, leaf, opts));
+    Answer::Ready(4).write(&mut hostile).await.unwrap();
+    // Pass on the two Ready answers and nothing else until the burst is over.
+    let mut ready = (&mut held).take(26);
+    tokio::io::copy(&mut ready, &mut up).await.unwrap();
+    Opening::read(&mut input, SECOND).await.unwrap();
+    assert!(Record::read(&mut input, open).await.unwrap().includes(4));
+    for _ in 0..5000 {
+        let missing = Answer::Missing(4, 1, vec![]);
+        missing.write(&mut hostile).await.unwrap();
+    }
+    Answer::Lost(4).write(&mut hostile).await.unwrap();
+    tokio::spawn(async move {
+        tokio::io::copy(&mut held, &mut up).await.unwrap();
+        up.shutdown().await
+    });
+    let mut bytes = vec![];
+    file.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, src);
+    assert!(done.await.unwrap().is_ok());
+    assert_eq!(send.await.unwrap().unwrap(), outcome(&[3], &[4]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relay_passes_on_four_missing_answers_per_marker_while_there_is_room() {
+    let (link, (_read, mut write)) = pipe(1024);
+    let (parent, mut up) = mpsc::channel(24);
+    let (to, tx) = (to(2, link), Some(parent.clone()));
+    let mut tree = transfer::Tree::new(coded(), to, Options::default(), tx);
+    tree.ready.insert(2, 0);
+    tree.start(coded());
+    for (used, passed) in [(0, 4), (0, 4), (7, 0)] {
+        (0..used).for_each(|_| parent.try_send(Answer::Here(3, 0)).unwrap());
+        for _ in 0..6 {
+            let answer = Answer::Missing(2, 1, vec![]);
+            answer.write(&mut write).await.unwrap();
+            tree.answer(|_| true).await.unwrap();
+        }
+        assert_eq!(up.len(), used + passed);
+        while up.try_recv().is_ok() {}
+        tree.send(data_mark(1)).await.unwrap();
+    }
+}

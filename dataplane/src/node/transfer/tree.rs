@@ -212,6 +212,8 @@ pub(super) struct Tree {
     events: mpsc::Receiver<Event>,
     parent: Option<mpsc::Sender<Answer>>,
     pub ready: BTreeMap<u32, usize>,
+    // Missing answers passed on for each receiver since the last round marker.
+    asked: BTreeMap<u32, u8>,
     pub done: BTreeSet<u32>,
     pub local: bool,
     pub started: bool,
@@ -240,6 +242,7 @@ impl Tree {
             events,
             parent,
             ready: BTreeMap::new(),
+            asked: BTreeMap::new(),
             done: BTreeSet::new(),
             local: false,
             started: false,
@@ -333,10 +336,16 @@ impl Tree {
             Some(msg @ Answer::Missing(node, ..))
                 if self.started && self.ready.get(&node) == Some(&i) =>
             {
-                if self.parent.is_none() {
+                let Some(tx) = &self.parent else {
                     return Ok(Some(msg));
+                };
+                // A receiver answers each round once, on every path. Drop what
+                // exceeds that or needs the space kept for final answers.
+                let asked = self.asked.entry(node).or_default();
+                if *asked < 4 && tx.capacity() > self.ready.len() + 16 {
+                    *asked += 1;
+                    let _ = report(tx, msg);
                 }
-                self.notify(msg)?;
                 return Ok(None);
             }
             Some(Answer::Done(node))
@@ -403,6 +412,9 @@ impl Tree {
     }
 
     pub async fn send(&mut self, record: Record) -> io::Result<()> {
+        if record.block == u32::MAX {
+            self.asked.clear();
+        }
         for i in 0..self.hops.len() {
             let Some(hop) = &self.hops[i] else {
                 continue;
