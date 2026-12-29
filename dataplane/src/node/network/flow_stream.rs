@@ -51,7 +51,8 @@ fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits> {
     // s2n batches MAX_STREAMS and MAX_DATA updates in tenths. Without spare
     // credit, 127 stalled streams can strand the last one or its replacement.
     // The dialer's local QUIC limit still enforces the exact concurrency cap.
-    let credit = |n: u64| n + n / 8;
+    // All the listener's streams can be full. Finished ones count until read.
+    let credit = |n: u64| n + n.div_ceil(8);
     Ok(Limits::default()
         .with_max_open_local_bidirectional_streams(local)?
         .with_max_open_remote_bidirectional_streams(credit(remote))?
@@ -60,7 +61,7 @@ fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits> {
         .with_max_send_buffer_size(window)?
         .with_bidirectional_local_data_window(window.into())?
         .with_bidirectional_remote_data_window(window.into())?
-        .with_data_window(u64::from(window) * credit(local.max(remote)))?
+        .with_data_window(u64::from(window) * credit(credit(local.max(remote))))?
         // The first ping after a packet can restart the 30 s idle timer once.
         // Waiting the default 22.5 s to ping can hide a dead relay for 52.5 s.
         .with_max_keep_alive_period(Duration::from_secs(3))?
@@ -660,7 +661,7 @@ mod tests {
         for (local, remote) in [(0, MAX_FLOWS), (MAX_FLOWS, 0)] {
             let flow = limits(FLOW_WINDOW, local, remote).unwrap();
             let advertised = flow.advertised_flow_control_limits();
-            assert_eq!(advertised.max_data.as_u64(), 72 * 1024 * 1024);
+            assert_eq!(advertised.max_data.as_u64(), 81 * 1024 * 1024);
             let streams = flow.stream_limits();
             assert_eq!(
                 streams.max_open_local_bidirectional_streams,
@@ -1601,6 +1602,16 @@ mod tests {
         let mut stalled = Vec::new();
         let window = Bytes::from(vec![7; FLOW_WINDOW as usize]);
         timeout(Duration::from_secs(45), async {
+            // Finished at the dialer, but unread at the listener, where they still hold credit.
+            for _ in 0..16 {
+                let (mut answer, mut sender) = stream(&link).await.split();
+                sender.send(window.clone()).await.unwrap();
+                let mut recv = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+                recv.finish().unwrap();
+                sender.close().await.unwrap();
+                assert!(answer.receive().await.unwrap().is_none());
+                stalled.push((sender, recv, answer));
+            }
             for _ in 1..MAX_FLOWS {
                 let (answer, mut sender) = stream(&link).await.split();
                 sender.send(window.clone()).await.unwrap();

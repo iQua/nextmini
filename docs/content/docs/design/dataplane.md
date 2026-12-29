@@ -177,7 +177,7 @@ The first node terminates the application's TCP connection and selects the path.
 
 The proxy waits for the result of the last node's TCP connection attempt before replying. The last node has 5 seconds to connect. Each upstream node allows 10 seconds in total to obtain a connection and stream and receive the reply. SOCKS5 reports success as `00`, a refusal as `05`, an unreachable next hop or missing route as `04`, a disallowed destination as `02` and a timeout or other failure as `01`. While the controller replaces a route, a new connection can get SOCKS5 code `04` and succeed on a second attempt once the nodes have the new route.
 
-Only the dialer opens streams. It can have 128 active flows per connection. A further flow waits for a slot within the same 10-second limit. QUIC batches credit updates, so the receiver allows 144 streams and 72 MiB per connection to keep the last flow moving when the other 127 stall.
+Only the dialer opens streams. It can have 128 active flows per connection. A further flow waits for a slot within the same 10-second limit. QUIC batches credit updates, so the receiver allows 144 streams and 81 MiB per connection to keep the last flow moving when the other 127 stall.
 
 Each direction has a 512 KiB send buffer and a 512 KiB receive window per hop. When a reader stalls, its stream stops accepting data once the buffers fill. One flow can send at most 512 KiB per round trip on a hop, about 84 Mbit/s at 50 ms.
 
