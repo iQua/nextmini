@@ -18,7 +18,7 @@ use nix::libc;
 use nix::sched::*;
 use nix::sys::mman::{MapFlags, ProtFlags, mmap_anonymous, munmap};
 use nix::sys::prctl;
-use nix::sys::signal::{SigSet, Signal, kill};
+use nix::sys::signal::{SigSet, Signal, kill, killpg};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd;
@@ -26,7 +26,8 @@ use nix::unistd::{ForkResult, Pid};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime;
-use tokio::time::{sleep, timeout};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use tracing::{error, info, warn};
 use url::Url;
 
@@ -261,14 +262,19 @@ impl NamespaceManager {
                 .mode(0o700)
                 .create(&program.directory)?;
         }
-        let mut children = HashMap::new();
+        let mut children = Children {
+            nodes: HashMap::new(),
+            group_cleanup: self.program.as_ref().map(|_| JoinSet::new()),
+        };
         let result = self.spawn_nodes(&rt, launcher, &shutdown, &mut network, &mut children);
         rt.block_on(async {
             stop_children(children).await;
             network.cleanup().await;
         });
-        if let Some(program) = &self.program {
-            fs::remove_dir_all(&program.directory)?;
+        if let Some(program) = &self.program
+            && let Err(e) = fs::remove_dir_all(&program.directory)
+        {
+            error!(path = ?program.directory, "Failed to remove namespace configs: {e}");
         }
         result
     }
@@ -279,7 +285,7 @@ impl NamespaceManager {
         launcher: Pid,
         shutdown: &AsyncFd<SignalFd>,
         network: &mut RunNetwork,
-        children: &mut HashMap<Pid, usize>,
+        children: &mut Children,
     ) -> Result<(), Box<dyn Error>> {
         const SHARD_SIZE: u32 = 1 << (32 - BRIDGE_SHARD_SUBNET);
         const MAX_NODES: u32 = SHARD_SIZE - BRIDGE_NODE_OFFSET - 2;
@@ -395,7 +401,11 @@ impl NamespaceManager {
                 program: self.program.as_ref(),
                 bridge_ip: bridge_ip.to_string(),
             })?;
-            children.insert(child, node_id);
+            children.nodes.insert(child, node_id);
+            if self.program.is_some() {
+                // The child cannot exec until we acknowledge its handshake.
+                unistd::setpgid(child, child)?;
+            }
             rt.block_on(network.join_veth_to_ns(peer, child.as_raw() as u32))?;
 
             let ready = rt.block_on(async {
@@ -412,16 +422,11 @@ impl NamespaceManager {
             }
             position += 1;
         }
-        let mode = if self.program.is_some() {
-            WaitFor::Programs
-        } else {
-            WaitFor::Nodes
-        };
         rt.block_on(async {
             tokio::select! {
                 biased;
                 result = shutdown.readable() => result.map(drop).map_err(Into::into),
-                result = wait_for_children(children, mode) => result.map_err(Into::into),
+                result = wait_for_children(children, None) => result.map_err(Into::into),
             }
         })
     }
@@ -493,62 +498,76 @@ fn signal_fd(signals: SigSet) -> io::Result<AsyncFd<SignalFd>> {
     unsafe { Ok(AsyncFd::register(fd)?) }
 }
 
-#[derive(PartialEq)]
-enum WaitFor {
-    Nodes,
-    Programs,
-    Shutdown,
+struct Children {
+    nodes: HashMap<Pid, usize>,
+    group_cleanup: Option<JoinSet<()>>,
 }
 
-async fn wait_for_children(children: &mut HashMap<Pid, usize>, mode: WaitFor) -> io::Result<()> {
+const GRACE: Duration = Duration::from_secs(2);
+
+async fn wait_for_children(children: &mut Children, shutdown: Option<Instant>) -> io::Result<()> {
     let mut failed = false;
     let exited = signal_fd(Signal::SIGCHLD.into())?;
     // A child may already have exited, and one SIGCHLD can cover several exits.
-    while !children.is_empty() {
-        match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+    while !children.nodes.is_empty() {
+        let (pid, success, reason) = match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {
                 let mut ready = exited.readable().await?;
                 if exited.get_ref().read_signal()?.is_none() {
                     ready.clear_ready();
                 }
+                continue;
             }
-            Ok(WaitStatus::Exited(pid, code)) => {
-                failed |= code != 0;
-                if let Some(node) = children.remove(&pid)
-                    && mode != WaitFor::Shutdown
-                    && (mode == WaitFor::Nodes || code != 0)
-                {
-                    warn!(%pid, "Namespace node {node} exited with code {code}");
-                }
-            }
-            Ok(WaitStatus::Signaled(pid, signal, _)) => {
-                failed = true;
-                if let Some(node) = children.remove(&pid)
-                    && mode != WaitFor::Shutdown
-                {
-                    warn!(%pid, "Namespace node {node} exited on signal {signal}");
-                }
-            }
+            Ok(WaitStatus::Exited(pid, code)) => (pid, code == 0, format!("with code {code}")),
+            Ok(WaitStatus::Signaled(pid, sig, _)) => (pid, false, format!("on signal {sig}")),
             Ok(_) | Err(Errno::EINTR) => continue,
             Err(e) => return Err(e.into()),
+        };
+        let Some(node) = children.nodes.remove(&pid) else {
+            continue;
+        };
+        failed |= !success;
+        if shutdown.is_none() && (!success || children.group_cleanup.is_none()) {
+            warn!(%pid, "Namespace node {node} exited {reason}");
+        }
+        // After shutdown's SIGTERM, signal 0 only checks whether the group still exists.
+        let signal = shutdown.is_none().then_some(Signal::SIGTERM);
+        if let Some(groups) = &mut children.group_cleanup
+            && killpg(pid, signal).is_ok()
+        {
+            let deadline = shutdown.unwrap_or_else(|| Instant::now() + GRACE);
+            groups.spawn(async move {
+                sleep_until(deadline).await;
+                let _ = killpg(pid, Signal::SIGKILL);
+            });
         }
     }
-    match mode {
-        WaitFor::Nodes => Err(io::Error::other("All namespace nodes exited")),
-        WaitFor::Programs if failed => Err(io::Error::other("A namespace program failed")),
+    match (shutdown, children.group_cleanup.is_some()) {
+        (None, false) => Err(io::Error::other("All namespace nodes exited")),
+        (None, true) if failed => Err(io::Error::other("A namespace program failed")),
         _ => Ok(()),
     }
 }
 
-async fn stop_children(mut children: HashMap<Pid, usize>) {
-    for &pid in children.keys() {
-        let _ = kill(pid, Signal::SIGTERM);
+async fn stop_children(mut children: Children) {
+    let programs = children.group_cleanup.is_some();
+    let signal = |pid, sig| {
+        if !programs || killpg(pid, sig).is_err() {
+            let _ = kill(pid, sig);
+        }
+    };
+    for &pid in children.nodes.keys() {
+        signal(pid, Signal::SIGTERM);
     }
-    let wait = wait_for_children(&mut children, WaitFor::Shutdown);
-    let _ = timeout(Duration::from_secs(2), wait).await;
-    for pid in children.into_keys() {
-        let _ = kill(pid, Signal::SIGKILL);
+    let deadline = Instant::now() + GRACE;
+    let wait = wait_for_children(&mut children, Some(deadline));
+    let _ = timeout_at(deadline, wait).await;
+    for pid in children.nodes.into_keys() {
+        signal(pid, Signal::SIGKILL);
         let _ = waitpid(pid, None);
+    }
+    if let Some(groups) = children.group_cleanup {
+        groups.join_all().await;
     }
 }
 

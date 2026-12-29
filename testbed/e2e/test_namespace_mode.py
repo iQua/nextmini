@@ -353,3 +353,40 @@ signal.pause()
         assert launcher.process.wait(timeout=5) == 0, launcher.logs()
         assert not directory.exists()
         assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
+
+
+def test_wrapper_children_are_stopped():
+    with Lab() as lab:
+        launcher = start_program(lab, sys.executable, "-c", """
+import os
+import signal
+from pathlib import Path
+
+node = os.environ["NEXTMINI_NODE_ID"]
+reader, writer = os.pipe()
+if os.fork():
+    os.read(reader, 1)
+else:
+    signal.alarm(20)
+    signal.signal(signal.SIGTERM, lambda *_: Path(f"term-{node}").touch())
+    Path(node).write_text(str(os.getpid()))
+    if node == "11":  # This wrapper exits on its own. The other waits for shutdown.
+        os.write(writer, b"1")
+    while True:
+        signal.pause()
+""", count=2)
+        paths = [lab.path / str(node) for node in (11, 12)]
+        launcher.wait_for(lambda: all(p.exists() and p.stat().st_size for p in paths), "wrapper children")
+        pids = [int(p.read_text()) for p in paths]
+        try:
+            launcher.wait_for(lambda: (lab.path / "term-11").exists(), "first wrapper cleanup", 5)
+            launcher.process.terminate()
+            assert launcher.process.wait(timeout=6) == 0, launcher.logs()
+            assert (lab.path / "term-12").exists()
+            until(lambda: all(not Path(f"/proc/{pid}").exists() for pid in pids), "wrapper cleanup", 1)
+        finally:
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
