@@ -395,6 +395,7 @@ where
         if !first.includes(node) {
             joined = None;
         }
+        let admitted = joined.is_some();
         let mut record = first;
         loop {
             if let Some(inbox) = &joined
@@ -416,6 +417,10 @@ where
                 return Err(ErrorKind::InvalidData.into());
             }
             record = next;
+        }
+        // Without a final answer to wait for, a stranger must not hold the socket.
+        if !admitted && tree.done.is_empty() {
+            return Ok(());
         }
         // Repairs can still arrive. TCP discards an answer in flight when a
         // socket closes on unread data. Let the writer send its last answers

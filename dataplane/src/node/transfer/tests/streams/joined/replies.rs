@@ -104,6 +104,20 @@ async fn a_parent_that_never_ends_the_stream_holds_a_finished_receiver_only_unti
     assert_eq!(start.elapsed(), Options::default().silence);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stream_for_other_receivers_ends_at_once_and_frees_its_socket() {
+    let open = coded();
+    let ((mut read, mut write), child) = pipe(128);
+    let start = Instant::now();
+    let node = tokio::spawn(Actor::new(2).receive(open, child, Options::default()));
+    let names = data(u32::MAX, 0, b"\0\0\0\x03");
+    names.write(&mut write).await.unwrap();
+    node.await.unwrap().unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(write.write_u8(0).await.is_err());
+    assert!(read.read_u8().await.is_err());
+}
+
 #[tokio::test]
 async fn a_burst_of_missing_answers_does_not_stop_a_relay_or_its_other_receiver() {
     let mut open = group_opening();
