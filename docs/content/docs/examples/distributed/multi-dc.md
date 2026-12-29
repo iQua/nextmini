@@ -3,7 +3,7 @@ title: "Multi-DC Swarm dataplane"
 description: "Run a controller on one host and five dataplane replicas in an existing Docker Swarm."
 ---
 
-The controller expects five nodes. The Swarm service uses task slots 1 through 5 as node IDs. The configured flow goes from node 1 to node 5. If you change the replica count, update `full_mesh_config.n_nodes` and the flow endpoints in `controller-config.toml` together.
+The controller expects five nodes. The Swarm service uses task slots 1 through 5 as node IDs. The configured flow goes from node 1 to node 5. It sends 10 GB at 1 MB/s, which takes almost three hours, and node 1 runs in [max mode](/docs/design/dataplane#max-mode). If you change the replica count, update `full_mesh_config.n_nodes` and the flow endpoints in `controller-config.toml` together.
 
 **Multi-host Swarm deployment and traffic were not run.** Use a dedicated Linux Swarm where the workers can access TUN and have the required network permissions. Place the same checkout at the same absolute path on each Swarm host for the bind mounts. Restrict access to the controller's TCP port 3000 to the lab network.
 
