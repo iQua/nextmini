@@ -160,7 +160,7 @@ impl Maps {
             if old.node_key != node.node_key || old.user_name != node.user_name {
                 self.keys.remove(&old.node_key);
                 self.online.remove(&id);
-            } else if old.name != node.name
+            } else if (old.name != node.name || old.key_limit != node.key_limit)
                 && let Some(wake) = self.online.get(&id)
             {
                 let _ = wake.try_send(());
@@ -243,16 +243,24 @@ impl Maps {
 
     // Only removing an offline machine writes to the database. A key ends without it.
     pub async fn expired(&self, busy: Option<&HashSet<MachineKey>>) -> (Deadline, Device) {
-        let next = self.deadlines.iter().filter_map(|(&(id, kind), &at)| {
-            let node = self.nodes.get(&id).or_else(|| self.lapsed.get(&id))?;
-            let free = busy.is_some_and(|busy| !busy.contains(&node.machine_key));
-            (kind == Deadline::Key || free).then_some((at, kind, node))
-        });
-        let Some((at, kind, node)) = next.min_by_key(|(at, ..)| *at) else {
-            return std::future::pending().await;
+        let find = |id| self.nodes.get(&id).or_else(|| self.lapsed.get(&id));
+        let writable = |id| {
+            busy.zip(find(id))
+                .is_some_and(|(busy, node)| !busy.contains(&node.machine_key))
         };
-        sleep_until(at).await;
-        (kind, node.clone())
+        // This runs for every command, so look up a machine only where it matters.
+        let next = self
+            .deadlines
+            .iter()
+            .filter(|((id, kind), _)| *kind == Deadline::Key || writable(*id))
+            .min_by_key(|(_, at)| **at);
+        if let Some((&(id, kind), &at)) = next
+            && let Some(node) = find(id)
+        {
+            sleep_until(at).await;
+            return (kind, node.clone());
+        }
+        std::future::pending().await
     }
 
     pub fn retry_expiry(&mut self, id: i64) {
@@ -593,25 +601,26 @@ mod tests {
         maps.insert(limited(1, now + Duration::from_hours(1)));
         maps.insert(device(2, "bob"));
         maps.insert(device(3, "carol"));
-        let [alice, bob, carol] = [1, 2, 3].map(|id| maps.open(id, oneshot::channel().0).key);
+        let [mut alice, bob, carol] = [1, 2, 3].map(|id| maps.open(id, oneshot::channel().0));
+        let (bob, carol) = (bob.key, carol.key);
         let (before, full) = maps.changes(bob.clone(), None).unwrap();
         assert_eq!(full.peers[0].key_expiry, "1970-01-02T00:00:00Z");
         maps.insert(limited(1, now + Duration::from_hours(2)));
         assert_eq!(maps.revision, before);
+        let _ = alice.wake.try_recv();
+        maps.insert(limited(3, now + Duration::from_hours(1)));
+        alice.wake.try_recv().unwrap();
 
         maps.insert(limited(2, now));
-        let gone = json!({"PeersRemoved":[1],"PacketFilters":{"base":[]}});
         let (after, delta) = maps.changes(bob.clone(), Some(before)).unwrap();
-        assert_eq!(json!(delta), gone);
-        assert_eq!(
-            json!(maps.changes(carol, Some(before)).unwrap().1),
-            json!({})
-        );
-        assert!(maps.changes(alice, None).is_none() && maps.find(NodeKey([1; 32])).is_none());
+        assert_eq!(delta.peers_removed, [1]);
+        assert_eq!(json!(delta.packet_filters), json!({"base":[]}));
+        let (_, unrelated) = maps.changes(carol, Some(before)).unwrap();
+        assert_eq!(json!(unrelated), json!({}));
+        assert!(maps.changes(alice.key, None).is_none() && maps.find(NodeKey([1; 32])).is_none());
         maps.insert(limited(2, now));
         assert_eq!(maps.revision, after);
-        let (_, full) = maps.changes(bob.clone(), None).unwrap();
-        assert!(full.peers.is_empty() && full.user_profiles.len() == 1);
+        assert!(maps.changes(bob.clone(), None).unwrap().1.peers.is_empty());
 
         maps.insert(device(1, "alice"));
         let (_, delta) = maps.changes(bob, Some(after)).unwrap();

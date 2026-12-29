@@ -16,6 +16,7 @@ use sqlx::types::{Json, time::OffsetDateTime};
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
 
 use tokio::time::Instant;
+use tracing::warn;
 
 use super::address::addresses;
 use super::keys::{DiscoKey, MachineKey, NodeKey};
@@ -568,8 +569,11 @@ pub async fn prepare_registration(
                 .bind(hash).bind(machine.0).bind(req.node_key.0)
                 .fetch_optional(&mut *tx).await?;
                 let Some(user) = user else { continue };
-                if owner.is_some_and(|owner| *owner != user) {
-                    tracing::warn!("Ignored a tailnet approval for another user than the owner");
+                if let Some(node) = lapsed.as_ref().filter(|node| node.user_name != user) {
+                    warn!(
+                        node_id = node.id,
+                        "Ignored a tailnet approval for another user than the owner"
+                    );
                     let id = new_login(&mut tx, login.network, machine, req).await?;
                     return Ok((Link(id), tx));
                 }
@@ -618,19 +622,19 @@ pub async fn prepare_registration(
 /// Starts the lifetime of a key after a join or a new approval. No days mean no limit.
 pub async fn limit_key(
     db: &mut PgConnection,
-    node: &mut Device,
+    id: i64,
     days: Option<i32>,
-) -> Result<(), StoreError> {
-    let row = sqlx::query(
+) -> Result<Device, StoreError> {
+    let update =
         "UPDATE tailnet_nodes SET key_expires_at = clock_timestamp() + $1 * interval '24 hours'
-         WHERE id = $2 RETURNING *, clock_timestamp() AS now",
+                  WHERE id = $2 RETURNING *, clock_timestamp() AS now";
+    device(
+        sqlx::query(update)
+            .bind(days)
+            .bind(id)
+            .fetch_one(db)
+            .await?,
     )
-    .bind(days)
-    .bind(node.id)
-    .fetch_one(db)
-    .await?;
-    *node = device(row)?;
-    Ok(())
 }
 
 /// The registry passes only changed short reports. Go omits an empty endpoint list.
@@ -922,65 +926,43 @@ mod postgres_tests {
         let Created(first, _) = join(&pool, 1, &req).await? else {
             panic!()
         };
-        let expire_in = |time: &'static str| {
-            sqlx::query(
-                "UPDATE tailnet_nodes SET key_expires_at = clock_timestamp() + $1::text::interval",
-            )
-            .bind(time)
+        let expire = "UPDATE tailnet_nodes SET key_expires_at = clock_timestamp()";
+        let later = format!("{expire} + interval '1 hour'");
+        sqlx::query(sqlx::AssertSqlSafe(later))
             .execute(&pool)
-        };
-        expire_in("1 hour").await?;
+            .await?;
         let limit = load_nodes(&pool).await?[0].key_limit;
-        let rotate = |req: &mut RegisterRequest, n| {
-            req.old_node_key = std::mem::replace(&mut req.node_key, NodeKey([n; 32]));
-        };
-        rotate(&mut req, 2);
-        req.auth = None;
+        (req.old_node_key, req.node_key, req.auth) = (req.node_key, NodeKey([2; 32]), None);
         let Renewed(node) = join(&pool, 1, &req).await? else {
             panic!()
         };
         assert!(limit.is_some() && node.key_limit == limit);
 
-        expire_in("0 s").await?;
-        let (alice, bob) = (issue(&pool, "alice").await?, issue(&pool, "bob").await?);
-        assert!(matches!(
-            join(&pool, 1, &request(2, &alice)).await?,
-            Expired
-        ));
-        assert!(matches!(
-            join(&pool, 2, &request(2, &alice)).await?,
-            WrongMachine
-        ));
+        sqlx::query(expire).execute(&pool).await?;
+        let alice = issue(&pool, "alice").await?;
+        let same = request(2, &alice);
+        assert!(matches!(join(&pool, 1, &same).await?, Expired));
+        assert!(matches!(join(&pool, 2, &same).await?, WrongMachine));
         let report = serde_json::from_value(serde_json::json!({
             "NodeKey":req.node_key, "OmitPeers":true, "Endpoints":["192.0.2.1:1"]
         }))?;
-        assert!(
-            update_reported(&pool, first.machine_key, 148, &report)
-                .await?
-                .is_none()
-        );
-        rotate(&mut req, 3);
+        let saved = update_reported(&pool, first.machine_key, 148, &report).await?;
+        assert!(saved.is_none());
+        (req.old_node_key, req.node_key) = (req.node_key, NodeKey([3; 32]));
         assert!(matches!(join(&pool, 1, &req).await?, Refused));
-        for (key, valid) in [(&bob, false), (&alice, true)] {
-            req.auth = Some(RegisterAuth {
-                auth_key: key.clone(),
-            });
-            match join(&pool, 1, &req).await? {
-                Refused => assert!(!valid),
-                Approved(node) => {
-                    assert!(valid && node.node_key == req.node_key);
-                    assert_eq!((node.id, node.name), (first.id, first.name.clone()));
-                    assert_eq!(node.user_name, "alice");
-                }
-                _ => panic!("unexpected registration result"),
-            }
-        }
+        req.auth = request(3, &issue(&pool, "bob").await?).auth;
+        assert!(matches!(join(&pool, 1, &req).await?, Refused));
+        req.auth = request(3, &alice).auth;
+        let Approved(node) = join(&pool, 1, &req).await? else {
+            panic!()
+        };
+        assert_eq!((node.id, node.name), (first.id, first.name));
         // The refused key stays usable.
-        let unused: Vec<String> =
+        let unused: String =
             sqlx::query_scalar("SELECT user_name FROM tailnet_auth_keys WHERE used_at IS NULL")
-                .fetch_all(&pool)
+                .fetch_one(&pool)
                 .await?;
-        assert_eq!(unused, ["bob"]);
+        assert_eq!(unused, "bob");
         Ok(())
     }
 

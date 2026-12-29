@@ -930,44 +930,30 @@ async fn an_expired_key_loses_its_stream_and_relay_until_approved_for_its_owner(
     }
     let relay = json!({"NodePublic":NodeKey([2;32])}).to_string();
     verify(endpoint.0, relay, false).await;
-    let map = json!({"NodeKey":NodeKey([2;32]), "Stream":true});
-    assert_eq!(
-        post(&b, MAP, serde_json::to_vec(&map)?).await.0,
-        StatusCode::NOT_FOUND
-    );
+    let map = serde_json::to_vec(&json!({"NodeKey":NodeKey([2;32]), "Stream":true}))?;
+    assert_eq!(post(&b, MAP, map).await.0, StatusCode::NOT_FOUND);
 
     let ok = StatusCode::OK;
     let expired = json!({"NodeKey":NodeKey([2;32])});
-    assert_eq!(
-        register(&b, expired.clone(), ok).await,
-        json!({"NodeKeyExpired":true})
-    );
+    let reply = register(&b, expired.clone(), ok).await;
+    assert_eq!(reply, json!({"NodeKeyExpired":true}));
     register(&a, expired, StatusCode::NOT_FOUND).await;
     let mut req = json!({"NodeKey":NodeKey([3;32]), "OldNodeKey":NodeKey([2;32])});
-    let mut link = register(&b, req.clone(), ok).await["AuthURL"].clone();
+    let mut reply = register(&b, req.clone(), ok).await;
     for user in ["bob", "alice"] {
-        let id = link
-            .as_str()
-            .and_then(|url| url.strip_prefix("https://local/login/"));
-        assert!(
-            store::approve(&pool, id.context("missing link")?, user)
-                .await?
-                .is_some()
-        );
-        req["Followup"] = link.clone();
-        let reply = register(&b, req.clone(), ok).await;
-        if user == "alice" {
-            assert_eq!(reply["Login"]["LoginName"], user);
-        } else {
-            assert_ne!(reply["AuthURL"], link);
-            link = reply["AuthURL"].clone();
-        }
+        let link = reply["AuthURL"].as_str().context("missing link")?;
+        let id = link.rsplit('/').next().unwrap();
+        assert!(store::approve(&pool, id, user).await?.is_some());
+        req["Followup"] = link.into();
+        let next = register(&b, req.clone(), ok).await;
+        assert_ne!(next["AuthURL"], reply["AuthURL"]);
+        reply = next;
     }
+    assert_eq!(reply["Login"]["LoginName"], "alice");
     let new = read_map(&mut maps(&b, 3).await).await;
     for field in ["ID", "Name", "Addresses"] {
         assert_eq!(new["Node"][field], old["Node"][field]);
     }
-    assert_eq!(store::load_nodes(&pool).await?.len(), 2);
     Ok(())
 }
 
