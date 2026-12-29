@@ -19,6 +19,46 @@ fn data(block: u32, symbol: u32, bytes: &'static [u8]) -> Record {
     }
 }
 
+async fn stopped_repair_writer(quic: bool) -> (transfer::Tree, DuplexStream) {
+    let open = coded();
+    let opts = Options {
+        quic,
+        ..Default::default()
+    };
+    let (link, (mut read, write)) = pipe(128);
+    let mut tree = transfer::Tree::new(open, to(2, link), opts, None);
+    tree.ready.insert(2, 0);
+    tree.start(open);
+    Opening::read(&mut read, SECOND).await.unwrap();
+    assert!(Record::read(&mut read, open).await.unwrap().includes(2));
+    // Another path completed the object. Only the answer half remains.
+    drop(read);
+    tree.send(data(1, 2, b"abcd")).await.unwrap();
+    (tree, write)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receiver_can_stop_reading_repairs_before_its_done_arrives() {
+    for quic in [false, true] {
+        let (mut tree, mut write) = stopped_repair_writer(quic).await;
+        assert!(timeout(SECOND, tree.finish()).await.is_err());
+        Answer::Done(2).write(&mut write).await.unwrap();
+        timeout(SECOND, tree.finish()).await.unwrap().unwrap();
+        assert_eq!(tree.done, BTreeSet::from([2]));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn here_cannot_extend_the_wait_after_a_failed_repair_write() {
+    let (mut tree, mut write) = stopped_repair_writer(true).await;
+    let start = Instant::now();
+    assert!(timeout(SECOND, tree.finish()).await.is_err());
+    Answer::Here(2, 0).write(&mut write).await.unwrap();
+    tree.finish().await.unwrap();
+    assert_eq!(start.elapsed(), Options::default().silence);
+    assert!(tree.done.is_empty());
+}
+
 async fn attach(actor: Actor, mut open: Opening, path: u32, quic: bool) -> Socket {
     open.header.path += path;
     let opts = Options {
