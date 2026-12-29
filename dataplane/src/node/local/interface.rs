@@ -121,10 +121,11 @@ impl LocalInterfaceHandle {
             });
 
             let mut writer = LocalWriter::new(
-                config.clone(),
+                &config,
                 dev.clone(),
                 shutdown_sender.subscribe(),
                 write_receiver,
+                flowstats_reporter.clone(),
             );
 
             tokio::spawn(async move {

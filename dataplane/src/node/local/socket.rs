@@ -77,6 +77,7 @@ pub(super) fn start(
         let reader = ReadBatch::new(&device, processor.clone(), reporter.clone());
         let writer = Writer {
             node: config.node_id,
+            reporter: reporter.clone(),
             incoming,
             gro: GroBatch::new(),
             messages: Vec::with_capacity(IDEAL_BATCH_SIZE),
@@ -207,6 +208,7 @@ impl Actor for ReadBatch {
 
 struct Writer {
     node: NodeId,
+    reporter: FlowStatsReporterHandle,
     incoming: mpsc::Receiver<LocalInterfaceMessage>,
     gro: GroBatch,
     messages: Vec<LocalInterfaceMessage>,
@@ -235,6 +237,8 @@ impl Actor for Writer {
                 let (run, tail) = rest.split_at(self.gro.run_len(rest));
                 if let Err(e) = self.gro.send_on(device, run).await {
                     error!(node_id = self.node, flow_id = %run[0].flow_id, packets = run.len(), %e, "TUN batch write failed. Some packets may have been dropped");
+                } else {
+                    self.reporter.report_peer_resets(run);
                 }
                 rest = tail;
             }
