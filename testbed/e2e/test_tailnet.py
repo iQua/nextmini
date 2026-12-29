@@ -10,6 +10,7 @@ import socket
 import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 
@@ -414,8 +415,131 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10) as s:
         assert echo.process.wait(timeout=10) == 0, echo.logs()
 
 
+class WithPolicy(Nextmini):
+    tailnet_settings = 'policy = "policy.json"'
+
+
+def policy_clients(lab, users, grant):
+    if grant:
+        (lab.path / "policy.json").write_text(json.dumps({"grants": [grant]}))
+    net = tailscale.Tailnet(lab, lab.segment("lan"), server=WithPolicy if grant else Nextmini)
+    clients = []
+    for i, user in enumerate(users, 1):
+        client = net.client(host(net, i), f"node{i}", key=net.control.join_key(user))
+        client.wait_ready()
+        clients.append(client)
+    return clients
+
+
+@contextmanager
+def service(client, proto="tcp", ports=("80", "443")):
+    # The client filters the real destination port before Linux redirects it to our socket.
+    kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    with client.host.bind(client.ip, kind) as sock:
+        for port in ports:
+            client.host.run(
+                "iptables", "-t", "nat", "-A", "PREROUTING", "-i", "tailscale0",
+                "-p", proto, "--dport", port, "-j", "REDIRECT", "--to-ports", str(sock.getsockname()[1]),
+            )
+        sock.settimeout(5)
+        if proto == "tcp":
+            sock.listen()
+        yield sock
+
+
+def blocked(src, dst, port):
+    with src.host.bind(src.ip) as sock:
+        sock.settimeout(2)
+        assert sock.connect_ex((dst.ip, port)) == errno.EAGAIN
+
+
+def test_nextmini_policy_allows_only_the_granted_tcp_direction_and_port():
+    with Lab() as lab:
+        grant = {"src": ["alice"], "dst": ["bob"], "ip": ["tcp:443"]}
+        b, a, c, d = policy_clients(lab, ["bob", "alice", "carol", "carol"], grant)
+        a.wait_direct(b, "192.0.2.1")
+        assert not b.host.ping(a.ip)
+        for src, dst, user in [(a, b, "bob"), (b, a, "alice")]:
+            assert len(src.status()["Peer"]) == 1
+            who = json.loads(src.cli("whois", "--json", dst.ip))
+            assert who["UserProfile"]["LoginName"] == user
+            assert who["Node"]["Name"] == f"{dst.name}.tailnet.internal."
+        assert not c.status().get("Peer") and not d.status().get("Peer")
+        with service(a), service(b) as listener, a.host.bind(a.ip) as sock:
+            sock.settimeout(5)
+            sock.connect((b.ip, 443))
+            with listener.accept()[0] as conn:
+                conn.sendall(b"x")
+                assert sock.recv(1) == b"x"
+            blocked(a, b, 80)
+            blocked(b, a, 443)
+
+
+def test_nextmini_policy_allows_udp_range_but_not_tcp():
+    with Lab() as lab:
+        grant = {"src": ["alice"], "dst": ["bob"], "ip": ["udp:80-81"]}
+        a, b = policy_clients(lab, ["alice", "bob"], grant)
+        a.wait_direct(b, "192.0.2.2")
+        # Distinct listeners keep the two UDP flows distinct after redirection.
+        with (
+            service(b, "udp") as low,
+            service(b, "udp", ("81",)) as high,
+            a.host.bind(a.ip, socket.SOCK_DGRAM) as src,
+        ):
+            src.settimeout(5)
+            for port, dst in [(80, low), (81, high)]:
+                src.sendto(b"ok", (b.ip, port))
+                assert dst.recvfrom(8) == (b"ok", src.getsockname())
+                dst.sendto(b"reply", src.getsockname())
+                assert src.recvfrom(8) == (b"reply", (b.ip, port))
+            src.sendto(b"no", (b.ip, 443))
+            low.settimeout(1)
+            with pytest.raises(TimeoutError):
+                low.recv(8)
+        with service(b):
+            blocked(a, b, 80)
+
+
+@pytest.mark.parametrize("policy", [False, True], ids=["no-file", "self"])
+def test_nextmini_policy_same_user_access(policy):
+    with Lab() as lab:
+        grant = {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}
+        a, b, c = policy_clients(lab, ["alice", "alice", "bob"], grant if policy else None)
+        a.wait_direct(b, "192.0.2.2")
+        b.wait_direct(a, "192.0.2.1")
+        assert not c.status().get("Peer")
+        with service(b) as listener, a.host.bind(a.ip) as sock:
+            sock.settimeout(5)
+            sock.connect((b.ip, 80))
+            listener.accept()[0].close()
+
+
+def test_nextmini_policy_restart_replaces_the_filter_for_new_connections():
+    with Lab() as lab:
+        grant = {"src": ["alice"], "dst": ["bob"], "ip": ["tcp:443"]}
+        a, b = policy_clients(lab, ["alice", "bob"], grant)
+        a.wait_direct(b, "192.0.2.2")
+        with service(b) as listener, a.host.bind(a.ip) as old:
+            old.settimeout(5)
+            old.connect((b.ip, 443))
+            with listener.accept()[0] as conn:
+                a.net.control.stop()
+                grant["ip"] = ["tcp:80"]
+                (lab.path / "policy.json").write_text(json.dumps({"grants": [grant]}))
+                a.net.control.start(a.net.relay)
+                # A successful connection to the new port proves the new map arrived.
+                with a.host.bind(a.ip) as fresh:
+                    fresh.settimeout(15)
+                    fresh.connect((b.ip, 80))
+                    listener.accept()[0].close()
+                blocked(a, b, 443)
+                old.sendall(b"x")
+                conn.settimeout(5)
+                assert conn.recv(1) == b"x"
+
+
 class Operator(Nextmini):
-    login = 'login = "operator"'
+    tailnet_settings = 'login = "operator"'
 
 
 def login_id(net, up, previous=None):

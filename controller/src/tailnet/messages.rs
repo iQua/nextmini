@@ -298,12 +298,15 @@ pub struct FilterRule {
     pub src_ips: Vec<String>,
     #[serde(rename = "DstPorts")]
     pub dst_ports: Vec<NetPortRange>,
+    #[serde(rename = "IPProto", skip_serializing_if = "Vec::is_empty")]
+    pub ip_proto: Vec<u8>,
 }
 
 impl FilterRule {
     pub(super) fn allow_all() -> Self {
         Self {
             src_ips: vec!["*".into()],
+            ip_proto: Vec::new(),
             dst_ports: vec![NetPortRange {
                 ip: "*".into(),
                 ports: PortRange {
@@ -323,7 +326,7 @@ pub struct NetPortRange {
     pub ports: PortRange,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PortRange {
     pub first: u16,

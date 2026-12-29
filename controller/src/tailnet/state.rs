@@ -16,6 +16,7 @@ use tracing::{error, info, warn};
 use super::keys::{MachineKey, NodeKey};
 use super::map::{Maps, StreamKey, Subscription};
 use super::messages::{DerpMap, MapRequest, MapResponse, RegisterRequest};
+use super::policy::Policy;
 use super::store::{self, Device, LoginAttempt, Registration, ReusableKey, StoreError};
 
 const MAX_LOGINS: usize = 4;
@@ -146,11 +147,15 @@ impl Job {
 }
 
 impl Tailnet {
-    pub async fn start(pool: PgPool, relays: DerpMap) -> Result<Self, StoreError> {
+    pub async fn start(
+        pool: PgPool,
+        relays: DerpMap,
+        policy: Option<Policy>,
+    ) -> Result<Self, StoreError> {
         // Listen before reading so a removal cannot slip between the two.
         let listener = subscribe(&pool).await?;
         let nodes = store::load_nodes(&pool).await?;
-        Ok(Self::spawn(pool, Maps::new(nodes, relays), Some(listener)).0)
+        Ok(Self::spawn(pool, Maps::new(nodes, relays, policy), Some(listener)).0)
     }
 
     pub(super) fn spawn(
@@ -537,7 +542,7 @@ mod tests {
         pool: PgPool,
     ) -> anyhow::Result<()> {
         store::create_tables(&pool).await?;
-        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None).await?;
         let owner = MachineKey([1; 32]);
         let other = MachineKey([2; 32]);
         let key = store::create_key(&pool, KeyOptions::new("alice"))
@@ -596,7 +601,7 @@ mod tests {
 
     async fn members(pool: &PgPool, total: u8) -> anyhow::Result<Tailnet> {
         store::create_tables(pool).await?;
-        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None).await?;
         let mut options = KeyOptions::new("alice");
         options.reusable = true;
         let key = store::create_key(pool, options).await?.into_string();
@@ -795,7 +800,7 @@ mod tests {
         drop((observer, actor));
         tokio::time::resume();
 
-        let actor = Tailnet::start(pool.clone(), Default::default()).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None).await?;
         let mut observer = open(&actor, 1).await;
         assert_eq!(
             observer.fetch(&actor).await.unwrap().peers[0].online,
@@ -827,7 +832,7 @@ mod tests {
             _ = listener.execute(lock) => panic!("the listener did not block"),
             result = store::wait_for_blocked_query(&mut tx) => result?,
         }
-        let maps = Maps::new(store::load_nodes(&pool).await?, Default::default());
+        let maps = Maps::new(store::load_nodes(&pool).await?, Default::default(), None);
         let (actor, _) = Tailnet::spawn(pool.clone(), maps, Some(listener));
         let mut observer = open(&actor, 1).await;
         assert_eq!(observer.fetch(&actor).await.unwrap().peers.len(), 2);

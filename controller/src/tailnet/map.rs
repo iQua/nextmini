@@ -11,6 +11,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use super::address::user_id;
 use super::keys::{MachineKey, NodeKey};
 use super::messages::{DerpMap, DnsConfig, FilterRule, MapDebug, MapResponse, Node, UserProfile};
+use super::policy::Policy;
 use super::state::Tailnet;
 use super::store::Device;
 
@@ -84,12 +85,14 @@ pub(super) struct Maps {
     deadlines: HashMap<i64, Instant>,
     limit: Duration,
     revision: u64,
-    history: VecDeque<i64>,
+    // The previous owner lets a delta hide removals even after the row is gone.
+    history: VecDeque<(i64, Option<String>)>,
     relays: DerpMap,
+    policy: Option<Policy>,
 }
 
 impl Maps {
-    pub fn new(nodes: Vec<Device>, relays: DerpMap) -> Self {
+    pub fn new(nodes: Vec<Device>, relays: DerpMap, policy: Option<Policy>) -> Self {
         let mut maps = Self {
             nodes: BTreeMap::new(),
             keys: HashMap::new(),
@@ -103,6 +106,7 @@ impl Maps {
             revision: 0,
             history: VecDeque::with_capacity(HISTORY),
             relays,
+            policy,
         };
         for node in nodes {
             maps.insert(node);
@@ -126,7 +130,7 @@ impl Maps {
             if *old == node {
                 return;
             }
-            if old.node_key != node.node_key {
+            if old.node_key != node.node_key || old.user_name != node.user_name {
                 self.keys.remove(&old.node_key);
                 self.online.remove(&id);
             } else if old.name != node.name
@@ -141,8 +145,8 @@ impl Maps {
                 .entry(id)
                 .or_insert_with(|| Instant::now() + self.limit);
         }
-        self.nodes.insert(id, node);
-        self.changed(id);
+        let previous = self.nodes.insert(id, node);
+        self.changed(id, previous.map(|old| old.user_name));
     }
 
     pub fn remove(&mut self, id: i64) {
@@ -150,7 +154,7 @@ impl Maps {
             self.keys.remove(&old.node_key);
             self.online.remove(&id);
             self.deadlines.remove(&id);
-            self.changed(id);
+            self.changed(id, Some(old.user_name));
         }
     }
 
@@ -170,7 +174,7 @@ impl Maps {
         let key = StreamKey(id, tx.downgrade());
         self.deadlines.remove(&id);
         if self.online.insert(id, tx).is_none() {
-            self.changed(id);
+            self.changed(id, Some(self.nodes[&id].user_name.clone()));
         }
         Subscription {
             key,
@@ -188,7 +192,7 @@ impl Maps {
             if self.nodes.get(&id).is_some_and(|node| node.ephemeral) {
                 self.deadlines.insert(id, Instant::now() + self.limit);
             }
-            self.changed(id);
+            self.changed(id, Some(self.nodes[&id].user_name.clone()));
         }
     }
 
@@ -210,12 +214,17 @@ impl Maps {
         }
     }
 
-    fn changed(&mut self, id: i64) {
+    fn changed(&mut self, id: i64, previous: Option<String>) {
         self.revision += 1;
         if self.history.len() == HISTORY {
             self.history.pop_front();
         }
-        self.history.push_back(id);
+        if let Some(policy) = &mut self.policy
+            && previous.as_ref() != self.nodes.get(&id).map(|node| &node.user_name)
+        {
+            policy.membership_changed();
+        }
+        self.history.push_back((id, previous));
         for (&peer, wake) in &self.online {
             if peer != id {
                 let _ = wake.try_send(());
@@ -224,7 +233,7 @@ impl Maps {
     }
 
     pub fn changes(
-        &self,
+        &mut self,
         StreamKey(id, sender): StreamKey,
         since: Option<u64>,
     ) -> Option<(u64, MapResponse)> {
@@ -232,14 +241,24 @@ impl Maps {
         let me = self.nodes.get(&id)?;
         // Only peers receive each other's WireGuard keys. Compare the stored
         // user names directly, before building a node or its profile.
-        let is_peer = |node: &Device| node.id != id && node.user_name == me.user_name;
-        let mut profile = None;
+        let inbound = |user: &str| {
+            self.policy
+                .as_ref()
+                .is_some_and(|p| p.allows(user, &me.user_name))
+        };
+        let is_peer = |user: &str| match &self.policy {
+            Some(p) => inbound(user) || p.allows(&me.user_name, user),
+            None => user == me.user_name,
+        };
+        let mut profiles = BTreeMap::new();
         let mut describe = |device: &Device| {
-            let owner = profile.get_or_insert_with(|| UserProfile {
-                id: user_id(&me.user_name),
-                login_name: me.user_name.clone(),
-                display_name: me.user_name.clone(),
-            });
+            let owner = profiles
+                .entry(device.user_name.clone())
+                .or_insert_with(|| UserProfile {
+                    id: user_id(&device.user_name),
+                    login_name: device.user_name.clone(),
+                    display_name: device.user_name.clone(),
+                });
             let report = &device.reported;
             Node {
                 id: device.id,
@@ -263,31 +282,40 @@ impl Maps {
             }
         };
         let mut map = MapResponse::default();
+        let mut refresh = false;
         if let Some(delta) = since
             .map(|n| self.revision - n)
             .filter(|&n| n <= self.history.len() as u64)
         {
-            let ids: BTreeSet<_> = self
-                .history
-                .iter()
-                .rev()
-                .take(delta as usize)
-                .copied()
-                .collect();
-            for peer in ids {
-                match self.nodes.get(&peer) {
-                    Some(_) if peer == id => map.node = Some(describe(me)),
-                    Some(node) if is_peer(node) => map.peers_changed.push(describe(node)),
-                    Some(_) => {}
-                    None => map.peers_removed.push(peer),
+            // Keep the owner before the first change in the batch. A machine
+            // that joined and left between frames never appeared on this stream.
+            let mut previous = BTreeMap::new();
+            for (peer, owner) in self.history.iter().rev().take(delta as usize) {
+                previous.insert(*peer, owner.as_deref());
+            }
+            for (peer, before) in previous {
+                let current = self.nodes.get(&peer);
+                let after = current.map(|node| node.user_name.as_str());
+                if peer == id {
+                    map.node = Some(describe(me));
+                } else if let Some(node) = current.filter(|n| is_peer(&n.user_name)) {
+                    map.peers_changed.push(describe(node));
+                } else if before.is_some_and(is_peer) {
+                    map.peers_removed.push(peer);
+                } else {
+                    continue;
                 }
+                // Addresses follow the ID. Renames and key renewals with the
+                // same owner leave the compiled filter unchanged.
+                refresh |=
+                    before != after && (before.is_some_and(inbound) || after.is_some_and(inbound));
             }
         } else {
             map.node = Some(describe(me));
             map.peers = self
                 .nodes
                 .values()
-                .filter(|peer| is_peer(peer))
+                .filter(|peer| peer.id != id && is_peer(&peer.user_name))
                 .map(describe)
                 .collect();
             map.domain = DOMAIN.into();
@@ -306,10 +334,16 @@ impl Maps {
             map.debug = Some(MapDebug {
                 disable_log_tail: true,
             });
-            map.packet_filters
-                .insert("base".into(), vec![FilterRule::allow_all()]);
+            refresh = true;
         }
-        map.user_profiles.extend(profile);
+        if refresh {
+            let rules = match &mut self.policy {
+                None => vec![FilterRule::allow_all()],
+                Some(policy) => policy.filters(me, &self.nodes),
+            };
+            map.packet_filters.insert("base".into(), rules);
+        }
+        map.user_profiles.extend(profiles.into_values());
         Some((self.revision, map))
     }
 }
@@ -317,29 +351,188 @@ impl Maps {
 #[cfg(test)]
 impl Default for Maps {
     fn default() -> Self {
-        Self::new(Vec::new(), DerpMap::default())
+        Self::new(Vec::new(), DerpMap::default(), None)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    fn with_grants(grants: serde_json::Value) -> Maps {
+        let policy = Policy::parse(&json!({"grants":grants}).to_string()).unwrap();
+        Maps::new(Vec::new(), DerpMap::default(), Some(policy))
+    }
+
+    fn device(id: i64, user: &str) -> Device {
+        Device {
+            id,
+            addresses: super::super::address::addresses(id).unwrap(),
+            machine_key: MachineKey([id as u8; 32]),
+            node_key: NodeKey([id as u8; 32]),
+            user_name: user.into(),
+            name: format!("node{id}"),
+            ephemeral: false,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            reported: Default::default(),
+        }
+    }
+
+    #[test]
+    fn policy_shares_peers_in_both_directions_but_only_grants_inbound_ports() {
+        let rule = |src: &[i64], dst, proto: &[u8], first, last| {
+            let ips = |id| {
+                let (v4, v6) = super::super::address::addresses(id).unwrap();
+                [v4.to_string(), v6.to_string()]
+            };
+            json!({
+                "SrcIPs": src.iter().flat_map(|&id| ips(id)).collect::<Vec<_>>(),
+                "IPProto": proto,
+                "DstPorts": ips(dst).map(|ip| json!({"IP":ip,"Ports":{"First":first,"Last":last}}))
+            })
+        };
+        let users = ["alice", "bob", "carol", "alice"];
+        let tcp = json!({"src":["alice"],"dst":["bob"],"ip":["tcp:443"]});
+        let udp = json!({"src":["*"],"dst":["bob"],"ip":["udp:1-65535"]});
+        let own = json!({"src":["autogroup:member"],"dst":["autogroup:self"],"ip":["*"]});
+        let all = json!({"src":["bob"],"dst":["*"],"ip":["tcp:80-81","udp:53"]});
+        for (grants, me, peers, filters) in [
+            (json!([tcp]), 1, vec![2], vec![]),
+            (
+                json!([tcp]),
+                2,
+                vec![1, 4],
+                vec![rule(&[1, 4], 2, &[6], 443, 443)],
+            ),
+            (json!([tcp]), 3, vec![], vec![]),
+            (
+                json!([own]),
+                1,
+                vec![4],
+                vec![rule(&[4], 1, &[1, 6, 17, 58], 0, 65535)],
+            ),
+            (
+                json!([tcp, udp, tcp]),
+                2,
+                vec![1, 3, 4],
+                vec![
+                    rule(&[1, 4], 2, &[6], 443, 443),
+                    rule(&[1, 3, 4], 2, &[17], 1, 65535),
+                ],
+            ),
+            (
+                json!([all]),
+                4,
+                vec![2],
+                vec![rule(&[2], 4, &[6], 80, 81), rule(&[2], 4, &[17], 53, 53)],
+            ),
+        ] {
+            let mut maps = with_grants(grants.clone());
+            for id in (1..=4).rev() {
+                maps.insert(device(id, users[id as usize - 1]));
+            }
+            let stream = maps.open(me, oneshot::channel().0);
+            let (_, map) = maps.changes(stream.key, None).unwrap();
+            assert_eq!(map.peers.iter().map(|p| p.id).collect::<Vec<_>>(), peers);
+            let owners: BTreeSet<_> = peers
+                .iter()
+                .chain([&me])
+                .map(|&id| users[id as usize - 1])
+                .collect();
+            assert_eq!(map.user_profiles.len(), owners.len());
+            for p in &map.user_profiles {
+                assert!(owners.contains(p.login_name.as_str()));
+                assert_eq!(p.id, user_id(&p.login_name));
+            }
+            for p in map.peers {
+                assert_eq!(p.user, user_id(users[p.id as usize - 1]));
+            }
+            assert_eq!(
+                json!(map.packet_filters),
+                json!({"base":filters}),
+                "{grants}"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_ranges_exclude_the_recipient_and_never_bridge_missing_or_reserved_addresses() {
+        let mut maps = with_grants(json!([{"src":["alice"],"dst":["alice"],"ip":["tcp:7"]}]));
+        for id in 2_384_992..=2_384_999 {
+            maps.insert(device(id, "alice"));
+        }
+        let stream = maps.open(2_384_996, oneshot::channel().0);
+        let (rev, full) = maps.changes(stream.key.clone(), None).unwrap();
+        let sources = |answer: &MapResponse| answer.packet_filters["base"][0].src_ips.clone();
+        assert_eq!(
+            sources(&full),
+            [
+                "100.100.100.96-100.100.100.99",
+                "fd7a:115c:a1e0:ab12:4843:cd96:6264:6460-fd7a:115c:a1e0:ab12:4843:cd96:6264:6463",
+                "100.100.100.102-100.100.100.104",
+                "fd7a:115c:a1e0:ab12:4843:cd96:6264:6466-fd7a:115c:a1e0:ab12:4843:cd96:6264:6468"
+            ]
+        );
+        maps.remove(2_384_993);
+        let (_, change) = maps.changes(stream.key, Some(rev)).unwrap();
+        assert_eq!(
+            sources(&change).iter().step_by(2).collect::<Vec<_>>(),
+            [
+                "100.100.100.96",
+                "100.100.100.98",
+                "100.100.100.99",
+                "100.100.100.102-100.100.100.104"
+            ]
+        );
+    }
+
+    #[test]
+    fn policy_deltas_hide_unrelated_removals_and_clear_the_last_inbound_rule() {
+        let mut maps = with_grants(json!([{"src":["alice"],"dst":["bob"],"ip":["tcp:443"]}]));
+        maps.insert(device(2, "bob"));
+        let bob = maps.open(2, oneshot::channel().0);
+        let (before, full) = maps.changes(bob.key.clone(), None).unwrap();
+        assert_eq!(json!(full.packet_filters), json!({"base":[]}));
+        let delta = |maps: &mut Maps, since| maps.changes(bob.key.clone(), Some(since)).unwrap();
+        maps.insert(device(1, "alice"));
+        let (joined, added) = delta(&mut maps, before);
+        assert_eq!(added.peers_changed[0].id, 1);
+        assert_eq!(added.user_profiles[0].login_name, "alice");
+        assert_eq!(added.packet_filters["base"].len(), 1);
+        let mut alice = device(1, "alice");
+        alice.name = "renamed".into();
+        maps.insert(alice.clone());
+        let (renamed, change) = delta(&mut maps, joined);
+        assert_eq!(change.peers_changed[0].name, "renamed.tailnet.internal.");
+        assert!(change.packet_filters.is_empty());
+        alice.node_key = NodeKey([99; 32]);
+        maps.insert(alice);
+        let (renewed, change) = delta(&mut maps, renamed);
+        assert!(change.peers_changed[0].key == NodeKey([99; 32]));
+        assert!(change.packet_filters.is_empty());
+        maps.insert(device(3, "carol"));
+        let (joined, change) = delta(&mut maps, renewed);
+        assert_eq!(json!(change), json!({}));
+        maps.remove(3);
+        let (hidden, change) = delta(&mut maps, joined);
+        assert_eq!(json!(change), json!({}));
+        maps.insert(device(4, "alice"));
+        maps.remove(4);
+        assert_eq!(json!(delta(&mut maps, hidden).1), json!({}));
+        maps.remove(1);
+        assert_eq!(
+            json!(delta(&mut maps, hidden).1),
+            json!({"PeersRemoved":[1],"PacketFilters":{"base":[]}})
+        );
+    }
 
     #[test]
     fn snapshots_and_changes_only_describe_the_requesting_user_and_their_peers() {
         let mut maps = Maps::default();
         for (id, user) in [(1, "alice"), (2, "alice"), (3, "bob"), (4, "bob")] {
-            maps.insert(Device {
-                id,
-                addresses: super::super::address::addresses(id).unwrap(),
-                machine_key: MachineKey([id as u8; 32]),
-                node_key: NodeKey([id as u8; 32]),
-                user_name: user.into(),
-                name: format!("node{id}"),
-                ephemeral: false,
-                created_at: time::OffsetDateTime::UNIX_EPOCH,
-                reported: Default::default(),
-            });
+            maps.insert(device(id, user));
         }
         let a = maps.open(1, oneshot::channel().0);
         let b = maps.open(3, oneshot::channel().0);

@@ -7,11 +7,9 @@ The controller lets standard Tailscale clients find and reach one another.
 It accepts capability 148 or later. The [testbed](/docs/devel/testbed) uses
 Tailscale 1.104.7 on pull requests and checks the latest stable clients weekly.
 
-**A machine can see and reach only machines joined under the same `--user`.**
-They can reach each other on all ports, so join only machines you trust.
-The controller omits other users' machines and profiles from your network
-map. Even if you know another user's tailnet address, your client lacks
-the WireGuard key to reach it.
+**By default, machines joined under the same `--user` can reach each other
+on all ports.** Other users' machines are invisible. You can
+[set access rules](#set-access-rules) to restrict ports or connect users.
 
 Use a separate test host if you already run Tailscale on this machine.
 Two clients with network interfaces can install conflicting routes for
@@ -25,7 +23,8 @@ the same addresses.
   key or [approval from the operator](#join-with-a-login-link).
 - A client can use only its own IPv4 and IPv6 addresses. The controller
   offers no subnet routers or exit nodes.
-- The only access rule is the user. There are no rules for ports or groups.
+- Access rules cannot select groups, tags, addresses or individual machines.
+  Nextmini does not support Tailscale's legacy `acls`, SSH rules or policy tests.
 - Node keys do not expire. [Remove a machine](#list-and-remove-machines) to
   withdraw its access.
 - Client requests for other features receive HTTP 501.
@@ -119,9 +118,9 @@ derper -hostname relay.example.com -certmode manual -certdir DIR -http-port -1 \
 For each new connection `derper` asks the controller whether it knows the
 node key. The reply contains only `Allow`. Keep both admission flags so
 the relay refuses new connections while the controller is unreachable.
-Existing relay connections can continue. All registered machines share
-the relay. Machines belonging to different users cannot reach each
-other through it.
+Existing relay connections can continue. The relay admits every registered
+machine. The destination client's packet filter decides which connections
+to accept, whether packets arrive directly or through the relay.
 
 Save the DERP map as `relays.json` in the controller's working directory.
 For a self-signed relay, add `"CertName": "sha256-raw:HEX"` to the node,
@@ -214,17 +213,74 @@ Links work once and expire in five minutes. Verify any replacement link.
 At most one login per machine and 200 in total can wait. At capacity
 the oldest request from the busiest [network](#listener-limits) goes first.
 
+## Set access rules
+
+**A policy file replaces the default same-user rule.** Only the connections
+you grant are allowed, even between two machines you own.
+
+For example, to let Alice connect to Bob on TCP port 443 and let each user
+reach their own machines on all ports, add this line to the existing
+`[tailnet]` section of `config.toml`.
+
+```toml
+policy = "policy.json"
+```
+
+Save this JSON as `policy.json` in the directory where you start the controller.
+
+```json
+{
+  "grants": [
+    {"src": ["alice"], "dst": ["bob"], "ip": ["tcp:443"]},
+    {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}
+  ]
+}
+```
+
+Alice can start a connection to Bob on TCP 443. Bob can reply. To let Bob
+start a connection to Alice, add a grant in the other direction.
+
+- `src` lists who can start a connection. Use exact, case-sensitive user
+  names as given to `tailnet-key --user` or `tailnet-approve --user`, `"*"` for all machines, or
+  `"autogroup:member"` for all user-owned machines. In Nextmini every
+  machine belongs to a user. You can name a user before they join.
+- `dst` lists the destinations. Use exact user names, `"*"` for all machines
+  or `"autogroup:self"` for machines owned by the connecting user.
+  With `"autogroup:self"`, use names or `"autogroup:member"` in `src`.
+  The controller rejects `"*"` as a source in that grant.
+- `ip` lists the allowed protocols and destination ports. Use `"tcp:443"`
+  or `"udp:53"` for one port, `"tcp:80-90"` or `"udp:5000-5010"` for an
+  inclusive range, or `"*"` for all TCP and UDP ports and ICMP.
+  Port numbers must be between 1 and 65535.
+
+To name a user in a rule, choose a user name without `:`, `/` or `*`.
+An IP address cannot serve as a user name in a rule.
+
+Grants add up. If either direction is allowed, both machines receive each
+other's public key, name, addresses and user profile. Other machines stay
+out of the peer list and MagicDNS.
+
+Allowing even one TCP or UDP port also lets ordinary `ping` through in
+that direction. A successful ping does not tell you which ports are open.
+
+Restart the controller after each edit. It checks the entire file at startup.
+Missing files, empty lists, unknown fields and unsupported selectors stop
+startup. To restore the default, remove the `policy` setting and restart.
+Clients apply the new rules when they reconnect to the controller. If the
+machines remain peers, an established TCP connection can stay open after
+you remove its port. Test the change with a new connection.
+
 ## Reach a machine by name
 
-Join a second client under the same `--user`.
+Join a second client under the same `--user` or grant access between the two users.
 Run `tailscale ip -4` on the second client. On the first, check
 `tailscale status` and run `tailscale ping` with the second client's
 address. A direct path shows an IP address and port. A relayed path
 shows `via DERP(lab)` for the example above.
 
-MagicDNS resolves names from your peer list. It has no entries for other
-users' machines. A peer can take a local machine's short name, such as
-`laptop`. Use `laptop.tailnet.internal` to select the tailnet machine.
+MagicDNS resolves names from your peer list. A peer can take a local
+machine's short name, such as `laptop`. Use `laptop.tailnet.internal` to
+select the tailnet machine.
 Other names use the existing resolvers.
 To keep system DNS unchanged, pass `--accept-dns=false` to `tailscale up`
 when joining or run `tailscale set --accept-dns=false` after joining.
@@ -237,8 +293,8 @@ that machine.
 
 ## Use Rex between machines
 
-Join both machines under the same `--user`.
-Nextmini makes the two machines peers only if their users match.
+Join both machines under the same `--user`. If you set a policy, allow
+TCP port 7297 between them for the example below.
 Rex accepts that owner's machines by default. **Anyone who can join as
 that user can run commands on the user's Rex servers.**
 
