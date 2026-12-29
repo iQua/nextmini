@@ -36,7 +36,20 @@ Nextmini is licensed under the [GNU Affero General Public License, version 3 onl
 
 ## Citation
 
-Cite the software revision you used. Get the commit with `git rev-parse HEAD` and replace `COMMIT` below.
+Please cite the [Nextmini paper](https://iqua.ece.toronto.edu/papers/nextmini.pdf):
+
+```bibtex
+@inproceedings{zhang2026nextmini,
+  author    = {Xindan Zhang and Shengwen Chang and Baochun Li},
+  title     = {{Nextmini: A New Research Testbed for Network Emulation and Experimentation}},
+  booktitle = {Proceedings of the IEEE Conference on Computer Communications (INFOCOM)},
+  address   = {Tokyo, Japan},
+  month     = may,
+  year      = {2026}
+}
+```
+
+To make an experiment repeatable, also cite the software revision you used. Get the commit with `git rev-parse HEAD` and replace `COMMIT` below.
 
 ```bibtex
 @software{nextmini,
