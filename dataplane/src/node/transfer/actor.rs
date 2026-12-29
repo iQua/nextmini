@@ -196,7 +196,7 @@ impl Actor {
                 let mut sink = Some(local);
                 let result = async {
                     report(answers, Answer::Ready(self.node))?;
-                    read_or_cancel(&mut sink, self.node, answers, relay, first).await
+                    run_or_cancel(&mut sink, self.node, answers, relay, first).await
                 }.await;
                 if let Ok(Some(data)) = &result && (!open.group() || data.includes(self.node)) {
                     return Ok((sink, result?));
@@ -216,17 +216,17 @@ impl Actor {
     }
 }
 
-pub(super) async fn read_or_cancel(
+pub(super) async fn run_or_cancel<T>(
     sink: &mut Option<Registration>,
     node: u32,
     answers: &mpsc::Sender<Answer>,
     relay: bool,
-    read: impl Future<Output = io::Result<Option<Record>>>,
-) -> io::Result<Option<Record>> {
-    tokio::pin!(read);
+    work: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::pin!(work);
     if let Some(reg) = sink {
         tokio::select! {
-            data = &mut read => return data,
+            biased;
             _ = reg.end.closed() => {
                 *sink = None;
                 report(answers, Answer::Lost(node))?;
@@ -234,9 +234,10 @@ pub(super) async fn read_or_cancel(
                     return Err(ErrorKind::Interrupted.into());
                 }
             }
+            result = &mut work => return result,
         }
     }
-    read.await
+    work.await
 }
 
 impl Registration {

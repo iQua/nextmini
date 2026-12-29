@@ -427,7 +427,7 @@ where
         } else {
             let relay = tree.connected();
             let next = up.read(&mut tree, &mut read, open);
-            let next = actor::read_or_cancel(&mut sink, node, &answers, relay, next).await?;
+            let next = actor::run_or_cancel(&mut sink, node, &answers, relay, next).await?;
             let Some(record) = next else { return Ok(()) };
             tree.local = sink.is_some();
             record
@@ -454,7 +454,9 @@ where
                 }
             }
         }
-        up.alive(tree.send(record)).await?;
+        let send = up.alive(tree.send(record));
+        actor::run_or_cancel(&mut sink, node, &answers, true, send).await?;
+        tree.local = sink.is_some();
     }
     up.alive(tree.finish()).await
 }

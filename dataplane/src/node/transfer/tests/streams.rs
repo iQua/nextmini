@@ -1304,3 +1304,56 @@ async fn a_coded_writer_counts_tail_padding_and_repairs_beyond_the_object_length
 }
 
 mod joined;
+
+#[tokio::test]
+async fn cancelling_a_receiving_relay_releases_its_sink_while_a_child_is_blocked() {
+    for quic in [false, true] {
+        timeout(10 * SECOND, async {
+            let open = group_opening();
+            let opts = Options {
+                quic,
+                queue_records: 1,
+                ..Default::default()
+            };
+            let (first, incoming_link) = hop(1, 2, quic).await;
+            let links = transfer::dial(to(2, first), opts).await.unwrap();
+            let (branch, (mut read, mut write)) = pipe(128);
+            let local = Actor::new(2);
+            let (sink, mut file) = duplex(open.total as usize);
+            let end = local.register(open.key, open.total, sink).await.unwrap();
+            let relay = tokio::spawn(async move {
+                let (open, socket) = incoming(incoming_link).await;
+                let next = std::future::ready(Ok(to(3, branch)));
+                transfer::forward(2, open, socket, next, opts, Some(local)).await
+            });
+            let send = tokio::spawn(source(open, &[2, 3], links, opts, synthetic(open)));
+            Opening::read(&mut read, SECOND).await.unwrap();
+            Answer::Ready(3).write(&mut write).await.unwrap();
+            assert!(Record::read(&mut read, open).await.unwrap().includes(3));
+
+            // The child writer holds one block, its queue holds the next, and
+            // the relay has finished writing the third to its local sink.
+            let mut prefix = vec![0; 3 * open.block_size as usize];
+            file.read_exact(&mut prefix).await.unwrap();
+            assert!(prefix.iter().all(|&b| b == 0xaa));
+            drop(end);
+            assert_eq!(
+                timeout(SECOND, file.read(&mut prefix))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            for block in 0..open.blocks() {
+                let record = Record::read(&mut read, open).await.unwrap();
+                assert_eq!(record.block, block);
+                assert_eq!(record.bytes, vec![0xaa; open.block_len(block)]);
+            }
+            Answer::Done(3).write(&mut write).await.unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), outcome(&[3], &[2]));
+            relay.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
