@@ -3,7 +3,9 @@ title: "Namespace Public Multi-Host Example"
 description: "Run namespace dataplane nodes on two Linux VMs against one public controller endpoint."
 ---
 
-This example splits namespace dataplane nodes across two Linux hosts while the controller and Postgres run on a third host. The files under `examples/ns-public/` provide a ten-node registration test. The three-host run and cross-host packet delivery have not been verified.
+This example splits namespace dataplane nodes across two Linux hosts while the controller and Postgres run on a third host. The files under `examples/ns-public/` provide a ten-node registration test. The three-host run has not been tried.
+
+**Use this example to test registration only.** Each namespace node advertises its private `172.16.8.x` address as its public address too, and both VMs use the same bridge range. A node on one VM therefore has no address at which it can reach a node on the other, and the two ring links between the VMs are not expected to come up. To carry traffic between hosts, run one node per host as in the [public network example](/docs/examples/deployment/public-network).
 
 ## Linux prerequisites
 

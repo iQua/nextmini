@@ -5,13 +5,13 @@ description: "Runs an HTTP download from a client to a server through a multi-ho
 
 This example shows how to send real traffic across a path of Nextmini dataplane nodes using a familiar `curl` transfer.
 
-The container layout is intentionally simple: one external client, one external server, and three internal dataplane nodes by default. The client sends requests through a SOCKS5 proxy on the first dataplane node (`172.16.8.5:8081`) and the server responds from `/large_test.dat` on port `8080`.
+The container layout is intentionally simple: one external client, one external server, and five internal dataplane nodes in the checked-in files. The client sends requests through a SOCKS5 proxy on the first dataplane node (`172.16.8.5:8081`) and the server responds from `/large_test.dat` on port `8080`.
 
 The route is explicitly defined so the path is deterministic. In this default setup, the configured path is:
 
-`1 -> 2 -> 3 -> 4 -> 5`
+`1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7`
 
-where `1` is the external client, `2..4` are the dataplane nodes, and `5` is the external server.
+where `1` is the external client, `2..6` are the dataplane nodes, and `7` is the external server.
 
 ## Run this example
 
@@ -40,12 +40,12 @@ The runtime behavior is driven by two generated files plus one static configurat
 
 - `docker-compose.yml`: defines the client, server, controller, Postgres, and each dataplane node service.
 - `controller-config.toml`: supplies the explicit route as `route = [1, 2, 3, ...]`.
-- `src/client.sh`: waits briefly, then runs:
+- `src/client.sh`: waits 30 seconds, then runs:
   - a SOCKS5 proxied `curl` call,
   - performance output via `-w`,
   - an optional throughput conversion to Gbps.
 
-The default composition has one client, one server, and three dataplane nodes. Every run follows this fixed startup shape:
+The checked-in composition has one client, one server, and five dataplane nodes. Running `nodes.py` without `--nodes` generates three. Every run follows this fixed startup shape:
 
 1. Controller starts and opens the WebSocket endpoint.
 2. Each dataplane node boots after its predecessor to avoid connection churn.
@@ -108,8 +108,8 @@ You should see a successful download at least once in the client log, with an HT
 ```text
 --- Performance Metrics (Full Download) ---
 HTTP Code: 200
-Total Time: 0.00s
-Download Speed: 1234567.89 bytes/sec
+Total Time: <seconds>s
+Download Speed: <bytes per second> bytes/sec
 Content Length Downloaded: <bytes>
 --- End Metrics ---
 ```

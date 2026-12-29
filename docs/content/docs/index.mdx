@@ -1,11 +1,11 @@
 ---
 title: "Introduction"
-description: "Nextmini: a High-Performance Network Emulation and Experimentation Testbed"
+description: "What Nextmini is, what it can do today and where to start."
 ---
 
-*Nextmini* is a high-performance network emulation testbed, written in the Rust programming language. It is first and foremost designed to run as a network emulation testbed within Docker containers in the same compute cluster, but it can also run natively and across geographically distributed datacenters. Similar to conventional Virtual Private Networks (VPNs), Nextmini leverages the cross-platform [TUN interface](https://en.wikipedia.org/wiki/TUN/TAP) and behaves as a virtual network device to distributed workloads. This allows distributed workloads, such as distributed machine learning workloads, to leverage the full power of the emulation testbed obliviously. As its name suggested, it is designed to supersede many of the core use cases of [Mininet](https://mininet.org), and extend it with the ability to scale up even further across multiple physical machines, and to run any distributed workload on the testbed.
+*Nextmini* is a network emulation testbed for experiments with real applications, written in Rust. It mainly runs in Docker containers, but it can also run directly on Linux hosts in one or several datacenters. Similar to conventional Virtual Private Networks (VPNs), Nextmini leverages the cross-platform [TUN interface](https://en.wikipedia.org/wiki/TUN/TAP) and behaves as a virtual network device to distributed workloads. Distributed applications, such as machine learning jobs, can use it without changes. As the name suggests, it covers many of the same uses as [Mininet](https://mininet.org), and an experiment can span several machines.
 
-Though Nextmini runs natively on Linux, the easiest way to get started with Nextmini is to run it within Docker containers. The Docker image is built atop the latest distribution of Alpine Linux and contains all the necessary dependencies to run Nextmini.
+Though Nextmini runs natively on Linux, the easiest way to get started with Nextmini is to run it within Docker containers. The Docker images are based on Alpine Linux and contain everything needed to run Nextmini. You can build and test the code on macOS too.
 
 ### Bird's-eye architecture
 
@@ -33,23 +33,27 @@ The following diagram shows the high-level structure of the repository and how t
   </figcaption>
 </figure>
 
-Thanks to the Rust programming language, Nextmini provides three core features, capable of satisfying modern network emulation needs:
+Nextmini has three core features:
 
-- **High performance, fully asynchronous architecture.** Based on the highly efficient [`tokio`](https://tokio.rs) library, Nextmini runs in userspace, and firmly embraces the `async/await` pattern throughout its design, ensuring _multi-Gbps_ throughput by taking full advantage of the abundance of compute cores in modern compute clusters.
+- **Asynchronous design in user space.** Nextmini uses the [`tokio`](https://tokio.rs) library. Each part of a node runs as its own task and exchanges messages with the others, so a node can use several CPU cores. The [testbed](/docs/devel/testbed) measures throughput and CPU cost on your own machine.
 
-- **Multi-path routing.** Nextmini supports multi-path routing obliviously, with each TCP flow traversing a different route in an emulated or real-world network.
+- **Multi-path routing.** You can define several routes between the same two nodes. Each TCP flow is assigned to one of them, and the application needs no changes.
 
 - **Built-in performance monitoring and hot reconfiguration**. Nextmini is designed to operate in both emulated and real-world network environments. It provides the capability of both emulating and monitoring network performance at per-flow granularity, and of reconfiguring routes on-the-fly to adapt to changing network conditions.
 
 ### Core capabilities
 
-Nextmini's core capabilities include a control plane/dataplane split, explicit route orchestration, and an integrated lossless/FEC transport path. The controller now manages topology, routing, multicast state, and flow policy and pushes these updates to each dataplane node over websocket connections. The dataplane applies scheduling and forwarding in user space, and now handles both unicast and multicast trees in a single table implementation.
+The controller manages the topology, routes, flows and multicast groups. It stores them in PostgreSQL and sends each node its part over a WebSocket connection. A change in the database reaches the running nodes at once. An experiment survives a restart of the controller, and the nodes reconnect by themselves.
 
-Controller-installed flows use `tcp` by default. Nextmini runs Fuchsia's Netstack3 TCP state machine in user space and reports completion after the receiver acknowledges the data. Each `lossless_unicast` flow sends uncoded data on its own TCP or QUIC stream per hop. Python lossless sessions can use RaptorQ for forward error correction. Set `flow_len` to choose the transfer size or duration and `flow_rate` to pace the sender in bytes per second.
-
-The transport stack between nodes now supports multiple options at the link layer (`tcp`, `udp`, and `quic`), while flow semantics can differ from the base transport where needed. Multicast control flow is source-scoped and tree-aware, with explicit DAG route installation from the controller and group membership managed through existing websocket messages.
-
-Python integrations are first-class through `nextmini_py`. This includes direct dataplane startup, flow registration, and multicast group operations while preserving the same runtime messaging model.
+- **Links.** Nodes connect over TCP, UDP or QUIC. QUIC links are encrypted. TCP and UDP links are not. See [transport configuration](/docs/config/transport).
+- **Forwarding.** In normal mode each node forwards packets in user space with a scheduler and optional rate limits per link. [Max mode](/docs/design/dataplane#max-mode) gives each application flow its own TCP connection along the path and uses zero-copy `splice` on Linux relays. It needs TCP links.
+- **Split TCP.** With QUIC links, an application can use a [local SOCKS5 proxy](/docs/design/dataplane#split-tcp) that carries each TCP connection on its own QUIC stream.
+- **Controller-managed flows.** The controller can start flows of a given size or duration and pace them in bytes per second. The default is user-space TCP, using the Netstack3 state machine from Fuchsia. A `lossless_unicast` flow uses its own TCP or QUIC stream on each hop. Both report completion only after the receiver has confirmed the data.
+- **Multicast.** One source sends to several receivers over one or more [explicit trees](/docs/design/multicast-groups). Lossless sessions can add RaptorQ forward error correction.
+- **Python.** [`nextmini_py`](/docs/python-api) runs a node inside a Python program for direct sends, multicast groups and lossless sessions.
+- **Many nodes on one host.** On Linux, [namespace mode](/docs/examples/networking/namespace) starts each node in its own network namespace without containers.
+- **Protected control connection.** With [node invites](/docs/config/controller#node-invites), nodes register over TLS 1.3 and only with a valid invite. Without them, use a trusted network.
+- **Tailscale clients.** The controller can also act as a [control server for standard Tailscale clients](/docs/config/tailnet). They reach each other, not Nextmini's own nodes.
 
 ### Where to start
 

@@ -1,0 +1,10 @@
+{
+  "pages": [
+    "architecture",
+    "dataplane",
+    "multicast-groups",
+    "python-api-design",
+    "routes_example",
+    "walkthrough"
+  ]
+}

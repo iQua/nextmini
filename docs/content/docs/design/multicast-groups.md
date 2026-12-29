@@ -20,6 +20,8 @@ The controller maps each group to two logical artifacts:
 - `group_id`: numeric identifier of the group.
 - `group_ip`: virtual destination IP used by applications.
 
+The node that creates the group becomes its source and the only node that can set its routes. Each group also has a label, which must be unique in the database. Creating a second group with the same label fails with an error in the controller log, and the requesting node gets no reply.
+
 Group identity is synchronized as directory state across nodes, while actual forwarding state is stored as per-node routes derived from `(src_node_id, group_id)` combinations. That split is what allows membership and topology updates to be localized without changing every node’s policy at once.
 
 ## Controller flow
@@ -57,7 +59,7 @@ In the [lossless session protocol](/docs/config/lossless), the sender sends `Man
 
 ## Lifecycle at a glance
 
-A group can be thought of as five phases: create, install, join/leave, deliver, and retire. Create generates group identity, install binds DAG state, join/leave updates membership and route materialization, delivery streams to group endpoints, and retirement waits for explicit cleanup when the group is no longer needed.
+A group goes through four phases: create, install, join/leave and deliver. Create generates group identity, install binds DAG state, join/leave updates membership and route materialization, and delivery streams to group endpoints. No message deletes a group. It stays in the database until you reset the database.
 
 The key operational rule is that membership churn and route projection share the same notification loop, so one update path drives both state transitions.
 

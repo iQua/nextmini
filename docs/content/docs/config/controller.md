@@ -86,6 +86,8 @@ volumes:
 
 Choose a preset with `type` (legacy alias `topology`) and supply its matching configuration in the same `[topology]` table. A missing or mismatched preset block stops startup.
 
+The controller starts an experiment when all nodes in the topology have reported ready. Without a topology the expected number is unknown, so the nodes never receive the ready signal and configured flows never start.
+
 For a preset, the controller counts distinct nodes across generated and custom edges. A one-node full mesh counts as one node even though it has no links. If you also set `topology.n_nodes`, it must equal this count.
 
 ### Full Mesh
@@ -141,7 +143,7 @@ With custom edges alone, omit `n_nodes` to count distinct endpoints. Set a posit
 protocol = "shortest_path"
 ```
 
-The controller generates shortest paths between reachable pairs and skips disconnected pairs. Omit `[routing]` to use only explicit `[[routes]]` entries.
+The controller generates shortest paths between reachable pairs and skips disconnected pairs. If two paths have the same number of hops, the choice can differ each time the controller fills an empty database. Use explicit routes if an experiment depends on one of them. Omit `[routing]` to use only explicit `[[routes]]` entries.
 
 ## Custom Routes
 
