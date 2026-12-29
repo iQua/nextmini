@@ -139,12 +139,15 @@ pub(super) fn login_hash(id: &str) -> Option<[u8; 32]> {
 
 pub async fn approve(db: impl PgExecutor<'_>, id: &str, user: &str) -> Result<Option<String>> {
     check_user(user)?;
+    let Some(hash) = login_hash(id) else {
+        return Ok(None);
+    };
     Ok(sqlx::query_scalar(
         "UPDATE tailnet_logins SET approved_user = $2
          WHERE id_hash = $1 AND approved_user IS NULL AND expires_at > clock_timestamp()
          RETURNING hostname, pg_notify($3, encode(id_hash, 'hex'))",
     )
-    .bind(login_hash(id))
+    .bind(hash)
     .bind(user)
     .bind(APPROVALS)
     .fetch_optional(db)
@@ -152,11 +155,14 @@ pub async fn approve(db: impl PgExecutor<'_>, id: &str, user: &str) -> Result<Op
 }
 
 pub(super) async fn login_name(pool: &PgPool, id: &str) -> sqlx::Result<Option<String>> {
+    let Some(hash) = login_hash(id) else {
+        return Ok(None);
+    };
     sqlx::query_scalar(
         "SELECT hostname FROM tailnet_logins
          WHERE id_hash = $1 AND approved_user IS NULL AND expires_at > clock_timestamp()",
     )
-    .bind(login_hash(id))
+    .bind(hash)
     .fetch_optional(pool)
     .await
 }
@@ -609,6 +615,15 @@ pub(super) async fn wait_for_blocked_query(lock: &mut PgConnection) -> Result<()
 mod tests {
     use super::*;
     use crate::tailnet::messages::NetInfo;
+
+    #[tokio::test]
+    async fn malformed_login_ids_need_no_database() {
+        let pool = PgPool::connect_lazy_with(Default::default());
+        pool.close().await;
+        let page = login_name(&pool, "invalid").await;
+        let approval = approve(&pool, "invalid", "alice").await;
+        assert!(matches!((page, approval), (Ok(None), Ok(None))));
+    }
 
     #[test]
     fn names_are_short_ascii_labels_even_after_numbering() {
