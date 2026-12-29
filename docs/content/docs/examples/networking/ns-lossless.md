@@ -5,7 +5,7 @@ description: "Runs one lossless file transfer per invocation through namespace m
 
 This example is a small Linux-only harness for the lossless session subsystem. It starts the controller locally, runs the dataplane in namespace mode, sends a real file from one source to a generated receiver set, and verifies that every receiver wrote the same bytes as the sender.
 
-This harness uses packet sessions even with one receiver. Processor and packet queue settings still apply here. The `queue_records` setting applies only to [controller-managed lossless flows](/docs/config/lossless), including those run in namespace mode. The [Namespace Flow Example](/docs/examples/networking/ns-flow) has its own workload and Docker workflow.
+Plain transfers use a [dedicated stream](/docs/config/lossless) per hop. `queue_records` bounds the outgoing queue. FEC and Cloudcast use packet sessions and the processor and packet queue settings. The [Namespace Flow Example](/docs/examples/networking/ns-flow) has its own workload and Docker workflow.
 
 ## Linux prerequisites
 
@@ -112,15 +112,11 @@ When a run fails or times out, inspect the per-run artifact directory without ad
 ```bash
 case_dir=examples/ns-lossless/artifacts/custom-plain-1t-5r-b8192-s32-p1-c2048-q2048
 rg -n "^(ok|error:)" "$case_dir"/artifacts/*.status
-rg -n "Lossless plain sender processed round feedback|session dropped inbound frame|timed out waiting for completion" \
-  "$case_dir"/dataplane.log
-rg -n "Integration test (source|receiver) finished successfully|timed out" \
-  "$case_dir"/controller.log
-perl -ne 'print if /Lossless sender|Lossless receiver|PlainStatus|timed out/' \
+rg -n "Lossless transfer ended|Transfer ended|Integration test (source|receiver) finished successfully|timed out" \
   "$case_dir"/dataplane.log
 ```
 
-The `*.status` files tell you whether the source or any receiver timed out. The `dataplane.log` queries above isolate the plain-mode round-feedback path, late-frame replay warnings, and session timeout lines that are most useful when verifying convergence regressions.
+The `*.status` files record success or the cause of a failure. The sender’s `Lossless transfer ended` line lists the node IDs that finished and those that were lost.
 
 ## What varies between cases
 

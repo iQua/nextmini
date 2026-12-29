@@ -9,7 +9,7 @@ TCP opens a new connection for each transfer and hop. This costs one more round 
 
 These flows use `default_block_size`, `queue_records`, `ready_grace_ms` and `data_bucket`. An explicit `flow_rate` replaces `data_bucket` with a per-flow bucket that starts with two seconds of credit. The other session settings, including `peer_report_timeout_ms`, have no effect on transfer streams.
 
-Python sends, the namespace file example, multiple receivers, FEC and Cloudcast still use packet sessions. The session protocol below applies to those transfers.
+Plain Python transfers and the namespace file example also use streams. They follow the installed tree with the lowest ID and can have up to 1,024 named receivers. The packet session protocol below applies to FEC and Cloudcast. Lossless transfers require TCP or QUIC.
 
 Set these options in the dataplane's `[lossless_runtime_config]` table. Fields that you leave out, or the whole table, use the defaults below.
 
@@ -36,10 +36,10 @@ On a transfer stream the block size is 1 byte through 4 MiB. The total is at mos
 
 For packet sessions, the sender checks the configured block size at session start, even if the entire object is smaller than one block. A block must contain at least one byte. If the size is too large, the error gives the maximum for the selected mode.
 
-- Plain and Cloudcast send one block per packet. The limit is 65,451 bytes per block.
+- Cloudcast sends one block per packet. The limit is 65,451 bytes per block.
 - FEC sends one symbol per packet. Each symbol can carry up to 65,443 bytes, so the maximum block size is 65,443 times `fec_default_symbols_per_block`. With two source symbols, the limit is 130,886 bytes.
 
-The encoded frame limit is 65,479 bytes, including 28 bytes for a plain block header or 36 bytes for a symbol header. The [link header](/docs/design/dataplane#link-records) is separate. On UDP, keep the entire frame within 9,000 bytes. The dataplane does not reduce the block size to fit a link.
+The encoded frame limit is 65,479 bytes, including 28 bytes for a plain block header or 36 bytes for a symbol header. The [link header](/docs/design/dataplane#link-records) is separate.
 
 ## Example
 
@@ -66,9 +66,9 @@ Version 8 uses four control messages, defined in `messages/src/lossless_session/
 
 1. The sender advertises a `Manifest` with the block size, total bytes, block count and wire mode. Each receiver that accepts it replies with `Ready`.
 2. The sender starts as soon as all receivers are ready. If the wait expires (15 seconds by default), it logs the missing receiver IDs and proceeds only with the receivers that replied in time. If none replied, the transfer fails without sending data. A receiver that misses the last manifest waits for the next transfer with the same session ID or until its own timeout expires.
-3. The sender transmits `BlockData` in plain and Cloudcast sessions, or `BlockSymbol` in FEC sessions. It marks the end of the round with `SourceDone` and a round ID.
-4. Each participating receiver replies with `Need` for that round. It reports completion, missing block ranges for plain data, or the number of additional symbols needed per FEC block. A plain receiver reports up to 255 missing ranges per round and checks for remaining gaps in the next round.
-5. Plain and FEC senders run repair rounds until receivers report completion. A missing report can trigger another `SourceDone` before the timeout.
+3. The sender transmits `BlockData` in Cloudcast sessions, or `BlockSymbol` in FEC sessions. It marks the end of the round with `SourceDone` and a round ID.
+4. Each participating receiver replies with `Need` for that round. It reports completion or the number of additional symbols needed per FEC block.
+5. FEC senders run repair rounds until receivers report completion. A missing report can trigger another `SourceDone` before the timeout.
 
 Cloudcast sends each block once. Its receivers report only completion. Missing blocks can cause a timeout.
 

@@ -1321,7 +1321,7 @@ rg -n 'process_run|send_run|write_run|RunFinder|try_reserve_many' dataplane/src/
 
 - The Max mode connector (`connector.rs`) assigns packets and incoming connections to flows. Each flow has a task that owns its connections, so the connector never waits for a node that is down. A relay's task joins two connections. The rules for closing them are under [Max mode](/docs/design/dataplane#max-mode).
 - Each endpoint of a controller-installed TCP flow runs in its own Tokio task.
-- After topology readiness, the connector opens streams for controller-managed lossless flows. The session runtime handles Python transfers and file examples.
+- After topology readiness, the connector opens streams for controller-managed lossless flows and plain transfers from Python or the integration harness. FEC and Cloudcast use the session runtime.
 
 #### User-space TCP
 
@@ -1381,7 +1381,7 @@ pub struct TransportRoute {
 }
 ```
 
-1. For a Python transfer the source and receivers derive the same session ID from the source node and group.
+1. In FEC and Cloudcast mode the source and receivers derive the same wire session ID from the source node and group. Python returns a separate local ID.
 2. In `session/control.rs`, `FrameRoute` adds the session ID and an optional tree to the addresses. `build_block_packet` encodes the block directly into a frame. `build_control_packet` clears the tree so that control frames take the main link.
 3. In `route.rs`, the source chooses the path and sets the [link header](/docs/design/dataplane#link-records) kind to `0x88B5` and label to the session ID. A relay follows that path over the same link scope. Each processor uses the path endpoints and label to reconstruct the flow ID before scheduling.
 4. At a member, `Processor::send_packet` passes the frame bytes and source node ID to the runtime. The runtime checks the session ID in the frame against the label. If the runtime is absent the processor drops the frame. It never passes it to TUN, a Python packet receiver or user-space TCP.

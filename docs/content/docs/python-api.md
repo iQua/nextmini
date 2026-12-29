@@ -93,11 +93,11 @@ Receivers use `join_group(group_id)` to become members, register a payload recei
 
 ## Lossless sessions
 
-Python lossless sessions use a session ID derived from the group ID and the source node ID. They use shared packet links in both normal and max mode, even with one receiver. The [dedicated streams](/docs/design/dataplane#lossless-transfer-streams) and `queue_records` setting apply only to controller-managed lossless flows.
+A plain transfer uses a [dedicated stream](/docs/design/dataplane#lossless-transfer-streams) on each hop of one tree. A relay can also receive the data. FEC and Cloudcast use packet sessions. All three modes require TCP or QUIC.
 
 **Breaking change.** Remove `src_port` and `dst_port` from calls to `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`. Passing either keyword raises `TypeError`. The packet methods `send_to_node`, `register_receiver_from_node` and `register_receiver_for_group` still accept both ports.
 
-`send_data` and `send_data_from_file` return a session ID. Both take a positive `block_size` in bytes, defaulting to 8,500. In plain and Cloudcast modes the maximum is 65,451 bytes. In FEC mode each symbol can carry up to 65,443 bytes. See [block size limits](/docs/config/lossless#block-size-limits) for the FEC calculation.
+`send_data` and `send_data_from_file` return a new local ID on every call. Receivers get their own IDs. The group and source identify which transfers to match. Plain sends with the same key run in order. Both calls take a positive `block_size` in bytes, defaulting to 8,500. The maximum is 4 MiB for plain transfers and 65,451 bytes for Cloudcast. See [block size limits](/docs/config/lossless#block-size-limits) for FEC.
 
 Both calls raise `RuntimeError` at startup if the requested block size exceeds the limit, even for a smaller buffer or file. The error includes the maximum block size in bytes.
 
@@ -122,6 +122,7 @@ send_sid = dp_src.send_data(
     block_size=8192,
 )
 print(dp_src.lossless_wait(send_sid, timeout_ms=60_000))
+print(dp_src.lossless_receivers(send_sid))
 ```
 
 To send a file without first copying it into Python memory, use `send_data_from_file`. It takes the same arguments as `send_data` with a file `path` in place of `buffer`, memory-maps the file read-only, and hands the mapping to the sender without copying. The file must not be modified or truncated while the session is running, and it must not be empty.
@@ -163,13 +164,13 @@ payload_bytes = bytes(payload.read())
 print(len(payload_bytes), payload_bytes)
 ```
 
-Register with `receive_data(group_id, source_node_id)` or `await receive_data_async(group_id, source_node_id)`. The sender supplies `total_bytes` and `block_size` in the first manifest. Neither receive method accepts `expected_bytes` or `block_size`. To write directly to a file, use `receive_data_to_file(group_id, source_node_id, output_path)`.
+Register with `receive_data(group_id, source_node_id)` or `await receive_data_async(group_id, source_node_id)`. The receiver learns the length and block size from the sender. Neither receive method accepts `expected_bytes` or `block_size`. To write directly to a file, use `receive_data_to_file(group_id, source_node_id, output_path)`.
 
 ### Waiting for a transfer
 
-`lossless_wait` and `lossless_wait_async` return `True` on completion and `False` if the session aborts or the ID is unavailable. On the sender, both return `False` if no receiver is ready within `ready_grace_ms` (15 seconds by default). Neither wait has a timeout by default. If you set `timeout_ms`, the wait aborts the transfer and returns `False` when that timeout expires, even while the sender is waiting for receivers.
+On the sender, `lossless_wait` and `lossless_wait_async` return `True` only when every named receiver confirms delivery. After the wait, `lossless_receivers(session_id)` lists the confirmed node IDs in ascending order, even if the wait returned `False`. After `ready_grace_ms` (15 seconds by default), the sender continues with the receivers that are ready. If none are ready, it fails. In plain mode a late registration waits for the next matching transfer.
 
-On the receiver, both waits raise `RuntimeError` with the cause if the dataplane cannot allocate the receive buffer, size the output file or write a block. The sender does not receive this error. A file created by `receive_data_to_file` may contain partial data.
+On a receiver, the wait returns `True` when the local transfer completes. A local allocation or write error raises `RuntimeError`. Either endpoint returns `False` for an abort, an unknown ID or an expired `timeout_ms`. There is no timeout by default. A timeout cancels the transfer. Once a receive ends, `get_data_buffer` returns the available bytes even after failure. It raises `RuntimeError` while running and consumes the buffer unless you pass `consume=False`. A file may also contain partial data. Consuming a buffer removes its ID. The dataplane retains recent results, evicting the oldest completed entry without a buffer when a new transfer starts with 1,024 or more entries.
 
 Ctrl-C during a synchronous `lossless_wait` raises `KeyboardInterrupt` and leaves the transfer running. Call `lossless_wait` again with the same session ID to resume waiting.
 

@@ -155,7 +155,7 @@ With `n_nodes` greater than 1 on Linux, the manager places each node in a networ
 
 ## Lossless Session Configuration
 
-A partial `[lossless_runtime_config]` table inherits defaults for omitted fields, including `default_block_size = 8500` and `queue_records = 4`. For controller-managed lossless flows, set `queue_records` from 1 to 256 to bound each outgoing stream's queue. See [Lossless Session Configuration](/docs/config/lossless) for the settings that apply to each transport.
+A partial `[lossless_runtime_config]` table inherits defaults for omitted fields, including `default_block_size = 8500` and `queue_records = 4`. For controller-managed lossless flows and plain Python or namespace transfers, set `queue_records` from 1 to 256 to bound each outgoing stream's queue. See [Lossless Session Configuration](/docs/config/lossless) for the settings that apply to each transport.
 
 Transfer streams bypass packet processors and the scheduler. Changing `num_packet_processors`, `feature`, `channel_backpressure`, `fanout_pending_capacity`, packet queue sizes or drop policy does not change how these streams forward records. [Link rates](/docs/config/controller#link-rate-configuration) still apply to their payload bytes.
 

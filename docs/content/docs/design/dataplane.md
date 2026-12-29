@@ -78,7 +78,7 @@ The source chooses the path and sets the hop limit to 255. A relay checks the pa
 
 ### Lossless transfer streams
 
-Form 4 opens one controller-managed `lossless_unicast` transfer on the link port. It gets no link hello. The max and split TCP listeners reject this form. TCP opens a fresh connection per transfer and hop. Over QUIC each sending node keeps a separate connection to each neighbor with up to 512 concurrent transfer streams. A stream waits at most 10 seconds to open. A broken connection loses its running transfers. The next transfer dials again.
+Form 4 opens a controller-managed lossless flow or a plain Python or integration transfer on the link port. It gets no link hello. The max and split TCP listeners reject this form. TCP opens a fresh connection per transfer and hop. Over QUIC each sending node keeps a separate connection to each neighbor with up to 512 concurrent transfer streams. A stream waits at most 10 seconds to open. A broken connection loses its running transfers. The next transfer dials again.
 
 The opening is 66 bytes. Offsets below start at zero in each message. All integers use network byte order.
 
@@ -91,7 +91,7 @@ The opening is 66 bytes. Offsets below start at zero in each message. All intege
 | Downstream record | 0–3, 4–7, 8–11, then data | Zero-based block number, symbol number (0), payload length, payload. The last block can be short. |
 | Upstream answer | 0, 1–4, 5–12 | Kind, node ID, value. `1 Here` names the adjacent node and gives its cumulative payload bytes read. `2 Ready`, `4 Done` and `5 Lost` name the receiver and carry zero. |
 
-The format reserves block `0xffffffff` for the end of a coded round, with the round number in the symbol field and a zero length. In a `3 Missing` answer the value holds a 32-bit round number and a 32-bit count followed by that many pairs of 32-bit block numbers and deficits in increasing block order. Coded transfers still use packet sessions.
+A plain group stream starts with a record numbered `0xffffffff`, symbol 0. Its payload lists the admitted receivers on that branch in ascending order, each a four-byte node ID. There are 1 to 1,024 distinct IDs. A coded round reserves the same block number with the round number in the symbol field and zero length. In a `3 Missing` answer the value holds a 32-bit round number and a 32-bit count followed by that many pairs of 32-bit block numbers and deficits in increasing block order. Coded transfers still use packet sessions.
 
 The listener releases its handshake slot before a relay dials. The connector looks up the next hops once, using the flow's fixed path when supplied. A route update applies to the next transfer. Each end of a stream has one reader and one writer task. The source or relay feeds a bounded queue of [`queue_records`](/docs/config/lossless) per next hop. It continues handling answers while waiting for room.
 
@@ -99,7 +99,7 @@ Each QUIC transfer writer limits outstanding payload to 4 MiB or less so record 
 
 QUIC negotiates credit before the listener can read the form. The link listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. The send buffer per stream is 3,750,000 bytes on an ordinary client, 4 MiB on the link listener and 5 MiB on a transfer client. Split TCP uses a separate listener.
 
-The receiver actor matches the opening to a local request by key and length. The source waits up to `ready_grace_ms` (15 seconds by default) for `Ready`. A reader reports `Here` every second and on QUIC after each quarter of the outstanding byte limit. A relay keeps reporting while its next hop is slow. A receiver stuck in a write falls silent. After 10 seconds without an answer the previous node drops that branch and reports the missing receiver upstream.
+The receiver matches by key and, when known, length. The source waits up to `ready_grace_ms` (15 seconds by default) for `Ready`. A receiver omitted from the first record waits for the next opening. Each reader sends `Here` every second and on QUIC after each quarter of the outstanding byte limit. A slow child does not stop these reports. After 10 seconds of silence the parent drops the branch and reports its lost receivers. A relay that also receives can abandon a stalled local write after 10 seconds and keep forwarding.
 
 The transfer key is predictable. TCP does not authenticate it. Use trusted networks for TCP experiments.
 
@@ -187,7 +187,7 @@ Once TCP reports a broken connection, both ends forget it. The next packet of th
 
 Max mode has these limits:
 
-- In either mode, controller-managed lossless flows use form 4 on the link port. Python transfers and multi-tree sessions stay on shared packet links.
+- In either mode, controller-managed lossless flows and plain Python transfers use form 4 on the link port. FEC and Cloudcast use shared packet links.
 - Relays do not see packets. Scheduling, packet dropping and link rates do not apply to spliced traffic, and neither do flow statistics on the relay or any hook or capture that works on packets. The source does not apply a scheduling discipline either.
 - A relay holds two sockets for each flow, and on Linux also two pipes. That is six file descriptors. Raise the limit on open files for thousands of flows.
 - The links must use TCP. The controller refuses a configuration that combines `operating_mode = "max"` with `udp` or `quic`.
