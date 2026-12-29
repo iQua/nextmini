@@ -113,7 +113,8 @@ impl Sender {
         let expired = self.deadline.as_mut().poll(cx).is_ready();
         for p in &mut self.paths {
             while p.tree.connected() {
-                let Poll::Ready(answer) = pin!(p.tree.answer()).poll(cx) else {
+                let Poll::Ready(answer) = pin!(p.tree.answer(|n| self.live.contains(&n))).poll(cx)
+                else {
                     break;
                 };
                 if let Some(Answer::Missing(n, round, pairs)) = answer? {

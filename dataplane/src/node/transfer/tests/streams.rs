@@ -1357,3 +1357,114 @@ async fn cancelling_a_receiving_relay_releases_its_sink_while_a_child_is_blocked
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn duplicate_and_unrequested_ready_answers_leave_the_requested_receiver_connected() {
+    for quic in [false, true] {
+        timeout(10 * SECOND, async {
+            let mut open = group_opening();
+            open.total = 5;
+            let opts = Options {
+                quic,
+                ..Default::default()
+            };
+            let (first, socket) = hop(1, 2, quic).await;
+            let links = transfer::dial(to(2, first), opts).await.unwrap();
+            let send = tokio::spawn(source(open, &[2, 3], links, opts, synthetic(open)));
+            let (_, (mut read, mut write)) = incoming(socket).await;
+            for id in 4..4 + transfer::MAX_RECEIVERS as u32 {
+                Answer::Ready(id).write(&mut write).await.unwrap();
+            }
+            for id in [2, 2, 3] {
+                Answer::Ready(id).write(&mut write).await.unwrap();
+            }
+            write.flush().await.unwrap();
+            let names = Record::read(&mut read, open).await.unwrap();
+            assert!(names.includes(2) && names.includes(3) && !names.includes(4));
+            assert_eq!(
+                Record::read(&mut read, open).await.unwrap().bytes,
+                vec![0xaa; 5]
+            );
+            for id in [2, 3] {
+                Answer::Done(id).write(&mut write).await.unwrap();
+            }
+            write.flush().await.unwrap();
+            assert_eq!(send.await.unwrap().unwrap(), outcome(&[2, 3], &[]));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claimed_or_excess_ready_does_not_close_a_sibling() {
+    let open = group_opening();
+    let (one, (mut read1, mut write1)) = pipe(128);
+    let (two, (mut read2, mut write2)) = pipe(128);
+    let mut tree = transfer::Tree::new(
+        open,
+        vec![(peer(2), one), (peer(3), two)],
+        Options::default(),
+        None,
+    );
+    Opening::read(&mut read1, SECOND).await.unwrap();
+    Opening::read(&mut read2, SECOND).await.unwrap();
+    for id in 4..4 + transfer::MAX_RECEIVERS as u32 {
+        Answer::Ready(id).write(&mut write1).await.unwrap();
+        tree.answer(|_| true).await.unwrap();
+    }
+    for id in [4, 3] {
+        Answer::Ready(id).write(&mut write2).await.unwrap();
+        tree.answer(|_| true).await.unwrap();
+    }
+    Answer::Lost(4).write(&mut write1).await.unwrap();
+    tree.answer(|_| true).await.unwrap();
+    Answer::Ready(3).write(&mut write2).await.unwrap();
+    // The disconnect of the first writer can race the second reply.
+    while !tree.ready.contains_key(&3) {
+        timeout(SECOND, tree.answer(|_| true))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(tree.ready.get(&3), Some(&1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn too_many_answers_before_admission_only_disconnect_their_own_hop() {
+    let open = group_opening();
+    let (one, (mut read1, mut write1)) = pipe(128);
+    let (two, (mut read2, mut write2)) = pipe(128);
+    let (parent, mut answers) = mpsc::channel(2 * transfer::MAX_RECEIVERS + 16);
+    let mut tree = transfer::Tree::new(
+        open,
+        vec![(peer(2), one), (peer(3), two)],
+        Options::default(),
+        Some(parent),
+    );
+    Opening::read(&mut read1, SECOND).await.unwrap();
+    Opening::read(&mut read2, SECOND).await.unwrap();
+    Answer::Ready(3).write(&mut write2).await.unwrap();
+    tree.answer(|_| true).await.unwrap();
+    for i in 0..=transfer::MAX_RECEIVERS {
+        let event = if i % 2 == 0 {
+            Answer::Ready(2)
+        } else {
+            Answer::Lost(2)
+        };
+        event.write(&mut write1).await.unwrap();
+        tree.answer(|_| true).await.unwrap();
+    }
+    assert_eq!(
+        timeout(SECOND, read1.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(tree.ready.keys().copied().collect::<Vec<_>>(), [3]);
+    assert_eq!(answers.recv().await, Some(Answer::Ready(3)));
+    tree.start(open);
+    assert!(Record::read(&mut read2, open).await.unwrap().includes(3));
+}

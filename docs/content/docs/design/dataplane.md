@@ -91,6 +91,8 @@ The opening is 66 bytes. Offsets below start at zero in each message. All intege
 | Downstream record | 0–3, 4–7, 8–11, then data | Zero-based block number, symbol number (0), payload length, payload. The last block can be short. |
 | Upstream answer | 0, 1–4, 5–12 | Kind, node ID, value. `1 Here` names the adjacent node and gives its cumulative payload bytes read. `2 Ready`, `4 Done` and `5 Lost` name the receiver and carry zero. |
 
+Each hop trusts its next hops to report receiver IDs accurately.
+
 A plain group stream starts with a record numbered `0xffffffff`, symbol 0. Its payload lists the admitted receivers on that branch in ascending order, each a four-byte node ID. There are 1 to 1,024 distinct IDs. A coded round reserves the same block number with the round number in the symbol field and zero length. In a `3 Missing` answer the value holds a 32-bit round number and a 32-bit count followed by that many pairs of 32-bit block numbers and deficits in increasing block order. Coded transfers still use packet sessions.
 
 The listener releases its handshake slot before a relay dials. The connector looks up the next hops once, using the flow's fixed path when supplied. A route update applies to the next transfer. Each end of a stream has one reader and one writer task. The source or relay feeds a bounded queue of [`queue_records`](/docs/config/lossless) per next hop. It continues handling answers while waiting for room.

@@ -192,14 +192,13 @@ async fn distribute(
 ) -> io::Result<()> {
     let deadline = Instant::now() + options.ready;
     while !receivers.iter().all(|node| tree.ready.contains_key(node)) && tree.connected() {
-        match timeout_at(deadline, tree.answer()).await {
+        match timeout_at(deadline, tree.answer(|n| receivers.contains(&n))).await {
             Ok(result) => {
                 result?;
             }
             Err(_) => break,
         }
     }
-    tree.ready.retain(|node, _| receivers.contains(node));
     tree.start(open);
     for block in 0..open.blocks() {
         if tree.ready.is_empty() {

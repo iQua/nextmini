@@ -54,6 +54,7 @@ struct Hop {
     close: oneshot::Sender<()>,
     _reader: AbortOnDropHandle<()>,
     can_complete: bool,
+    admission_answers: usize,
 }
 
 impl Hop {
@@ -200,6 +201,7 @@ impl Hop {
             close,
             _reader: AbortOnDropHandle::new(reader),
             can_complete: open.striped(),
+            admission_answers: 0,
         }
     }
 }
@@ -283,27 +285,44 @@ impl Tree {
         Ok(())
     }
 
-    pub async fn answer(&mut self) -> io::Result<Option<Answer>> {
-        let (i, answer) = self.events.recv().await.ok_or(ErrorKind::BrokenPipe)?;
-        let Some(hop) = &self.hops[i] else {
+    pub async fn answer(&mut self, requested: impl Fn(u32) -> bool) -> io::Result<Option<Answer>> {
+        let (i, mut answer) = self.events.recv().await.ok_or(ErrorKind::BrokenPipe)?;
+        let Some(hop) = &mut self.hops[i] else {
             return Ok(None);
         };
+        // Ignore a claim that cannot be admitted. Reserve space upstream for
+        // each final answer, the local registration and heartbeats.
+        if let Some(Answer::Ready(node)) = answer
+            && (self.started
+                || !requested(node)
+                || self.ready.contains_key(&node)
+                || self.ready.len() == MAX_RECEIVERS
+                || self
+                    .parent
+                    .as_ref()
+                    .is_some_and(|tx| tx.capacity() <= self.ready.len() + 16))
+        {
+            return Ok(None);
+        }
+        if !self.started {
+            hop.admission_answers += 1;
+            if hop.admission_answers > MAX_RECEIVERS {
+                answer = None;
+            }
+        }
         match answer {
-            // A branch can have a registration in flight at the deadline.
-            // Ignore its late answers without disturbing the others on it.
-            Some(Answer::Ready(_)) if self.started => return Ok(None),
             Some(Answer::Done(node) | Answer::Lost(node) | Answer::Missing(node, ..))
                 if self.started && !self.ready.contains_key(&node) =>
             {
                 return Ok(None);
             }
-            Some(Answer::Ready(node))
-                if self.ready.len() < MAX_RECEIVERS && !self.ready.contains_key(&node) =>
-            {
+            Some(Answer::Ready(node)) => {
                 self.ready.insert(node, i);
                 self.notify(Answer::Ready(node))?;
             }
-            Some(msg @ Answer::Missing(node, ..)) if self.ready.get(&node) == Some(&i) => {
+            Some(msg @ Answer::Missing(node, ..))
+                if self.started && self.ready.get(&node) == Some(&i) =>
+            {
                 if self.parent.is_none() {
                     return Ok(Some(msg));
                 }
@@ -346,7 +365,7 @@ impl Tree {
         tokio::pin!(work);
         while self.connected() || self.local {
             tokio::select! {
-                result = self.answer(), if self.connected() => { result?; },
+                result = self.answer(|_| true), if self.connected() => { result?; },
                 result = &mut work => return Ok(Some(result)),
             }
         }
@@ -390,7 +409,7 @@ impl Tree {
 
     pub async fn finish(&mut self) -> io::Result<()> {
         while !self.ready.is_empty() {
-            self.answer().await?;
+            self.answer(|_| true).await?;
         }
         Ok(())
     }
