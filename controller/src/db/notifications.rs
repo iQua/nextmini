@@ -85,7 +85,10 @@ fn parse_event(channel: &str, payload: &str) -> Option<DbEvent> {
         }),
         "sync_group_routes" => Some(DbEvent::GroupRoutesSync {
             group_id: number("group_id")?,
-            prior_member_node_id: number("node_id").and_then(|id| u32::try_from(id).ok()),
+            prior_nodes: number("node_id")
+                .and_then(|id| u32::try_from(id).ok())
+                .into_iter()
+                .collect(),
         }),
         "probe_requested" => Some(DbEvent::ProbeRequested {
             id: number("id")?,
@@ -106,10 +109,7 @@ mod tests {
         let payload = r#"{"group_id":"42"}"#;
         assert!(matches!(
             parse_event("sync_group_routes", payload),
-            Some(DbEvent::GroupRoutesSync {
-                group_id: 42,
-                prior_member_node_id: None
-            })
+            Some(DbEvent::GroupRoutesSync { group_id: 42, prior_nodes }) if prior_nodes.is_empty()
         ));
     }
 
@@ -118,10 +118,7 @@ mod tests {
         let payload = r#"{"group_id":"7","node_id":"19"}"#;
         assert!(matches!(
             parse_event("sync_group_routes", payload),
-            Some(DbEvent::GroupRoutesSync {
-                group_id: 7,
-                prior_member_node_id: Some(19)
-            })
+            Some(DbEvent::GroupRoutesSync { group_id: 7, prior_nodes }) if prior_nodes == [19]
         ));
     }
 }
@@ -206,7 +203,7 @@ mod postgres_tests {
                     FlowInserted { flow_id: 3 },
                     GroupRoutesSync {
                         group_id: 9,
-                        prior_member_node_id: Some(2)
+                        prior_nodes
                     },
                     ProbeRequested {
                         id: 1,
@@ -215,7 +212,7 @@ mod postgres_tests {
                         probe_bytes: 4
                     },
                     RoutesChanged,
-                ]
+                ] if prior_nodes == &[2]
             ),
             "{events:?}"
         );

@@ -6,7 +6,8 @@ pub enum DbEvent {
     },
     GroupRoutesSync {
         group_id: i32,
-        prior_member_node_id: Option<u32>,
+        /// Nodes that may have left the routes and then need an empty list.
+        prior_nodes: Vec<u32>,
     },
     ProbeRequested {
         id: i32,

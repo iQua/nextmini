@@ -53,10 +53,9 @@ pub fn spawn_db_sync(
                 }
                 DbEvent::GroupRoutesSync {
                     group_id,
-                    prior_member_node_id,
+                    prior_nodes,
                 } => {
-                    if let Err(e) =
-                        sync_group_routes(&db_pool, &nodes, group_id, prior_member_node_id).await
+                    if let Err(e) = sync_group_routes(&db_pool, &nodes, group_id, prior_nodes).await
                     {
                         error!("Failed to sync group routes for group {}: {}", group_id, e);
                     }
@@ -141,7 +140,7 @@ async fn sync_group_routes(
     db_pool: &Pool<Postgres>,
     nodes: &Nodes,
     group_id: i32,
-    prior_member_node_id: Option<u32>,
+    prior_nodes: Vec<u32>,
 ) -> anyhow::Result<()> {
     let Some(plan) = crate::db::recompute_group_routes(group_id, db_pool).await? else {
         return Ok(());
@@ -152,12 +151,12 @@ async fn sync_group_routes(
         &plan.group,
         &plan.trees,
         &plan.member_node_set,
-        multicast_nodes_to_notify(&plan, prior_member_node_id),
+        multicast_nodes_to_notify(&plan, prior_nodes),
     )
     .await
 }
 
-pub async fn send_group_routes(
+async fn send_group_routes(
     nodes: &Nodes,
     group: &Group,
     trees: &[GroupRouteTree],
@@ -191,10 +190,7 @@ pub async fn send_group_routes(
     Ok(())
 }
 
-fn multicast_nodes_to_notify(
-    plan: &RecomputedGroupRoutes,
-    prior_member_node_id: Option<u32>,
-) -> HashSet<u32> {
+fn multicast_nodes_to_notify(plan: &RecomputedGroupRoutes, prior_nodes: Vec<u32>) -> HashSet<u32> {
     let mut nodes: HashSet<u32> = plan
         .trees
         .iter()
@@ -202,9 +198,7 @@ fn multicast_nodes_to_notify(
         .collect();
     nodes.insert(plan.group.src_node_id as u32);
     nodes.extend(plan.member_node_ids.iter().copied());
-    if let Some(node_id) = prior_member_node_id {
-        nodes.insert(node_id);
-    }
+    nodes.extend(prior_nodes);
     nodes
 }
 
@@ -250,7 +244,7 @@ mod tests {
             }],
         };
 
-        let nodes = multicast_nodes_to_notify(&plan, Some(9));
+        let nodes = multicast_nodes_to_notify(&plan, vec![9]);
         assert!(
             nodes.contains(&9),
             "prior member hint should be included so member-only leaves get cleared"

@@ -41,7 +41,7 @@ use nextmini_messages::{
 use crate::addr::normalize_private_network_name;
 use crate::config::{Config, get_config};
 use crate::db::{
-    add_group_member, create_group, init_db, load_group_directory, load_group_members,
+    DbEvent, add_group_member, create_group, init_db, load_group_directory, load_group_members,
     remove_group_member, reports, setup_notifications,
 };
 use crate::db_sync::spawn_db_sync;
@@ -62,16 +62,25 @@ struct ConnectionContext {
     config: Arc<Config>,
     nodes: Nodes,
     signer: Option<Arc<Signer>>,
+    events: mpsc::Sender<DbEvent>,
 }
 
 impl ConnectionContext {
     fn new(db_pool: Arc<Pool<Postgres>>, config: Config, signer: Option<Signer>) -> Self {
         let nodes = Nodes::start(db_pool.clone(), &config);
+        let (events, receiver) = mpsc::channel(256);
+        spawn_db_sync(
+            db_pool.clone(),
+            nodes.clone(),
+            receiver,
+            config.flow_transport,
+        );
         Self {
             db_pool,
             config: Arc::new(config),
             signer: signer.map(Arc::new),
             nodes,
+            events,
         }
     }
 }
@@ -141,15 +150,7 @@ async fn main() -> AnyResult<()> {
     );
 
     let context = ConnectionContext::new(db_pool.clone(), config, signer);
-    let (db_event_sender, db_event_receiver) = mpsc::channel(256);
-    spawn_db_sync(
-        db_pool.clone(),
-        context.nodes.clone(),
-        db_event_receiver,
-        context.config.flow_transport,
-    );
-
-    setup_notifications(&db_pool, db_event_sender).await;
+    setup_notifications(&db_pool, context.events.clone()).await;
 
     loop {
         let (stream, _) = match listener.accept().await {
@@ -505,7 +506,7 @@ async fn handle_report(
             }];
             if let Err(e) = handle_set_group_routes_update(
                 db_pool,
-                nodes,
+                &context.events,
                 node_id,
                 group_id,
                 trees,
@@ -522,7 +523,7 @@ async fn handle_report(
         DataplaneToController::SetGroupRoutesMulti { group_id, trees } => {
             if let Err(e) = handle_set_group_routes_update(
                 db_pool,
-                nodes,
+                &context.events,
                 node_id,
                 group_id,
                 trees,
@@ -594,7 +595,7 @@ fn group_directory_entries(groups: &[Group]) -> Vec<GroupDirectoryEntry> {
 
 async fn handle_set_group_routes_update(
     db_pool: &Pool<Postgres>,
-    nodes: &Nodes,
+    events: &mpsc::Sender<DbEvent>,
     requester_node_id: usize,
     group_id: usize,
     trees: Vec<GroupRouteTree>,
@@ -631,35 +632,24 @@ async fn handle_set_group_routes_update(
         }
     };
 
-    let previous_trees = load_group_route_trees_for_group(db_pool, group_id as i32).await?;
-    let previous_members = load_group_members(db_pool, group_id as i32).await?;
-    let previous_member_node_ids: Vec<u32> =
-        previous_members.iter().map(|m| m.node_id as u32).collect();
-    replace_group_route_trees(db_pool, group_id as i32, group.src_node_id, &trees).await?;
-
-    let members = load_group_members(db_pool, group_id as i32).await?;
-    let member_node_ids: Vec<u32> = members.iter().map(|m| m.node_id as u32).collect();
-    let member_node_set: HashSet<u32> = member_node_ids.iter().copied().collect();
-
-    // Notify union(previous_nodes, new_nodes, src, members) so stale entries are cleared.
-    let mut nodes_to_notify: HashSet<u32> = previous_trees
-        .iter()
-        .flat_map(|tree| tree.edges.iter().flat_map(|(a, b)| [*a, *b]))
+    let previous_trees = load_group_route_trees_for_group(db_pool, group.id).await?;
+    replace_group_route_trees(db_pool, group.id, group.src_node_id, &trees).await?;
+    // Only the database task sends group routes. An older list then never follows a newer one.
+    let prior_nodes = previous_trees
+        .into_iter()
+        .flat_map(|tree| tree.edges)
+        .flat_map(|(a, b)| [a, b])
         .collect();
-    nodes_to_notify.extend(
-        trees
-            .iter()
-            .flat_map(|tree| tree.edges.iter().flat_map(|(a, b)| [*a, *b])),
-    );
-    nodes_to_notify.insert(group.src_node_id as u32);
-    nodes_to_notify.extend(previous_member_node_ids.iter().copied());
-    nodes_to_notify.extend(member_node_ids.iter().copied());
-
-    db_sync::send_group_routes(nodes, &group, &trees, &member_node_set, nodes_to_notify).await?;
+    events
+        .send(DbEvent::GroupRoutesSync {
+            group_id: group.id,
+            prior_nodes,
+        })
+        .await?;
 
     let total_edges = trees.iter().map(|tree| tree.edges.len()).sum::<usize>();
     info!(
-        "{}: installed {} tree(s) ({} total edges) for group {} (src {}).",
+        "{}: stored {} tree(s) ({} total edges) for group {} (src {}).",
         label,
         trees.len(),
         total_edges,
@@ -928,6 +918,8 @@ fn group_routes_snapshot(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "postgres-tests")]
+    mod group_routes;
     #[cfg(feature = "postgres-tests")]
     mod reports;
 
@@ -1562,14 +1554,7 @@ mod tests {
             .execute(&pool)
             .await?;
         let context = context(pool.clone());
-        let (tx, rx) = mpsc::channel(16);
-        setup_notifications(&context.db_pool, tx).await;
-        spawn_db_sync(
-            context.db_pool.clone(),
-            context.nodes.clone(),
-            rx,
-            context.config.flow_transport,
-        );
+        setup_notifications(&pool, context.events.clone()).await;
         let mut first = join(&context, 1, "192.0.2.1:1").await;
         assert!(matches!(read_control(&mut first).await, StartUp { .. }));
         assert!(matches!(read_control(&mut first).await, InstallRoutes{routes} if routes.len()==1));
