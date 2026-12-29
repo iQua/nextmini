@@ -150,8 +150,8 @@ pub(super) struct Record {
 
 impl Record {
     pub fn includes(&self, node: u32) -> bool {
-        let mut ids = self.bytes.chunks_exact(4);
-        self.block == END_ROUND && ids.any(|id| id == node.to_be_bytes())
+        let (ids, _) = self.bytes.as_chunks::<4>();
+        self.block == END_ROUND && ids.binary_search(&node.to_be_bytes()).is_ok()
     }
 
     pub async fn read(r: &mut (impl AsyncRead + Unpin), open: Opening) -> io::Result<Self> {
@@ -182,13 +182,13 @@ impl Record {
         let mut bytes = vec![0; len as usize];
         r.read_exact(&mut bytes).await?;
         if block == END_ROUND {
-            let mut previous = None;
-            for mut id in bytes.chunks_exact(4) {
-                let node = id.get_u32();
-                if node as usize > MAX_WIRE_ID || previous.is_some_and(|p| node <= p) {
-                    return Err(InvalidData.into());
-                }
-                previous = Some(node);
+            let (ids, _) = bytes.as_chunks::<4>();
+            if !ids.is_sorted_by(|a, b| a < b)
+                || ids
+                    .last()
+                    .is_some_and(|&n| u32::from_be_bytes(n) as usize > MAX_WIRE_ID)
+            {
+                return Err(InvalidData.into());
             }
         }
         Ok(Self {
