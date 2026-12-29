@@ -636,6 +636,114 @@ def test_nextmini_login_link_is_off_by_default():
         assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "0"
 
 
+class Expiring(Operator):
+    tailnet_settings = Operator.tailnet_settings + "\nnode_key_days = 90"
+
+
+def expiring_pair(lab, link=False):
+    net = tailscale.Tailnet(lab, lab.segment("lan"), server=Expiring)
+    peer = net.client(host(net, 1), "node1")
+    key = None if link else net.control.join_key(net.user)
+    client = tailscale.Client(net, host(net, 2), "node2", key=key, locked=False)
+    if link:
+        net.control.approve(login_id(net, client.up()), net.user)
+    peer.wait_ready()
+    client.wait_ready()
+    peer.wait_direct(client, "192.0.2.2")
+    return net, peer, client
+
+
+def move_key_deadline(client, seconds):
+    # Days are too long for a test. Move the stored deadline and let the controller reload it.
+    client.net.control.query(
+        f"UPDATE tailnet_nodes SET key_expires_at = now() + interval '{seconds} seconds' "
+        f"WHERE name = '{client.name}'; SELECT pg_notify('tailnet_removed', '')"
+    )
+
+
+def key_expiry(client):
+    return client.status()["Self"].get("KeyExpiry")
+
+
+def test_nextmini_expired_key_needs_a_fresh_join_key_of_the_same_user():
+    with Lab() as lab:
+        net, peer, client = expiring_pair(lab)
+        fresh = "SELECT bool_and(key_expires_at BETWEEN now() + '89 days' AND now() + '90 days') FROM tailnet_nodes"
+        assert net.control.query(fresh) == "t"
+        limit = peer.peer(client)["KeyExpiry"]
+        move_key_deadline(client, 3)
+        until(lambda: key_expiry(client) == peer.peer(client)["KeyExpiry"] < limit, "new deadline", timeout=2)
+        until(lambda: not peer.peer(client), "expired peer removal", timeout=5)
+        assert not peer.host.ping(client.ip)
+        client.daemon.wait_for(lambda: client.status()["BackendState"] == "NeedsLogin", "login request")
+        assert not client.host.ping(peer.ip)
+
+        up = client.up(f"--auth-key=file:{net.control.join_key('bob')}")
+        assert up.process.wait(timeout=10) != 0
+        assert net.control.used_key_error in up.logs()
+        assert net.control.query("SELECT count(*) FROM tailnet_auth_keys WHERE used_at IS NULL") == "1"
+        assert not peer.peer(client)
+
+        address = client.ip
+        up = client.up(f"--auth-key=file:{net.control.join_key(net.user)}")
+        assert up.process.wait(timeout=15) == 0, up.logs()
+        client.wait_ready()
+        assert client.ip == address
+        assert net.control.query(fresh) == "t"
+        peer.wait_direct(client, "192.0.2.2")
+
+
+def test_nextmini_key_that_expired_during_an_outage_needs_approval_for_the_same_user():
+    with Lab() as lab:
+        net, peer, client = expiring_pair(lab, link=True)
+        address = client.ip
+        # A restarted client reads its own last deadline from disk, so let it hear of the new one.
+        limit = key_expiry(client)
+        move_key_deadline(client, 3)
+        until(lambda: key_expiry(client) < limit, "new deadline", timeout=2)
+        net.control.stop()
+        client.stop()
+        passed = "SELECT bool_or(key_expires_at < now()) FROM tailnet_nodes"
+        until(lambda: net.control.query(passed) == "t", "deadline")
+        net.control.start(net.relay)
+        until(lambda: not peer.peer(client), "expired peer removal")
+
+        client.start()
+        up = client.up()
+        login = login_id(net, up)
+        net.control.approve(login, "bob")
+        login = login_id(net, up, login)
+        assert not peer.peer(client)
+        net.control.approve(login, net.user)
+        assert up.process.wait(timeout=15) == 0, up.logs()
+        client.wait_ready()
+        assert client.ip == address
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "2"
+        peer.wait_direct(client, "192.0.2.2")
+
+
+def test_nextmini_no_expiry_keeps_or_restores_a_machine():
+    with Lab() as lab:
+        net, peer, client = expiring_pair(lab)
+
+        def unlimited():
+            node = peer.peer(client)
+            return node and "KeyExpiry" not in node and not key_expiry(client)
+
+        net.control.nodes("--no-expiry", client.name)
+        until(unlimited, "no deadline", timeout=5)
+        assert key_expiry(peer)
+        # The command also gives an expired machine its access back.
+        move_key_deadline(client, 1)
+        until(lambda: not peer.peer(client), "expired peer removal", timeout=5)
+        address = client.ip
+        net.control.nodes("--no-expiry", client.name)
+        client.wait_ready()
+        assert client.ip == address
+        until(unlimited, "no deadline")
+        peer.wait_direct(client, "192.0.2.2")
+
+
 def test_nextmini_keeps_the_same_row_until_logout():
     with Lab() as lab:
         net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
@@ -644,6 +752,9 @@ def test_nextmini_keeps_the_same_row_until_logout():
         client.wait_ready()
         assert net.control.query(identity) == "1|node1|testbed"
         assert net.control.query("SELECT used_at IS NOT NULL FROM tailnet_auth_keys") == "t"
+        # Without node_key_days a key has no limit.
+        assert net.control.query("SELECT key_expires_at IS NULL FROM tailnet_nodes") == "t"
+        assert not key_expiry(client)
 
         client.restart()
         assert net.control.query(identity) == "1|node1|testbed"
