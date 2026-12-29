@@ -7,7 +7,8 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 
 use clap_serde_derive::ClapSerde;
 use clap_serde_derive::clap;
-use clap_serde_derive::clap::Parser;
+use clap_serde_derive::clap::error::ErrorKind;
+use clap_serde_derive::clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use serde::Deserialize;
 use serde::de::Deserializer;
@@ -584,18 +585,32 @@ impl LocalConfig {
     }
 
     pub fn from_cli() -> (Self, Option<NamespaceProgram>) {
-        let args = Args::parse();
-        // Clap treats a bare separator as if it had been omitted.
-        if args.program.is_empty() && std::env::args_os().next_back() == Some("--".into()) {
-            clap::Error::raw(
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "Expected a program after -- (requires n_nodes > 1)",
-            )
-            .exit();
+        let mut command = Args::command();
+        let matches = command.get_matches_mut();
+        let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        if !args.program.is_empty() {
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                match id {
+                    "controller_addr_override" | "config_path" | "program" => {}
+                    "controller_addr" | "n_nodes" | "node_id_offset" => {}
+                    "auto_enable_ip_forward" | "auto_add_forward_rules" | "auto_add_nat" => {}
+                    _ if matches.value_source(id) == Some(ValueSource::CommandLine) => {
+                        let message = format!(
+                            "{arg} is a node option. With --, set it in the configuration file."
+                        );
+                        clap::Error::raw(ErrorKind::ArgumentConflict, message).exit();
+                    }
+                    _ => {}
+                }
+            }
+        } else if std::env::args_os().next_back() == Some("--".into()) {
+            // Clap treats a bare separator as if it had been omitted.
+            let message = "Expected a program after -- (requires n_nodes > 1)";
+            clap::Error::raw(ErrorKind::MissingRequiredArgument, message).exit();
         }
-        let (mut config, program) = Self::from_args(args).unwrap_or_else(|message| {
-            clap::Error::raw(clap::error::ErrorKind::ValueValidation, message).exit()
-        });
+        let (mut config, program) = Self::from_args(args)
+            .unwrap_or_else(|message| clap::Error::raw(ErrorKind::ValueValidation, message).exit());
         config.populate_runtime_defaults();
         (config, program)
     }
