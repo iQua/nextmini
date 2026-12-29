@@ -54,7 +54,14 @@ s2n-quic-platform = "=0.94.0"
 tokio-splice = "0.2.1"
 
 [dev-dependencies]
+blake2.workspace = true
+data-encoding.workspace = true
+gotatun-noise = { workspace = true, features = ["mock_instant"] }
+gotatun-packet.workspace = true
+libc = "0.2.192"
+mock_instant = "=0.6.1"
 tokio = { workspace = true, features = ["test-util"] }
+x25519-dalek.workspace = true
 
 [features]
 default = []
