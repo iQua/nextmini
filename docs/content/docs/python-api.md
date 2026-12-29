@@ -30,7 +30,7 @@ dp = nm.Dataplane("/abs/path/to/node-config.toml")
 print(dp.node_id)
 ```
 
-Keep the object alive while sending, receiving, or coordinating sessions. Each object is one node. The constructor always turns the TUN interface off, so other programs on the machine cannot use this node's virtual address.
+Keep the object alive while sending, receiving, or coordinating sessions. Each object is one node. The constructor always turns the TUN interface off, so other programs on the machine cannot use this node's virtual address. Start other Python processes with the `spawn` method, or fork before the first `Dataplane`, because Nextmini's threads do not survive a fork.
 
 ### Run a worker in each Linux network namespace
 
