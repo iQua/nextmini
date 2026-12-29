@@ -92,3 +92,9 @@ Remove the deployed stack from the manager:
 ```bash
 docker stack rm nextmini-simple
 ```
+
+The `nextmini-simple_postgres-data` volume keeps the routes and results. The next deployment on the same node loads them instead of the routes in the configuration. To start fresh, remove that volume once the stack is gone.
+
+```bash
+docker volume rm nextmini-simple_postgres-data
+```
