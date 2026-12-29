@@ -241,7 +241,7 @@ Alice can start a connection to Bob on TCP 443. Bob can reply. To let Bob
 start a connection to Alice, add a grant in the other direction.
 
 - `src` lists who can start a connection. Use exact, case-sensitive user
-  names as given to `tailnet-key --user`, `"*"` for all machines, or
+  names as given to `tailnet-key --user` or `tailnet-approve --user`, `"*"` for all machines, or
   `"autogroup:member"` for all user-owned machines. In Nextmini every
   machine belongs to a user. You can name a user before they join.
 - `dst` lists the destinations. Use exact user names, `"*"` for all machines
