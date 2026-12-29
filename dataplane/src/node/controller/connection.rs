@@ -5,9 +5,10 @@ use std::collections::VecDeque;
 use futures_util::{SinkExt, StreamExt};
 use nextmini_messages::{ControllerToDataplane, DataplaneToController, Protocol, QuicCertificates};
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::{Duration, Instant, interval_at, sleep, sleep_until, timeout, timeout_at};
+use tokio::time::{Duration, Instant, interval_at, sleep, sleep_until, timeout};
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 use tokio_tungstenite::{WebSocketStream, client_async};
@@ -20,6 +21,8 @@ use crate::node::controller::tls;
 type Socket = WebSocketStream<Either<TcpStream, TlsStream<TcpStream>>>;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
+// A socket can buffer minutes of database work ahead of a periodic ping.
+const PING_BATCH: usize = 256;
 const QUEUE_LIMIT: usize = 16_384;
 
 pub(super) enum Event {
@@ -304,14 +307,22 @@ impl Connection {
         }
     }
 
-    async fn session(&mut self, socket: &mut Socket) -> Result<(), String> {
+    async fn session<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        socket: &mut WebSocketStream<S>,
+    ) -> Result<(), String> {
+        // Both halves stay in this task. The controller writes its snapshot before reading.
+        let (mut writer, mut reader) = socket.split();
+        let mut flushing = false;
         let mut interval = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         let mut deadline = Instant::now() + FRAME_TIMEOUT;
         let mut next_ping: u64 = 1;
+        let mut batch = 0;
+        let mut waiting_for = None;
         loop {
             let send = tokio::select! {
                 _ = sleep_until(deadline) => return Err("no frame from the controller for 30s".into()),
-                frame = socket.next() => {
+                frame = reader.next() => {
                     deadline = Instant::now() + FRAME_TIMEOUT;
                     match frame.transpose().map_err(|e| e.to_string())? {
                         None | Some(Message::Close(_)) => return Err("controller closed the socket".into()),
@@ -321,26 +332,42 @@ impl Connection {
                                 return Ok(());
                             }
                         }
-                        Some(Message::Pong(data)) => self.outbox.confirm(&data, next_ping),
+                        Some(Message::Pong(data)) => {
+                            if let Some(pong) = self.outbox.confirm(&data, next_ping)
+                                && waiting_for.is_some_and(|ping| pong >= ping)
+                            {
+                                waiting_for = None;
+                            }
+                        }
                         _ => {}
                     }
                     continue;
                 }
-                _ = interval.tick() => {
+                result = writer.flush(), if flushing => {
+                    result.map_err(|e| e.to_string())?;
+                    flushing = false;
+                    continue;
+                }
+                _ = interval.tick(), if !flushing => {
                     let ping = Message::Ping(next_ping.to_be_bytes().to_vec().into());
                     next_ping += 1;
+                    batch = 0;
                     ping
                 }
-                message = self.outbox.next(&mut self.outgoing, next_ping) => {
+                message = self.outbox.next(&mut self.outgoing, next_ping), if !flushing && waiting_for.is_none() => {
                     let Some(message) = message else { return Ok(()) };
+                    batch += 1;
+                    if batch == PING_BATCH {
+                        waiting_for = Some(next_ping);
+                        interval.reset_immediately();
+                    }
                     message
                 }
                 _ = self.state.closed() => return Ok(()),
             };
-            timeout_at(deadline, socket.send(send))
-                .await
-                .map_err(|_| "controller write timed out")?
-                .map_err(|e| e.to_string())?;
+            // The slot is empty after a flush. Only flush can block on the socket.
+            writer.feed(send).await.map_err(|e| e.to_string())?;
+            flushing = true;
         }
     }
 }
@@ -401,17 +428,101 @@ impl Outbox {
         }
     }
 
-    fn confirm(&mut self, data: &[u8], next_ping: u64) {
-        let Ok(counter) = data.try_into() else { return };
-        let pong = u64::from_be_bytes(counter);
+    fn confirm(&mut self, data: &[u8], next_ping: u64) -> Option<u64> {
+        let pong = u64::from_be_bytes(data.try_into().ok()?);
         if pong >= next_ping {
-            return;
+            return None;
         }
         // The controller processes frames in order. Tungstenite may coalesce pongs.
         while self.sent > 0 && self.queue[0].confirm_at.is_some_and(|ping| ping <= pong) {
             self.queue.pop_front();
             self.sent -= 1;
         }
+        Some(pong)
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test(start_paused = true)]
+    async fn reads_the_initial_snapshot_while_the_outbox_write_is_blocked() {
+        replay(32, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_controller_confirms_the_entire_outbox_before_going_silent() {
+        // The socket can take the entire backlog before the first periodic ping.
+        replay(2 * 1024 * 1024, true).await;
+    }
+
+    async fn replay(capacity: usize, slow: bool) {
+        let (client, server) = tokio::io::duplex(capacity);
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (_out, outgoing) = mpsc::unbounded_channel();
+        let (state, mut events) = mpsc::unbounded_channel();
+        let mut node = Connection {
+            config: LocalConfig::default(),
+            original: ControllerToDataplane::TopologyReady,
+            tls_key: vec![],
+            outgoing,
+            state,
+            outbox: Outbox::default(),
+        };
+        let report = |id: usize| DataplaneToController::UserFlowStart {
+            flows: vec![nextmini_messages::UserFlowStart {
+                controller_id: id as i32,
+                flow_id: (id as u128).to_be_bytes(),
+                start_time: 1,
+            }],
+        };
+        for id in 0..QUEUE_LIMIT {
+            node.outbox.push(report(id));
+        }
+        let start = Instant::now();
+        let mut received = 0;
+        let controller = async {
+            let initial = ControllerToDataplane::InstallGroupDirectory {
+                groups: (1..=256)
+                    .map(|group_id| nextmini_messages::GroupDirectoryEntry {
+                        group_id,
+                        group_ip: (0xef000000 + group_id as u32).into(),
+                    })
+                    .collect(),
+            };
+            let snapshot = Message::binary(rmp_serde::to_vec(&initial).unwrap());
+            server.send(snapshot).await.unwrap();
+            assert!(matches!(events.recv().await, Some(Event::Message(msg)) if msg == initial));
+            let mut db = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                match server.next().await.unwrap().unwrap() {
+                    Message::Binary(data) => {
+                        assert_eq!(data, rmp_serde::to_vec(&report(received)).unwrap());
+                        received += 1;
+                        if slow {
+                            db.tick().await;
+                        }
+                    }
+                    Message::Ping(_) => {
+                        server.flush().await.unwrap();
+                        if received == QUEUE_LIMIT {
+                            return Instant::now();
+                        }
+                    }
+                    frame => panic!("unexpected frame: {frame:?}"),
+                }
+            }
+        };
+        let controller = timeout(Duration::from_secs(240), controller);
+        let (result, ack) = tokio::join!(node.session(&mut client), controller);
+        let ack = ack.unwrap_or_else(|_| panic!("stuck at {received} reports: {result:?}"));
+        assert!(!slow || ack - start > Duration::from_secs(160));
+        assert_eq!(Instant::now(), ack + Duration::from_secs(30), "{result:?}");
+        assert!(result.is_err());
+        assert!(node.outbox.queue.is_empty());
     }
 }
 

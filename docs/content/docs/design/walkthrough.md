@@ -1219,7 +1219,8 @@ let processors = ProcessorHandle::new(config.clone());
 ```
 
 In `dataplane/src/node/controller/connection.rs`, the node sends a ping
-every 10 seconds. Either side closes after 30 seconds without a frame.
+every 10 seconds or after 256 outgoing messages. At the message limit it
+waits for a pong. Either side closes after 30 seconds without a frame.
 The controller also limits writes to 30 seconds. After a loss the node waits
 a random 0 to 500 ms, then reconnects. If an attempt fails it waits 2 to 2.5
 seconds before trying again. A changed startup reply leaves the original

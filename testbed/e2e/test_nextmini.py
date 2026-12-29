@@ -80,6 +80,22 @@ def test_tcp_checksum(network):
     transfer(network, Barrier(1))
 
 
+def test_timed_iperf_reports_all_four_streams_and_both_control_directions():
+    with Nextmini("quic", 3) as net:
+        src, dst, target = net.hosts[0], net.hosts[-1], net.address(-1)
+        with dst.bind(target) as listener:
+            port = str(listener.getsockname()[1])
+        server = dst.start("iperf", "iperf3", "-s", "-1", "-B", target, "-p", port)
+        server.wait_for(lambda: dst.run("ss", "-Hlnt", "sport", "=", f":{port}"), "iperf3")
+        src.run("iperf3", "-c", target, "-p", port, "-P", "4", "-t", "3")
+        assert server.process.wait(timeout=5) == 0, server.logs()
+        counts = (
+            "SELECT count(*), count(DISTINCT flow_id), "
+            "count(*) FILTER (WHERE is_finished AND finish_time >= start_time) FROM app_flows"
+        )
+        net.controller.wait_for(lambda: net.query(counts) == "6|6|6", "all six flows to finish")
+
+
 @pytest.mark.parametrize("modes", [("max", "max", "normal"), ("normal", "max", "max")], ids="-".join)
 @pytest.mark.parametrize(("sender", "receiver"), [(0, 2), (2, 0)])
 def test_max_relay_between_mixed_modes(modes, sender, receiver):

@@ -9,6 +9,7 @@ use tracing::{error, info};
 use tun_rs::AsyncDevice;
 
 use crate::node::config::{Feature, LocalConfig};
+use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::local::interface::{LocalInterfaceMessage, ShutdownMessage};
 use crate::node::packet::Packet;
 use crate::node::run::Run;
@@ -28,12 +29,13 @@ pub enum LocalWriter {
 
 impl LocalWriter {
     pub fn new(
-        config: LocalConfig,
+        config: &LocalConfig,
         device: Arc<AsyncDevice>,
         shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
         packet_receiver: mpsc::Receiver<LocalInterfaceMessage>,
+        reporter: FlowStatsReporterHandle,
     ) -> Self {
-        let writer = BatchLocalWriter::new(config.node_id, device);
+        let writer = BatchLocalWriter::new(config.node_id, device, reporter);
         let (enforce, gap_timeout, backlog) = config.reorder_tolerances();
         #[cfg(test)]
         let writer = tests::Sink::Tun(writer);
@@ -65,15 +67,17 @@ impl LocalWriter {
 struct BatchLocalWriter {
     node_id: NodeId,
     device: Arc<AsyncDevice>,
+    reporter: Box<FlowStatsReporterHandle>,
     #[cfg(target_os = "linux")]
     gro: GroBatch,
 }
 
 impl BatchLocalWriter {
-    fn new(node_id: NodeId, device: Arc<AsyncDevice>) -> Self {
+    fn new(node_id: NodeId, device: Arc<AsyncDevice>, reporter: FlowStatsReporterHandle) -> Self {
         Self {
             node_id,
             device,
+            reporter: Box::new(reporter),
             #[cfg(target_os = "linux")]
             gro: GroBatch::new(),
         }
@@ -87,6 +91,8 @@ impl BatchLocalWriter {
             if let Err(error) = self.gro.send(&self.device, run).await {
                 error!(node_id = self.node_id, flow_id = %run[0].flow_id, packets = run.len(),
                     %error, "TUN batch write failed. Some packets may have been dropped");
+            } else {
+                self.reporter.report_peer_resets(run);
             }
             packets = rest;
         }
@@ -103,6 +109,9 @@ impl BatchLocalWriter {
                 .and_then(|n| check_write(n, bytes.len()));
             if let Err(error) = result {
                 error!(node_id = self.node_id, flow_id = %packet.flow_id, %error, "TUN packet write failed. Packet dropped");
+            } else {
+                self.reporter
+                    .report_peer_resets(std::slice::from_ref(packet));
             }
         }
     }
