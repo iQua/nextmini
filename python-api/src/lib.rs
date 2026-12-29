@@ -443,8 +443,7 @@ fn map_file_bytes(path: &std::path::Path) -> PyResult<Bytes> {
 
 #[pymethods]
 impl Dataplane {
-    /// Plain transfers accept blocks up to 4 MiB. Cloudcast allows 65,451 bytes. For FEC,
-    /// each encoded symbol must fit in 65,443 bytes.
+    /// Blocks can contain up to 4 MiB. Each FEC symbol must fit in 65,535 bytes.
     #[pyo3(signature = (group_id, dest_ip, receiver_ids, buffer, *, block_size=8500))]
     fn send_data(
         &self,

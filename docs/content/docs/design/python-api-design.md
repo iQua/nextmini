@@ -18,9 +18,9 @@ After that, `Conductor::run` is spawned in the same process. Startup handshake, 
 
 ## Where packets enter and exit
 
-`send_to_node` builds an IPv4 packet and waits for `ProcessorHandle::process_packet` to return. Plain lossless transfers use dedicated streams. FEC and Cloudcast submit frames through the session runtime.
+`send_to_node` builds an IPv4 packet and waits for `ProcessorHandle::process_packet` to return. Lossless transfers use dedicated streams.
 
-For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and register a receiver slot in `PythonInterfaceHandle`. For local IPv4 packets, `python_interface.deliver` sends the payload to a matching listener as `PayloadDelivery`. If no listener is ready, normal forwarding continues to the user-space sender or local socket. Lossless frames bypass these packet receivers even when the session runtime is unavailable.
+For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and register a receiver slot in `PythonInterfaceHandle`. For local IPv4 packets, `python_interface.deliver` sends the payload to a matching listener as `PayloadDelivery`. If no listener is ready, normal forwarding continues to the user-space sender or local socket. Lossless transfers bypass these packet receivers.
 
 That boundary is channel based, so `channel_backpressure` controls whether full queues block or drop at that edge.
 
@@ -45,7 +45,7 @@ Group and multicast calls (`create_group`, `join_group`, `leave_group`, `set_gro
 
 `Dataplane` sends requests to the transfer registry over a channel. The registry keeps active handles and completed results under local IDs. The source and receivers derive a common lookup key from `(group_id, source_node_id)`.
 
-In plain mode the sender chooses a fresh transfer number and opens [one stream per hop](/docs/design/dataplane#lossless-transfer-streams). The receiver registers a buffer or file under the lookup key. FEC and Cloudcast still use the key as the session ID on shared packet links.
+The sender chooses a fresh transfer number and opens [one stream per tree and hop](/docs/design/dataplane#lossless-transfer-streams). The receiver registers a buffer or file under the lookup key. All trees of a transfer share that registration.
 
 `lossless_wait` and `lossless_wait_async` wait for a result. A timeout cancels the transfer. The sender can query `lossless_receivers` for the confirmed receivers. After a receive ends, `get_data_buffer(session_id, consume=True)` returns the available bytes as an immutable `PacketView`, including partial data after failure.
 

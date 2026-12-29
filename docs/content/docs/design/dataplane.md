@@ -11,9 +11,9 @@ The `Conductor` owns one control-plane interface, one or more processor actors, 
 
 A packet never jumps directly into forwarding logic. It is first accepted by a `ProcessorHandle` and then either sent to processor lanes or to the connector path.
 
-Max mode applies to IPv4 packets that the node creates for a remote destination. The connector handles those packets. Packets arriving over a shared link stay on shared links at every relay, even in max mode. Local traffic and lossless session frames stay with the processors. Controller-managed [lossless transfer streams](#lossless-transfer-streams) bypass them.
+Max mode applies to IPv4 packets that the node creates for a remote destination. The connector handles those packets. Packets arriving over a shared link stay on shared links at every relay, even in max mode. Local packets stay with the processors. [Lossless transfer streams](#lossless-transfer-streams) bypass them.
 
-In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. A configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. Lossless frames on the main link hash the session label across those same lanes. A reader learns the endpoint addresses only after the path lookup. In concurrent mode, workers share one bounded queue, so a full queue gives the lossless sender no information about which tree is blocked.
+In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. The legacy packet path for a configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. Lossless frames on the main link hash the session label across those same lanes. A reader learns the endpoint addresses only after the path lookup. In concurrent mode, workers share one bounded packet queue. These lane assignments have no effect on transfer streams.
 
 ### Link hello
 
@@ -63,7 +63,7 @@ The 28-byte header uses the Geneve format (RFC 8926) with one critical path opti
 
 Kind `0x0800` carries an IPv4 packet of 20 through 65,535 bytes. The source takes the endpoints from the selected path. The link determines the transport scope at the receiver. A link writer counts and drops packets that have no header.
 
-Kind `0x88B5` carries one encoded lossless frame of 1 through 65,479 bytes. The label is its 64-bit session ID. The payload begins with the session header. Schedulers and byte counters count the encoded frame, 56 bytes fewer than with the old IPv4 and TCP wrapper. Control frames such as `Manifest` and `SourceDone` use this same kind on the main link.
+The legacy packet path for kind `0x88B5` carries one encoded lossless frame of 1 through 65,479 bytes. The label is its 64-bit session ID. The payload begins with the session header. Schedulers and byte counters count the encoded frame, 56 bytes fewer than with the old IPv4 and TCP wrapper. Control frames such as `Manifest` and `SourceDone` use this same kind on the main link.
 
 Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first payload byte. Control records and unsupported kinds allow 1 through 65,535 payload bytes. The reader counts and skips unsupported forms and kinds. A wrong header constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
 
@@ -78,7 +78,7 @@ The source chooses the path and sets the hop limit to 255. A relay checks the pa
 
 ### Lossless transfer streams
 
-Form 4 opens a controller-managed lossless flow or a plain Python or integration transfer on the link port. It gets no link hello. The max and split TCP listeners reject this form. TCP opens a fresh connection per transfer and hop. Over QUIC each sending node keeps a separate connection to each neighbor with up to 512 concurrent transfer streams. A stream waits at most 10 seconds to open. A broken connection loses its running transfers. The next transfer dials again.
+Form 4 opens a controller-managed, Python or integration lossless transfer on the link port. It gets no link hello. The max and split TCP listeners reject this form. TCP opens a fresh connection per transfer, tree and hop. Over QUIC each sending node keeps a separate connection to each neighbor with up to 512 concurrent transfer streams. A stream waits at most 10 seconds to open. A broken connection loses its running transfers. The next transfer dials again.
 
 The opening is 66 bytes. Offsets below start at zero in each message. All integers use network byte order.
 
@@ -87,17 +87,17 @@ The opening is 66 bytes. Offsets below start at zero in each message. All intege
 | Opening | 0, 1–28, 29 | Version `06`, control header, form `04`. The header carries the path number, remaining hops, source, destination and a fresh transfer number in the label. |
 | Opening | 30–33, 34–37, 38–41 | Source and destination user-space IPv4 addresses, then four zero bytes. A group destination uses its directory address. |
 | Opening | 42–49, 50–57 | Receiver lookup key, total payload bytes. |
-| Opening | 58–61, 62–63, 64–65 | Block size in bytes, symbols per block, tree count. Both counts are 1 for synthetic flows. |
-| Downstream record | 0–3, 4–7, 8–11, then data | Zero-based block number, symbol number (0), payload length, payload. The last block can be short. |
+| Opening | 58–61, 62–63, 64–65 | Block size in bytes, symbols per block, tree count. Both counts are 1 for controller-managed flows and plain transfers. A symbol count of 1 denotes uncoded data. The reserved value 65,535 represents FEC with one source symbol. |
+| Downstream record | 0–3, 4–7, 8–11, then data | Zero-based block number, symbol number (0 for uncoded data), payload length, payload. The last block can be short. |
 | Upstream answer | 0, 1–4, 5–12 | Kind, node ID, value. `1 Here` names the adjacent node and gives its cumulative payload bytes read. `2 Ready`, `4 Done` and `5 Lost` name the receiver and carry zero. |
 
 Each hop trusts its next hops to report receiver IDs accurately.
 
-A plain group stream starts with a record numbered `0xffffffff`, symbol 0. Its payload lists the admitted receivers on that branch in ascending order, each a four-byte node ID. There are 1 to 1,024 distinct IDs. A coded round reserves the same block number with the round number in the symbol field and zero length. In a `3 Missing` answer the value holds a 32-bit round number and a 32-bit count followed by that many pairs of 32-bit block numbers and deficits in increasing block order. Coded transfers still use packet sessions.
+A group or coded stream starts with a record numbered `0xffffffff`, symbol 0. Its payload lists the admitted receivers on that branch in ascending order, each a four-byte node ID. There are 1 to 1,024 distinct IDs. A coded round reserves the same block number with the round number in the symbol field and zero length. In a `3 Missing` answer the value holds a 32-bit round number and a 32-bit count followed by that many pairs of 32-bit block numbers and deficits in increasing block order. A receiver reports up to 65,536 deficits per round.
 
-The listener releases its handshake slot before a relay dials. The connector looks up the next hops once, using the flow's fixed path when supplied. A route update applies to the next transfer. Each end of a stream has one reader and one writer task. The source or relay feeds a bounded queue of [`queue_records`](/docs/config/lossless) per next hop. It continues handling answers while waiting for room.
+The listener releases its handshake slot before a relay dials. The connector follows the selected path. It holds up to 1,024 openings without routes for at most 10 seconds and retries them when routing or group updates arrive. Route changes leave running transfers on their existing streams. Each end of a stream has one reader and one writer task. The source or relay feeds a bounded queue of [`queue_records`](/docs/config/lossless) per next hop. It continues handling answers while waiting for room.
 
-Each QUIC transfer writer limits outstanding payload to 4 MiB or less so record headers also fit in its 5 MiB stream window. QUIC announces credit in batches. For 512 active streams the listener allows 576 bidirectional streams. A finished stream can still hold unread data, so the connection window allows another eighth on top of those 576 windows, or 648 × 5 MiB = 3,240 MiB.
+A QUIC writer limits outstanding payload to 4 MiB divided by the tree count, or less if the record headers need more room in its 5 MiB stream window. A record larger than this share is sent in parts. QUIC announces credit in batches. For 512 active streams the listener allows 576 bidirectional streams. A finished stream can still hold unread data, so the connection window allows another eighth on top of those 576 windows, or 648 × 5 MiB = 3,240 MiB.
 
 QUIC negotiates credit before the listener can read the form. The link listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. The send buffer per stream is 3,750,000 bytes on an ordinary client, 4 MiB on the link listener and 5 MiB on a transfer client. Split TCP uses a separate listener.
 
@@ -129,7 +129,7 @@ Before writing a run to TUN, the node checks every packet's source and destinati
 
 A run reserves one channel slot per eight packets, rounded up. A run of nine packets takes two slots. The first message holds the whole run and the rest hold its other slots. A full channel can therefore hold up to eight times `channel_capacity`, or 8,000 packets by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest. Each TUN writer or scheduler handle counts dropped packets and logs its running total at most once every 500 ms.
 
-With `channel_backpressure` enabled, each packet waits for a place in the processor and scheduler channels. Each remote hop also has a pending queue of `fanout_pending_capacity` packets per transport scope. Other hops can continue while that queue has space. Once it fills, the processor lane waits too. Lossless tree senders observe this delay as their own queue stops draining. With backpressure off, the processor sends directly to the scheduler.
+With `channel_backpressure` enabled, each packet waits for a place in the processor and scheduler channels. Each remote hop also has a pending queue of `fanout_pending_capacity` packets per transport scope. Other hops can continue while that queue has space. Once it fills, the processor lane waits too. With backpressure off, the processor sends directly to the scheduler.
 
 The scheduler separates runs before applying the drop policy and FIFO or weighted round-robin scheduling. When `channel_backpressure` is off, a FIFO queue using `TailDrop` keeps 256 extra places for short bursts. Once the queue reaches `queue_capacity`, only flows with fewer than eight packets still queued can use those places. All flows share the reserve, so the default queue holds at most 1,256 packets. Packets leave in arrival order.
 
@@ -159,7 +159,7 @@ For unicast, the source selects among routes for the two endpoints using rendezv
 
 For groups, the directory maps the destination address to a group ID. The source looks up the group and requested tree. With no tree specified it uses the lowest installed tree.
 
-A receiving node looks up the path number and checks both endpoint IDs against the path entry. The relay keeps the label and follows this entry even if it would have chosen a different path itself. Replacing a route with a different number causes nodes that have removed the old entry to drop packets on the old path. TCP and lossless sessions can recover through retransmission.
+A receiving node looks up the path number and checks both endpoint IDs against the path entry. The relay keeps the label and follows this entry even if it would have chosen a different path itself. Replacing a route with a different number causes nodes that have removed the old entry to drop packets on the old path. Transfer streams already open keep their original next hops.
 
 A path can have at most 255 hops. The source writes 255 into the one-byte hop field. A relay forwards only when at least two hops remain, subtracting one before it sends. Local delivery still works with one or zero left, including at a group member that also has downstream neighbors.
 
@@ -189,7 +189,7 @@ Once TCP reports a broken connection, both ends forget it. The next packet of th
 
 Max mode has these limits:
 
-- In either mode, controller-managed lossless flows and plain Python transfers use form 4 on the link port. FEC and Cloudcast use shared packet links.
+- In either mode, all lossless transfers use form 4 on the link port.
 - Relays do not see packets. Scheduling, packet dropping and link rates do not apply to spliced traffic, and neither do flow statistics on the relay or any hook or capture that works on packets. The source does not apply a scheduling discipline either.
 - A relay holds two sockets for each flow, and on Linux also two pipes. That is six file descriptors. Raise the limit on open files for thousands of flows.
 - The links must use TCP. The controller refuses a configuration that combines `operating_mode = "max"` with `udp` or `quic`.

@@ -125,13 +125,13 @@ The node that creates a group is its only source. The controller ignores route c
 
 ## Lossless sessions
 
-A plain transfer uses a [dedicated stream](/docs/design/dataplane#lossless-transfer-streams) on each hop of one tree. A relay can also receive the data. FEC and Cloudcast use packet sessions. All three modes require TCP or QUIC.
+A transfer uses a [dedicated stream](/docs/design/dataplane#lossless-transfer-streams) per tree and hop. A relay can also receive the data. Plain transfers use one tree. FEC sends coded symbols across trees and Cloudcast stripes whole blocks. All three modes require TCP or QUIC.
 
 **Breaking change.** Remove `src_port` and `dst_port` from calls to `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`. Passing either keyword raises `TypeError`. The packet methods `send_to_node`, `register_receiver_from_node` and `register_receiver_for_group` still accept both ports.
 
-`send_data` and `send_data_from_file` return a new local ID on every call. Receivers get their own IDs. The group and source identify which transfers to match. Plain sends with the same key run in order. Both calls take a positive `block_size` in bytes, defaulting to 8,500. The maximum is 4 MiB for plain transfers and 65,451 bytes for Cloudcast. See [block size limits](/docs/config/lossless#block-size-limits) for FEC.
+`send_data` and `send_data_from_file` return a new local ID on every call. Receivers get their own IDs. The group and source identify which transfers to match. Sends with the same key run in order. Both calls take a positive `block_size` in bytes, defaulting to 8,500. The maximum is 4 MiB for plain transfers and Cloudcast. See [block size limits](/docs/config/lossless#block-size-limits) for FEC.
 
-Both calls raise `RuntimeError` at startup if the requested block size exceeds the limit, even for a smaller buffer or file. The error includes the maximum block size in bytes.
+Both calls raise `RuntimeError` at startup if the requested block size exceeds the limit, even for a smaller buffer or file. A block over 4 MiB raises an error that includes the maximum in bytes.
 
 ```python
 import nextmini_py as nm
@@ -160,7 +160,7 @@ print(dp_src.lossless_wait(send_sid, timeout_ms=60_000))
 print(dp_src.lossless_receivers(send_sid))
 ```
 
-To send a file without first copying it into Python memory, use `send_data_from_file`. It takes the same arguments as `send_data` with a file `path` in place of `buffer`, memory-maps the file read-only, and hands the mapping to the sender without copying. The file must not be modified or truncated while the session is running, and it must not be empty.
+To send a file next, have both receivers repeat the code starting at `recv_sid = dp_dst.receive_data(...)` below. Once both report ready, call `send_data_from_file` on the source. It takes a file `path` in place of `buffer` and maps the file read-only without copying it into Python. Use a nonempty file and leave it unchanged until the transfer ends.
 
 ```python
 send_sid = dp_src.send_data_from_file(
@@ -205,7 +205,7 @@ Register with `receive_data(group_id, source_node_id)` or `await receive_data_as
 
 ### Waiting for a transfer
 
-On the sender, `lossless_wait` and `lossless_wait_async` return `True` only when every named receiver confirms delivery. After the wait, `lossless_receivers(session_id)` lists the confirmed node IDs in ascending order, even if the wait returned `False`. After `ready_grace_ms` (15 seconds by default), the sender continues with the receivers that are ready. If none are ready, it fails. In plain mode a late registration waits for the next matching transfer.
+On the sender, `lossless_wait` and `lossless_wait_async` return `True` only when every named receiver confirms delivery. After the wait, `lossless_receivers(session_id)` lists the confirmed node IDs in ascending order, even if the wait returned `False`. After `ready_grace_ms` (15 seconds by default), the sender continues with the receivers that are ready. If none are ready, it fails. A late registration waits for the next matching transfer.
 
 On a receiver, the wait returns `True` when the local transfer completes. A local allocation or write error raises `RuntimeError`. Either endpoint returns `False` for an abort, an unknown ID or an expired `timeout_ms`. There is no timeout by default. A timeout cancels the transfer. A file may contain partial data.
 

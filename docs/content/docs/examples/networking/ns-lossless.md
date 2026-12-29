@@ -3,9 +3,9 @@ title: "Namespace Lossless Example"
 description: "Runs one lossless file transfer per invocation through namespace mode and verifies matching hashes."
 ---
 
-This example is a small Linux-only harness for the lossless session subsystem. It starts the controller locally, runs the dataplane in namespace mode, sends a real file from one source to a generated receiver set, and verifies that every receiver wrote the same bytes as the sender.
+This Linux example tests lossless transfers. It starts the controller locally, runs the dataplane in namespace mode, sends a real file from one source to a generated receiver set, and verifies that every receiver wrote the same bytes as the sender.
 
-Plain transfers use a [dedicated stream](/docs/config/lossless) per hop. `queue_records` bounds the outgoing queue. FEC and Cloudcast use packet sessions and the processor and packet queue settings. The [Namespace Flow Example](/docs/examples/networking/ns-flow) has its own workload and Docker workflow.
+Each tree uses a [dedicated stream](/docs/config/lossless) per hop. `queue_records` bounds the outgoing queue. One packet processor suffices for any number of trees.
 
 ## Linux prerequisites
 
@@ -53,7 +53,7 @@ Run one custom case without editing the script. Give both `--trees` and `--recei
 ```
 
 For custom runs, `--mode` defaults to `fec` when omitted. FEC runs use RaptorQ. `plain` mode is only valid with `--trees 1`.
-Use `--packet-processors`, `--channel-capacity`, and `--queue-capacity` to exercise different namespace dataplane concurrency settings without editing the generated config.
+`--packet-processors`, `--channel-capacity` and `--queue-capacity` apply to ordinary packet traffic. To change the depth of a transfer queue, set `queue_records` in `[lossless_runtime_config]`.
 
 Run both sweeps, one over the number of trees and one over the number of receivers:
 
@@ -116,7 +116,7 @@ rg -n "Lossless transfer ended|Transfer ended|Integration test (source|receiver)
   "$case_dir"/dataplane.log
 ```
 
-The `*.status` files record success or the cause of a failure. The sender’s `Lossless transfer ended` line lists the node IDs that finished and those that were lost.
+The `*.status` files record success or the cause of a failure. The sender's `Lossless transfer ended` line lists the node IDs that finished and those that were lost. Each `Lossless transfer tree` line gives the total data records, extra symbols and seconds spent waiting for room. `tools/compare_results.py` lists them by transfer and tree under `log_counters.trees`.
 
 ## What varies between cases
 
@@ -127,7 +127,7 @@ The `*.status` files record success or the cause of a failure. The sender’s `L
 - symbol geometry through `symbols_per_block`
 - traffic control on the relay links through `--tc-profile` and the other `--tc-*` options
 
-`--solution-json` takes the trees from a solver's result. `--synthetic-payload` generates the data inside the dataplane and writes no large files. `--calibration` runs a case without traffic control. A run is marked invalid if the host's CPU use exceeds `--cpu-ceiling-pct` (75 by default). Run `./examples/ns-lossless/run.sh --help` for all options and defaults. A sweep ignores `--peer-report-timeout-ms`.
+`--solution-json` takes the trees from a solver's result. `--synthetic-payload` generates the data inside the dataplane and writes no large files. `--calibration` runs a case without traffic control. A run is marked invalid if the host's CPU use exceeds `--cpu-ceiling-pct` (75 by default). Run `./examples/ns-lossless/run.sh --help` for all options and defaults. Streams ignore `--peer-report-timeout-ms`.
 
 ## Artifacts
 
