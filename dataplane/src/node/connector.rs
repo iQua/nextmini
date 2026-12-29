@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use ahash::AHashMap;
@@ -81,6 +82,7 @@ pub struct Connector {
     /// the routing table
     routing_table: RoutingTable,
     transfers: Actor,
+    waiting: VecDeque<(Instant, Opening, NetworkStream)>,
 
     /// Max and split TCP use the max port. Transfers use the link port.
     node_addresses: AHashMap<NodeId, String>,
@@ -121,6 +123,7 @@ impl Connector {
             backpressure: config.channel_backpressure,
             quic: config.quic.clone(),
             options: Options::new(&config),
+            waiting: VecDeque::new(),
             transfers: Actor::new(config.node_id as u32),
             routing_table: RoutingTable::new(config),
             node_addresses: AHashMap::new(),
@@ -150,6 +153,10 @@ impl Connector {
                 Some(msg) = self.message_receiver.recv() => {
                     self.handle_message(msg);
                 }
+                _ = async { tokio::time::sleep_until(self.waiting[0].0).await },
+                    if !self.waiting.is_empty() && !self.message_receiver.is_closed() => {
+                    self.waiting.pop_front();
+                }
                 Some(ended) = self.tasks.join_next() => {
                     // A newer connection may carry the same flow by now.
                     if let Ok(flow_id) = ended
@@ -167,6 +174,22 @@ impl Connector {
     }
 
     fn handle_message(&mut self, msg: ConnectorMessage) {
+        use ConnectorMessage::*;
+        let routes_changed = matches!(
+            msg,
+            UpdateRoutingTable(_) | GroupDirectory(_) | GroupRoutes(..)
+        );
+        self.dispatch(msg, None);
+        if routes_changed {
+            for (deadline, open, stream) in std::mem::take(&mut self.waiting) {
+                if Instant::now() < deadline {
+                    self.dispatch(InboundTransfer(open, stream), Some(deadline));
+                }
+            }
+        }
+    }
+
+    fn dispatch(&mut self, msg: ConnectorMessage, deadline: Option<Instant>) {
         match msg {
             ConnectorMessage::ConnectTcpMaxClient(tcp_max_client) => {
                 self.tcp_max_client = Some(*tcp_max_client);
@@ -210,6 +233,12 @@ impl Connector {
             ConnectorMessage::InboundTransfer(open, stream) => {
                 let id = self.routing_table.local_id;
                 let Ok(mut hops) = open.follow(&self.routing_table) else {
+                    // The controller can install this route after the opening.
+                    if self.waiting.len() < 1024 {
+                        let until =
+                            deadline.unwrap_or_else(|| Instant::now() + self.options.silence);
+                        self.waiting.push_back((until, open, stream));
+                    }
                     return;
                 };
                 let here = hops.contains(&id);
@@ -265,7 +294,14 @@ impl Connector {
         if let Some(path) = pin {
             table.pin_route_for_flow(id, path)?;
         }
-        let (header, hops) = table.choose_lossless_path(&mut id, tree)?;
+        let (header, hops) = table.choose_lossless_path(&mut id, tree).map_err(|error| {
+            let ip = id.dst_ip();
+            if ip.is_multicast() {
+                format!("no route for group {ip} yet, call wait_for_group_routes ({error})")
+            } else {
+                error
+            }
+        })?;
         Ok(Route {
             id,
             header,
@@ -745,6 +781,164 @@ mod tests {
             route(1, 3, 4),
         ]));
         connector
+    }
+
+    fn group_routes(next_hops: Vec<usize>) -> ConnectorMessage {
+        ConnectorMessage::GroupRoutes(
+            7,
+            1,
+            vec![GroupRoutingTableEntry {
+                route_id: nextmini_messages::FIRST_TREE_PATH + 7 * 256,
+                tree_id: 0,
+                next_hops,
+                src_node_id: 1,
+                group_id: 7,
+            }],
+        )
+    }
+
+    #[tokio::test]
+    async fn a_late_group_update_delivers_the_waiting_opening() {
+        use crate::node::config::{test_identity, test_signer};
+        use crate::node::network::quic::test_server;
+        for quic in [false, true] {
+            timeout(WAIT, async {
+                let mut src = flow_connector();
+                let mut dst = Connector::new(
+                    mpsc::channel(1).1,
+                    mpsc::channel(1).1,
+                    LocalConfig {
+                        node_id: 2,
+                        ..Default::default()
+                    },
+                );
+                let group_ip = Ipv4Addr::new(239, 1, 1, 1);
+                let directory = || {
+                    ConnectorMessage::GroupDirectory(vec![GroupDirectoryEntry {
+                        group_id: 7,
+                        group_ip,
+                    }])
+                };
+                let id = Packet::lossless_flow_id([192, 168, 0, 1].into(), group_ip, 123);
+                let error = src.route_transfer(id, None, None).err().unwrap();
+                assert!(error.contains("wait_for_group_routes") && error.contains("239.1.1.1"));
+                src.handle_message(directory());
+                src.handle_message(group_routes(vec![2]));
+                let stream = if quic {
+                    let ca = test_signer();
+                    let mut server =
+                        test_server(&test_identity(&ca, 2), None, transfer::limits().unwrap());
+                    src.options.quic = true;
+                    src.quic = Some(test_identity(&ca, 1).into());
+                    dst.options.quic = true;
+                    src.link_addresses
+                        .insert(2, server.local_addr().unwrap().to_string());
+                    tokio::spawn(async move {
+                        let mut peer = server.accept().await.unwrap();
+                        let mut stream = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+                        let open = Opening::read(&mut stream, WAIT).await.unwrap();
+                        (open, NetworkStream::Quic(stream))
+                    })
+                } else {
+                    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    src.link_addresses
+                        .insert(2, server.local_addr().unwrap().to_string());
+                    tokio::spawn(async move {
+                        let mut tcp = server.accept().await.unwrap().0;
+                        let open = Opening::read(&mut tcp, WAIT).await.unwrap();
+                        (open, NetworkStream::Tcp(tcp))
+                    })
+                };
+                let route = src.route_transfer(id, None, None).unwrap();
+                let open = Opening::plain(route.header, route.id, 77, 65, 16);
+                let done = dst
+                    .transfers
+                    .register(open.key, open.total, tokio::io::sink())
+                    .await
+                    .unwrap();
+                let links = transfer::dial(route.next, src.options).await.unwrap();
+                let sender = tokio::spawn(transfer::source(
+                    open,
+                    &[2],
+                    links,
+                    src.options,
+                    transfer::synthetic(open),
+                    std::future::pending::<()>(),
+                ));
+                let (incoming, stream) = stream.await.unwrap();
+                assert_eq!(incoming, open);
+                dst.handle_message(ConnectorMessage::InboundTransfer(incoming, stream));
+                if quic {
+                    dst.handle_message(group_routes(vec![2]));
+                    dst.handle_message(directory());
+                } else {
+                    dst.handle_message(directory());
+                    dst.handle_message(group_routes(vec![2]));
+                }
+                assert_eq!(
+                    sender
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .done
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                    [2]
+                );
+                assert_eq!(done.await.unwrap().unwrap(), 123);
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrouted_opening_expires_at_silence_even_after_an_unrelated_update() {
+        let mut src = flow_connector();
+        let id = Packet::lossless_flow_id([192, 168, 0, 1].into(), [192, 168, 0, 2].into(), 45);
+        let route = src.route_transfer(id, None, None).unwrap();
+        let open = Opening::plain(route.header, route.id, 7, 11, 11);
+        let (messages, rx) = mpsc::channel(1);
+        let mut dst = Connector::new(
+            mpsc::channel(1).1,
+            rx,
+            LocalConfig {
+                node_id: 2,
+                ..Default::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let stream = listener.accept().await.unwrap().0;
+        tokio::time::pause();
+        dst.handle_message(ConnectorMessage::InboundTransfer(
+            open,
+            NetworkStream::Tcp(stream),
+        ));
+        let task = tokio::spawn(async move { dst.run().await });
+        assert!(
+            timeout(Duration::from_secs(6), client.read_u8())
+                .await
+                .is_err()
+        );
+        messages
+            .send(ConnectorMessage::UpdateRoutingTable(vec![]))
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_secs(3), client.read_u8())
+                .await
+                .is_err()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        timeout(Duration::from_secs(1), expect_closed(&mut client))
+            .await
+            .unwrap();
+        drop(messages);
+        task.await.unwrap();
     }
 
     #[tokio::test]

@@ -136,6 +136,7 @@ class Worker:
         self.send_to_trainer({"type": "HANDSHAKE", "rank": self.rank})
         print(f"Worker {self.rank} handshake sent.", flush=True)
         
+        joined_groups = set()
         while True:
             msg = await self.recv_from_trainer()
             if not msg:
@@ -148,22 +149,24 @@ class Worker:
                 print(f"Worker {self.rank} received HANDSHAKE_ACK. Trainer user IP: {self.trainer_user_ip}", flush=True)
                 continue
             
+            if msg["type"] in ("WEIGHT_METADATA", "WEIGHT_METADATA_SHARDED"):
+                group_id = msg["group_id"]
+                if group_id not in joined_groups:
+                    self.dataplane.join_group(group_id)
+                    if not await asyncio.to_thread(self.dataplane.wait_for_local_membership, group_id, 30_000):
+                        raise TimeoutError(f"Membership in group {group_id} did not arrive")
+                    joined_groups.add(group_id)
+
             if msg["type"] == "WEIGHT_METADATA":
                 # Multicast weight synchronization
                 print(f"Worker {self.rank} received weight metadata. Preparing for Multicast sync...", flush=True)
                 
-                group_id = msg["group_id"]
                 group_ip = msg["group_ip"]
                 size = msg["size"]
                 src_node_id = msg["src_node_id"]
                 
                 print(f"Worker {self.rank} metadata: group_id={group_id}, group_ip={group_ip}, size={size} bytes", flush=True)
                 
-                # Join the multicast group
-                print(f"Worker {self.rank} joining multicast group {group_id}...", flush=True)
-                self.dataplane.join_group(group_id)
-                print(f"Worker {self.rank} joined group command sent.", flush=True)
-
                 # 2. Register receiver BEFORE signaling ready
                 # Await the async call to ensure registration completes before sending READY
                 print(f"Registering to receive {size} bytes from {src_node_id} (Group {group_id})...", flush=True)
@@ -195,7 +198,6 @@ class Worker:
                 # Sharded weight synchronization for large models
                 print(f"Worker {self.rank} received SHARDED weight metadata.", flush=True)
                 
-                group_id = msg["group_id"]
                 group_ip = msg["group_ip"]
                 num_shards = msg["num_shards"]
                 shard_names = msg["shard_names"]
@@ -205,9 +207,6 @@ class Worker:
                 src_node_id = msg["src_node_id"]
                 
                 print(f"Worker {self.rank}: Expecting {num_shards} shards, total {total_size/1024/1024:.1f} MB", flush=True)
-                
-                # Join the multicast group
-                self.dataplane.join_group(group_id)
                 
                 # Signal ready
                 self.send_to_trainer({"type": "READY_FOR_SHARDED_MULTICAST"})

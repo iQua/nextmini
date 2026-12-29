@@ -105,6 +105,8 @@ class Trainer:
         receiver_ids = [conn["node_id"] for conn in self.worker_connections]
         edges, throughput = self._compute_multicast_routes(receiver_ids)
         self.dataplane.set_group_routes(self.group_id, edges)
+        if not self.dataplane.wait_for_group_routes(self.group_id, self.node_id, timeout_ms=30_000):
+            raise TimeoutError(f"Routes for group {self.group_id} did not arrive")
         if throughput is not None:
             print(f"Applied LP multicast routes (throughput={throughput:.3f})")
         print(f"Installed multicast routes for group {self.group_id} ({len(edges)} edges)")

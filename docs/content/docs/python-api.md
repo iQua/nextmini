@@ -101,7 +101,7 @@ Use this pattern for source-side orchestration:
 3. optionally set group routes
 4. wait until routes are visible locally
 
-Receivers use `join_group(group_id)` to become members after the source has created the group, register a payload receiver with `register_receiver_for_group`, and optionally wait with `wait_for_local_membership(group_id, timeout_ms=None)`. A member stops receiving after `leave_group(group_id)`. Joining a group that does not exist yet fails with an error in the controller log, and the Python call does not raise. The programs must therefore exchange the group ID first, for example with `send_to_node` as `examples/lp/toy/toy_demo.py` does.
+Receivers use `join_group(group_id)` to become members after the source has created the group, register a payload receiver with `register_receiver_for_group`, and can confirm membership with `wait_for_local_membership(group_id, timeout_ms=None)`. A member stops receiving after `leave_group(group_id)`. Joining a group that does not exist yet fails with an error in the controller log, and the Python call does not raise. The programs must therefore exchange the group ID first, for example with `send_to_node` as `examples/lp/toy/toy_demo.py` does.
 
 The node that creates a group is its only source. The controller ignores route changes from any other node. To install several trees, call `set_group_routes_multi(group_id, [(tree_id, edges), ...])` and pass the number of trees as `min_routes` when waiting.
 
@@ -127,6 +127,9 @@ dp_src.wait_for_topology_ready(timeout_ms=30_000)
 dp_src.create_group("weights-sync")
 group_id, group_ip, src_node = dp_src.group_is_ready(timeout_ms=30_000)
 dp_src.set_group_routes(group_id, [(src_node, 2), (2, 3)])
+if not dp_src.wait_for_group_routes(group_id, src_node, timeout_ms=30_000):
+    raise TimeoutError("Group routes did not arrive")
+input(f"Group ID {group_id}. Press Enter when nodes 2 and 3 report ready. ")
 
 view = nm.PacketBuilder(size=4096)
 view.write(b"...serialized payload...")
@@ -156,7 +159,7 @@ send_sid = dp_src.send_data_from_file(
 print(dp_src.lossless_wait(send_sid, timeout_ms=60_000))
 ```
 
-On the receiver, join after the source has created the group. This example assumes that the source is node 1 and that its group got the ID 1.
+Start the source on node 1 and run this receiver on both nodes 2 and 3 with their own node files. Enter the group ID printed by node 1. A receiver or relay waits up to 10 seconds for a missing route. A relay with a route already forwards immediately. If it also receives, wait for local membership before signaling readiness or the sender can report it missing.
 
 ```python
 import asyncio
@@ -164,12 +167,13 @@ import nextmini_py as nm
 
 dp_dst = nm.Dataplane("/abs/path/to/receiver-node.toml")
 dp_dst.wait_for_topology_ready(timeout_ms=30_000)
-dp_dst.join_group(group_id=1)
+group_id = int(input("Group ID from node 1? "))
+dp_dst.join_group(group_id)
+if not dp_dst.wait_for_local_membership(group_id, timeout_ms=30_000):
+    raise TimeoutError("Local membership did not arrive")
 
-recv_sid = dp_dst.receive_data(
-    group_id=1,
-    source_node_id=1,
-)
+recv_sid = dp_dst.receive_data(group_id, source_node_id=1)
+print("Ready", dp_dst.node_id)
 
 async def wait_for_session() -> None:
     ok = await dp_dst.lossless_wait_async(recv_sid, timeout_ms=60_000)

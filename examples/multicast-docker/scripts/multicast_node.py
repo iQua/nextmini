@@ -461,6 +461,8 @@ def run_receiver(args: argparse.Namespace) -> None:
     local_node_id = dataplane.node_id
     log(f"Joining multicast group id={group_id}...", args.quiet)
     dataplane.join_group(group_id)
+    if not dataplane.wait_for_local_membership(group_id, timeout_ms=args.group_timeout * 1000):
+        raise TimeoutError(f"Membership in group {group_id} did not arrive")
     log(
         f"Receiver transfer mode hint={args.fec}; runtime config controls FEC behavior.",
         args.quiet,
