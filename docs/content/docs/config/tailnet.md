@@ -25,8 +25,8 @@ the same addresses.
   offers no subnet routers or exit nodes.
 - Access rules cannot select groups, tags, addresses or individual machines.
   Nextmini does not support Tailscale's legacy `acls`, SSH rules or policy tests.
-- Node keys do not expire. [Remove a machine](#list-and-remove-machines) to
-  withdraw its access.
+- A machine cannot renew its key early, and nothing warns its user before
+  [the key expires](#let-machine-keys-expire).
 - Client requests for other features receive HTTP 501.
 
 ## Configure the controller
@@ -213,6 +213,60 @@ Links work once and expire in five minutes. Verify any replacement link.
 At most one login per machine and 200 in total can wait. At capacity
 the oldest request from the busiest [network](#listener-limits) goes first.
 
+## Let machine keys expire
+
+Each machine holds a node key that proves its identity. By default it is
+valid until you [remove the machine](#list-and-remove-machines). To require a
+new approval after 90 days, add this line to the existing `[tailnet]` section
+of `config.toml` and restart `controller`.
+
+```toml
+node_key_days = 90
+```
+
+Use a whole number from 1 to 3650. The time starts when a machine joins or
+is approved again. Reconnecting does not extend it. Machines that joined
+without this setting stay without a limit. If you change or remove the
+setting, dates that are already set still apply.
+
+**At the deadline the machine loses access.** Its peers drop it at once,
+even if PostgreSQL is offline. The relay refuses new connections from it, but
+[an existing relay connection](#list-and-remove-machines) can stay open. The
+machine keeps its name, addresses and owner for its return.
+
+Tailscale 1.104.7 gives no warning, but `tailscale status --json` contains
+the date as `KeyExpiry`. About ten seconds after the deadline, `tailscale status`
+on the machine changes to `Logged out.` Clients also check the date with their
+own clock, so keep it correct.
+
+To bring the machine back, wait for `Logged out.` Before that, `tailscale up`
+can exit without doing anything. Then [issue a join key](#issue-a-key-and-join)
+for the same `--user` and run this command on the machine.
+
+```sh
+tailscale up --login-server=https://control.example.com:8443 --auth-key=file:/path/to/alice.join
+```
+
+If you set `login = "operator"`, you can omit `--auth-key` and approve
+[the link](#join-with-a-login-link) for the same user instead.
+
+Only the original owner counts. A key of another user is refused with
+`Invalid or expired auth key` and stays usable. If you approve the link for
+another user, the machine shows a new link. To change the owner, run
+`tailscale logout` on the machine and join again.
+
+For a server that should stay reachable, remove the limit. Use its short
+name from `controller tailnet-nodes`.
+
+```sh
+controller tailnet-nodes --no-expiry laptop
+```
+
+The running controller applies this at once. **If the key has already expired,
+the machine gets its access back** without a new approval, usually within
+30 seconds. An offline [ephemeral machine](#issue-a-key-and-join) is still
+deleted after 30 minutes, also with an expired key.
+
 ## Set access rules
 
 **A policy file replaces the default same-user rule.** Only the connections
@@ -325,7 +379,7 @@ standard Tailscale client.
 Run `controller tailnet-nodes` in the directory containing `config.toml`.
 It reads PostgreSQL directly and lists machines for **all users**. Each
 row shows the name, IPv4 and IPv6 addresses, user, ephemeral flag, join
-time and last known home relay.
+time and last known home relay. It does not show when a key expires.
 The database has no online status. Check `tailscale status` on a client
 to see which peers are online.
 
@@ -358,7 +412,8 @@ shows a node online only while it has an open stream.
 If PostgreSQL goes offline, the running controller keeps serving peer maps
 and checking relay admission from memory. A restarted `tailscaled`
 registers before requesting a map. It can reconnect during the outage if
-its machine key, node key and host name all match the controller's list.
+its machine key, node key and host name all match the controller's list
+and its key has not expired.
 New machines, changed identities, renames and logouts need PostgreSQL.
 For an unchanged machine, the controller shares new endpoints and
 discovery keys from memory. It returns HTTP 503 for these reports so the
