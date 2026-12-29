@@ -45,7 +45,7 @@ Thanks to the Rust programming language, Nextmini provides three core features, 
 
 Nextmini's core capabilities include a control plane/dataplane split, explicit route orchestration, and an integrated lossless/FEC transport path. The controller now manages topology, routing, multicast state, and flow policy and pushes these updates to each dataplane node over websocket connections. The dataplane applies scheduling and forwarding in user space, and now handles both unicast and multicast trees in a single table implementation.
 
-Controller-installed flows use `tcp` by default. Nextmini runs Fuchsia's Netstack3 TCP state machine in user space and reports completion after the receiver acknowledges the data. The `lossless_unicast` transport can use RaptorQ for forward error correction. Set `flow_len` to choose the transfer size or duration and `flow_rate` to pace the sender in bytes per second.
+Controller-installed flows use `tcp` by default. Nextmini runs Fuchsia's Netstack3 TCP state machine in user space and reports completion after the receiver acknowledges the data. Each `lossless_unicast` flow sends uncoded data on its own TCP or QUIC stream per hop. Python lossless sessions can use RaptorQ for forward error correction. Set `flow_len` to choose the transfer size or duration and `flow_rate` to pace the sender in bytes per second.
 
 The transport stack between nodes now supports multiple options at the link layer (`tcp`, `udp`, and `quic`), while flow semantics can differ from the base transport where needed. Multicast control flow is source-scoped and tree-aware, with explicit DAG route installation from the controller and group membership managed through existing websocket messages.
 
