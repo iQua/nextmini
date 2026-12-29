@@ -26,7 +26,7 @@ Keep the file private (mode `0600`) and out of version control. The Python API a
 
 The node reconnects automatically. Remove `restart_on_disconnect` and the `--restart-on-disconnect` flag from older configurations. Neither is needed.
 
-The node pings the controller every 10 seconds. Each side closes the connection after 30 seconds without an incoming frame. After a disconnect the node waits up to 500 ms before trying again. After each failed attempt it waits 2 to 2.5 seconds. The startup exchange has its own 30-second limit.
+The node pings the controller every 10 seconds or after 256 outgoing messages, whichever comes first. At the message limit it waits for a pong before sending more messages. Each side closes the connection after 30 seconds without an incoming frame. After a disconnect the node waits up to 500 ms before trying again. After each failed attempt it waits 2 to 2.5 seconds. The startup exchange has its own 30-second limit.
 
 A duplicate node ID stops the first startup. On reconnect the node retries while the controller releases the previous connection. A dropped Python `Dataplane` object keeps its node ID until the process exits.
 
