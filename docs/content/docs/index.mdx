@@ -43,7 +43,7 @@ Nextmini has three core features:
 
 ### Core capabilities
 
-The controller manages the topology, routes, flows and multicast groups. It stores them in PostgreSQL and sends each node its part over a WebSocket connection. A change in the database reaches the running nodes at once. An experiment survives a restart of the controller, and the nodes reconnect by themselves.
+The controller reads the topology from its configuration file and keeps routes, flows and multicast groups in PostgreSQL. It sends each node its part over a WebSocket connection. New flows and changes to routes or group members in the database reach the running nodes at once. An experiment survives a restart of the controller, and the nodes reconnect by themselves.
 
 - **Links.** Nodes connect over TCP, UDP or QUIC. QUIC links are encrypted. TCP and UDP links are not. See [transport configuration](/docs/config/transport).
 - **Forwarding.** In normal mode each node forwards packets in user space with a scheduler and optional rate limits per link. [Max mode](/docs/design/dataplane#max-mode) gives each application flow its own TCP connection along the path and uses zero-copy `splice` on Linux relays. It needs TCP links.

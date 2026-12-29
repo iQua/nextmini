@@ -50,7 +50,7 @@ Restart the nodes after changing the topology or other controller settings. A ru
 | `n_nodes` | `usize` | `1` | `--n-nodes` | Number of nodes this process starts. A value above 1 selects [namespace mode](#namespace-mode-configuration), which requires Linux. The controller sets the size of the experiment. |
 | `node_id_offset` | `usize` | `0` | `--node-id-offset` | Offset added to computed node IDs (for namespace mode). |
 
-The controller does not assign node numbers. A single node with `node_id = 0` subtracts `external_base_addr` from its private IPv4 address. With the defaults, `172.16.8.4` becomes node 1 and `172.16.8.5` becomes node 2. The Docker examples without a `node_id` rely on this. The address must be above the base and in the same subnet under `local_netmask`. Otherwise the node logs a warning and registers as node 0, so set `node_id` yourself on any other network.
+The controller does not assign node numbers. A single node with `node_id = 0` subtracts `external_base_addr` from its private IPv4 address. With the defaults, `172.16.8.4` becomes node 1 and `172.16.8.5` becomes node 2. The Docker examples without a `node_id` rely on this. The address must be above the base and in the same subnet under `local_netmask`. This only happens if `private_network_addr` is unset and the node finds the address itself. In every other case it registers as node 0, sometimes without a warning, so set `node_id` yourself on any other network.
 
 ## Network Interface Configuration
 

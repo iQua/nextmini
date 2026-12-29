@@ -112,7 +112,7 @@ When a run fails or times out, inspect its artifact directory. The lines about f
 ```bash
 case_dir=examples/ns-lossless/artifacts/custom-plain-1t-5r-b8192-s32-p1-c2048-q2048
 rg -n "^(ok|error:)" "$case_dir"/artifacts/*.status
-rg -n "advanced to the next feedback-open round|completed after an all-complete feedback round|session dropped inbound frame|timed out waiting for completion" \
+rg -n "advanced to the next feedback-open round|completed after an all-complete feedback round|session dropped inbound frame|timed out waiting for (object )?completion" \
   "$case_dir"/dataplane.log
 rg -n "Integration test (source|receiver) finished successfully" \
   "$case_dir"/dataplane.log
