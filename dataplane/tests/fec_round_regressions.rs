@@ -34,6 +34,7 @@ async fn sender_converges_across_staggered_multi_receiver_fec_rounds() {
             total_bytes: 32,
             total_blocks: 2,
             mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+            tbp: None,
         },
         ready_grace_ms: 200,
         peer_report_timeout_ms: 200,
@@ -219,6 +220,7 @@ async fn completed_fec_receiver_replays_complete_on_duplicate_source_done_only()
             sink_buffer: Some(sink.clone()),
             sink_file: None,
             progress: None,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -238,6 +240,7 @@ async fn completed_fec_receiver_replays_complete_on_duplicate_source_done_only()
                                 4,
                                 vec![1, 3],
                             )),
+                            tbp: None,
                         },
                     },
                 )

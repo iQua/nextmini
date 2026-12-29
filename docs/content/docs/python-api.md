@@ -165,13 +165,32 @@ print(len(payload_bytes), payload_bytes)
 
 Register with `receive_data(group_id, source_node_id)` or `await receive_data_async(group_id, source_node_id)`. The sender supplies `total_bytes` and `block_size` in the first manifest. Neither receive method accepts `expected_bytes` or `block_size`. To write directly to a file, use `receive_data_to_file(group_id, source_node_id, output_path)`.
 
+Session IDs are single-use. Pass a new `epoch` on the sender and on every receiver for each further transfer between the same group and source. It defaults to zero.
+
 ### Waiting for a transfer
 
 `lossless_wait` and `lossless_wait_async` return `True` on completion and `False` if the session aborts or the ID is unavailable. On the sender, both return `False` if no receiver is ready within `ready_grace_ms` (15 seconds by default). Neither wait has a timeout by default. If you set `timeout_ms`, the wait aborts the transfer and returns `False` when that timeout expires, even while the sender is waiting for receivers.
 
 On the receiver, both waits raise `RuntimeError` with the cause if the dataplane cannot allocate the receive buffer, size the output file or write a block. The sender does not receive this error. A file created by `receive_data_to_file` may contain partial data.
 
-Ctrl-C during a synchronous `lossless_wait` raises `KeyboardInterrupt` and leaves the transfer running. Call `lossless_wait` again with the same session ID to resume waiting.
+Ctrl-C during a synchronous `lossless_wait` raises `KeyboardInterrupt` and leaves the transfer running. Cancelling `lossless_wait_async` leaves it running too. Wait again with the same session ID to resume waiting, or call `abort_session` to stop the transfer.
+
+## Tree backpressure sessions
+
+Tree backpressure (TBP) sends each coded symbol on the multicast tree whose links have the shortest queues. It suits overlays whose link rates change during a transfer. Enable it on every participating node and use TCP links. For a source at node 1 and receivers at nodes 2 and 3, the following configuration lets the source generate trees over the four available directed edges. The overlay must provide those links.
+
+```toml
+[lossless_runtime_config.tbp]
+enabled = true
+tree_mode = "generated"
+directed_edges = [[1, 2], [1, 3], [2, 3], [3, 2]]
+```
+
+`dp.tbp_enabled()` reports the node's default. The send and receive methods accept `use_tbp=None` to follow that default. Pass `use_tbp=True` to require TBP or `use_tbp=False` for an ordinary lossless session. Use the same choice on all participants.
+
+`send_data` and `send_data_from_file` accept `directed_edges` to override the overlay for one transfer. For `tree_mode = "family"`, pass `trees` as a list of edge lists or install the group routes before sending. The default TBP block size is 128 KiB. Set `ready_grace_ms` on the sender to bound the wait for receivers at startup. Call `abort_session(session_id)` to cancel a local session.
+
+The [namespace example](/docs/examples/networking/ns-lossless#tree-backpressure) shows a tuned profile and how to compare scheduling policies.
 
 ## Packet buffers
 

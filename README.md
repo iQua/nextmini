@@ -28,6 +28,8 @@ Use an isolated lab network. The default TCP and UDP links carry application dat
 
 The controller keeps the experiment across restarts. To apply new routes or flows, use a fresh database or run `controller --reset-db` once against a disposable database. A reset erases the controller tables, including results.
 
+On a Linux host, [run Tree Backpressure (TBP)](docs/content/docs/examples/networking/ns-lossless.md#tree-backpressure) to schedule RaptorQ symbols across multicast trees using queue feedback. The example can search for trees online or use fixed trees for comparison.
+
 See the [documentation](docs/content/docs/index.mdx), [configuration reference](docs/content/docs/config/index.md) and [build and test guide](docs/content/docs/devel/index.md).
 
 ## Licence

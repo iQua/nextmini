@@ -50,7 +50,7 @@ use crate::nodes::{Nodes, Session, encode};
 use crate::signer::{Point, Signer};
 use crate::utils::{
     StartupResponseParams, build_flows_for_node, build_group_routes_for_node_multitree,
-    build_startup_response, canonicalize_group_route_trees,
+    build_group_tree_topologies, build_startup_response, canonicalize_group_route_trees,
 };
 
 type Socket = WebSocketStream<Either<TcpStream, TlsStream<TcpStream>>>;
@@ -917,11 +917,14 @@ fn group_routes_snapshot(
         member_set,
     )
     .map_err(anyhow::Error::msg)?;
+    let tree_topologies =
+        build_group_tree_topologies(group_id_usize, trees).map_err(anyhow::Error::msg)?;
 
     let message = ControllerToDataplane::InstallGroupRoutes {
         group_id: group_id_usize,
         src_node_id: src_node_id_u32 as usize,
         routes,
+        tree_topologies,
     };
     Ok(message)
 }
@@ -1749,6 +1752,7 @@ mod tests {
                 group_id,
                 src_node_id,
                 routes,
+                ..
             } => {
                 assert_eq!(group_id, 42);
                 assert_eq!(src_node_id, 1);

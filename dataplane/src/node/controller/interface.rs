@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use tokio::sync::mpsc;
 #[cfg(feature = "python-extension")]
@@ -8,9 +9,10 @@ use tracing::{error, info, warn};
 
 use nextmini_messages::{
     ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupDirectoryEntry,
-    GroupRoutingTableEntry, RoutingTableEntry,
+    GroupId, GroupRoutingTableEntry, GroupTreeEdges, RoutingTableEntry,
 };
 
+use crate::node::NodeId;
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::lossless_unicast::LosslessUnicastFlowManager;
@@ -19,17 +21,22 @@ use crate::node::flow::UserSpaceFlows;
 use crate::node::header::{CONTROL, Header, PROBE};
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::network::scope::TransportScope;
+use crate::node::network::tbp::{TbpDialer, TbpNodeContext, verify_required_congestion_control};
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 #[cfg(feature = "python-extension")]
 use crate::node::python::interface::{PythonEvent, PythonInterfaceHandle};
 use crate::node::session::api::LosslessRuntimeHandle;
+use crate::node::session::runtime::GroupTreeLookup;
 
 #[path = "connection.rs"]
 mod connection;
 
 const LOSSLESS_GROUP_ROUTE_QUIET_PERIOD: Duration = Duration::from_millis(500);
+
+/// Tree edge lists of the latest `InstallGroupRoutes` of every group and source.
+type GroupTreeCache = Arc<RwLock<HashMap<(u64, NodeId), Vec<GroupTreeEdges>>>>;
 
 #[derive(Clone)]
 pub struct ControllerInterfaceHandle {
@@ -38,6 +45,9 @@ pub struct ControllerInterfaceHandle {
     northbridge_sender: mpsc::UnboundedSender<DataplaneToController>,
     #[cfg(feature = "python-extension")]
     python_interface: watch::Sender<Option<PythonInterfaceHandle>>,
+    tbp: Option<Arc<TbpNodeContext>>,
+    /// Written before `GroupRoutesInstalled` is published.
+    group_trees: GroupTreeCache,
 }
 
 /// The handle for the controller interface, which allows sending messages to the controller.
@@ -57,6 +67,17 @@ impl ControllerInterfaceHandle {
         let (northbridge_sender, northbridge_receiver) = mpsc::unbounded_channel();
 
         let (config, events) = connection::start(config, northbridge_receiver).await?;
+        // The controller chooses the link protocol, so this has to wait for its reply.
+        config
+            .validate_tbp()
+            .map_err(|error| format!("invalid tree backpressure configuration: {error}"))?;
+        let tbp = if config.tbp_enabled() {
+            verify_required_congestion_control(&config.tcp_edge_tuning)
+                .map_err(|error| format!("required congestion control: {error}"))?;
+            Some(Arc::new(TbpNodeContext::new(&config)))
+        } else {
+            None
+        };
         let processors = ProcessorHandle::new(config.clone());
 
         let controller_interface = Self {
@@ -65,6 +86,8 @@ impl ControllerInterfaceHandle {
             northbridge_sender,
             #[cfg(feature = "python-extension")]
             python_interface: watch::channel(None).0,
+            tbp: tbp.clone(),
+            group_trees: GroupTreeCache::default(),
         };
 
         let reporter = ControllerReporterHandle::new(
@@ -86,9 +109,16 @@ impl ControllerInterfaceHandle {
         processors.connect_tcp_max_client(tcp_max_client).await;
 
         // creates the lossless runtime handle with the correct processors
-        let lossless_runtime =
-            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
+        let lossless_runtime = LosslessRuntimeHandle::with_tbp(
+            processors.clone(),
+            config.lossless_runtime_config.clone(),
+            tbp.as_ref().map(|tbp| tbp.services()),
+            Some(controller_interface.group_tree_lookup()),
+        );
         processors.connect_lossless_handle(lossless_runtime.clone());
+        if let Some(tbp) = &tbp {
+            tbp.connect_runtime(lossless_runtime.clone());
+        }
 
         let receiver = ControllerToDataplaneReceiver::new(
             controller_interface.clone(),
@@ -104,6 +134,60 @@ impl ControllerInterfaceHandle {
             reporter,
             flowstats_reporter,
         ))
+    }
+
+    pub(in crate::node) fn tbp(&self) -> Option<Arc<TbpNodeContext>> {
+        self.tbp.clone()
+    }
+
+    /// Trees that the controller installed for a group and source, if any.
+    #[cfg(any(test, feature = "python-extension"))]
+    #[allow(dead_code, reason = "Used by the Python bindings and tests")]
+    pub fn group_tree_topologies(
+        &self,
+        group_id: u64,
+        src_node_id: NodeId,
+    ) -> Option<Vec<GroupTreeEdges>> {
+        self.group_tree_lookup()(group_id, src_node_id)
+    }
+
+    fn group_tree_lookup(&self) -> GroupTreeLookup {
+        let group_trees = Arc::clone(&self.group_trees);
+        Arc::new(move |group_id, src_node_id| {
+            let group_trees = group_trees.read().unwrap_or_else(PoisonError::into_inner);
+            group_trees.get(&(group_id, src_node_id)).cloned()
+        })
+    }
+
+    /// Replaces the trees of one group and source. An empty list forgets them.
+    fn store_group_trees(
+        &self,
+        group_id: GroupId,
+        src_node_id: NodeId,
+        trees: Vec<GroupTreeEdges>,
+    ) {
+        let mut group_trees = self
+            .group_trees
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (group_id as u64, src_node_id);
+        if trees.is_empty() {
+            group_trees.remove(&key);
+        } else {
+            group_trees.insert(key, trees);
+        }
+    }
+
+    /// Forgets the trees of every group that is not in the directory.
+    fn retain_group_trees(&self, groups: &[GroupDirectoryEntry]) {
+        self.group_trees
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(group_id, _), _| {
+                groups
+                    .iter()
+                    .any(|entry| entry.group_id as u64 == *group_id)
+            });
     }
 
     /// Sends a message to the controller.
@@ -150,6 +234,7 @@ struct ControllerToDataplaneReceiver {
     replayed_groups: HashSet<usize>,
     neighbor_addrs: HashMap<usize, String>,
     connected_scopes: HashSet<(usize, TransportScope)>,
+    tbp_dialer: Option<TbpDialer>,
     routes_installed: bool,
     group_directory_installed: bool,
     local_topology_ready_sent: bool,
@@ -181,6 +266,7 @@ impl ControllerToDataplaneReceiver {
             lossless_runtime.clone(),
         );
         let (local_event_sender, local_event_receiver) = mpsc::unbounded_channel();
+        let tbp_dialer = controller.tbp().map(TbpDialer::new);
         Self {
             #[cfg(feature = "python-extension")]
             python_interface: controller.python_interface.subscribe(),
@@ -202,6 +288,7 @@ impl ControllerToDataplaneReceiver {
             replayed_groups: HashSet::new(),
             neighbor_addrs: HashMap::new(),
             connected_scopes: HashSet::new(),
+            tbp_dialer,
             routes_installed: false,
             group_directory_installed: false,
             local_topology_ready_sent: false,
@@ -251,14 +338,26 @@ impl ControllerToDataplaneReceiver {
             } => {
                 self.set_node_address(remote_node_id, remote_addr.clone())
                     .await;
-                self.ensure_scope_connection(remote_node_id, remote_addr, TransportScope::Default)
-                    .await;
+                self.ensure_scope_connection(
+                    remote_node_id,
+                    remote_addr.clone(),
+                    TransportScope::Default,
+                )
+                .await;
+                if let Some(dialer) = &mut self.tbp_dialer {
+                    dialer.dial(remote_node_id, remote_addr).await;
+                }
             }
 
             ControllerToDataplane::AddNodeAddress {
                 remote_node_id,
                 remote_addr,
-            } => self.set_node_address(remote_node_id, remote_addr).await,
+            } => {
+                self.set_node_address(remote_node_id, remote_addr).await;
+                if let Some(dialer) = &mut self.tbp_dialer {
+                    dialer.leave_to(remote_node_id);
+                }
+            }
 
             ControllerToDataplane::SetLinkRate { node_id, spec } => {
                 info!(
@@ -272,6 +371,9 @@ impl ControllerToDataplaneReceiver {
             ControllerToDataplane::InstallRoutes { routes } => {
                 // Reinstalling the same table would discard the route pins of running flows.
                 if self.routes.as_ref() != Some(&routes) {
+                    if let Some(tbp) = self.controller.tbp() {
+                        tbp.install_unicast_routes(&routes);
+                    }
                     self.processors.update_routing_table(routes.clone()).await;
                     self.processors.sync_workers().await;
                     self.routes = Some(routes);
@@ -350,6 +452,10 @@ impl ControllerToDataplaneReceiver {
                 );
 
                 self.topology_ready = true;
+                // TBP senders check every link themselves, so they need no group routes.
+                self.lossless_runtime
+                    .set_controller_topology_ready(true)
+                    .await;
                 info!(
                     node_id = self.config.node_id,
                     group_directory_installed = self.group_directory_installed,
@@ -390,6 +496,7 @@ impl ControllerToDataplaneReceiver {
 
             ControllerToDataplane::InstallGroupDirectory { groups } => {
                 if self.directory.as_ref() != Some(&groups) {
+                    self.controller.retain_group_trees(&groups);
                     self.processors.update_group_directory(groups.clone()).await;
                     #[cfg(feature = "python-extension")]
                     if let Some(py_if) = self.python_handle() {
@@ -410,7 +517,11 @@ impl ControllerToDataplaneReceiver {
                 group_id,
                 src_node_id,
                 routes,
+                tree_topologies,
             } => {
+                // The trees can differ far from this node even if its own routes are equal.
+                self.controller
+                    .store_group_trees(group_id, src_node_id, tree_topologies);
                 // Only the first update can be the snapshot. Later updates
                 // complete live Python calls even when their routes are equal.
                 if self.replayed_groups.remove(&group_id)
@@ -640,6 +751,10 @@ impl ControllerToDataplaneReceiver {
     }
 
     async fn ensure_tree_scope_connections(&mut self, routes: &[GroupRoutingTableEntry]) {
+        // With TBP every tree uses the main link.
+        if self.config.tbp_enabled() {
+            return;
+        }
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
 
@@ -832,7 +947,7 @@ impl ControllerToDataplaneReceiver {
             pending_lossless_flows = self.pending_lossless_flows.len(),
             "Publishing topology-ready to lossless runtime"
         );
-        self.lossless_runtime.set_topology_ready(true).await;
+        self.lossless_runtime.set_group_topology_ready(true).await;
         self.flush_pending_lossless_flows();
     }
 
@@ -846,7 +961,7 @@ impl ControllerToDataplaneReceiver {
             node_id = self.config.node_id,
             "Lossless topology changed; closing runtime admission until worker route sync completes"
         );
-        self.lossless_runtime.set_topology_ready(false).await;
+        self.lossless_runtime.set_group_topology_ready(false).await;
     }
 
     #[cfg(feature = "python-extension")]
@@ -880,6 +995,8 @@ impl ControllerInterfaceHandle {
 
         (
             Self {
+                group_trees: GroupTreeCache::default(),
+                tbp: None,
                 config,
                 processors,
                 northbridge_sender,
@@ -914,6 +1031,8 @@ mod tests {
     ) -> ControllerToDataplaneReceiver {
         processors.connect_lossless_handle(lossless_runtime.clone());
         let controller = ControllerInterfaceHandle {
+            group_trees: GroupTreeCache::default(),
+            tbp: None,
             config: config.clone(),
             processors,
             northbridge_sender: mpsc::unbounded_channel().0,
@@ -1032,6 +1151,7 @@ mod tests {
 
     fn group_update(next_hop: usize) -> ControllerToDataplane {
         ControllerToDataplane::InstallGroupRoutes {
+            tree_topologies: Vec::new(),
             group_id: 1,
             src_node_id: 1,
             routes: vec![GroupRoutingTableEntry {
@@ -1166,6 +1286,7 @@ mod tests {
             for control in [
                 ControllerToDataplane::InstallGroupDirectory { groups: vec![] },
                 ControllerToDataplane::InstallGroupRoutes {
+                    tree_topologies: Vec::new(),
                     group_id: 1,
                     src_node_id: 1,
                     routes: vec![],
@@ -1191,6 +1312,7 @@ mod tests {
         // Only the first update of this group belongs to the snapshot.
         receiver
             .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                tree_topologies: Vec::new(),
                 group_id: 1,
                 src_node_id: 1,
                 routes: vec![],
@@ -1360,6 +1482,7 @@ mod tests {
             .await;
         receiver
             .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                tree_topologies: Vec::new(),
                 group_id: GROUP_ID,
                 src_node_id: SOURCE_NODE_ID,
                 routes: routes.clone(),
@@ -1389,6 +1512,7 @@ mod tests {
         let update_task = tokio::spawn(async move {
             receiver
                 .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                    tree_topologies: Vec::new(),
                     group_id: GROUP_ID,
                     src_node_id: SOURCE_NODE_ID,
                     routes,
@@ -1411,6 +1535,9 @@ mod tests {
 
         let mut session = lossless_runtime
             .start_sender(SenderRequest {
+                group_id: None,
+                tbp: None,
+                use_tbp: None,
                 session: SessionConfig {
                     session_id: SESSION_ID,
                     block_size: 16,
@@ -1610,6 +1737,7 @@ mod tests {
                 .await;
             receiver
                 .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
+                    tree_topologies: Vec::new(),
                     group_id,
                     src_node_id: 1,
                     routes: vec![GroupRoutingTableEntry {

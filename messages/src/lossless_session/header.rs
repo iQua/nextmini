@@ -109,4 +109,20 @@ mod tests {
         assert!(LosslessSessionHeader::decode_from(&buf).is_none());
         assert!(decode_control(&buf).is_none());
     }
+
+    #[test]
+    fn header_carries_protocol_version_9() {
+        assert_eq!(LOSSLESS_SESSION_VERSION, 9);
+        let buf = encode_control(17, &LosslessSessionControl::Ready);
+        assert_eq!(buf[4], 9);
+        let (hdr, len) = LosslessSessionHeader::decode_from(&buf).expect("decode v9 header");
+        assert_eq!(hdr.version, 9);
+        assert_eq!(len, LosslessSessionHeader::LEN);
+        assert_eq!(LosslessSessionHeader::LEN, 20);
+        for version in [5u8, 8, 10] {
+            let mut other = buf.clone();
+            other[4] = version;
+            assert!(LosslessSessionHeader::decode_from(&other).is_none());
+        }
+    }
 }

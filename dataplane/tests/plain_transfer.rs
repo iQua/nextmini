@@ -46,6 +46,7 @@ async fn plain_receiver_reports_complete_on_source_done_and_writes_sink() {
                     total_bytes: 16,
                     total_blocks: 1,
                     mode: LosslessSessionMode::Plain,
+                    tbp: None,
                 },
             },
         )
@@ -85,7 +86,10 @@ async fn plain_receiver_reports_complete_on_source_done_and_writes_sink() {
     tx.send(InboundFrame {
         bytes: lossless_session::encode_control(
             SESSION_ID,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         )
         .into(),
         peer_id: Some(SOURCE_NODE_ID),
@@ -148,6 +152,7 @@ async fn plain_receiver_replies_complete_on_later_source_done_after_local_comple
                     total_bytes: 16,
                     total_blocks: 1,
                     mode: LosslessSessionMode::Plain,
+                    tbp: None,
                 },
             },
         )
@@ -173,7 +178,10 @@ async fn plain_receiver_replies_complete_on_later_source_done_after_local_comple
     tx.send(InboundFrame {
         bytes: lossless_session::encode_control(
             SESSION_ID + 20,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         )
         .into(),
         peer_id: Some(SOURCE_NODE_ID),
@@ -203,7 +211,10 @@ async fn plain_receiver_replies_complete_on_later_source_done_after_local_comple
     tx.send(InboundFrame {
         bytes: lossless_session::encode_control(
             SESSION_ID + 20,
-            &LosslessSessionControl::SourceDone { round_id: 1 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 1,
+                per_tree_sent: Vec::new(),
+            },
         )
         .into(),
         peer_id: Some(SOURCE_NODE_ID),
@@ -258,6 +269,7 @@ async fn plain_receiver_gc_exits_after_passive_complete_idle_timeout() {
                     total_bytes: 16,
                     total_blocks: 1,
                     mode: LosslessSessionMode::Plain,
+                    tbp: None,
                 },
             },
         )
@@ -277,7 +289,10 @@ async fn plain_receiver_gc_exits_after_passive_complete_idle_timeout() {
     tx.send(InboundFrame {
         bytes: lossless_session::encode_control(
             SESSION_ID + 21,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         )
         .into(),
         peer_id: Some(SOURCE_NODE_ID),
@@ -323,6 +338,7 @@ async fn plain_receiver_waits_for_source_done_before_completion() {
                     total_bytes: 16,
                     total_blocks: 1,
                     mode: LosslessSessionMode::Plain,
+                    tbp: None,
                 },
             },
         )
@@ -362,7 +378,10 @@ async fn plain_receiver_waits_for_source_done_before_completion() {
     tx.send(InboundFrame {
         bytes: lossless_session::encode_control(
             SESSION_ID + 2,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         )
         .into(),
         peer_id: Some(SOURCE_NODE_ID),
@@ -419,6 +438,7 @@ async fn plain_receiver_ignores_removed_legacy_control_ids() {
                     total_bytes: 16,
                     total_blocks: 1,
                     mode: LosslessSessionMode::Plain,
+                    tbp: None,
                 },
             },
         )
@@ -487,6 +507,7 @@ async fn plain_receiver_resends_ready_for_identical_manifest_replay() {
         total_bytes: 16,
         total_blocks: 1,
         mode: LosslessSessionMode::Plain,
+        tbp: None,
     };
 
     for _ in 0..2 {
@@ -546,6 +567,7 @@ async fn plain_receiver_ignores_conflicting_manifest_after_install() {
                     total_bytes: 16,
                     total_blocks: 1,
                     mode: LosslessSessionMode::Plain,
+                    tbp: None,
                 },
             },
         )
@@ -571,6 +593,7 @@ async fn plain_receiver_ignores_conflicting_manifest_after_install() {
                     total_bytes: 24,
                     total_blocks: 3,
                     mode: LosslessSessionMode::Plain,
+                    tbp: None,
                 },
             },
         )
@@ -597,7 +620,10 @@ async fn plain_receiver_ignores_conflicting_manifest_after_install() {
     tx.send(InboundFrame {
         bytes: lossless_session::encode_control(
             SESSION_ID + 5,
-            &LosslessSessionControl::SourceDone { round_id: 0 },
+            &LosslessSessionControl::SourceDone {
+                round_id: 0,
+                per_tree_sent: Vec::new(),
+            },
         )
         .into(),
         peer_id: Some(SOURCE_NODE_ID),
@@ -640,6 +666,7 @@ async fn plain_sender_completes_after_complete_status() {
             total_bytes: 16,
             total_blocks: 1,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         },
         ready_grace_ms: 500,
         peer_report_timeout_ms: 500,
@@ -673,7 +700,7 @@ async fn plain_sender_completes_after_complete_status() {
             saw_block_data = true;
             continue;
         }
-        if let Some((_, LosslessSessionControl::SourceDone { round_id })) =
+        if let Some((_, LosslessSessionControl::SourceDone { round_id, .. })) =
             lossless_session::decode_control(payload)
         {
             assert_eq!(round_id, 0);

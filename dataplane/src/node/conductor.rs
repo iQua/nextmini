@@ -2,6 +2,8 @@
 /// the dataplane node, including the controller interface actor, the processors actor, and the local
 /// interface actor. Optionally, from the Python interface, it also manages the controller interface actor
 /// and the lossless session manager actor.
+use std::sync::Arc;
+
 use tracing::info;
 
 use nextmini_messages::Protocol;
@@ -15,6 +17,7 @@ use crate::node::integration_test;
 use crate::node::local::interface::LocalInterfaceHandle;
 use crate::node::network::flow_stream::Flows;
 use crate::node::network::quic::QuicServer;
+use crate::node::network::tbp::TbpNodeContext;
 use crate::node::network::tcp::TcpServer;
 use crate::node::network::tcp_max::TcpMaxServer;
 use crate::node::network::udp::UdpServer;
@@ -36,6 +39,9 @@ pub struct Conductor {
     /// the reporter that allows the dataplane node to communicate with the controller
     reporter: ControllerReporterHandle,
     flowstats: FlowStatsReporterHandle,
+
+    /// tree backpressure links, if enabled
+    tbp: Option<Arc<TbpNodeContext>>,
 
     /// the controller interface for sending messages upstream to the controller
     #[cfg(feature = "python-extension")]
@@ -86,6 +92,7 @@ impl Conductor {
         let _ = lossless_runtime;
         let config = controller_interface.config.clone();
         let processors = controller_interface.processors.clone();
+        let tbp = controller_interface.tbp();
 
         let local_interface: LocalInterfaceHandle = LocalInterfaceHandle::new(
             config.clone(),
@@ -116,6 +123,7 @@ impl Conductor {
             processors,
             reporter,
             flowstats: flowstats_reporter,
+            tbp,
             #[cfg(feature = "python-extension")]
             controller: controller_interface,
             #[cfg(feature = "python-extension")]
@@ -131,6 +139,15 @@ impl Conductor {
 
         // handle the shutdown logic
         self.local_interface.shutdown().await;
+    }
+
+    fn tcp_server(&self) -> TcpServer {
+        TcpServer::new(
+            self.config.clone(),
+            self.processors.clone(),
+            self.reporter.clone(),
+            self.tbp.clone(),
+        )
     }
 
     /// Starts the server and, if needed, listens for incoming connections.
@@ -153,11 +170,7 @@ impl Conductor {
 
                 // uses TcpServer to handle the connections for normal operating mode
                 if public_port == private_port {
-                    let mut tcp_server = TcpServer::new(
-                        self.config.clone(),
-                        self.processors.clone(),
-                        self.reporter.clone(),
-                    );
+                    let mut tcp_server = self.tcp_server();
 
                     let tcp_max_server_addr = format!("{}:{}", "0.0.0.0", max_server_port);
                     let tcp_server_addr = format!("{}:{}", "0.0.0.0", public_port);
@@ -167,16 +180,8 @@ impl Conductor {
                         _ = tcp_server.start_listening(&tcp_server_addr) => {},
                     }
                 } else {
-                    let mut tcp_server_public = TcpServer::new(
-                        self.config.clone(),
-                        self.processors.clone(),
-                        self.reporter.clone(),
-                    );
-                    let mut tcp_server_private = TcpServer::new(
-                        self.config.clone(),
-                        self.processors.clone(),
-                        self.reporter.clone(),
-                    );
+                    let mut tcp_server_public = self.tcp_server();
+                    let mut tcp_server_private = self.tcp_server();
 
                     let tcp_server_public_addr = format!("{}:{}", "0.0.0.0", public_port);
                     let tcp_server_private_addr = format!("{}:{}", "0.0.0.0", private_port);

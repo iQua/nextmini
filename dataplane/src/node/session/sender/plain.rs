@@ -380,6 +380,7 @@ mod tests {
             ..Default::default()
         });
         let manifest = LosslessSessionManifest {
+            tbp: None,
             block_size: 4,
             total_bytes: 4,
             total_blocks: 1,

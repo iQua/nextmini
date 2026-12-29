@@ -118,6 +118,15 @@ impl fmt::Debug for InviteProof {
     }
 }
 
+/// Directed edge list of one multicast tree, shipped alongside group routes so
+/// sources can reconstruct the full tree topology.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GroupTreeEdges {
+    pub tree_id: u16,
+    /// Directed edges (parent_node_id, child_node_id).
+    pub edges: Vec<(u32, u32)>,
+}
+
 /// Types of messages used to communicate from the dataplane to the controller.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type")]
@@ -526,6 +535,8 @@ pub enum ControllerToDataplane {
         group_id: GroupId,
         src_node_id: usize,
         routes: Vec<GroupRoutingTableEntry>,
+        /// Full per-tree edge lists for this group (`tree_id == route_id % MULTITREE_STRIDE`).
+        tree_topologies: Vec<GroupTreeEdges>,
     },
     /// Instructs a node to send probe traffic to a neighbor and measure bandwidth.
     ProbeLink {

@@ -36,6 +36,9 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
             source_buffer: Bytes::from_static(b"abcdefghijklmnop"),
             ready_grace_ms: 300,
             peer_report_timeout_ms,
+            tbp: None,
+            use_tbp: None,
+            group_id: None,
         })
         .await
         .expect("sender should start");
@@ -47,7 +50,7 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
         "sender should stay completely quiet while topology is not ready"
     );
 
-    runtime.set_topology_ready(true).await;
+    runtime.set_group_topology_ready(true).await;
 
     let manifest_packet = common::recv_packet(&mut capture.packet_rx).await;
     let manifest_payload = manifest_packet.bytes();
@@ -74,7 +77,7 @@ async fn sender_waits_for_topology_ready_before_starting_handshake() {
             saw_block_data = true;
             continue;
         }
-        if let Some((_, LosslessSessionControl::SourceDone { round_id: 0 })) =
+        if let Some((_, LosslessSessionControl::SourceDone { round_id: 0, .. })) =
             lossless_session::decode_control(payload)
         {
             assert!(saw_block_data, "the block must precede SourceDone");
@@ -105,7 +108,7 @@ async fn sender_aborts_after_ready_grace_without_sending_payload_when_nobody_is_
     runtime_cfg.ready_grace_ms = 120;
     let peer_report_timeout_ms = runtime_cfg.peer_report_timeout_ms;
     let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
-    runtime.set_topology_ready(true).await;
+    runtime.set_group_topology_ready(true).await;
 
     let session_id = 0xA11C_E302;
     let mut session = runtime
@@ -118,6 +121,9 @@ async fn sender_aborts_after_ready_grace_without_sending_payload_when_nobody_is_
             source_buffer: Bytes::from_static(b"qrstuvwxyzabcdef"),
             ready_grace_ms: 120,
             peer_report_timeout_ms,
+            tbp: None,
+            use_tbp: None,
+            group_id: None,
         })
         .await
         .expect("sender should start");
@@ -157,6 +163,7 @@ async fn start_receiver_rejects_duplicate_active_session_ids() {
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            use_tbp: None,
         })
         .await
         .expect("first receiver should start");
@@ -169,6 +176,7 @@ async fn start_receiver_rejects_duplicate_active_session_ids() {
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            use_tbp: None,
         })
         .await;
 
@@ -202,6 +210,7 @@ async fn completed_receiver_replays_complete_on_late_eot() {
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -255,6 +264,7 @@ async fn passive_complete_receiver_answers_later_round_before_handoff_then_runti
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -354,6 +364,7 @@ async fn completed_receiver_does_not_replay_complete_on_late_duplicate_block_dat
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -411,6 +422,7 @@ async fn passive_complete_receiver_ignores_duplicate_payload_after_later_round_b
             sink_buffer: None,
             sink_file: None,
             progress: None,
+            use_tbp: None,
         })
         .await
         .expect("receiver should start");
@@ -475,7 +487,7 @@ async fn sender_converges_across_plain_multireceiver_retransmit_round() {
     runtime_cfg.ready_grace_ms = 300;
     let peer_report_timeout_ms = runtime_cfg.peer_report_timeout_ms;
     let runtime = LosslessRuntimeHandle::new(capture.processors.clone(), runtime_cfg);
-    runtime.set_topology_ready(true).await;
+    runtime.set_group_topology_ready(true).await;
 
     let session_id = 0xA11C_E306;
     let mut session = runtime
@@ -488,6 +500,9 @@ async fn sender_converges_across_plain_multireceiver_retransmit_round() {
             source_buffer: Bytes::from_static(b"abcdefghijklmnopqrstuvwxyz123456"),
             ready_grace_ms: 300,
             peer_report_timeout_ms,
+            tbp: None,
+            use_tbp: None,
+            group_id: None,
         })
         .await
         .expect("sender should start");

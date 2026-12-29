@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 ahash = "0.8.17"
+arc-swap = "1.9.5"
 byteorder = "1.5.1"
 bytes.workspace = true
 clap.workspace = true
@@ -48,6 +49,7 @@ webpki.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32.0", features = ["sched", "hostname", "fs", "mman", "signal", "socket"] }
+libc = "0.2.192"
 rtnetlink = "0.24.0"
 s2n-quic-core = "=0.94.0"
 s2n-quic-platform = "=0.94.0"

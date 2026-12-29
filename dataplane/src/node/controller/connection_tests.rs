@@ -6,7 +6,7 @@ use nextmini_messages::{
     OperatingMode, Protocol, SchedulingDiscipline,
 };
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, sleep, timeout};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, frame::coding::CloseCode};
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
@@ -545,6 +545,7 @@ async fn expect_dial(peer: &TcpListener, expected: TransportScope) -> TcpStream 
 
 fn tree_to_peer() -> Down {
     Down::InstallGroupRoutes {
+        tree_topologies: Vec::new(),
         group_id: 1,
         src_node_id: 1,
         routes: vec![GroupRoutingTableEntry {
@@ -634,4 +635,112 @@ async fn an_equal_group_snapshot_dials_a_tree_link_when_the_address_arrived_late
     send(&mut next, tree_to_peer()).await;
     let _tree = expect_dial(&peer, TransportScope::Tree(7)).await;
     install(&mut next).await;
+}
+
+#[tokio::test]
+async fn tree_backpressure_replaces_tree_links_and_follows_the_controller() {
+    use nextmini_messages::{
+        GroupDirectoryEntry, GroupTreeEdges, RouteForwardingMode, RoutingTableEntry,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = config(&listener);
+    cfg.lossless_runtime_config.tbp.enabled = true;
+    cfg.tcp_edge_tuning.congestion_control = None;
+    let (node, mut socket) = tokio::join!(ControllerInterfaceHandle::new(cfg), async {
+        let mut socket = accept(&listener).await;
+        reply(&mut socket, 0).await;
+        socket
+    });
+    let node = node.unwrap().0;
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let add = Down::AddNode {
+        remote_node_id: 2,
+        remote_addr: peer.local_addr().unwrap().to_string(),
+    };
+    // The controller's order: directory, then the routes of each group in it.
+    let state = |far_edge| {
+        let Down::InstallGroupRoutes { routes, .. } = tree_to_peer() else {
+            unreachable!()
+        };
+        [
+            Down::InstallGroupDirectory {
+                groups: vec![GroupDirectoryEntry {
+                    group_id: 1,
+                    group_ip: Ipv4Addr::new(10, 0, 0, 200),
+                }],
+            },
+            Down::InstallGroupRoutes {
+                group_id: 1,
+                src_node_id: 1,
+                routes,
+                tree_topologies: vec![GroupTreeEdges {
+                    tree_id: 7,
+                    edges: vec![(1, 2), far_edge],
+                }],
+            },
+            Down::InstallRoutes {
+                routes: vec![RoutingTableEntry {
+                    route_id: 1,
+                    next_hops: vec![2],
+                    src_node_id: 1,
+                    dst_node_id: 3,
+                    forward_mode: RouteForwardingMode::Unicast,
+                }],
+            },
+        ]
+    };
+    async fn install_state(socket: &mut Socket, state: [Down; 3]) {
+        for message in state {
+            send(socket, message).await;
+        }
+        // The node reports readiness after it handled everything before.
+        assert!(matches!(
+            receive(socket).await,
+            Up::NodeTopologyReady { node_id: 1 }
+        ));
+    }
+    send(&mut socket, add).await;
+    let mut links = Vec::new();
+    for scope in [
+        TransportScope::Default,
+        TransportScope::TbpControl,
+        TransportScope::TbpData,
+    ] {
+        links.push(expect_dial(&peer, scope).await);
+    }
+    install_state(&mut socket, state((2, 3))).await;
+    let dial = timeout(Duration::from_millis(100), peer.accept()).await;
+    assert!(dial.is_err(), "no link for the tree");
+    let far_edge = || node.group_tree_topologies(1, 1).unwrap()[0].edges[1];
+    assert_eq!(far_edge(), (2, 3));
+    let tbp = node.tbp().expect("TBP is enabled");
+    assert_eq!(tbp.control_plane().routed_next_hop(3), Some(2));
+
+    // The tree changed beyond this node while it was away. Its own routes are equal.
+    socket.close(None).await.unwrap();
+    let mut next = accept(&listener).await;
+    reply(&mut next, 0).await;
+    install_state(&mut next, state((2, 4))).await;
+    assert_eq!(far_edge(), (2, 4));
+
+    // The peer registered later and dials from now on. The deleted group shows that the node
+    // handled both messages.
+    let leave = Down::AddNodeAddress {
+        remote_node_id: 2,
+        remote_addr: peer.local_addr().unwrap().to_string(),
+    };
+    send(&mut next, leave).await;
+    let no_groups = Down::InstallGroupDirectory { groups: vec![] };
+    send(&mut next, no_groups).await;
+    timeout(Duration::from_secs(2), async {
+        while node.group_tree_topologies(1, 1).is_some() {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("a deleted group takes its trees with it");
+    drop(links);
+    let dial = timeout(Duration::from_millis(300), peer.accept()).await;
+    assert!(dial.is_err(), "the peer dials lost links itself");
 }

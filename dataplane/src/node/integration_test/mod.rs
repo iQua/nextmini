@@ -1,9 +1,7 @@
 mod controller_helpers;
 mod hash;
 
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,12 +14,14 @@ use tracing::{error, info};
 use nextmini_messages::GroupRouteTree;
 
 use crate::node::NodeIdExt;
-use crate::node::config::{IntegrationNodeRole, IntegrationTestConfig, LocalConfig};
+use crate::node::config::{IntegrationNodeRole, IntegrationTestConfig, LocalConfig, TbpTreeMode};
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::python::interface::PythonInterfaceHandle;
-use crate::node::session::api::{LosslessRuntimeHandle, SessionOutcome};
+use crate::node::session::api::{
+    LosslessRuntimeHandle, SessionOutcome, deterministic_multicast_session_id,
+};
 use crate::node::session::runtime::{
-    ReceiverProgress, ReceiverRequest, SenderRequest, SessionConfig, TransportRoute,
+    ReceiverProgress, ReceiverRequest, SenderRequest, SessionConfig, TbpSenderSpec, TransportRoute,
 };
 
 use self::controller_helpers::ControllerHarness;
@@ -168,7 +168,27 @@ async fn run_source(
         config.lossless_runtime_config.default_block_size
     };
 
-    let sid = multicast_session_id(group_id as u64, config.node_id);
+    let tbp_config = &config.lossless_runtime_config.tbp;
+    let tbp = if !tbp_config.enabled {
+        None
+    } else if tbp_config.tree_mode == TbpTreeMode::Generated {
+        // trees are generated over the full directed overlay; the harness trees only route
+        // the group
+        if tbp_config.directed_edges.is_empty() {
+            return Err(
+                "TBP-Generated needs lossless_runtime_config.tbp.directed_edges".to_string(),
+            );
+        }
+        Some(TbpSenderSpec::from_config(
+            &tbp_config.directed_edges,
+            Vec::new(),
+        ))
+    } else {
+        Some(tbp_sender_spec(harness_cfg, &tbp_config.directed_edges)?)
+    };
+
+    // one transfer per harness run: epoch 0
+    let sid = deterministic_multicast_session_id(group_id as u64, config.node_id, 0);
     let sender_cfg = SenderRequest {
         session: SessionConfig {
             session_id: sid,
@@ -184,6 +204,9 @@ async fn run_source(
         source_buffer,
         ready_grace_ms: config.lossless_runtime_config.ready_grace_ms,
         peer_report_timeout_ms: config.lossless_runtime_config.peer_report_timeout_ms,
+        tbp,
+        use_tbp: None,
+        group_id: None,
     };
 
     let mut session = lossless_runtime
@@ -229,6 +252,29 @@ async fn run_source(
     Ok(())
 }
 
+/// TBP-Family spec of the source: the harness trees are the family, `directed_edges` the
+/// configured overlay (empty means the union of the tree edges).
+fn tbp_sender_spec(
+    harness_cfg: &IntegrationTestConfig,
+    directed_edges: &[[usize; 2]],
+) -> Result<TbpSenderSpec, String> {
+    let family_trees = harness_cfg
+        .trees
+        .iter()
+        .map(|tree| {
+            let tree_id = u16::try_from(tree.tree_id)
+                .map_err(|_| format!("integration tree id {} does not fit u16", tree.tree_id))?;
+            let edges = tree
+                .edges
+                .iter()
+                .map(|&(parent, child)| (parent as usize, child as usize))
+                .collect();
+            Ok((tree_id, edges))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(TbpSenderSpec::from_config(directed_edges, family_trees))
+}
+
 async fn run_receiver(
     config: LocalConfig,
     controller: ControllerInterfaceHandle,
@@ -260,7 +306,7 @@ async fn receive_group(
     } else {
         ReceiverProgress::default()
     });
-    let sid = multicast_session_id(group_id as u64, harness_cfg.source_node_id);
+    let sid = deterministic_multicast_session_id(group_id as u64, harness_cfg.source_node_id, 0);
     let mut session = lossless_runtime
         .start_receiver(ReceiverRequest {
             session_id: sid,
@@ -274,6 +320,7 @@ async fn receive_group(
             sink_buffer: sink.clone(),
             sink_file: None,
             progress: Some(progress.clone()),
+            use_tbp: None,
         })
         .await
         .map_err(|err| format!("lossless receiver start rejected session {sid}: {err}"))?;
@@ -565,14 +612,6 @@ fn receiver_artifact_path(cfg: &IntegrationTestConfig, node_id: usize) -> PathBu
     Path::new(&cfg.artifact_dir).join(format!("receiver-{node_id}.bin"))
 }
 
-fn multicast_session_id(group_id: u64, source_node_id: usize) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    group_id.hash(&mut hasher);
-    source_node_id.hash(&mut hasher);
-    let raw = hasher.finish() & 0x7FFF_FFFF_FFFF_FFFF;
-    raw | 0x8000_0000_0000_0000
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,12 +645,13 @@ mod tests {
         );
         for (group_id, tail, valid) in [(1, 130, false), (2, 131, true)] {
             fs::create_dir(&dir).unwrap();
-            let sid = multicast_session_id(group_id, 1);
+            let sid = deterministic_multicast_session_id(group_id, 1, 0);
             let manifest = LosslessSessionManifest {
                 block_size: 4,
                 total_bytes: 5,
                 total_blocks: 2,
                 mode: LosslessSessionMode::Plain,
+                tbp: None,
             };
             let (result, ()) = tokio::join!(
                 biased;
@@ -621,7 +661,7 @@ mod tests {
                         lossless_session::encode_control(sid, &LosslessSessionControl::Manifest { manifest }),
                         lossless_session::encode_block_data(sid, 1, &[tail]),
                         lossless_session::encode_block_data(sid, 0, &[7, 38, 69, 100]),
-                        lossless_session::encode_control(sid, &LosslessSessionControl::SourceDone { round_id: 0 }),
+                        lossless_session::encode_control(sid, &LosslessSessionControl::SourceDone { round_id: 0, per_tree_sent: Vec::new() }),
                     ] {
                         runtime.deliver(sid, InboundFrame { bytes: bytes.into(), peer_id: Some(1) }).await;
                     }

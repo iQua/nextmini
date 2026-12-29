@@ -16,6 +16,7 @@ use crate::node::network::framing;
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::listener::{IncomingLinks, serve_tcp, startup_failed};
 use crate::node::network::scope::TransportScope;
+use crate::node::network::tbp::TbpNodeContext;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 
@@ -26,8 +27,9 @@ impl TcpServer {
         config: LocalConfig,
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
+        tbp: Option<Arc<TbpNodeContext>>,
     ) -> Self {
-        Self(IncomingLinks::new(config, processors, reporter))
+        Self(IncomingLinks::new(config, processors, reporter, tbp))
     }
 
     pub async fn start_listening(&mut self, addr: &str) {

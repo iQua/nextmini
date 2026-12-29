@@ -1719,6 +1719,7 @@ name = "nextmini"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "arc-swap",
  "byteorder",
  "bytes",
  "clap",
@@ -1728,6 +1729,7 @@ dependencies = [
  "futures-util",
  "hex",
  "jumphash",
+ "libc",
  "network-interface",
  "nextmini-messages",
  "nextmini-tcp",

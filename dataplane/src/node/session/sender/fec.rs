@@ -387,6 +387,7 @@ impl FecSender {
                 block_id,
                 symbol_id,
                 initial_tree_id,
+                0, // ordinary FEC sender: tree generation is always zero
                 payload,
             );
 
@@ -749,6 +750,7 @@ mod tests {
             total_bytes: 16,
             total_blocks: 1,
             mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9, 11])),
+            tbp: None,
         };
         let plan = BlockPlan::new(16, 16).expect("valid plan");
         let mut sender = FecSender::new(&manifest, plan).expect("sender should build");
@@ -802,6 +804,7 @@ mod tests {
             total_bytes: 16,
             total_blocks: 1,
             mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9, 11])),
+            tbp: None,
         };
         let plan = BlockPlan::new(16, 16).expect("valid plan");
         let mut sender = FecSender::new(&manifest, plan).expect("sender should build");
@@ -952,6 +955,7 @@ mod tests {
             total_bytes: 64 * total_blocks,
             total_blocks,
             mode: LosslessSessionMode::Fec(mode),
+            tbp: None,
         };
         let plan = BlockPlan::new(manifest.total_bytes, 64).expect("valid plan");
         let mut sender = FecSender::new(&manifest, plan).expect("FEC sender");
@@ -987,6 +991,7 @@ mod tests {
             total_bytes: 16,
             total_blocks: 1,
             mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(4, vec![7, 9])),
+            tbp: None,
         }
     }
 

@@ -808,7 +808,9 @@ impl SequentialProcHandle {
             flow_id
         };
         match envelope.scope {
-            TransportScope::Default => self.ordinary_lanes[flow_id.hash(self.ordinary_lanes.len())],
+            TransportScope::Default | TransportScope::TbpData | TransportScope::TbpControl => {
+                self.ordinary_lanes[flow_id.hash(self.ordinary_lanes.len())]
+            }
             TransportScope::Tree(tree_id) if usize::from(tree_id) + 1 < lane_count => {
                 usize::from(tree_id) + 1
             }
@@ -1468,6 +1470,11 @@ impl Processor {
         count: usize,
     ) -> Option<HopBuffer> {
         let local = self.routing_table.local_id;
+        let tree = envelope.scope.tree_id();
+        if self.config.tbp_enabled() {
+            // This node opens no per-tree links. The path in the header still names the tree.
+            envelope.scope = TransportScope::Default;
+        }
         if let Some(header) = &mut envelope.header {
             let mut hops = match self.routing_table.follow(*header, flow_id) {
                 Ok(hops) => hops,
@@ -1488,7 +1495,6 @@ impl Processor {
         if self.config.ip_to_node_id(flow_id.dst_ip()) == local {
             return Some(HopBuffer::from(&[local][..]));
         }
-        let tree = envelope.scope.tree_id();
         let path = if envelope.lossless {
             self.routing_table.choose_lossless_path(flow_id, tree)
         } else {
@@ -1976,17 +1982,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runs_use_their_tree_on_every_next_hop() {
+    async fn runs_use_their_tree_on_every_next_hop_or_the_main_link_with_tbp() {
         use SchedulerReaderMessage::{InboundPacket, InboundRun};
         use TransportScope::{Default, Tree};
 
         let group_ip = [10, 0, 0, 200].into();
-        for hops in [vec![3], vec![3, 4]] {
+        for (tbp, hops) in [
+            (false, vec![3]),
+            (false, vec![3, 4]),
+            (true, vec![3]),
+            (true, vec![3, 4]),
+        ] {
             let mut config = base_config(OperatingMode::Normal);
             config.channel_backpressure = false;
+            config.lossless_runtime_config.tbp.enabled = tbp;
             let mut processor = multicast_processor(config, group_ip, 3, hops.clone()).await;
+            let used = if tbp { Default } else { Tree(3) };
             let mut links = Vec::new();
-            for (node, scope) in [(3, Default), (3, Tree(3)), (4, Tree(3))] {
+            for (node, scope) in [(3, Default), (3, Tree(3)), (4, Default), (4, Tree(3))] {
                 let (tx, rx) = mpsc::channel(4);
                 let key = ScopedNode::new(node, scope);
                 processor
@@ -2011,14 +2024,34 @@ mod tests {
                         InboundRun(None) => {}
                     }
                 }
-                let expected: &[u8] = if scope == Tree(3) && hops.contains(&node) {
+                let expected: &[u8] = if scope == used && hops.contains(&node) {
                     &[0, 1]
                 } else {
                     &[]
                 };
-                assert_eq!(ids, expected, "hops {hops:?}, node {node}, scope {scope:?}");
+                assert_eq!(
+                    ids, expected,
+                    "tbp {tbp}, hops {hops:?}, node {node}, scope {scope:?}"
+                );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_relay_with_tbp_sends_the_frames_of_a_tree_link_on_the_main_link() {
+        let group_ip = [10, 0, 0, 200].into();
+        let mut config = base_config(OperatingMode::Normal);
+        config.lossless_runtime_config.tbp.enabled = true;
+        let mut relay = multicast_processor(config, group_ip, 3, vec![4]).await;
+        let mut main = link(&mut relay, 4);
+        relay
+            .process_packet(make_multicast_fec_packet(group_ip, 3, 7))
+            .await;
+        let mut packet = take(&mut main);
+        // as it arrives from a neighbor without TBP
+        packet.envelope.scope = TransportScope::Tree(3);
+        relay.process_packet(packet).await;
+        assert_eq!(packet_sequence(&take(&mut main)), 7);
     }
 
     #[tokio::test]
@@ -3306,13 +3339,20 @@ mod tests {
         };
         let manifest = LosslessSessionControl::Manifest {
             manifest: LosslessSessionManifest {
+                tbp: None,
                 block_size: 8500,
                 total_bytes: 100,
                 total_blocks: 1,
                 mode: LosslessSessionMode::Plain,
             },
         };
-        for control in [manifest, LosslessSessionControl::SourceDone { round_id: 2 }] {
+        for control in [
+            manifest,
+            LosslessSessionControl::SourceDone {
+                per_tree_sent: Vec::new(),
+                round_id: 2,
+            },
+        ] {
             let frame = encode_control(header.label, &control);
             let input = Packet::from_link(header, TransportScope::Default, frame.clone().into());
             timeout(Duration::from_secs(1), relay.process_packet(input))

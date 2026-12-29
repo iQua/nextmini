@@ -1,9 +1,9 @@
 ---
 title: "Lossless Session Configuration"
-description: "Configure block transfers, forward error correction and Cloudcast striping."
+description: "Configure block transfers, forward error correction, Cloudcast striping and tree backpressure."
 ---
 
-Lossless transfers always use the shared packet links. Senders, receivers and relays can each use normal or max mode.
+Lossless transfers use the shared packet links, except with [tree backpressure](#tree-backpressure). Senders, receivers and relays can each use normal or max mode.
 
 Set these options in the dataplane's `[lossless_runtime_config]` table. Fields that you leave out, or the whole table, use the defaults below.
 
@@ -18,7 +18,7 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 | `peer_report_timeout_ms` | `15000` | Time in milliseconds before the sender aborts a round with missing receiver reports. |
 | `fec_enabled` | `false` | Enable RaptorQ forward error correction (FEC) on senders and receivers. A receiver with this disabled rejects FEC manifests. |
 | `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block, from 1 to 56,403. |
-| `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs from 0 to 255 in ascending order. |
+| `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 256 unique IDs from 0 to 255 in ascending order. |
 | `fec_default_tree_weights` | `[]` | Relative weights for Cloudcast, in tree ID order. The runtime uses equal weights if the number of weights differs from the number of trees. |
 | `cloudcast_stripes` | `0` | Number of stripes for the weighted tree assignment. Zero uses the number of trees. |
 | `cloudcast_stripe_tree_ids` | `[]` | Explicit tree ID for each stripe. The runtime keeps IDs in `fec_default_tree_ids` and uses the weighted assignment if none remain. |
@@ -51,15 +51,55 @@ bucket_size = 200_000
 
 For a multi-tree example, see [ns-lossless](/docs/examples/networking/ns-lossless). Its generator uses sequential processing and enables channel backpressure so a full channel can slow a sender.
 
+## Tree backpressure
+
+Tree backpressure (TBP) sends one object to several receivers over many multicast trees and follows link rates that change during the transfer. Each node reports the length of its outgoing queues to the source. The source sends every symbol on the tree whose links have the shortest queues and limits the data in flight on each tree. It needs no estimate of any link's rate.
+
+Enable it on every node that sends, receives or relays, and use TCP links. Two neighbors open [two more connections](/docs/design/dataplane#tree-backpressure-links) for it. A neighbor without it refuses them. A session whose overlay includes that link fails when it starts.
+
+```toml
+[lossless_runtime_config.tbp]
+enabled = true
+tree_mode = "generated"
+directed_edges = [[1, 2], [1, 3], [2, 3], [3, 2]]
+
+[tcp_edge_tuning]
+congestion_control = "cubic"
+```
+
+| Field of `[lossless_runtime_config.tbp]` | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `false` | Open the extra connections and use TBP for sessions that do not choose a mode. |
+| `tree_mode` | `"family"` | With `"family"`, the source uses the trees installed for the group or supplied by the caller. With `"generated"`, it searches for trees during the transfer. |
+| `directed_edges` | `[]` | Links `[from, to]` that trees may use. Required for generated trees. If empty, a family uses the links of its trees. |
+| `default_block_size` | `131072` | Block size for a Python transfer that gives none, unless `default_block_size` of the outer table was changed. |
+| `peer_stall_timeout_ms` | `5000` | Time without a report from a node before the source aborts. |
+| `fifo_cap_symbols` | `262144` | Safety limit on the symbols queued for one neighbor. A reader waits while a child's queue is full. |
+| `params` | See source | Table with the constants of the algorithm, defined by `LosslessTbpParams` in `dataplane/src/node/config/tbp.rs`. `examples/ns-lossless/tbp-tuned.toml` has tuned values. |
+
+`fec_default_symbols_per_block` also applies to TBP. The other FEC fields, `session_mode` and `data_bucket` do not.
+
+| Field of `[tcp_edge_tuning]` | Default | Description |
+|-------|---------|-------------|
+| `congestion_control` | `"bbr"` | Congestion control of data links on Linux. An empty string keeps the kernel's default. |
+| `require_congestion_control` | `true` | Refuse to start if the kernel does not offer it. With `false`, the node logs a warning. |
+| `notsent_lowat_bytes` | `16576` | `TCP_NOTSENT_LOWAT` of data links. Zero keeps the kernel's default. |
+| `sndbuf_bytes` | Omitted | Fixed `SO_SNDBUF`. Without it, the kernel sizes the buffer. |
+| `include_tcp_excess_inflight` | `false` | Count data in flight beyond the bandwidth-delay product as backlog. |
+
+For the Python options, see [Tree backpressure sessions](/docs/python-api#tree-backpressure-sessions).
+
 ## Session protocol
 
-Version 8 uses four control messages, defined in `messages/src/lossless_session/types.rs`.
+Version 9 is defined in `messages/src/lossless_session/types.rs`. Plain, FEC and Cloudcast sessions use four control messages.
 
 1. The sender advertises a `Manifest` with the block size, total bytes, block count and wire mode. Each receiver that accepts it replies with `Ready`.
 2. The sender starts as soon as all receivers are ready. If the wait expires (15 seconds by default), it logs the missing receiver IDs and proceeds only with the receivers that replied in time. If none replied, the transfer fails without sending data. A receiver that misses the last manifest waits for the next transfer with the same session ID or until its own timeout expires.
 3. The sender transmits `BlockData` in plain and Cloudcast sessions, or `BlockSymbol` in FEC sessions. It marks the end of the round with `SourceDone` and a round ID.
 4. Each participating receiver replies with `Need` for that round. It reports completion, missing block ranges for plain data, or the number of additional symbols needed per FEC block. A plain receiver reports up to 255 missing ranges per round and checks for remaining gaps in the next round.
 5. Plain and FEC senders run repair rounds until receivers report completion. A missing report can trigger another `SourceDone` before the timeout.
+
+A TBP session also starts with a `Manifest`, which lists the overlay and any fixed trees. Every node of the overlay answers with a `TbpReport`, and keeps reporting queue lengths and received symbols. The source announces a generated tree with a `TreeDescriptor` ahead of its first symbol. It ends the session with `SessionEnd` on every node. A node that cannot go on sends `Abort`.
 
 Cloudcast sends each block once. Its receivers report only completion. Missing blocks can cause a timeout.
 

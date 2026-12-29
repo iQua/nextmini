@@ -8,12 +8,14 @@
 
 mod cloudcast;
 mod fec;
+mod fec_assembler;
 mod plain;
+mod sinks;
+pub(crate) mod tbp;
 
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::os::unix::fs::FileExt;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -35,6 +37,7 @@ use crate::node::session::timing;
 use self::cloudcast::CloudcastReceiver;
 use self::fec::FecReceiver;
 use self::plain::PlainReceiver;
+use self::sinks::Sinks;
 
 /// Run one receiver session until the transfer is complete or the channel closes.
 #[allow(dead_code)]
@@ -319,7 +322,7 @@ impl SessionReceiver {
             ValidatedFrame::Control(LosslessSessionControl::Manifest { manifest }) => {
                 self.install_manifest(manifest).await?;
             }
-            ValidatedFrame::Control(LosslessSessionControl::SourceDone { round_id }) => {
+            ValidatedFrame::Control(LosslessSessionControl::SourceDone { round_id, .. }) => {
                 match &mut self.mode {
                     Some(ReceiverMode::Plain(mode)) => {
                         mode.handle_source_done(&self.shared, round_id).await
@@ -359,6 +362,11 @@ impl SessionReceiver {
 
     /// Install the first valid manifest and send READY.
     async fn install_manifest(&mut self, manifest: LosslessSessionManifest) -> Result<(), String> {
+        if manifest.tbp.is_some() {
+            return Err(
+                "the sender runs tree backpressure but this receiver was started without it".into(),
+            );
+        }
         if let Some(existing) = &self.shared.manifest {
             if existing == &manifest {
                 self.shared.send_ready().await;
@@ -413,7 +421,7 @@ impl SessionReceiver {
             );
             return Ok(());
         };
-        self.shared.prepare_sinks(object_len).await?;
+        self.shared.sinks().prepare(object_len).await?;
         self.shared.plan = Some(plan);
         self.shared.manifest = Some(manifest);
         self.mode = Some(mode);
@@ -502,45 +510,25 @@ impl SessionReceiver {
 fn source_done_round(frame: &InboundFrame) -> Option<u32> {
     let (_, control) = lossless_session::decode_control(&frame.bytes)?;
     match control {
-        LosslessSessionControl::SourceDone { round_id } => Some(round_id),
+        LosslessSessionControl::SourceDone { round_id, .. } => Some(round_id),
         _ => None,
     }
 }
 
-/// Grow `buf` to `len` zero bytes, returning false if the allocation fails.
-///
-/// An empty buffer (the normal case) is replaced by a zeroed allocation, which the allocator
-/// serves with lazily zeroed pages instead of memsetting the whole object up front. A fresh
-/// `try_reserve_exact` + `resize` would touch every page, so the fallible allocation is done
-/// with `alloc_zeroed` directly so an allocation error can be reported to the caller.
-fn try_grow_sink_buffer(buf: &mut Vec<u8>, len: usize) -> bool {
-    if !buf.is_empty() {
-        if buf.try_reserve_exact(len - buf.len()).is_err() {
-            return false;
-        }
-        buf.resize(len, 0);
-        return true;
-    }
-    if len == 0 {
-        return true;
-    }
-    let Ok(layout) = std::alloc::Layout::array::<u8>(len) else {
-        return false;
-    };
-    // SAFETY: `layout` has non-zero size; a non-null result is a `len`-byte allocation from the
-    // global allocator with u8 alignment, fully initialized to zero, which is exactly what
-    // `Vec<u8>::from_raw_parts(ptr, len, len)` requires.
-    unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout);
-        if ptr.is_null() {
-            return false;
-        }
-        *buf = Vec::from_raw_parts(ptr, len, len);
-    }
-    true
-}
-
 impl ReceiverShared {
+    fn sinks(&self) -> Sinks {
+        let synthetic = self
+            .cfg
+            .progress
+            .as_ref()
+            .and_then(|progress| progress.expected_synthetic_bytes);
+        Sinks::new(
+            self.cfg.sink_buffer.clone(),
+            self.cfg.sink_file.clone(),
+            synthetic,
+        )
+    }
+
     /// Return whether the receiver has completed every planned block.
     fn has_all_blocks(&self) -> bool {
         let Some(plan) = self.plan else {
@@ -596,90 +584,11 @@ impl ReceiverShared {
     /// A block can be acknowledged only after every configured sink accepted its bytes.
     async fn write_block(&mut self, block_id: u64, payload: &[u8]) -> Result<(), String> {
         let plan = self.plan.ok_or("missing receiver block plan")?;
-        let span = plan
-            .block_span(block_id)
-            .ok_or("invalid receiver block index")?;
-        if payload.len() != span.len() {
-            return Err(format!("decoded block {block_id} has the wrong length"));
-        }
-        // Synthetic integration runs can be larger than RAM. Verify in place, including
-        // out-of-order blocks and the short tail, before marking any block complete.
-        #[cfg(feature = "python-extension")]
-        if self
-            .cfg
-            .progress
-            .as_ref()
-            .is_some_and(|p| p.expected_synthetic_bytes.is_some())
-            && let Some(index) = payload.iter().enumerate().position(|(index, byte)| {
-                *byte != super::sender::synthetic_payload_byte(span.offset() + index as u64)
-            })
-        {
-            return Err(format!(
-                "synthetic payload mismatch at offset {}",
-                span.offset() + index as u64
-            ));
-        }
-
-        if let Some(sink) = &self.cfg.sink_buffer {
-            let mut buffer = sink.lock().await;
-            let object_len = plan
-                .total_bytes_usize()
-                .ok_or("object is too large for the sink buffer")?;
-            if buffer.len() < object_len && !try_grow_sink_buffer(&mut buffer, object_len) {
-                return Err(format!(
-                    "failed to grow sink buffer to {object_len} bytes for block {block_id}"
-                ));
-            }
-            let start = span.offset() as usize;
-            buffer[start..start + span.len()].copy_from_slice(payload);
-        }
-
-        if let Some(sink) = &self.cfg.sink_file {
-            sink.lock()
-                .await
-                .write_all_at(payload, span.offset())
-                .map_err(|err| {
-                    format!(
-                        "failed to write block {block_id} to sink file at offset {}: {err}",
-                        span.offset()
-                    )
-                })?;
-        }
+        self.sinks().write(plan, block_id, payload).await?;
 
         self.complete_blocks.insert(block_id);
         if self.has_all_blocks() {
             self.mark_object_complete();
-        }
-        Ok(())
-    }
-
-    async fn prepare_sinks(&self, object_len: usize) -> Result<(), String> {
-        #[cfg(feature = "python-extension")]
-        if let Some(expected) = self
-            .cfg
-            .progress
-            .as_ref()
-            .and_then(|p| p.expected_synthetic_bytes)
-            && expected != object_len as u64
-        {
-            return Err(format!(
-                "expected {expected} synthetic bytes, got {object_len}"
-            ));
-        }
-        if let Some(sink) = &self.cfg.sink_buffer {
-            let mut guard = sink.lock().await;
-            if guard.len() < object_len && !try_grow_sink_buffer(&mut guard, object_len) {
-                return Err(format!(
-                    "failed to allocate {object_len} bytes for sink buffer"
-                ));
-            }
-        }
-
-        if let Some(sink) = &self.cfg.sink_file {
-            sink.lock()
-                .await
-                .set_len(object_len as u64)
-                .map_err(|err| format!("failed to size sink file to {object_len} bytes: {err}"))?;
         }
         Ok(())
     }
@@ -771,28 +680,6 @@ impl ReceiverShared {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn grows_empty_sink_buffer_with_zeroes() {
-        let mut buf = Vec::new();
-        assert!(super::try_grow_sink_buffer(&mut buf, 4096));
-        assert_eq!(buf.len(), 4096);
-        assert!(buf.iter().all(|byte| *byte == 0));
-    }
-
-    #[test]
-    fn grows_populated_sink_buffer_preserving_contents() {
-        let mut buf = vec![1, 2, 3];
-        assert!(super::try_grow_sink_buffer(&mut buf, 6));
-        assert_eq!(buf, vec![1, 2, 3, 0, 0, 0]);
-    }
-
-    #[test]
-    fn rejects_impossible_sink_buffer_size() {
-        let mut buf = Vec::new();
-        assert!(!super::try_grow_sink_buffer(&mut buf, usize::MAX));
-        assert!(buf.is_empty());
-    }
-
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
     use std::time::Duration;
@@ -822,7 +709,10 @@ mod tests {
         let source_done = InboundFrame {
             bytes: lossless_session::encode_control(
                 receiver.shared.session_id,
-                &LosslessSessionControl::SourceDone { round_id: 0 },
+                &LosslessSessionControl::SourceDone {
+                    round_id: 0,
+                    per_tree_sent: Vec::new(),
+                },
             )
             .into(),
             peer_id: Some(SOURCE_NODE_ID),
@@ -883,6 +773,7 @@ mod tests {
             },
             processors: crate::node::processor::ProcessorHandle::new(Default::default()),
             manifest: Some(LosslessSessionManifest {
+                tbp: None,
                 block_size: 8,
                 total_bytes: 16,
                 total_blocks: 2,
@@ -949,6 +840,7 @@ mod tests {
             },
             processors: crate::node::processor::ProcessorHandle::new(Default::default()),
             manifest: Some(LosslessSessionManifest {
+                tbp: None,
                 block_size: 1,
                 total_bytes: TOTAL_BLOCKS,
                 total_blocks: TOTAL_BLOCKS,
@@ -1017,6 +909,7 @@ mod tests {
                 },
                 processors: crate::node::processor::ProcessorHandle::new(Default::default()),
                 manifest: Some(LosslessSessionManifest {
+                    tbp: None,
                     block_size: 8,
                     total_bytes: 16,
                     total_blocks: 2,
@@ -1046,6 +939,7 @@ mod tests {
             .symbol_geometry(4)
             .expect("valid geometry");
         receiver.shared.manifest = Some(LosslessSessionManifest {
+            tbp: None,
             block_size: 8,
             total_bytes: 8,
             total_blocks: 1,
@@ -1065,7 +959,10 @@ mod tests {
             .send(InboundFrame {
                 bytes: lossless_session::encode_control(
                     session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1144,6 +1041,7 @@ mod tests {
                 8,
                 &LosslessSessionControl::Manifest {
                     manifest: LosslessSessionManifest {
+                        tbp: None,
                         block_size,
                         total_bytes: 8,
                         total_blocks: 1,
@@ -1244,7 +1142,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1289,7 +1190,10 @@ mod tests {
                 .handle_frame(InboundFrame {
                     bytes: lossless_session::encode_control(
                         8,
-                        &LosslessSessionControl::SourceDone { round_id },
+                        &LosslessSessionControl::SourceDone {
+                            per_tree_sent: Vec::new(),
+                            round_id,
+                        },
                     )
                     .into(),
                     peer_id: Some(SOURCE_NODE_ID),
@@ -1353,7 +1257,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1372,7 +1279,10 @@ mod tests {
         let source_done = InboundFrame {
             bytes: lossless_session::encode_control(
                 receiver.shared.session_id,
-                &LosslessSessionControl::SourceDone { round_id: 0 },
+                &LosslessSessionControl::SourceDone {
+                    round_id: 0,
+                    per_tree_sent: Vec::new(),
+                },
             )
             .into(),
             peer_id: Some(SOURCE_NODE_ID),
@@ -1419,7 +1329,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1443,7 +1356,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1483,7 +1399,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 1 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 1,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1504,7 +1423,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1532,7 +1454,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 1 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 1,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1553,7 +1478,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1606,7 +1534,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1627,7 +1558,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1665,6 +1599,7 @@ mod tests {
             },
             processors: crate::node::processor::ProcessorHandle::new(Default::default()),
             manifest: Some(LosslessSessionManifest {
+                tbp: None,
                 block_size: 8,
                 total_bytes: 8,
                 total_blocks: 1,
@@ -1705,6 +1640,7 @@ mod tests {
             },
             processors: crate::node::processor::ProcessorHandle::new(Default::default()),
             manifest: Some(LosslessSessionManifest {
+                tbp: None,
                 block_size: 8,
                 total_bytes: 8,
                 total_blocks: 1,
@@ -1746,6 +1682,7 @@ mod tests {
                 },
                 processors,
                 manifest: Some(LosslessSessionManifest {
+                    tbp: None,
                     block_size: 8,
                     total_bytes: 8,
                     total_blocks: 1,
@@ -1770,7 +1707,10 @@ mod tests {
             .handle_frame(InboundFrame {
                 bytes: lossless_session::encode_control(
                     receiver.shared.session_id,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1849,6 +1789,7 @@ mod tests {
                     11,
                     &LosslessSessionControl::Manifest {
                         manifest: LosslessSessionManifest {
+                            tbp: None,
                             block_size: 8,
                             total_bytes: 8,
                             total_blocks: 1,
@@ -1878,7 +1819,10 @@ mod tests {
             .send(InboundFrame {
                 bytes: lossless_session::encode_control(
                     11,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1898,7 +1842,10 @@ mod tests {
             .send(InboundFrame {
                 bytes: lossless_session::encode_control(
                     11,
-                    &LosslessSessionControl::SourceDone { round_id: 1 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 1,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -1977,6 +1924,7 @@ mod tests {
                     12,
                     &LosslessSessionControl::Manifest {
                         manifest: LosslessSessionManifest {
+                            tbp: None,
                             block_size: 8,
                             total_bytes: 8,
                             total_blocks: 1,
@@ -2006,7 +1954,10 @@ mod tests {
             .send(InboundFrame {
                 bytes: lossless_session::encode_control(
                     12,
-                    &LosslessSessionControl::SourceDone { round_id: 0 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 0,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -2031,7 +1982,10 @@ mod tests {
             .send(InboundFrame {
                 bytes: lossless_session::encode_control(
                     12,
-                    &LosslessSessionControl::SourceDone { round_id: 1 },
+                    &LosslessSessionControl::SourceDone {
+                        round_id: 1,
+                        per_tree_sent: Vec::new(),
+                    },
                 )
                 .into(),
                 peer_id: Some(SOURCE_NODE_ID),
@@ -2097,6 +2051,7 @@ mod tests {
                     },
                     processors,
                     manifest: Some(LosslessSessionManifest {
+                        tbp: None,
                         block_size: 8,
                         total_bytes: total_blocks * 8,
                         total_blocks,
@@ -2150,7 +2105,7 @@ mod tests {
                         cloudcast: None,
                     },
                     processors,
-                    manifest: Some(LosslessSessionManifest {
+                    manifest: Some(LosslessSessionManifest { tbp: None,
                         block_size: 8,
                         total_bytes,
                         total_blocks: plan.total_blocks(),

@@ -34,9 +34,10 @@ pub fn encode_block_data_into(out: &mut Vec<u8>, session_id: u64, block_id: u64,
     out.extend_from_slice(payload);
 }
 
-const BLOCK_SYMBOL_FIXED_BODY_LEN: usize = 8 + 4 + 2 + 2;
-#[cfg(test)]
+/// Fixed `BlockSymbol` body prefix: `[block_id u64][symbol_id u32][tree_id u16][generation u16]`.
+pub const BLOCK_SYMBOL_FIXED_BODY_LEN: usize = 8 + 4 + 2 + 2;
 const BLOCK_SYMBOL_TREE_ID_OFFSET: usize = LosslessSessionHeader::LEN + 8 + 4;
+const BLOCK_SYMBOL_GENERATION_OFFSET: usize = BLOCK_SYMBOL_TREE_ID_OFFSET + 2;
 
 /// Return the framed packet size for one BlockSymbol payload.
 pub fn block_symbol_packet_len(payload_len: usize, transport_overhead: usize) -> Option<usize> {
@@ -46,7 +47,7 @@ pub fn block_symbol_packet_len(payload_len: usize, transport_overhead: usize) ->
         .checked_add(payload_len)
 }
 
-/// Encode a `BlockSymbol` frame into a fresh `Vec<u8>`.
+/// Encode a `BlockSymbol` frame (generation 0) into a fresh `Vec<u8>`.
 pub fn encode_block_symbol(
     session_id: u64,
     block_id: u64,
@@ -54,18 +55,33 @@ pub fn encode_block_symbol(
     tree_id: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    encode_block_symbol_with_generation(session_id, block_id, symbol_id, tree_id, 0, payload)
+}
+
+/// Encode a `BlockSymbol` frame carrying an explicit tree `generation`.
+pub fn encode_block_symbol_with_generation(
+    session_id: u64,
+    block_id: u64,
+    symbol_id: u32,
+    tree_id: u16,
+    generation: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_block_symbol_into(&mut out, session_id, block_id, symbol_id, tree_id, payload);
+    encode_block_symbol_into(
+        &mut out, session_id, block_id, symbol_id, tree_id, generation, payload,
+    );
     out
 }
 
 /// Encode a `BlockSymbol` frame into the provided reusable buffer.
-fn encode_block_symbol_into<'a>(
+pub fn encode_block_symbol_into<'a>(
     buf: &'a mut Vec<u8>,
     session_id: u64,
     block_id: u64,
     symbol_id: u32,
     tree_id: u16,
+    generation: u16,
     payload: &[u8],
 ) -> &'a [u8] {
     let body_len = BLOCK_SYMBOL_FIXED_BODY_LEN + payload.len();
@@ -88,15 +104,13 @@ fn encode_block_symbol_into<'a>(
     pos += 4;
     buf[pos..pos + 2].copy_from_slice(&tree_id.to_be_bytes());
     pos += 2;
-    buf[pos..pos + 2].copy_from_slice(&0u16.to_be_bytes());
+    buf[pos..pos + 2].copy_from_slice(&generation.to_be_bytes());
     pos += 2;
     buf[pos..pos + payload.len()].copy_from_slice(payload);
     &buf[..frame_len]
 }
 
-/// Update the tree id for an already-encoded `BlockSymbol` frame.
-#[cfg(test)]
-fn set_block_symbol_tree_id(buf: &mut [u8], tree_id: u16) -> Option<()> {
+fn patch_block_symbol_u16(buf: &mut [u8], offset: usize, value: u16) -> Option<()> {
     let (hdr, off) = LosslessSessionHeader::decode_from(buf)?;
     if hdr.kind != LosslessSessionKind::BlockSymbol || hdr.ctrl_kind != 0 {
         return None;
@@ -104,10 +118,19 @@ fn set_block_symbol_tree_id(buf: &mut [u8], tree_id: u16) -> Option<()> {
     if hdr.body_len < BLOCK_SYMBOL_FIXED_BODY_LEN as u32 {
         return None;
     }
-
-    let pos = off + (BLOCK_SYMBOL_TREE_ID_OFFSET - LosslessSessionHeader::LEN);
-    buf[pos..pos + 2].copy_from_slice(&tree_id.to_be_bytes());
+    let pos = off + (offset - LosslessSessionHeader::LEN);
+    buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
     Some(())
+}
+
+/// Update the tree id in an already-encoded `BlockSymbol` frame (allocation-free).
+pub fn set_block_symbol_tree_id(buf: &mut [u8], tree_id: u16) -> Option<()> {
+    patch_block_symbol_u16(buf, BLOCK_SYMBOL_TREE_ID_OFFSET, tree_id)
+}
+
+/// Update the generation in an already-encoded `BlockSymbol` frame (allocation-free).
+pub fn set_block_symbol_generation(buf: &mut [u8], generation: u16) -> Option<()> {
+    patch_block_symbol_u16(buf, BLOCK_SYMBOL_GENERATION_OFFSET, generation)
 }
 
 /// Try to decode a `BlockData` frame; returns (header, block metadata, payload slice).
@@ -146,6 +169,7 @@ pub fn decode_block_symbol(
     pos += 4;
     let tree_id = u16::from_be_bytes(buf[pos..pos + 2].try_into().ok()?);
     pos += 2;
+    let generation = u16::from_be_bytes(buf[pos..pos + 2].try_into().ok()?);
     pos += 2;
 
     Some((
@@ -154,6 +178,7 @@ pub fn decode_block_symbol(
             block_id,
             symbol_id,
             tree_id,
+            generation,
         },
         &buf[pos..],
     ))
@@ -219,7 +244,7 @@ mod tests {
     fn roundtrip_block_symbol() {
         let payload = b"fec symbol";
         let mut buf = Vec::new();
-        encode_block_symbol_into(&mut buf, 42, 9, 3, 5, payload);
+        encode_block_symbol_into(&mut buf, 42, 9, 3, 5, 0, payload);
         let (hdr, data, body) = decode_block_symbol(&buf).expect("decode block symbol");
         assert_eq!(hdr.session_id, 42);
         assert_eq!(hdr.kind, LosslessSessionKind::BlockSymbol);
@@ -237,7 +262,7 @@ mod tests {
     fn block_symbol_body_len_tracks_payload_without_inner_length_field() {
         let payload = b"fec symbol";
         let mut buf = Vec::new();
-        encode_block_symbol_into(&mut buf, 42, 9, 3, 5, payload);
+        encode_block_symbol_into(&mut buf, 42, 9, 3, 5, 0, payload);
         let (hdr, data, body) = decode_block_symbol(&buf).expect("decode block symbol");
         assert_eq!(hdr.body_len as usize, 8 + 4 + 2 + 2 + payload.len());
         assert_eq!(
@@ -253,7 +278,7 @@ mod tests {
     #[test]
     fn encode_block_symbol_into_supports_tree_id_patch() {
         let mut frame = Vec::new();
-        let encoded = encode_block_symbol_into(&mut frame, 42, 7, 3, 5, b"payload");
+        let encoded = encode_block_symbol_into(&mut frame, 42, 7, 3, 5, 0, b"payload");
         let (_, symbol, body) = decode_block_symbol(encoded).expect("decode symbol");
         assert_eq!(symbol.block_id, 7);
         assert_eq!(symbol.symbol_id, 3);
@@ -304,7 +329,71 @@ mod tests {
         assert!(decode_block_data(&buf).is_none());
 
         let mut symbol = Vec::new();
-        encode_block_symbol_into(&mut symbol, 1, 0, 0, 1, b"y");
+        encode_block_symbol_into(&mut symbol, 1, 0, 0, 1, 0, b"y");
         assert!(decode_block_data(&symbol).is_none());
+    }
+
+    #[test]
+    fn block_symbol_generation_roundtrips_at_body_bytes_14_16() {
+        for generation in [0u16, 1, 0x1234, u16::MAX] {
+            let frame = encode_block_symbol_with_generation(42, 9, 3, 5, generation, b"payload");
+            let body = &frame[LosslessSessionHeader::LEN..];
+            assert_eq!(&body[14..16], generation.to_be_bytes().as_slice());
+            let (hdr, symbol, payload) = decode_block_symbol(&frame).expect("decode symbol");
+            assert_eq!(hdr.version, 9);
+            assert_eq!(symbol.generation, generation);
+            assert_eq!(symbol.tree_id, 5);
+            assert_eq!(payload, b"payload");
+        }
+        assert_eq!(
+            encode_block_symbol(42, 9, 3, 5, b"payload"),
+            encode_block_symbol_with_generation(42, 9, 3, 5, 0, b"payload")
+        );
+    }
+
+    #[test]
+    fn block_symbol_layout_is_byte_exact() {
+        let frame = encode_block_symbol_with_generation(
+            0x0102_0304_0506_0708,
+            0x1112_1314_1516_1718,
+            0x2122_2324,
+            0x3132,
+            0x4142,
+            &[0xAA, 0xBB],
+        );
+        let mut expected = vec![
+            0x52, 0x4C, 0x4D, 0x31, // magic
+            9,    // version
+            2,    // kind
+            0,    // ctrl kind
+            0,    // reserved
+            1, 2, 3, 4, 5, 6, 7, 8, // session id
+            0, 0, 0, 18, // body_len = 16 + 2
+        ];
+        expected.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
+        expected.extend_from_slice(&[0x21, 0x22, 0x23, 0x24, 0x31, 0x32, 0x41, 0x42]);
+        expected.extend_from_slice(&[0xAA, 0xBB]);
+        assert_eq!(frame, expected);
+    }
+
+    #[test]
+    fn generation_patch_helper_is_in_place_and_independent_of_tree_id() {
+        let mut frame = encode_block_symbol_with_generation(42, 7, 3, 5, 11, b"payload");
+        let ptr = frame.as_ptr();
+        let len = frame.len();
+        set_block_symbol_generation(&mut frame, 12).expect("patch generation");
+        set_block_symbol_tree_id(&mut frame, 9).expect("patch tree");
+        assert_eq!(frame.as_ptr(), ptr);
+        assert_eq!(frame.len(), len);
+        let (_, symbol, body) = decode_block_symbol(&frame).expect("decode patched");
+        assert_eq!(symbol.generation, 12);
+        assert_eq!(symbol.tree_id, 9);
+        assert_eq!(symbol.block_id, 7);
+        assert_eq!(symbol.symbol_id, 3);
+        assert_eq!(body, b"payload");
+
+        let mut not_symbol = encode_block_data(1, 1, b"x");
+        assert!(set_block_symbol_generation(&mut not_symbol, 1).is_none());
+        assert!(set_block_symbol_tree_id(&mut not_symbol, 1).is_none());
     }
 }

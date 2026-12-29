@@ -8,8 +8,9 @@ use tracing::{debug, error, info, warn};
 
 use nextmini_messages::{
     ControllerToDataplane, FIRST_TREE_PATH, Flow, FlowLen, FlowSpec, FlowTransport, GroupId,
-    GroupRouteTree, GroupRoutingTableEntry, INVALID, NodeSpec, OperatingMode, Protocol,
-    QuicCertificates, RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline, SplitTcp,
+    GroupRouteTree, GroupRoutingTableEntry, GroupTreeEdges, INVALID, NodeSpec, OperatingMode,
+    Protocol, QuicCertificates, RouteForwardingMode, RoutingTableEntry, SchedulingDiscipline,
+    SplitTcp,
 };
 
 use crate::config;
@@ -363,6 +364,26 @@ fn group_route_for_node(
         src_node_id: src_node_id as usize,
         group_id,
     })
+}
+
+/// Build the per-tree edge lists shipped in `InstallGroupRoutes::tree_topologies`.
+///
+/// Entries are sorted by `tree_id` ascending, in the order of the matching routes.
+pub fn build_group_tree_topologies(
+    group_id: GroupId,
+    trees: &[GroupRouteTree],
+) -> Result<Vec<GroupTreeEdges>, String> {
+    canonicalize_group_route_trees(group_id, trees)?
+        .into_iter()
+        .map(|tree| {
+            let tree_id = u16::try_from(tree.tree_id)
+                .map_err(|_| format!("tree_id {} does not fit in u16", tree.tree_id))?;
+            Ok(GroupTreeEdges {
+                tree_id,
+                edges: tree.edges,
+            })
+        })
+        .collect()
 }
 
 /// Build all per-node multicast routing entries for a multi-tree group update.
@@ -1262,6 +1283,44 @@ mod tests {
         assert_eq!(routes[1].tree_id, 4);
         assert_eq!(routes[1].route_id, expected_second);
         assert_eq!(routes[1].next_hops, vec![2]);
+    }
+
+    #[test]
+    fn test_build_group_tree_topologies_sorted_and_matches_route_tree_ids() {
+        let trees = [
+            GroupRouteTree {
+                tree_id: 3,
+                weight: None,
+                edges: vec![(1, 4)],
+            },
+            GroupRouteTree {
+                tree_id: 1,
+                weight: None,
+                edges: vec![(1, 2), (2, 3)],
+            },
+        ];
+        let topologies = build_group_tree_topologies(7, &trees).unwrap();
+        assert_eq!(
+            topologies,
+            vec![
+                GroupTreeEdges {
+                    tree_id: 1,
+                    edges: vec![(1, 2), (2, 3)],
+                },
+                GroupTreeEdges {
+                    tree_id: 3,
+                    edges: vec![(1, 4)],
+                },
+            ]
+        );
+        let members = HashSet::from([3u32]);
+        let routes = build_group_routes_for_node_multitree(7, 1, &trees, 3, &members).unwrap();
+        for (route, topology) in routes.iter().zip(&topologies) {
+            assert_eq!(route.tree_id, topology.tree_id);
+        }
+
+        let duplicate = [trees[0].clone(), trees[0].clone()];
+        assert!(build_group_tree_topologies(7, &duplicate).is_err());
     }
 
     #[test]

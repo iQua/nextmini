@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root_dir="$(cd "${script_dir}/../.." && pwd)"
-artifacts_root="${script_dir}/artifacts"
+artifacts_root="${ARTIFACTS_ROOT:-${script_dir}/artifacts}"
 controller_bin="${CONTROLLER_BIN:-${root_dir}/target/release/controller}"
 dataplane_bin="${NEXTMINI_BIN:-${root_dir}/target/release/nextmini}"
 cargo_bin="${CARGO_BIN:-}"
@@ -31,6 +31,19 @@ tc_target="relay-b"
 tc_slow_rate_mbit="100"
 tc_slow_delay_ms="20"
 tc_min_rate_mbit="0"
+wire_overhead_comp="1.0456"
+link_delay_ms=""
+buffer_bdp="1"
+data_loss_pct="0"
+control_loss_pct="0"
+keep_offloads="false"
+tcp_buf_max=""
+shaping_side="egress"
+edge_capacities_json=""
+capacity_schedule_json=""
+require_bbr="false"
+bbr_available_cc=""
+bbr_modprobe_ok="false"
 tree_sweep_max=""
 tree_sweep_receivers="20"
 receiver_sweep_max=""
@@ -40,10 +53,18 @@ original_args=("$@")
 current_case_dir=""
 current_controller_pid=""
 current_dataplane_pid=""
+current_capacity_player_pid=""
 current_cpu_sampler_pid=""
 current_cpu_case_dir=""
 cpu_ceiling_pct="75"
 calibration_mode="false"
+lossless_mode=""
+congestion_control=""
+require_congestion_control=""
+tbp_v=""
+tbp_v_bytes=""
+tbp_profile=""
+tbp_params=()
 
 usage() {
   cat <<'EOF'
@@ -52,6 +73,17 @@ Usage: run.sh [options]
 Options:
   --case NAME                Run one named case: plain-1r | fec-1r | fec-2r-block | fec-2r-symbols | raptorq-2t-2r-k2400.
   --mode MODE                Custom run/sweep mode: plain | fec (default for custom runs: fec).
+  --lossless-mode MODE       Sender: fec | tbp-family | tbp-generated | tbp-static-equal | tbp-static-lp (default: fec).
+                             tbp-* modes need --mode fec. tbp-static-* use the configured trees with fixed windows,
+                             split equally or by the tree weights in --solution-json.
+  --tbp-profile tuned        tbp-* only: load tbp-tuned.toml and default to CUBIC.
+  --tbp-param KEY=VALUE      tbp-* only: set a TBP parameter to a TOML value, e.g. inbound_backlog=false (repeatable).
+  --congestion-control CC    tbp-* only: bbr | cubic | default (kernel default) for the data connections.
+                             Defaults to bbr without a profile.
+  --require-congestion-control / --no-require-congestion-control
+                             tbp-* only: fail at startup when the kernel rejects CC (default: require).
+  --tbp-v N                  tbp-* only: price target V in symbols (default: 1024, set by the dataplane).
+  --tbp-v-bytes N            tbp-* only: price target in bytes (overrides --tbp-v).
   --receivers N              Custom run receiver count.
   --trees N                  Custom run tree count.
   --solution-json PATH       Use solver solution.json trees for a custom FEC run.
@@ -65,10 +97,30 @@ Options:
   --channel-capacity N       Dataplane channel capacity (default: 2048).
   --queue-capacity N         Dataplane queue capacity (default: 2048).
   --tc-profile PROFILE       Namespace traffic-control profile: none | tree-skew | solution-edge-rates | solution-two-edge-rates (default: none).
+                             Options marked [budgets] need a solution-* profile and node budgets (scenario.node_caps)
+                             in --solution-json.
   --tc-target TARGET         Tree node to shape for tree-skew: relay-a | relay-b (default: relay-b).
   --tc-slow-rate-mbit N      Rate limit for shaped tree veths in Mbit/s (default: 100).
   --tc-slow-delay-ms N       Added one-way delay for shaped tree veths in ms (default: 20).
   --tc-min-rate-mbit N       Minimum per-edge rate for solution-* tc profiles in Mbit/s (default: 0).
+  --wire-overhead-comp F     solution-* profiles: multiply node budgets and per-edge rates by F, as HTB counts wire
+                             bytes (default: 1.0456, or 1514 wire bytes for 1448 bytes of TCP payload).
+  --link-delay-ms MS         [budgets] One-way delay of every edge (default: delay_ms of each scenario edge).
+  --buffer-bdp F             [budgets] Queue of each edge in bandwidth-delay products, besides the data in flight
+                             (default: 1).
+  --data-loss-pct P          [budgets] Loss % for data and pure TCP ACKs (default: loss_pct of each scenario edge for
+                             data, none for ACKs).
+  --control-loss-pct P       [budgets] Loss % for control traffic marked CS6 (default: 0).
+  --shaping-side SIDE        [budgets] egress: shape, delay and drop at the sending node, without the ingress budgets
+                             (default). split: shape at both ends of each link, delay and drop at the receiving end.
+  --edge-capacities-json P   [budgets] Replace every edge capacity with initial_mbps from a capacity plan. Adds
+                             -cap-<label> to the case name.
+  --capacity-schedule-json P [budgets] Start from the plan's initial_mbps and replay its capacity_schedule during the
+                             transfer. Adds -sched-<label> to the case name.
+  --keep-offloads            [budgets] Keep TSO, GSO and GRO on the namespace links (default: disabled).
+  --tcp-buf-max BYTES        [budgets] Ceiling of the TCP buffers in every node (default: 33554432, 0 keeps the kernel
+                             defaults).
+  --require-bbr              Fail unless the kernel offers BBR after 'modprobe tcp_bbr'.
   --tree-sweep-max N         Run a sweep from 1..N trees with fixed receivers.
   --tree-sweep-receivers N   Receiver count for tree sweep (default: 20).
   --receiver-sweep-max N     Run a sweep from 1..N receivers with fixed trees.
@@ -93,6 +145,38 @@ while [[ $# -gt 0 ]]; do
       ;;
     --receivers)
       receivers="${2:-}"
+      shift 2
+      ;;
+    --lossless-mode)
+      lossless_mode="${2:-}"
+      shift 2
+      ;;
+    --congestion-control)
+      congestion_control="${2:-}"
+      shift 2
+      ;;
+    --require-congestion-control)
+      require_congestion_control="true"
+      shift
+      ;;
+    --no-require-congestion-control)
+      require_congestion_control="false"
+      shift
+      ;;
+    --tbp-v)
+      tbp_v="${2:-}"
+      shift 2
+      ;;
+    --tbp-v-bytes)
+      tbp_v_bytes="${2:-}"
+      shift 2
+      ;;
+    --tbp-profile)
+      tbp_profile="${2:?--tbp-profile requires tuned}"
+      shift 2
+      ;;
+    --tbp-param)
+      tbp_params+=("${2:-}")
       shift 2
       ;;
     --trees)
@@ -158,6 +242,50 @@ while [[ $# -gt 0 ]]; do
     --tc-min-rate-mbit)
       tc_min_rate_mbit="${2:-}"
       shift 2
+      ;;
+    --wire-overhead-comp)
+      wire_overhead_comp="${2:-}"
+      shift 2
+      ;;
+    --link-delay-ms)
+      link_delay_ms="${2:-}"
+      shift 2
+      ;;
+    --buffer-bdp)
+      buffer_bdp="${2:-}"
+      shift 2
+      ;;
+    --data-loss-pct)
+      data_loss_pct="${2:-}"
+      shift 2
+      ;;
+    --control-loss-pct)
+      control_loss_pct="${2:-}"
+      shift 2
+      ;;
+    --shaping-side)
+      shaping_side="${2:?--shaping-side requires split|egress}"
+      shift 2
+      ;;
+    --edge-capacities-json)
+      edge_capacities_json="${2:?--edge-capacities-json requires a plan.json path}"
+      shift 2
+      ;;
+    --capacity-schedule-json)
+      capacity_schedule_json="${2:?--capacity-schedule-json requires a plan.json path}"
+      shift 2
+      ;;
+    --keep-offloads)
+      keep_offloads="true"
+      shift
+      ;;
+    --tcp-buf-max)
+      tcp_buf_max="${2:?--tcp-buf-max requires a byte count}"
+      shift 2
+      ;;
+    --require-bbr)
+      require_bbr="true"
+      shift
       ;;
     --tree-sweep-max)
       tree_sweep_max="${2:-}"
@@ -251,6 +379,16 @@ require_nonnegative_int() {
   fi
 }
 
+require_decimal() {
+  local label="$1"
+  local value="$2"
+
+  if [[ ! "$value" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
+    echo "${label} must be a non-negative number." >&2
+    exit 1
+  fi
+}
+
 validate_mode() {
   local selected_mode="$1"
 
@@ -261,6 +399,90 @@ validate_mode() {
       exit 1
       ;;
   esac
+}
+
+validate_lossless_options() {
+  if [[ -n "${tbp_profile:-}" ]]; then
+    if [[ "$tbp_profile" != tuned || "${lossless_mode:-fec}" != tbp-* ]]; then
+      echo "--tbp-profile must be tuned and requires --lossless-mode tbp-*." >&2
+      exit 1
+    fi
+    congestion_control="${congestion_control:-cubic}"
+  fi
+  case "${lossless_mode:-fec}" in
+    fec|tbp-family|tbp-generated|tbp-static-equal|tbp-static-lp) ;;
+    *)
+      echo "--lossless-mode must be fec, tbp-family, tbp-generated, tbp-static-equal, or tbp-static-lp." >&2
+      exit 1
+      ;;
+  esac
+  if [[ "${lossless_mode:-fec}" == tbp-* ]]; then
+    if [[ "${mode:-fec}" != "fec" ]]; then
+      echo "--lossless-mode ${lossless_mode} requires --mode fec." >&2
+      exit 1
+    fi
+    case "${congestion_control:-bbr}" in
+      bbr|cubic|default) ;;
+      *)
+        echo "--congestion-control must be bbr, cubic, or default." >&2
+        exit 1
+        ;;
+    esac
+    if [[ -n "$tbp_v" ]]; then
+      require_decimal "--tbp-v" "$tbp_v"
+      # same rule as generate.py: V must be strictly positive
+      if [[ ! "$tbp_v" =~ [1-9] ]]; then
+        echo "--tbp-v must be positive." >&2
+        exit 1
+      fi
+    fi
+    if [[ -n "$tbp_v_bytes" ]]; then
+      require_positive_int "--tbp-v-bytes" "$tbp_v_bytes"
+    fi
+    local param
+    for param in ${tbp_params[@]+"${tbp_params[@]}"}; do
+      if [[ ! "$param" =~ ^[a-z_][a-z0-9_]*=.+$ ]]; then
+        echo "--tbp-param must be KEY=VALUE with a lowercase key: ${param}" >&2
+        exit 1
+      fi
+    done
+    if [[ "$lossless_mode" == "tbp-static-lp" && -z "$solution_json" ]]; then
+      echo "--lossless-mode tbp-static-lp needs --solution-json (the planner's tree weights)." >&2
+      exit 1
+    fi
+  elif [[ -n "$congestion_control" || -n "$require_congestion_control" || -n "$tbp_v" || -n "$tbp_v_bytes" || -n "${tbp_params[*]+x}" ]]; then
+    echo "--congestion-control, --[no-]require-congestion-control, --tbp-v, --tbp-v-bytes and --tbp-param only apply to --lossless-mode tbp-*." >&2
+    exit 1
+  fi
+}
+
+# Extra generate.py flags for the selected lossless sender.
+lossless_generate_args() {
+  local args=()
+  if [[ "${lossless_mode:-fec}" != "fec" ]]; then
+    args+=(--lossless-mode "$lossless_mode" --congestion-control "${congestion_control:-bbr}")
+    if [[ -n "${tbp_profile:-}" ]]; then
+      args+=(--tbp-profile "$tbp_profile")
+    fi
+    if [[ "$require_congestion_control" == "false" ]]; then
+      args+=(--no-require-congestion-control)
+    else
+      args+=(--require-congestion-control)
+    fi
+    if [[ -n "$tbp_v" ]]; then
+      args+=(--tbp-v "$tbp_v")
+    fi
+    if [[ -n "$tbp_v_bytes" ]]; then
+      args+=(--tbp-v-bytes "$tbp_v_bytes")
+    fi
+    local param
+    for param in ${tbp_params[@]+"${tbp_params[@]}"}; do
+      args+=(--tbp-param "$param")
+    done
+  fi
+  if ((${#args[@]})); then
+    printf '%s\n' "${args[@]}"
+  fi
 }
 
 validate_tc_options() {
@@ -283,9 +505,34 @@ validate_tc_options() {
   require_positive_int "--tc-slow-rate-mbit" "${tc_slow_rate_mbit:-100}"
   require_nonnegative_int "--tc-slow-delay-ms" "${tc_slow_delay_ms:-20}"
   require_nonnegative_int "--tc-min-rate-mbit" "${tc_min_rate_mbit:-0}"
+  require_decimal "--wire-overhead-comp" "${wire_overhead_comp}"
+  if ! awk -v v="$wire_overhead_comp" 'BEGIN { exit !(v > 0) }'; then
+    echo "--wire-overhead-comp must be positive." >&2
+    exit 1
+  fi
+  if [[ -n "$link_delay_ms" ]]; then
+    require_decimal "--link-delay-ms" "$link_delay_ms"
+  fi
+  require_decimal "--buffer-bdp" "${buffer_bdp}"
+  require_decimal "--data-loss-pct" "${data_loss_pct}"
+  require_decimal "--control-loss-pct" "${control_loss_pct}"
+  if [[ -n "$tcp_buf_max" ]]; then
+    require_nonnegative_int "--tcp-buf-max" "$tcp_buf_max"
+  fi
 
   if [[ "${tc_profile:-none}" == solution-* && -z "${solution_json:-}" ]]; then
     echo "--tc-profile ${tc_profile} requires --solution-json." >&2
+    exit 1
+  fi
+  local capacity_file
+  for capacity_file in "$edge_capacities_json" "$capacity_schedule_json"; do
+    if [[ -n "$capacity_file" && ! -f "$capacity_file" ]]; then
+      echo "capacity plan not found: ${capacity_file}" >&2
+      exit 1
+    fi
+  done
+  if [[ ( -n "$edge_capacities_json" || -n "$capacity_schedule_json" ) && "${tc_profile:-none}" != solution-* ]]; then
+    echo "--edge-capacities-json/--capacity-schedule-json require a solution-* --tc-profile." >&2
     exit 1
   fi
 }
@@ -319,6 +566,17 @@ validate_run_request() {
   fi
 }
 
+# Short label for a capacity plan file: its basename, or its directory name for plan.json.
+capacity_plan_label() {
+  local path="$1" base dir
+  base="$(basename "$path" .json)"
+  if [[ "$base" == "plan" ]]; then
+    dir="$(cd "$(dirname "$path")" && pwd)"
+    base="$(basename "$dir")"
+  fi
+  printf '%s' "$base" | tr -c 'A-Za-z0-9_.-' '_'
+}
+
 make_case_name() {
   local prefix="$1"
   local selected_mode="$2"
@@ -350,6 +608,14 @@ make_case_name() {
     if [[ "${tc_min_rate_mbit:-0}" != "0" ]]; then
       printf -- '-floor%sm' "$tc_min_rate_mbit"
     fi
+  fi
+  if [[ -n "$capacity_schedule_json" ]]; then
+    printf -- '-sched-%s' "$(capacity_plan_label "$capacity_schedule_json")"
+  elif [[ -n "$edge_capacities_json" ]]; then
+    printf -- '-cap-%s' "$(capacity_plan_label "$edge_capacities_json")"
+  fi
+  if [[ "${lossless_mode:-fec}" != "fec" ]]; then
+    printf -- '-%s' "$lossless_mode"
   fi
   if [[ "$calibration_mode" == "true" ]]; then
     printf -- '-calibration'
@@ -476,6 +742,28 @@ ensure_database() {
   bash "$root_dir/utils/start-database.sh"
 }
 
+# Try to load tcp_bbr and record which congestion controls the kernel offers.
+preflight_congestion_control() {
+  if modprobe tcp_bbr >/dev/null 2>&1; then
+    bbr_modprobe_ok="true"
+  else
+    echo "modprobe tcp_bbr failed or is unavailable (continuing)." >&2
+  fi
+  bbr_available_cc="$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+  echo "tcp_available_congestion_control: ${bbr_available_cc:-<unreadable>}"
+  if [[ "$require_bbr" == "true" ]] && ! grep -qw bbr <<<"$bbr_available_cc"; then
+    echo "--require-bbr: 'bbr' is not listed in tcp_available_congestion_control (${bbr_available_cc:-unreadable})." >&2
+    exit 1
+  fi
+  # Every node checks its TBP data connections for the required congestion control. Fail before
+  # starting them.
+  if [[ "${lossless_mode:-fec}" == tbp-* && "${congestion_control:-bbr}" == "bbr" && "${require_congestion_control:-}" != "false" ]] \
+    && ! grep -qw bbr <<<"$bbr_available_cc"; then
+    echo "--lossless-mode ${lossless_mode} requires TCP congestion control 'bbr', but it is not listed in tcp_available_congestion_control (${bbr_available_cc:-unreadable}) after 'modprobe tcp_bbr'. Load tcp_bbr, or pass --congestion-control cubic|default or --no-require-congestion-control." >&2
+    exit 1
+  fi
+}
+
 generate_case() {
   local case_dir="$1"
   shift
@@ -484,7 +772,6 @@ generate_case() {
 
 start_controller() {
   local case_dir="$1"
-  assert_port_available 127.0.0.1 3000
   mkdir -p "${case_dir}/controller-run"
   cp "${case_dir}/controller-config.toml" "${case_dir}/controller-run/config.toml"
   echo "Starting controller for case $(basename "$case_dir")."
@@ -511,16 +798,47 @@ start_dataplane() {
   echo "$current_dataplane_pid" >"${case_dir}/dataplane.pid"
 }
 
+start_capacity_player() {
+  local case_dir="$1"
+  if [[ -z "$capacity_schedule_json" ]]; then
+    return 0
+  fi
+  python3 "${script_dir}/tools/capacity_player.py" \
+    --plan "$capacity_schedule_json" \
+    --edge-classes "${case_dir}/tc-edge-classes.json" \
+    --ns-pids "${case_dir}/node-namespace-pids.json" \
+    --out-dir "$case_dir" \
+    --watch-pid "$$" \
+    >"${case_dir}/capacity-player.stdout" 2>&1 &
+  current_capacity_player_pid=$!
+  echo "Started capacity player (t=0 now) for case $(basename "$case_dir")."
+}
+
+# Ends the replay of link rates. A result does not count if any rate change failed.
+stop_capacity_player() {
+  local case_dir="$1" pid="$current_capacity_player_pid" status=0
+  [[ -n $pid ]] || return 0
+  current_capacity_player_pid=""
+  kill -TERM "$pid" 2>/dev/null || true
+  wait "$pid" || status=$?
+  # 143: the transfer ended before the player had started up
+  if ((status != 0 && status != 143)); then
+    echo "Some link rates did not change. See capacity-player-tc.out and capacity-player.json in ${case_dir}." >&2
+    return 1
+  fi
+}
+
 stop_case() {
   local case_dir="$1" pid
   stop_cpu_monitor "$case_dir"
-  for pid in "$current_dataplane_pid" "$current_controller_pid"; do
+  for pid in "$current_capacity_player_pid" "$current_dataplane_pid" "$current_controller_pid"; do
     [[ -n $pid ]] || continue
     if jobs -p | grep -Fxq "$pid"; then
       kill -TERM "$pid" 2>/dev/null || true
     fi
     wait "$pid" 2>/dev/null || true
   done
+  current_capacity_player_pid=""
   current_dataplane_pid=""
   current_controller_pid=""
   rm -f "$case_dir/dataplane.pid" "$case_dir/controller.pid"
@@ -607,6 +925,131 @@ find_node_namespace_pid() {
   return 1
 }
 
+# Execute the plan of tools/tc_testbed.py inside the nodes' namespaces and on the host.
+apply_testbed_parity_tc() {
+  local case_dir="$1"
+  local n_nodes="$2"
+  local tc_log="$3"
+  local launcher="$4"
+  local link_prefix="$5"
+  local plan_file="${case_dir}/tc-testbed-commands.tsv"
+  local parity_file="${case_dir}/testbed-parity.json"
+  local readback_file="${case_dir}/offload-readback.txt"
+  # nproc --all: an inherited affinity mask must not shrink the per-node CPU groups
+  local ncpu
+  ncpu="$(nproc --all 2>/dev/null || nproc)"
+  local plan_args=(
+    plan "$solution_json"
+    --link-prefix "$link_prefix"
+    --n-nodes "$n_nodes"
+    --n-cpus "$ncpu"
+    --wire-overhead-comp "$wire_overhead_comp"
+    --buffer-bdp "$buffer_bdp"
+    --data-loss-pct "$data_loss_pct"
+    --control-loss-pct "$control_loss_pct"
+    --shaping-side "$shaping_side"
+    --available-cc "$bbr_available_cc"
+    --modprobe-ok "$bbr_modprobe_ok"
+    --commands-output "$plan_file"
+    --metadata-output "$parity_file"
+  )
+  if [[ -n "$link_delay_ms" ]]; then
+    plan_args+=(--link-delay-ms "$link_delay_ms")
+  fi
+  if [[ -n "$tcp_buf_max" ]]; then
+    plan_args+=(--tcp-buf-max "$tcp_buf_max")
+  fi
+  if [[ -n "$edge_capacities_json" ]]; then
+    plan_args+=(--edge-capacities-json "$edge_capacities_json")
+  fi
+  if [[ -n "$capacity_schedule_json" ]]; then
+    plan_args+=(--capacity-schedule-json "$capacity_schedule_json"
+      --edge-classes-output "${case_dir}/tc-edge-classes.json")
+  fi
+  if [[ "$keep_offloads" == "true" ]]; then
+    plan_args+=(--keep-offloads)
+  elif ! command -v ethtool >/dev/null 2>&1; then
+    echo "ethtool not found: offloads cannot be disabled (continuing)." | tee -a "$tc_log" >&2
+  fi
+  python3 "${script_dir}/tools/tc_testbed.py" "${plan_args[@]}"
+  echo "plan_file=${plan_file}" >>"$tc_log"
+  : >"$readback_file"
+
+  local supervisor node
+  supervisor="$(pgrep -P "$launcher")"
+  local namespace_pids=()
+  for ((node = 1; node <= n_nodes; node++)); do
+    namespace_pids[node]="$(find_node_namespace_pid "$supervisor" "${link_prefix}$((node - 1))b")"
+  done
+
+  local kind scope cmd
+  while IFS=$'\t' read -r kind scope node cmd; do
+    [[ -z "$kind" ]] && continue
+    local words=() argv=()
+    read -r -a words <<<"$cmd"
+    if [[ "$scope" == "node" ]]; then
+      argv=(nsenter -t "${namespace_pids[node]}" -n)
+    fi
+    argv+=("${words[@]}")
+    case "$kind" in
+      run)
+        # stdout (e.g. set_tcp_buffers.sh's readback) goes to the tc log; a failure aborts the case
+        "${argv[@]}" >>"$tc_log"
+        ;;
+      soft)
+        "${argv[@]}" >>"$tc_log" 2>&1 || echo "tolerated failure: ${argv[*]}" >>"$tc_log"
+        ;;
+      readback)
+        {
+          echo "dev=${cmd##* }"
+          "${argv[@]}" 2>&1 || true
+        } | tee -a "$readback_file" >>"$tc_log"
+        ;;
+      log)
+        {
+          echo "# ${argv[*]}"
+          "${argv[@]}" 2>&1 || true
+        } >>"$tc_log"
+        ;;
+      *)
+        echo "unknown tc plan entry kind: ${kind}" >&2
+        return 1
+        ;;
+    esac
+  done <"$plan_file"
+  python3 "${script_dir}/tools/tc_testbed.py" readback "$parity_file" "$readback_file"
+
+  # Node ID -> process inside its namespace, for capacity_player.py and node_sampler.py.
+  local separator="{"
+  {
+    for node in "${!namespace_pids[@]}"; do
+      printf '%s"%s": %s' "$separator" "$node" "${namespace_pids[node]}"
+      separator=", "
+    done
+    printf '}\n'
+  } >"${case_dir}/node-namespace-pids.json"
+
+  # Emulate one machine per node: pin each node process (all threads) to the same CPU group its
+  # veth pair's RPS uses (tools/tc_testbed.py cpu_group_for_node: min(4, ncpu / n_nodes) CPUs at
+  # width * (node - 1)), so a node's user and kernel work stays on its own disjoint cores instead
+  # of contending for other nodes' qdisc locks.
+  if [[ "$keep_offloads" != "true" ]] && command -v taskset >/dev/null 2>&1; then
+    local width first last
+    width=$(( ncpu / (n_nodes > 1 ? n_nodes : 1) ))
+    (( width > 4 )) && width=4
+    (( width < 1 )) && width=1
+    echo "cpu_groups ncpu=${ncpu} n_nodes=${n_nodes} rps_group_width=${width}" >>"$tc_log"
+    for ((node = 1; node <= n_nodes; node++)); do
+      first=$(( (width * (node - 1)) % ncpu ))
+      last=$(( first + width - 1 ))
+      (( last >= ncpu )) && last=$(( ncpu - 1 ))
+      echo "cpu_group node=${node} cpus=${first}-${last}" >>"$tc_log"
+      taskset -a -cp "${first}-${last}" "${namespace_pids[node]}" >>"$tc_log" 2>&1 ||
+        echo "tolerated failure: taskset node ${node}" >>"$tc_log"
+    done
+  fi
+}
+
 apply_tc_profile() {
   local case_dir="$1"
   local receivers="$2"
@@ -639,6 +1082,13 @@ apply_tc_profile() {
     echo "slow_rate_mbit=${tc_slow_rate_mbit}"
     echo "slow_delay_ms=${tc_slow_delay_ms}"
     echo "min_rate_mbit=${tc_min_rate_mbit}"
+    echo "wire_overhead_comp=${wire_overhead_comp}"
+    echo "link_delay_ms=${link_delay_ms:-scenario}"
+    echo "buffer_bdp=${buffer_bdp}"
+    echo "data_loss_pct=${data_loss_pct}"
+    echo "control_loss_pct=${control_loss_pct}"
+    echo "keep_offloads=${keep_offloads}"
+    echo "tcp_buf_max=${tcp_buf_max:-default}"
   } >"$tc_log"
 
   case "$tc_profile" in
@@ -673,6 +1123,8 @@ apply_tc_profile() {
         "$solution_json" \
         --profile "$tc_profile" \
         --min-rate-mbit "${tc_min_rate_mbit:-0}" \
+        --wire-overhead-comp "$wire_overhead_comp" \
+        --link-prefix "$prefix" \
         --node-budgets-output "$node_budget_file" \
         --node-budget-edges-output "$node_budget_edge_file" \
         >"$edge_file"
@@ -685,71 +1137,11 @@ apply_tc_profile() {
       } >>"$tc_log"
 
       if [[ -s "$node_budget_file" ]]; then
-        local dataplane_parent_pid
-        dataplane_parent_pid="$(pgrep -P "$launcher")"
-        local budget_id direction node_id dev budget_kbit budget_name
-        while IFS=$'\t' read -r budget_id direction node_id dev budget_kbit budget_name; do
-          [[ -z "$budget_id" ]] && continue
-          dev="${prefix}${dev#veth}"
-          local tc_prefix=()
-          local namespace_pid=""
-          if [[ "$direction" == "egress" ]]; then
-            namespace_pid="$(find_node_namespace_pid "$dataplane_parent_pid" "$dev")"
-            tc_prefix=(nsenter -t "$namespace_pid" -n tc)
-          else
-            tc_prefix=(tc)
-          fi
-
-          "${tc_prefix[@]}" qdisc del dev "$dev" root >/dev/null 2>&1 || true
-          "${tc_prefix[@]}" qdisc replace dev "$dev" root handle 1: htb default ffff
-          "${tc_prefix[@]}" class replace dev "$dev" parent 1: classid 1:1 \
-            htb rate "${budget_kbit}kbit" ceil "${budget_kbit}kbit"
-          "${tc_prefix[@]}" class replace dev "$dev" parent 1: classid 1:ffff \
-            htb rate 100000mbit ceil 100000mbit
-
-          local class_id=10
-          local leaf_budget_id src_ip dst_ip guaranteed_kbit ceil_kbit src_node dst_node delay_ms jitter_ms loss_pct
-          while IFS=$'\t' read -r leaf_budget_id src_ip dst_ip guaranteed_kbit ceil_kbit src_node dst_node delay_ms jitter_ms loss_pct; do
-            [[ "$leaf_budget_id" != "$budget_id" ]] && continue
-            local class_hex
-            class_hex="$(printf '%x' "$class_id")"
-            "${tc_prefix[@]}" class replace dev "$dev" parent 1:1 \
-              classid "1:${class_hex}" htb rate "${guaranteed_kbit}kbit" ceil "${ceil_kbit}kbit"
-            "${tc_prefix[@]}" filter add dev "$dev" parent 1: protocol ip prio "$class_id" u32 \
-              match ip src "${src_ip}/32" \
-              match ip dst "${dst_ip}/32" \
-              flowid "1:${class_hex}"
-            if [[ "$delay_ms" != "0" || "$jitter_ms" != "0" || "$loss_pct" != "0" ]]; then
-              local netem_args=()
-              if [[ "$delay_ms" != "0" || "$jitter_ms" != "0" ]]; then
-                netem_args+=(delay "${delay_ms}ms")
-                if [[ "$jitter_ms" != "0" ]]; then
-                  netem_args+=("${jitter_ms}ms")
-                fi
-              fi
-              if [[ "$loss_pct" != "0" ]]; then
-                netem_args+=(loss "${loss_pct}%")
-              fi
-              "${tc_prefix[@]}" qdisc replace dev "$dev" parent "1:${class_hex}" \
-                handle "${class_hex}:" netem "${netem_args[@]}"
-            fi
-            printf 'budget_edge=%s edge=%s->%s direction=%s dev=%s src_ip=%s dst_ip=%s guaranteed_kbit=%s ceil_kbit=%s class=1:%s delay_ms=%s jitter_ms=%s loss_pct=%s\n' \
-              "$budget_id" "$src_node" "$dst_node" "$direction" "$dev" "$src_ip" \
-              "$dst_ip" "$guaranteed_kbit" "$ceil_kbit" "$class_hex" "$delay_ms" "$jitter_ms" "$loss_pct" \
-              >>"$tc_log"
-            class_id=$((class_id + 1))
-          done <"$node_budget_edge_file"
-
-          {
-            echo "budget=${budget_id} name=${budget_name} direction=${direction} node=${node_id} dev=${dev} rate_kbit=${budget_kbit} namespace_pid=${namespace_pid:-host}"
-            "${tc_prefix[@]}" qdisc show dev "$dev"
-            "${tc_prefix[@]}" class show dev "$dev"
-            "${tc_prefix[@]}" filter show dev "$dev" parent 1:
-          } >>"$tc_log"
-        done <"$node_budget_file"
+        apply_testbed_parity_tc "$case_dir" "$n_nodes" "$tc_log" "$launcher" "$prefix"
+      elif [[ -n "$edge_capacities_json" || -n "$capacity_schedule_json" ]]; then
+        echo "Capacity plans need node budgets (scenario.node_caps) in ${solution_json}." >&2
+        return 1
       else
-        # The solver emits logical veth indices. Qualify them before invoking tc.
-        sed -i "s/^veth/$prefix/" "$edge_file"
         local shaped_devs
         shaped_devs="$(cut -f1 "$edge_file" | sort -u)"
         while IFS= read -r dev; do
@@ -904,6 +1296,10 @@ run_case() {
   if [[ "$synthetic_payload" == "true" ]]; then
     generate_args+=(--synthetic-payload)
   fi
+  local lossless_arg
+  while IFS= read -r lossless_arg; do
+    [[ -n "$lossless_arg" ]] && generate_args+=("$lossless_arg")
+  done < <(lossless_generate_args)
   generate_case "${generate_args[@]}"
   if [[ -n "${solution_json:-}" ]]; then
     python3 "${script_dir}/tools/check_laminarity.py" \
@@ -913,11 +1309,18 @@ run_case() {
       >/dev/null
   fi
 
-  start_controller "$case_dir"
+  # The nodes register with whatever answers on this port, so check it before they start.
+  assert_port_available 127.0.0.1 3000
   start_cpu_monitor "$case_dir"
+  # Nodes keep trying to reach the controller, and dial each other only when it tells them to.
+  # Start it last, so that every connection between nodes opens on a shaped link. Otherwise a
+  # congestion control such as BBR would remember the round-trip times from before shaping.
   start_dataplane "$case_dir"
   apply_tc_profile "$case_dir" "$receivers" "$trees"
+  start_controller "$case_dir"
+  start_capacity_player "$case_dir"
   wait_for_statuses "$case_dir" "$receivers"
+  stop_capacity_player "$case_dir"
   stop_cpu_monitor "$case_dir"
 
   assert_status_ok "${case_dir}/artifacts/source-1.status"
@@ -1041,10 +1444,14 @@ if [[ "$calibration_mode" == "true" ]]; then
   tc_profile="none"
 fi
 validate_tc_options
+validate_lossless_options
 validate_solution_json
+if [[ "$require_bbr" == "true" || "${tc_profile:-none}" == solution-* || ( "${lossless_mode:-fec}" == tbp-* && "${congestion_control:-bbr}" == "bbr" ) ]]; then
+  preflight_congestion_control
+fi
 
 if [[ -n "$case_name" ]]; then
-  if [[ -n "$mode" || -n "$receivers" || -n "$trees" || -n "$solution_json" || -n "$block_size" || -n "$symbols_per_block" || -n "$payload_size" || "$synthetic_payload" == "true" || -n "$receive_timeout_ms" || -n "$peer_report_timeout_ms" || -n "$packet_processors" || -n "$channel_capacity" || -n "$queue_capacity" || "${tc_profile:-none}" != "none" || -n "$tree_sweep_max" || -n "$receiver_sweep_max" || "$calibration_mode" == "true" ]]; then
+  if [[ -n "$mode" || -n "$receivers" || -n "$trees" || -n "$solution_json" || -n "$block_size" || -n "$symbols_per_block" || -n "$payload_size" || "$synthetic_payload" == "true" || -n "$receive_timeout_ms" || -n "$peer_report_timeout_ms" || -n "$packet_processors" || -n "$channel_capacity" || -n "$queue_capacity" || "${tc_profile:-none}" != "none" || -n "$tree_sweep_max" || -n "$receiver_sweep_max" || "$calibration_mode" == "true" || -n "$lossless_mode" ]]; then
     echo "--case cannot be combined with custom run or sweep options." >&2
     exit 1
   fi
@@ -1117,7 +1524,7 @@ if [[ -n "$receiver_sweep_max" ]]; then
   ran_any="true"
 fi
 
-if [[ "$ran_any" == "false" && ( -n "$mode" || -n "$receivers" || -n "$trees" || -n "$solution_json" || -n "$block_size" || -n "$symbols_per_block" || -n "$payload_size" || "$synthetic_payload" == "true" || -n "$receive_timeout_ms" || -n "$peer_report_timeout_ms" || -n "$packet_processors" || -n "$channel_capacity" || -n "$queue_capacity" || "${tc_profile:-none}" != "none" || "$calibration_mode" == "true" ) ]]; then
+if [[ "$ran_any" == "false" && ( -n "$mode" || -n "$receivers" || -n "$trees" || -n "$solution_json" || -n "$block_size" || -n "$symbols_per_block" || -n "$payload_size" || "$synthetic_payload" == "true" || -n "$receive_timeout_ms" || -n "$peer_report_timeout_ms" || -n "$packet_processors" || -n "$channel_capacity" || -n "$queue_capacity" || "${tc_profile:-none}" != "none" || "$calibration_mode" == "true" || -n "$lossless_mode" ) ]]; then
   if [[ -z "$receivers" || -z "$trees" ]]; then
     echo "Custom runs require both --receivers and --trees." >&2
     exit 1

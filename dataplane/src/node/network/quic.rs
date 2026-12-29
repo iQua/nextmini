@@ -200,7 +200,7 @@ impl QuicServer {
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
     ) -> Self {
-        Self(IncomingLinks::new(config, processors, reporter), None)
+        Self(IncomingLinks::new(config, processors, reporter, None), None)
     }
 
     pub async fn start_listening(&mut self, addr: &str) {

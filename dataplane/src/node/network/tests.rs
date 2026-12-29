@@ -60,7 +60,7 @@ fn serve_tcp(
     let config = LocalConfig::default();
     let processors = ProcessorHandle::new(config.clone());
     let rx = processors.broadcast_sender().subscribe();
-    let server = TcpServer::new(config, processors, reporter());
+    let server = TcpServer::new(config, processors, reporter(), None);
     let task = tokio::spawn(async move { server.serve(listener).await });
     (rx, AbortOnDropHandle::new(task))
 }
@@ -150,6 +150,7 @@ async fn a_listener_that_cannot_accept_waits_before_it_tries_again() {
         LocalConfig::default(),
         ProcessorHandle::new(LocalConfig::default()),
         reporter(),
+        None,
     );
     let _ = timeout(Duration::from_millis(350), server.serve(listener)).await;
     let mut failed = 0;
@@ -460,7 +461,7 @@ impl Node {
             Protocol::Tcp => {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
-                let server = TcpServer::new(config.clone(), processors.clone(), reporter());
+                let server = TcpServer::new(config.clone(), processors.clone(), reporter(), None);
                 (addr, Box::pin(async move { server.serve(listener).await }))
             }
             Protocol::Udp => {
@@ -669,7 +670,7 @@ async fn occupied_listener_reports_its_address_and_fails_the_node() {
         let processors = ProcessorHandle::new(cfg.clone());
         match kind {
             "tcp" => {
-                TcpServer::new(cfg, processors, reporter())
+                TcpServer::new(cfg, processors, reporter(), None)
                     .start_listening(addr)
                     .await
             }
@@ -726,11 +727,13 @@ async fn occupied_listener_reports_its_address_and_fails_the_node() {
 }
 
 #[test]
-fn link_hello_encodes_node_and_tree_in_eight_bytes() {
+fn link_hello_encodes_node_and_scope_in_eight_bytes() {
     for (scope, value) in [
         (TransportScope::Default, [0, 0]),
         (TransportScope::Tree(0), [0, 1]),
         (TransportScope::Tree(255), [1, 0]),
+        (TransportScope::TbpData, [1, 1]),
+        (TransportScope::TbpControl, [1, 2]),
     ] {
         let hello = scope.encode_handshake(0x123456);
         assert_eq!(

@@ -3,13 +3,15 @@
 //! Plain mode sends complete blocks on the default tree and converges with
 //! end-of-round status feedback. FEC mode sends source symbols first, emits
 //! `SourceDone { round_id }` after the source sweep, and only then responds to
-//! aggregate round status feedback with extra fountain symbols.
+//! aggregate round status feedback with extra fountain symbols. A tree
+//! backpressure session (`tbp`) has its own sender.
 
 mod block_symbol_frame;
 mod cloudcast;
 mod fec;
 mod plain;
 mod state;
+pub(crate) mod tbp;
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
@@ -26,6 +28,7 @@ use crate::node::session::api::{InboundFrame, SessionOutcome, ValidatedFrame};
 use crate::node::session::control;
 use crate::node::session::plan::{BlockPlan, BlockSpan, SymbolGeometry};
 use crate::node::session::runtime::{SenderConfig, SessionConfig, TransportRoute};
+use crate::node::session::synthetic::fill_synthetic_payload;
 use crate::node::session::timing;
 
 use self::cloudcast::CloudcastSender;
@@ -173,20 +176,6 @@ impl BlockSource {
     }
 }
 
-pub(super) fn synthetic_payload_byte(offset: u64) -> u8 {
-    (offset as u8).wrapping_mul(31).wrapping_add(7)
-}
-
-fn fill_synthetic_payload(offset: u64, total_bytes: u64, out: &mut [u8]) {
-    if offset >= total_bytes {
-        return;
-    }
-    let copy_len = usize::try_from((total_bytes - offset).min(out.len() as u64)).unwrap_or(0);
-    for (idx, byte) in out[..copy_len].iter_mut().enumerate() {
-        *byte = synthetic_payload_byte(offset + idx as u64);
-    }
-}
-
 impl SessionSender {
     /// Build sender state from the validated runtime configuration.
     fn new(cfg: SenderConfig, processors: ProcessorHandle) -> Result<Self, &'static str> {
@@ -248,7 +237,11 @@ impl SessionSender {
             "Lossless sender started"
         );
 
-        self.shared.wait_topology_ready().await;
+        wait_topology_ready(
+            self.shared.session.session_id,
+            self.shared.topology_ready.take(),
+        )
+        .await;
         let ready = match &mut self.mode {
             SenderMode::Plain(mode) => self.shared.negotiate_ready(ctrl_rx, mode).await,
             SenderMode::Cloudcast(mode) => self.shared.negotiate_ready(ctrl_rx, mode).await,
@@ -273,32 +266,26 @@ impl SessionSender {
     }
 }
 
-impl SenderShared {
-    /// Wait for the runtime-level topology gate before beginning the handshake.
-    async fn wait_topology_ready(&mut self) {
-        let Some(rx) = self.topology_ready.as_mut() else {
-            return;
-        };
-        if *rx.borrow() {
-            return;
-        }
-
-        info!(
-            session_id = self.session.session_id,
-            "Lossless sender waiting for topology readiness"
-        );
-
-        while rx.changed().await.is_ok() {
-            if *rx.borrow() {
-                info!(
-                    session_id = self.session.session_id,
-                    "Lossless sender observed topology readiness"
-                );
-                break;
-            }
-        }
+/// Wait for the runtime-level topology gate before beginning the handshake.
+async fn wait_topology_ready(session_id: u64, gate: Option<watch::Receiver<bool>>) {
+    let Some(mut rx) = gate else {
+        return;
+    };
+    if *rx.borrow() {
+        return;
     }
 
+    info!(session_id, "Lossless sender waiting for topology readiness");
+
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            info!(session_id, "Lossless sender observed topology readiness");
+            break;
+        }
+    }
+}
+
+impl SenderShared {
     /// Repeatedly advertise the manifest until the READY gate opens.
     async fn negotiate_ready<M: ModeHooks>(
         &mut self,
@@ -474,6 +461,15 @@ impl SenderShared {
         match control {
             LosslessSessionControl::Manifest { .. } | LosslessSessionControl::SourceDone { .. } => {
             }
+            LosslessSessionControl::Abort { .. }
+            | LosslessSessionControl::TbpReport { .. }
+            | LosslessSessionControl::TreeDescriptor { .. }
+            | LosslessSessionControl::SessionEnd { .. } => {
+                debug!(
+                    session_id = self.session.session_id,
+                    "Lossless sender ignored TBP-only control frame"
+                );
+            }
             LosslessSessionControl::Ready => {
                 let Some(peer_id) = frame.peer_id else {
                     warn!(
@@ -556,7 +552,10 @@ impl SenderShared {
                 src_ip: self.route.src_ip,
                 dst_ip: self.route.dst_ip,
             },
-            &LosslessSessionControl::SourceDone { round_id },
+            &LosslessSessionControl::SourceDone {
+                round_id,
+                per_tree_sent: Vec::new(),
+            },
         )
         .await;
     }
@@ -849,6 +848,7 @@ mod tests {
                 total_bytes: 0,
                 total_blocks: 0,
                 mode: LosslessSessionMode::Plain,
+                tbp: None,
             },
             ready_grace_ms: 1,
             peer_report_timeout_ms: 1500,
@@ -892,7 +892,10 @@ mod tests {
         // Need is only valid once the sender has emitted SourceDone for this round.
         assert_eq!(
             next_control().await,
-            LosslessSessionControl::SourceDone { round_id: 0 }
+            LosslessSessionControl::SourceDone {
+                per_tree_sent: Vec::new(),
+                round_id: 0
+            }
         );
         assert!(
             !sender_task.is_finished(),
@@ -950,6 +953,7 @@ mod tests {
                 total_bytes: 0,
                 total_blocks: 0,
                 mode: LosslessSessionMode::Plain,
+                tbp: None,
             },
             ready_grace_ms: 1,
             peer_report_timeout_ms: 1500,
@@ -998,6 +1002,7 @@ mod tests {
             total_bytes: 4,
             total_blocks: 1,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         };
         let plan = BlockPlan::new(4, 4).expect("valid plan");
         SenderShared {

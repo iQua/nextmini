@@ -10,7 +10,7 @@ Unlike [Namespace Flow Example](/docs/examples/networking/ns-flow), this example
 ## Linux prerequisites
 
 - Linux host with `iproute2`, `iptables`, and `sudo`
-- `python3`
+- Python 3.11 or newer
 - local Postgres bootstrapped with `bash utils/start-database.sh`
 - Rust toolchain unless you already have built `controller` and `nextmini` release binaries
 
@@ -79,6 +79,40 @@ Use `--no-build` to reuse existing release binaries:
 ```bash
 ./examples/ns-lossless/run.sh --case fec-2r-symbols --no-build
 ```
+
+## Tree Backpressure
+
+Tree Backpressure (TBP) uses receiver reports to choose a multicast tree for each RaptorQ symbol. A source can shrink the window of a congested tree while it looks for a better route. TBP needs TCP links.
+
+With TBP enabled, each pair of neighbours opens two TCP connections in addition to their ordinary link. One carries coded symbols and tree descriptors for every tree that uses the pair. The other carries control messages, marked with DSCP CS6. The trees need no connections of their own.
+
+Send 4 MiB to two receivers from the repository root:
+
+```bash
+./examples/ns-lossless/run.sh --mode fec --lossless-mode tbp-generated \
+  --tbp-profile tuned --trees 2 --receivers 2 --block-size 131072 \
+  --symbols-per-block 16 --payload-size 4194304
+```
+
+Here `--trees 2` builds two relay paths in the example topology. The sender finds its own trees over the directed edges. The run ends with the usual hash check of every receiver. See `dataplane-config.toml` in the case directory for the settings it used.
+
+| `--lossless-mode` | Scheduling policy |
+| --- | --- |
+| `fec` (default) | Ordinary FEC sender: round-robin over the configured trees, skipping blocked sends |
+| `tbp-generated` | Find trees online and adapt each tree's window to queue feedback |
+| `tbp-family` | Adapt windows and symbol placement on the configured trees |
+| `tbp-static-equal` | Fixed windows and equal shares over the TBP connections |
+| `tbp-static-lp` | Fixed windows and shares from the tree weights in `--solution-json` |
+
+`--tbp-profile tuned` loads `examples/ns-lossless/tbp-tuned.toml` and uses CUBIC on the data connections. It prices a tree by its most backlogged path from the source to a receiver. The online search considers up to 32 candidates every 50 ms and keeps at most 64 active trees. Without a profile, TBP uses the built-in parameters of the dataplane and BBR. If the host lacks BBR, the launcher stops before it starts any node.
+
+Override single settings with `--tbp-param`, for example `--tbp-param gen_period_s=0.1` for the search interval. Use `--congestion-control bbr` to select BBR with the profile. The profile leaves three optional settings off:
+
+- `fast_edmonds=true` uses a faster minimum-arborescence algorithm for large overlays. Ties may give different trees of the same cost.
+- `gain_cong=16.0` counts only links with at least 16 queued symbols when it caps window changes by tree depth.
+- `gain_depth_up=true` applies that cap to window increases only.
+
+To test a transfer without namespaces, run `cargo test --locked -p nextmini --lib generated_tuned_profile_delivers_exactly`. The test uses local TCP sockets and checks the decoded payload. See `examples/ns-lossless/TBP_MATRIX.md` for capacity changes, loss and comparisons with fixed trees.
 
 ## Manual validation and triage
 

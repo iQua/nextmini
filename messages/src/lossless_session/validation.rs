@@ -1,9 +1,154 @@
+use std::collections::{HashMap, HashSet};
+
 use super::{
     LosslessSessionBlockData, LosslessSessionBlockSymbol, LosslessSessionControl,
-    LosslessSessionManifest, LosslessSessionMode, LosslessSessionValidationError,
-    MAX_MANIFEST_TREE_IDS, MAX_NEED_BLOCKS, MAX_NEED_RANGES, MAX_RAPTORQ_SOURCE_SYMBOLS,
-    MAX_RAPTORQ_SYMBOL_ID, NeedReport,
+    LosslessSessionManifest, LosslessSessionMode, LosslessSessionTbpExt,
+    LosslessSessionValidationError, MAX_LOSSLESS_FRAME_SIZE, MAX_MANIFEST_TREE_IDS,
+    MAX_NEED_BLOCKS, MAX_NEED_RANGES, MAX_RAPTORQ_SOURCE_SYMBOLS, MAX_RAPTORQ_SYMBOL_ID,
+    NeedReport, TbpTreeMode,
 };
+
+const MAX_U16_LIST: usize = u16::MAX as usize;
+
+fn check_list_len(
+    field: &'static str,
+    len: usize,
+    max: usize,
+) -> Result<(), LosslessSessionValidationError> {
+    if len > max {
+        return Err(LosslessSessionValidationError::ListTooLong { field, len, max });
+    }
+    Ok(())
+}
+
+fn check_unique_tree_ids<'a>(
+    ids: impl Iterator<Item = &'a u16>,
+) -> Result<(), LosslessSessionValidationError> {
+    let mut seen = HashSet::new();
+    for tree_id in ids {
+        if !seen.insert(*tree_id) {
+            return Err(LosslessSessionValidationError::DuplicateTreeId { tree_id: *tree_id });
+        }
+    }
+    Ok(())
+}
+
+fn check_frame_len(frame_len: usize) -> Result<(), LosslessSessionValidationError> {
+    if frame_len > MAX_LOSSLESS_FRAME_SIZE {
+        return Err(LosslessSessionValidationError::ControlFrameTooLarge {
+            frame_len,
+            max: MAX_LOSSLESS_FRAME_SIZE,
+        });
+    }
+    Ok(())
+}
+
+impl LosslessSessionTbpExt {
+    /// Validate the extension against the manifest's advertised (sorted) FEC tree ids.
+    pub fn validate(&self, fec_tree_ids: &[u16]) -> Result<(), LosslessSessionValidationError> {
+        check_list_len(
+            "tbp.overlay_node_ids",
+            self.overlay_node_ids.len(),
+            MAX_U16_LIST,
+        )?;
+        check_list_len("tbp.receiver_ids", self.receiver_ids.len(), MAX_U16_LIST)?;
+        check_list_len("tbp.family_trees", self.family_trees.len(), MAX_U16_LIST)?;
+        for tree in &self.family_trees {
+            check_list_len("tbp.family_trees.edges", tree.edges.len(), MAX_U16_LIST)?;
+        }
+
+        let overlay: HashSet<u32> = self.overlay_node_ids.iter().copied().collect();
+        if let Some(node_id) = self.receiver_ids.iter().find(|id| !overlay.contains(id)) {
+            return Err(LosslessSessionValidationError::TbpReceiverNotInOverlay {
+                node_id: *node_id,
+            });
+        }
+        let family_edges = self.family_trees.iter().flat_map(|tree| tree.edges.iter());
+        for (src, dst) in self.directed_edges.iter().chain(family_edges) {
+            if !overlay.contains(src) || !overlay.contains(dst) {
+                return Err(LosslessSessionValidationError::TbpEdgeNotInOverlay {
+                    src: *src,
+                    dst: *dst,
+                });
+            }
+        }
+
+        if self.tree_mode == TbpTreeMode::Generated && !self.family_trees.is_empty() {
+            return Err(LosslessSessionValidationError::TbpGeneratedModeWithFamilyTrees);
+        }
+        let mut seen = HashSet::new();
+        for tree in &self.family_trees {
+            if !seen.insert(tree.tree_id) {
+                return Err(LosslessSessionValidationError::TbpFamilyTreeDuplicate {
+                    tree_id: tree.tree_id,
+                });
+            }
+            if fec_tree_ids.binary_search(&tree.tree_id).is_err() {
+                return Err(LosslessSessionValidationError::TbpFamilyTreeNotAdvertised {
+                    tree_id: tree.tree_id,
+                });
+            }
+        }
+        let mut common_root = None;
+        for tree in &self.family_trees {
+            let root = arborescence_root(&tree.edges).ok_or(
+                LosslessSessionValidationError::TbpFamilyTreeNotArborescence {
+                    tree_id: tree.tree_id,
+                },
+            )?;
+            match common_root {
+                None => common_root = Some(root),
+                Some(expected) if expected != root => {
+                    return Err(LosslessSessionValidationError::TbpFamilyTreeRootMismatch {
+                        tree_id: tree.tree_id,
+                        root,
+                        expected,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Root shared by every Family tree (the source), once the extension validated.
+    pub fn family_root(&self) -> Option<u32> {
+        self.family_trees
+            .first()
+            .and_then(|tree| arborescence_root(&tree.edges))
+    }
+}
+
+/// Root of a directed `(parent, child)` edge list when it forms an arborescence: non-empty, no
+/// self-loop, in-degree at most 1, exactly one node of in-degree 0, and every node reachable
+/// from it (which also rules out cycles). A node with two parents would count its symbols twice.
+///
+/// Used for Family trees here and for TBP-Generated `TreeDescriptor` edges by the dataplane.
+pub fn arborescence_root(edges: &[(u32, u32)]) -> Option<u32> {
+    let mut parent_of: HashMap<u32, u32> = HashMap::with_capacity(edges.len());
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(parent, child) in edges {
+        if parent == child || parent_of.insert(child, parent).is_some() {
+            return None;
+        }
+        children.entry(parent).or_default().push(child);
+    }
+    let mut roots = children.keys().filter(|node| !parent_of.contains_key(node));
+    let root = *roots.next()?;
+    if roots.next().is_some() {
+        return None;
+    }
+    let mut reached = 1usize;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        for child in children.get(&node).into_iter().flatten() {
+            reached += 1;
+            stack.push(*child);
+        }
+    }
+    // every node except the root has exactly one parent, so `parent_of.len() + 1` nodes exist
+    (reached == parent_of.len() + 1).then_some(root)
+}
 
 impl NeedReport {
     pub fn validate(&self) -> Result<(), LosslessSessionValidationError> {
@@ -140,7 +285,15 @@ impl LosslessSessionManifest {
             }
         }
 
-        Ok(())
+        if let Some(ext) = &self.tbp {
+            let LosslessSessionMode::Fec(fec) = &self.mode else {
+                return Err(LosslessSessionValidationError::TbpExtRequiresFecMode);
+            };
+            ext.validate(&fec.tree_ids)?;
+        }
+
+        // The whole manifest must fit in one framed packet.
+        check_frame_len(self.frame_len())
     }
 
     pub fn validate_block_id(&self, block_id: u64) -> Result<(), LosslessSessionValidationError> {
@@ -247,8 +400,13 @@ impl LosslessSessionManifest {
         control.validate()?;
         match control {
             LosslessSessionControl::Manifest { manifest } => manifest.validate(),
-            LosslessSessionControl::Ready | LosslessSessionControl::SourceDone { .. } => Ok(()),
             LosslessSessionControl::Need { report, .. } => self.validate_need_report(report),
+            LosslessSessionControl::Ready
+            | LosslessSessionControl::SourceDone { .. }
+            | LosslessSessionControl::Abort { .. }
+            | LosslessSessionControl::TbpReport { .. }
+            | LosslessSessionControl::TreeDescriptor { .. }
+            | LosslessSessionControl::SessionEnd { .. } => Ok(()),
         }
     }
 }
@@ -256,10 +414,36 @@ impl LosslessSessionManifest {
 impl LosslessSessionControl {
     pub fn validate(&self) -> Result<(), LosslessSessionValidationError> {
         match self {
-            Self::Manifest { manifest } => manifest.validate(),
-            Self::Ready | Self::SourceDone { .. } => Ok(()),
-            Self::Need { report, .. } => report.validate(),
+            Self::Manifest { manifest } => return manifest.validate(),
+            Self::Ready | Self::Abort { .. } | Self::SessionEnd { .. } => {}
+            Self::Need { report, .. } => return report.validate(),
+            Self::SourceDone { per_tree_sent, .. } => {
+                check_list_len(
+                    "source_done.per_tree_sent",
+                    per_tree_sent.len(),
+                    MAX_U16_LIST,
+                )?;
+                check_unique_tree_ids(per_tree_sent.iter().map(|(tree_id, _)| tree_id))?;
+            }
+            Self::TbpReport {
+                edges,
+                trees,
+                in_edges,
+                ..
+            } => {
+                check_list_len("tbp_report.edges", edges.len(), MAX_U16_LIST)?;
+                check_list_len("tbp_report.trees", trees.len(), MAX_U16_LIST)?;
+                check_list_len("tbp_report.in_edges", in_edges.len(), MAX_U16_LIST)?;
+                check_unique_tree_ids(trees.iter().map(|(tree_id, _)| tree_id))?;
+            }
+            Self::TreeDescriptor { edges, .. } => {
+                check_list_len("tree_descriptor.edges", edges.len(), MAX_U16_LIST)?;
+            }
         }
+        if self.is_size_bounded() {
+            check_frame_len(self.frame_len())?;
+        }
+        Ok(())
     }
 }
 
@@ -281,6 +465,7 @@ mod tests {
             total_bytes: 1,
             total_blocks: 1,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         };
         assert_eq!(
             zero_block.validate(),
@@ -292,6 +477,7 @@ mod tests {
             total_bytes: 2049,
             total_blocks: 2,
             mode: LosslessSessionMode::Plain,
+            tbp: None,
         };
         assert_eq!(
             bad_total_blocks.validate(),
@@ -310,6 +496,7 @@ mod tests {
                 symbols_per_block: 0,
                 tree_ids: vec![],
             }),
+            tbp: None,
         };
         assert_eq!(
             bad_fec.validate(),
@@ -324,6 +511,7 @@ mod tests {
             total_bytes: 1024,
             total_blocks: 1,
             mode: LosslessSessionMode::Fec(LosslessSessionFecMode::new_raptorq(8, vec![1, 3])),
+            tbp: None,
         };
         raptorq
             .validate()
@@ -338,6 +526,7 @@ mod tests {
                 symbols_per_block: 8,
                 tree_ids: vec![1, 3],
             }),
+            tbp: None,
         };
         assert_eq!(
             unknown.validate(),
@@ -352,6 +541,7 @@ mod tests {
             block_id: 0,
             symbol_id: (1 << 24) - 1,
             tree_id: 1,
+            generation: 0,
         };
         assert!(manifest.validate_block_symbol(&symbol).is_ok());
         for invalid in [1 << 24, u32::MAX] {
@@ -367,6 +557,7 @@ mod tests {
             block_id: 0,
             symbol_id: 0,
             tree_id: 1,
+            generation: 0,
         };
         assert_eq!(
             manifest.validate_block_symbol(&symbol),
@@ -400,6 +591,7 @@ mod tests {
             block_id: 0,
             symbol_id: 5,
             tree_id: 99,
+            generation: 0,
         };
         assert_eq!(
             manifest.validate_block_symbol(&bad_symbol),

@@ -23,15 +23,26 @@ A TCP or QUIC link starts with eight bytes in each direction. A UDP dialer sends
 | --- | --- |
 | 0 | `07` |
 | 1 | Version `02` |
-| 2–3 | Zero for the main link or the tree ID plus one |
+| 2–3 | Zero for the main link, the tree ID plus one, or 257 and 258 for the data and control links of [tree backpressure](#tree-backpressure-links) |
 | 4 | Zero |
 | 5–7 | Sending node ID |
 
-The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version, node ID or tree closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. TCP and UDP trust the ID in the hello. Keep their ports on a trusted network.
+The listener answers as soon as it has all eight bytes, even if it will reject the version. It leaves a tree backpressure hello unanswered and closes the connection if the feature is disabled. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version, node ID or tree closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. TCP and UDP trust the ID in the hello. Keep their ports on a trusted network.
 
 On ordinary and tree QUIC links, each end checks that the node ID in the hello matches the peer's certificate. The dialer also checks the ID of the intended neighbor during TLS. The separate QUIC connection for split TCP streams has no link hello. Its dialer checks the next hop and its listener checks membership in the same network.
 
 Version 2 peers reject version 1 hellos. Upgrade both ends of each link together.
+
+### Tree backpressure links
+
+A node with [tree backpressure](/docs/config/lossless#tree-backpressure) opens two more TCP connections to each neighbor. Packets never use them. The node that dials the main link also dials these. If one of them closes, that node dials it again, with pauses that grow from 0.1 to 2 seconds. Unlike the main link, it gives up on an answer after five seconds and dials again.
+
+- The data link carries coded symbols and tree descriptors. Each frame follows its length in four bytes. All trees between two neighbors share this connection. Descriptors go first, and sessions take turns symbol by symbol. A relay forwards the received bytes to every child of the tree.
+- The control link carries manifests, reports and the other control frames, marked with DSCP CS6. Each frame follows its length and a [link header](#link-records) of kind `0x88B6` with path zero. The header names the source and destination nodes, the session and the hops left. A relay forwards the frame to the next hop of its unicast route. Without a route, it uses the neighbor that last delivered a frame from the destination.
+
+The source learns the backlog of a link from its queue plus the bytes that the kernel has accepted but not sent. On systems other than Linux, only the queue counts.
+
+A node with tree backpressure opens no links for single trees. Ordinary FEC and Cloudcast sessions on it send every tree over the main link.
 
 ### Link records
 

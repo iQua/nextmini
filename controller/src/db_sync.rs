@@ -11,7 +11,8 @@ use crate::db::{DbEvent, RecomputedGroupRoutes};
 use crate::models::{DbFlow, DbFlowRoute, DbRoute, Group, Route};
 use crate::nodes::{Nodes, encode};
 use crate::utils::{
-    build_flows_for_node, build_group_routes_for_node_multitree, build_routes_for_node,
+    build_flows_for_node, build_group_routes_for_node_multitree, build_group_tree_topologies,
+    build_routes_for_node,
 };
 
 pub fn spawn_db_sync(
@@ -145,6 +146,13 @@ pub async fn send_group_routes(
     members: &HashSet<u32>,
     targets: HashSet<u32>,
 ) -> anyhow::Result<()> {
+    let tree_topologies = match build_group_tree_topologies(group.id as usize, trees) {
+        Ok(tree_topologies) => tree_topologies,
+        Err(e) => {
+            error!(group_id = group.id, "Failed to build multicast trees: {e}");
+            return Ok(());
+        }
+    };
     for node_id in targets {
         let routes = match build_group_routes_for_node_multitree(
             group.id as usize,
@@ -166,6 +174,7 @@ pub async fn send_group_routes(
             group_id: group.id as usize,
             src_node_id: group.src_node_id as usize,
             routes,
+            tree_topologies: tree_topologies.clone(),
         };
         nodes.send(node_id as usize, encode(&msg)?).await?;
     }

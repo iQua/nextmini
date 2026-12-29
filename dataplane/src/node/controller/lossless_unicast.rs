@@ -117,6 +117,9 @@ impl LosslessUnicastFlowManager {
                 source_buffer,
                 ready_grace_ms: runtime_config.ready_grace_ms,
                 peer_report_timeout_ms: runtime_config.peer_report_timeout_ms,
+                tbp: None,
+                use_tbp: Some(false),
+                group_id: None,
             };
 
             if let Some(weight) = flow.flow_spec.flow_weight {
@@ -186,6 +189,7 @@ impl LosslessUnicastFlowManager {
                 sink_buffer: None,
                 sink_file: None,
                 progress: None,
+                use_tbp: Some(false),
             };
 
             // Register receiver directly with the pre-computed session_id.
@@ -302,7 +306,7 @@ mod tests {
         cfg.num_packet_processors = 1;
         let processors = ProcessorHandle::new(cfg.clone());
         let runtime = LosslessRuntimeHandle::new(processors.clone(), Default::default());
-        runtime.set_topology_ready(true).await;
+        runtime.set_group_topology_ready(true).await;
         let stats = FlowStatsReporterHandle::new(controller, cfg.clone());
         LosslessUnicastFlowManager::new(cfg, processors, stats, runtime).add_flows(vec![flow]);
         assert!(matches!(reports.recv().await, Some(UserFlowStart { .. })));

@@ -11,6 +11,7 @@ use tracing::{error, info, warn};
 
 use super::interface::{LinkPeer, NetworkInterfaceHandle, NetworkStream};
 use super::scope::TransportScope;
+use super::tbp::TbpNodeContext;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::processor::ProcessorHandle;
@@ -90,6 +91,7 @@ pub(super) struct IncomingLinks {
     pub(super) config: LocalConfig,
     pub(super) processors: ProcessorHandle,
     reporter: ControllerReporterHandle,
+    tbp: Option<Arc<TbpNodeContext>>,
 }
 
 impl IncomingLinks {
@@ -97,11 +99,13 @@ impl IncomingLinks {
         config: LocalConfig,
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
+        tbp: Option<Arc<TbpNodeContext>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
             processors,
             reporter,
+            tbp,
         })
     }
 
@@ -115,12 +119,28 @@ impl IncomingLinks {
         stream.read_exact(&mut buf).await?;
         // Even an incompatible dialer should learn our version before the link closes.
         let scope = TransportScope::hello_scope(&buf).unwrap_or(TransportScope::Default);
+        let tbp = match scope {
+            TransportScope::TbpData | TransportScope::TbpControl => {
+                // An answer would tell the dialer that this node takes part.
+                let disabled = || io::Error::other("tree backpressure is disabled on this node");
+                Some(self.tbp.as_ref().ok_or_else(disabled)?)
+            }
+            TransportScope::Default | TransportScope::Tree(_) => None,
+        };
         stream
             .write_all(&scope.encode_handshake(self.config.node_id))
             .await?;
         let (remote_node_id, scope) =
             TransportScope::check_hello(&buf, certified_node.map(|id| (id, scope)))
                 .ok_or(io::ErrorKind::InvalidData)?;
+        if let Some(tbp) = tbp {
+            let NetworkStream::Tcp(stream) = wrap(stream) else {
+                return Err(io::Error::other("tree backpressure needs TCP links"));
+            };
+            tbp.attach(stream, remote_node_id, scope)?;
+            info!(remote_node_id, ?scope, "Accepted incoming link");
+            return Ok(());
+        }
 
         let interface = NetworkInterfaceHandle::new(
             self.config.clone(),

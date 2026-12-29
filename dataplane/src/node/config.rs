@@ -20,6 +20,13 @@ use nextmini_messages::{
 use crate::node::scheduler::drop::DropStrategy;
 use crate::node::{FlowId, FlowIdExt, NodeId, NodeIdExt};
 
+mod tbp;
+
+pub use tbp::{
+    LosslessTbpConfig, LosslessTbpParams, TbpConfigError, TbpDispatch, TbpTreeMode,
+    TcpEdgeTuningConfig,
+};
+
 /// The choice of congestion control algorithm in QUIC. Only BBR and CUBIC are supported by s2n-quic.
 #[derive(Clone, Default, Debug, PartialEq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -437,6 +444,11 @@ pub struct LocalConfig {
     #[default(Default::default())]
     #[arg(skip)]
     pub integration_test: IntegrationTestConfig,
+
+    /// Socket tuning of TBP data connections.
+    #[default(TcpEdgeTuningConfig::default())]
+    #[arg(skip)]
+    pub tcp_edge_tuning: TcpEdgeTuningConfig,
 }
 
 impl LocalConfig {
@@ -472,6 +484,38 @@ impl LocalConfig {
         }
         config.normalize();
         Ok(config)
+    }
+
+    /// Returns true when tree backpressure (TBP) lossless transport is enabled.
+    pub fn tbp_enabled(&self) -> bool {
+        self.lossless_runtime_config.tbp.enabled
+    }
+
+    /// Validates TBP prerequisites. Must run after the controller assigned the transport protocol.
+    pub fn validate_tbp(&self) -> Result<(), TbpConfigError> {
+        let tbp = &self.lossless_runtime_config.tbp;
+        if !tbp.enabled {
+            return Ok(());
+        }
+
+        if self.protocol != Protocol::Tcp {
+            return Err(TbpConfigError::RequiresTcp {
+                protocol: self.protocol.clone(),
+            });
+        }
+
+        let tuning = &self.tcp_edge_tuning;
+        info!(
+            node_id = self.node_id,
+            tree_mode = ?tbp.tree_mode,
+            congestion_control = tuning.requested_congestion_control().unwrap_or("<kernel default>"),
+            require_congestion_control = tuning.require_congestion_control,
+            notsent_lowat_bytes = tuning.notsent_lowat_bytes,
+            sndbuf_bytes = ?tuning.sndbuf_bytes,
+            include_tcp_excess_inflight = tuning.include_tcp_excess_inflight,
+            "TBP lossless transport enabled"
+        );
+        Ok(())
     }
 
     /// Returns the normalized per-scoped-node fan-out pending capacity.
@@ -801,6 +845,10 @@ pub struct LosslessConfig {
     /// Optional tree weights used by tree-scoped Cloudcast striping.
     pub fec_default_tree_weights: Vec<f64>,
 
+    /// Tree backpressure (TBP) settings. Disabled by default.
+    #[serde(default)]
+    pub tbp: LosslessTbpConfig,
+
     /// Number of Cloudcast stripes/partitions used to quantize tree weights.
     pub cloudcast_stripes: usize,
 
@@ -823,10 +871,28 @@ pub struct LosslessConfig {
     pub session_inbox_capacity: usize,
 }
 
+impl LosslessConfig {
+    /// Block size for a session whose caller gave none: TBP sessions use
+    /// `tbp.default_block_size` unless `default_block_size` was changed from its 8500-byte
+    /// default (8500 B blocks give ~266 B TBP symbols at K = 32).
+    // used by the Python bindings; the dataplane binary never sizes a session itself
+    #[allow(dead_code)]
+    pub fn effective_default_block_size(&self, use_tbp: bool) -> usize {
+        if use_tbp && self.default_block_size == DEFAULT_LOSSLESS_BLOCK_SIZE {
+            self.tbp.default_block_size
+        } else {
+            self.default_block_size
+        }
+    }
+}
+
+/// Default `lossless.default_block_size`.
+pub const DEFAULT_LOSSLESS_BLOCK_SIZE: usize = 8500;
+
 impl Default for LosslessConfig {
     fn default() -> Self {
         Self {
-            default_block_size: 8500,
+            default_block_size: DEFAULT_LOSSLESS_BLOCK_SIZE,
             session_mode: LosslessRuntimeSessionMode::Plain,
             data_bucket: None,
             ready_grace_ms: 15_000,
@@ -835,6 +901,7 @@ impl Default for LosslessConfig {
             fec_default_symbols_per_block: 32,
             fec_default_tree_ids: vec![0],
             fec_default_tree_weights: Vec::new(),
+            tbp: LosslessTbpConfig::default(),
             cloudcast_stripes: 0,
             cloudcast_stripe_tree_ids: Vec::new(),
             runtime_message_capacity: 1024,

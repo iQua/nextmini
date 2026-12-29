@@ -11,7 +11,11 @@
 //! scheduler without redialing. A link that a newer one replaces stops sending
 //! but receives until the peer closes it. Max mode requires TCP. Each of its flows
 //! has a connection of its own, which closes with the flow.
+//!
+//! Tree backpressure opens two more TCP connections between neighbors and dials a closed one
+//! again (`tbp`). Packets never use them.
 
+pub(crate) mod edge;
 pub(crate) mod flow_stream;
 pub(crate) mod framing;
 pub mod interface;
@@ -21,6 +25,7 @@ mod own_io;
 pub mod quic;
 pub mod scope;
 pub(crate) mod socks5;
+pub(crate) mod tbp;
 pub mod tcp;
 pub mod tcp_max;
 pub mod udp;

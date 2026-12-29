@@ -11,6 +11,10 @@ use crate::node::NodeId;
 pub enum TransportScope {
     Default,
     Tree(u16),
+    /// Coded symbols and tree descriptors of tree backpressure. Never carries packets.
+    TbpData,
+    /// Control frames of tree backpressure. Never carries packets.
+    TbpControl,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -38,11 +42,14 @@ impl TransportScope {
     pub const ENCODED_LEN: usize = 8;
     const HELLO: u8 = 7;
     const VERSION: u8 = 2;
+    /// Slots 1 to 256 are trees 0 to 255.
+    const TBP_DATA_SLOT: u16 = 257;
+    const TBP_CONTROL_SLOT: u16 = 258;
 
     pub fn tree_id(self) -> Option<u16> {
         match self {
-            Self::Default => None,
             Self::Tree(id) => Some(id),
+            Self::Default | Self::TbpData | Self::TbpControl => None,
         }
     }
 
@@ -50,6 +57,8 @@ impl TransportScope {
         let slot = match self {
             Self::Default => 0,
             Self::Tree(id) => id.saturating_add(1),
+            Self::TbpData => Self::TBP_DATA_SLOT,
+            Self::TbpControl => Self::TBP_CONTROL_SLOT,
         };
         let [high, low] = slot.to_be_bytes();
         let [_, a, b, c] = (local_node_id as u32).to_be_bytes();
@@ -60,6 +69,8 @@ impl TransportScope {
         match u16::from_be_bytes([buf[2], buf[3]]) {
             0 => Some(Self::Default),
             n @ 1..=256 => Some(Self::Tree(n - 1)),
+            Self::TBP_DATA_SLOT => Some(Self::TbpData),
+            Self::TBP_CONTROL_SLOT => Some(Self::TbpControl),
             _ => None,
         }
     }

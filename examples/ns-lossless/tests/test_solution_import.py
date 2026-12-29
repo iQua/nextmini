@@ -66,7 +66,7 @@ class SolutionImportTests(unittest.TestCase):
 
     def test_all_edge_profile_shapes_source_and_propagates_conditions(self) -> None:
         rows = solution_edges.select_edges(
-            self.sample_solution(), "solution-edge-rates", 0.0
+            self.sample_solution(), "solution-edge-rates", 0.0, link_prefix="veth"
         )
 
         self.assertEqual([(row["src"], row["dst"]) for row in rows], [(1, 2), (2, 4), (1, 3), (3, 4)])
@@ -94,7 +94,7 @@ class SolutionImportTests(unittest.TestCase):
             "ingress": {"4": 100},
         }
 
-        budgets, leaves = solution_edges.select_node_budget_plan(solution)
+        budgets, leaves = solution_edges.select_node_budget_plan(solution, link_prefix="veth")
 
         self.assertEqual(
             [(row["budget_id"], row["dev"], row["rate_kbit"]) for row in budgets],
@@ -109,13 +109,14 @@ class SolutionImportTests(unittest.TestCase):
             [
                 ("node-1-egress", 1, 2),
                 ("node-1-egress", 1, 3),
+                ("node-2-egress", 2, 3),
                 ("node-2-egress", 2, 4),
                 ("node-4-ingress", 2, 4),
                 ("node-4-ingress", 3, 4),
             ],
         )
         self.assertEqual(leaves[0]["delay_ms"], 8.0)
-        self.assertEqual(leaves[2]["delay_ms"], 0.0)
+        self.assertEqual(leaves[3]["delay_ms"], 0.0)
         self.assertEqual(
             [
                 (
@@ -128,7 +129,8 @@ class SolutionImportTests(unittest.TestCase):
             [
                 ("node-1-egress", 25_000, 50_000),
                 ("node-1-egress", 25_000, 50_000),
-                ("node-2-egress", 80_000, 80_000),
+                ("node-2-egress", 45_000, 60_000),
+                ("node-2-egress", 45_000, 80_000),
                 ("node-4-ingress", 50_000, 80_000),
                 ("node-4-ingress", 50_000, 70_000),
             ],

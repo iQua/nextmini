@@ -58,6 +58,7 @@ async fn check_file_failure(mode: LosslessRuntimeSessionMode, fail_sizing: bool)
     let sid = 123;
     let mut session = runtime
         .start_receiver(ReceiverRequest {
+            use_tbp: None,
             session_id: sid,
             route: capture.route(),
             local_node_id: 2,
@@ -69,6 +70,7 @@ async fn check_file_failure(mode: LosslessRuntimeSessionMode, fail_sizing: bool)
         .unwrap();
     let fec = mode == LosslessRuntimeSessionMode::Fec;
     let manifest = LosslessSessionManifest {
+        tbp: None,
         block_size: 4,
         total_bytes: 4,
         total_blocks: 1,

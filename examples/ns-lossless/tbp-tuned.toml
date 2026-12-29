@@ -1,0 +1,21 @@
+# Tuned values for [lossless_runtime_config.tbp.params], loaded by --tbp-profile tuned.
+# Select the tree mode and congestion control separately.
+inbound_backlog = false
+price_path = true
+source_cap_symbols = 4
+virtual_queues = true
+eps_s = 0.25
+path_admission = true
+pend_fraction = 0.05
+m_gen = 32
+gen_period_s = 0.05
+rtt_age_bound = true
+sweep_polish = true
+v_min = 256.0
+eg_trees = 4
+eg_rate_hold = true
+eg_rate_tau_s = 0.1
+eg_batch = true
+eg_decode = true
+eg_recover = true
+gain_depth = 2.0

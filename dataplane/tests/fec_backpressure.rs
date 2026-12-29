@@ -30,6 +30,7 @@ async fn non_fec_flow_not_starved() {
         receiver_ids: vec![2],
         source_buffer: Bytes::from_static(b"abcdefghijklmnop"),
         manifest: LosslessSessionManifest {
+            tbp: None,
             block_size: 16,
             total_bytes: 16,
             total_blocks: 1,
@@ -87,7 +88,7 @@ async fn non_fec_flow_not_starved() {
     let done = common::recv_packet(&mut capture.packet_rx).await;
     assert!(matches!(
         lossless_session::decode_control(done.bytes()),
-        Some((_, LosslessSessionControl::SourceDone { round_id: 0 }))
+        Some((_, LosslessSessionControl::SourceDone { round_id: 0, .. }))
     ));
     tx.send(common::fec_status_frame(sid, 2, 0, NeedReport::Complete))
         .await
