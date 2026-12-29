@@ -30,6 +30,20 @@ print(dp.node_id)
 
 Keep the object alive while sending, receiving, or coordinating sessions.
 
+### Run a worker in each Linux network namespace
+
+With the controller running and `n_nodes > 1` in `ns.toml`, run `nextmini --config-path ns.toml -- python worker.py` with [namespace permissions](/docs/examples/networking/namespace). The launcher starts one copy of `worker.py` per namespace. Each copy starts its own node using the file named by `NEXTMINI_CONFIG`.
+
+```python
+# worker.py
+import os
+import nextmini_py
+
+dp = nextmini_py.Dataplane(os.environ["NEXTMINI_CONFIG"])
+if dp.wait_for_topology_ready(timeout_ms=30_000):
+    print(f"Node {dp.node_id} is ready")
+```
+
 ## Core classes
 
 `Dataplane` is the entry point.  

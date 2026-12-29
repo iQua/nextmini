@@ -1,9 +1,15 @@
 use std::collections::HashMap;
 use std::error::Error;
-use std::io;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
-use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
 use std::ptr::NonNull;
 use std::time::Duration;
 
@@ -17,16 +23,15 @@ use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd;
 use nix::unistd::{ForkResult, Pid};
-use tokio::io::AsyncReadExt;
 use tokio::io::unix::AsyncFd;
-use tokio::net::unix::pipe::Receiver;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime;
 use tokio::time::{sleep, timeout};
 use tracing::{error, info, warn};
 use url::Url;
 
 use crate::node::conductor::Conductor;
-use crate::node::config::LocalConfig;
+use crate::node::config::{LocalConfig, NamespaceProgram};
 use crate::node::namespace::network::{
     RunNetwork, add_default_route, outbound_interface, setup_veth_peer,
 };
@@ -95,13 +100,60 @@ fn random_suffix(len: usize) -> String {
         .collect()
 }
 
+struct Program {
+    args: Vec<OsString>,
+    template: toml::Table,
+    directory: PathBuf,
+}
+
+impl Program {
+    fn exec(&self, config: LocalConfig) -> Result<(), Box<dyn Error>> {
+        let node = config.node_id;
+        let mut table = self.template.clone();
+        table.insert("node_id".into(), i64::try_from(node)?.into());
+        table.insert("n_nodes".into(), 1.into());
+        table.insert("subnet".into(), config.subnet.into());
+        table.insert(
+            "private_network_addr".into(),
+            config.private_network_addr.into(),
+        );
+        table.insert(
+            "public_network_addr".into(),
+            config.public_network_addr.into(),
+        );
+        table.insert("controller_addr".into(), config.controller_addr.into());
+        let path = self.directory.join(format!("{node}.toml"));
+        fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(toml::to_string(&table)?.as_bytes())?;
+
+        let (program, args) = self.args.split_first().ok_or("Missing namespace program")?;
+        SigSet::empty().thread_set_mask()?;
+        let error = Command::new(program)
+            .args(args)
+            .env("NEXTMINI_CONFIG", path)
+            .env("NEXTMINI_NODE_ID", node.to_string())
+            .exec();
+        Err(format!("Failed to execute {program:?} for node {node}: {error}").into())
+    }
+}
+
 pub struct NamespaceManager {
     config: LocalConfig,
+    program: Option<Program>,
 }
 
 impl NamespaceManager {
-    pub fn new(config: LocalConfig) -> Self {
-        Self { config }
+    pub fn new(config: LocalConfig, program: Option<NamespaceProgram>) -> Self {
+        let program = program.map(|(args, template)| Program {
+            args,
+            template,
+            directory: std::env::temp_dir().join(format!("nextmini-{}", random_suffix(12))),
+        });
+        Self { config, program }
     }
 
     fn namespace_subnet_cidr(&self) -> Option<String> {
@@ -203,12 +255,21 @@ impl NamespaceManager {
             let _guard = rt.enter();
             (signal_fd(signals)?, RunNetwork::new(launcher)?)
         };
+        // Only the supervisor owns the configs, so killing the launcher still cleans them up.
+        if let Some(program) = &self.program {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&program.directory)?;
+        }
         let mut children = HashMap::new();
         let result = self.spawn_nodes(&rt, launcher, &shutdown, &mut network, &mut children);
         rt.block_on(async {
             stop_children(children).await;
             network.cleanup().await;
         });
+        if let Some(program) = &self.program {
+            fs::remove_dir_all(&program.directory)?;
+        }
         result
     }
 
@@ -325,12 +386,13 @@ impl NamespaceManager {
                 .ok_or("Node ID overflow")?;
             config.subnet = BRIDGE_SHARD_SUBNET;
             let node_id = config.node_id;
-            let (read_fd, write_fd) = unistd::pipe()?;
+            let (parent, child_socket) = UnixStream::pair()?;
             let child = spawn_child(ChildProcessArgs {
                 config,
                 ns_ip: ns_ip.to_string(),
                 veth_peer_idx: peer,
-                handshake_fd: write_fd,
+                handshake: child_socket,
+                program: self.program.as_ref(),
                 bridge_ip: bridge_ip.to_string(),
             })?;
             children.insert(child, node_id);
@@ -342,7 +404,7 @@ impl NamespaceManager {
                         let _ready = result?;
                         Ok(false)
                     }
-                    result = self.wait_for_node(network, master, read_fd) => result.map(|()| true),
+                    result = self.wait_for_node(network, master, parent) => result.map(|()| true),
                 }
             })?;
             if !ready {
@@ -350,14 +412,16 @@ impl NamespaceManager {
             }
             position += 1;
         }
+        let mode = if self.program.is_some() {
+            WaitFor::Programs
+        } else {
+            WaitFor::Nodes
+        };
         rt.block_on(async {
             tokio::select! {
                 biased;
                 result = shutdown.readable() => result.map(drop).map_err(Into::into),
-                result = wait_for_children(children, true) => {
-                    result?;
-                    Err("All namespace nodes exited".into())
-                }
+                result = wait_for_children(children, mode) => result.map_err(Into::into),
             }
         })
     }
@@ -366,9 +430,10 @@ impl NamespaceManager {
         &self,
         network: &RunNetwork,
         master: u32,
-        read_fd: OwnedFd,
+        parent: UnixStream,
     ) -> Result<(), Box<dyn Error>> {
-        let mut pipe = Receiver::from_owned_fd(read_fd)?;
+        parent.set_nonblocking(true)?;
+        let mut pipe = tokio::net::UnixStream::from_std(parent)?;
         sleep(Duration::from_millis(self.config.child_start_delay_ms)).await;
         let limit = Duration::from_millis(self.config.handshake_timeout_ms);
         if limit.is_zero() {
@@ -385,12 +450,16 @@ impl NamespaceManager {
         network
             .wait_for_veth_carrier(master, retries.try_into()?, poll_ms)
             .await?;
+        // A short-lived program can take the veth with it before the carrier check.
+        if self.program.is_some() {
+            pipe.write_u8(1).await?;
+        }
         sleep(Duration::from_millis(self.config.interval_between_spawn)).await;
         Ok(())
     }
 }
 
-fn spawn_child(args: ChildProcessArgs) -> nix::Result<Pid> {
+fn spawn_child(args: ChildProcessArgs<'_>) -> nix::Result<Pid> {
     let supervisor = unistd::getpid();
     let mut args = Some(args);
     let cb = Box::new(move || {
@@ -424,7 +493,15 @@ fn signal_fd(signals: SigSet) -> io::Result<AsyncFd<SignalFd>> {
     unsafe { Ok(AsyncFd::register(fd)?) }
 }
 
-async fn wait_for_children(children: &mut HashMap<Pid, usize>, report: bool) -> io::Result<()> {
+#[derive(PartialEq)]
+enum WaitFor {
+    Nodes,
+    Programs,
+    Shutdown,
+}
+
+async fn wait_for_children(children: &mut HashMap<Pid, usize>, mode: WaitFor) -> io::Result<()> {
+    let mut failed = false;
     let exited = signal_fd(Signal::SIGCHLD.into())?;
     // A child may already have exited, and one SIGCHLD can cover several exits.
     while !children.is_empty() {
@@ -436,15 +513,18 @@ async fn wait_for_children(children: &mut HashMap<Pid, usize>, report: bool) -> 
                 }
             }
             Ok(WaitStatus::Exited(pid, code)) => {
+                failed |= code != 0;
                 if let Some(node) = children.remove(&pid)
-                    && report
+                    && mode != WaitFor::Shutdown
+                    && (mode == WaitFor::Nodes || code != 0)
                 {
                     warn!(%pid, "Namespace node {node} exited with code {code}");
                 }
             }
             Ok(WaitStatus::Signaled(pid, signal, _)) => {
+                failed = true;
                 if let Some(node) = children.remove(&pid)
-                    && report
+                    && mode != WaitFor::Shutdown
                 {
                     warn!(%pid, "Namespace node {node} exited on signal {signal}");
                 }
@@ -453,14 +533,18 @@ async fn wait_for_children(children: &mut HashMap<Pid, usize>, report: bool) -> 
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(())
+    match mode {
+        WaitFor::Nodes => Err(io::Error::other("All namespace nodes exited")),
+        WaitFor::Programs if failed => Err(io::Error::other("A namespace program failed")),
+        _ => Ok(()),
+    }
 }
 
 async fn stop_children(mut children: HashMap<Pid, usize>) {
     for &pid in children.keys() {
         let _ = kill(pid, Signal::SIGTERM);
     }
-    let wait = wait_for_children(&mut children, false);
+    let wait = wait_for_children(&mut children, WaitFor::Shutdown);
     let _ = timeout(Duration::from_secs(2), wait).await;
     for pid in children.into_keys() {
         let _ = kill(pid, Signal::SIGKILL);
@@ -469,11 +553,12 @@ async fn stop_children(mut children: HashMap<Pid, usize>) {
 }
 
 /// Parameters required to spawn the child process inside a namespace.
-struct ChildProcessArgs {
+struct ChildProcessArgs<'a> {
     config: LocalConfig,
     ns_ip: String,
     veth_peer_idx: u32,
-    handshake_fd: OwnedFd,
+    handshake: UnixStream,
+    program: Option<&'a Program>,
     bridge_ip: String,
 }
 
@@ -494,12 +579,13 @@ fn child_runtime_flavor(num_packet_processors: usize) -> ChildRuntimeFlavor {
 }
 
 /// The child process that runs in its own isolated network namespace.
-fn child_process(args: ChildProcessArgs) -> isize {
+fn child_process(args: ChildProcessArgs<'_>) -> isize {
     let ChildProcessArgs {
         mut config,
         ns_ip,
         veth_peer_idx,
-        handshake_fd,
+        mut handshake,
+        program,
         bridge_ip,
     } = args;
 
@@ -530,8 +616,11 @@ fn child_process(args: ChildProcessArgs) -> isize {
         setup_veth_peer(veth_peer_idx, &ns_ip, config.subnet).await?;
 
         // signal parent that peer interface is configured
-        nix::unistd::write(&handshake_fd, &[1u8])?;
-        drop(handshake_fd);
+        handshake.write_all(&[1])?;
+        if program.is_some() {
+            handshake.read_exact(&mut [0])?;
+        }
+        drop(handshake);
 
         // namespace nodes should advertise their namespace IPs to the controller
         config.private_network_addr = ns_ip.clone();
@@ -584,6 +673,9 @@ fn child_process(args: ChildProcessArgs) -> isize {
             );
         }
 
+        if let Some(program) = program {
+            return program.exec(config);
+        }
         let interrupt = signal_fd(Signal::SIGINT.into())?;
         Conductor::deploy(config, async { interrupt.readable().await.map(drop) }).await
     });
