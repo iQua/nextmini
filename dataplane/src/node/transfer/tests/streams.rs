@@ -64,12 +64,13 @@ async fn a_quic_writer_waits_for_here_after_four_mib() {
 
 #[tokio::test(start_paused = true)]
 async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
-    let open = opening(64 * 1024, 1024);
-    for depth in [1, 4, 16] {
-        let opts = Options {
-            queue_records: depth,
+    let open = opening(300 * 1024, 1024);
+    for depth in [1, 4, 16, 256] {
+        let input = format!("queue_records = {depth}");
+        let opts = Options::new(&crate::node::config::LocalConfig {
+            lossless_runtime_config: toml::from_str(&input).unwrap(),
             ..Default::default()
-        };
+        });
         let (link, (mut read, mut write)) = pipe(256);
         let (tx, mut produced) = mpsc::unbounded_channel();
         let blocks = synthetic(open).inspect(move |b| tx.send(b.len()).unwrap());
@@ -81,7 +82,7 @@ async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
             assert_eq!(produced.recv().await, Some(1024));
         }
         assert!(timeout(SECOND, produced.recv()).await.is_err());
-        for block in 0..64 {
+        for block in 0..open.blocks() {
             let record = Record::read(&mut read, open).await.unwrap();
             assert_eq!(record.block, block);
             assert_eq!(record.bytes.as_ref(), &[0xaa; 1024]);

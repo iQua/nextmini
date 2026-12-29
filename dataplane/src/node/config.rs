@@ -777,6 +777,10 @@ pub struct LosslessConfig {
     /// Default data block size in bytes.
     pub default_block_size: usize,
 
+    /// Records held for each outgoing transfer hop before its reader waits.
+    #[serde(deserialize_with = "queue_records")]
+    pub queue_records: usize,
+
     /// Local lossless runtime mode. `cloudcast` uses plain block payloads striped across tree scopes.
     pub session_mode: LosslessRuntimeSessionMode,
 
@@ -823,10 +827,20 @@ pub struct LosslessConfig {
     pub session_inbox_capacity: usize,
 }
 
+fn queue_records<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    match usize::deserialize(d)? {
+        n @ 1..=256 => Ok(n),
+        _ => Err(serde::de::Error::custom(
+            "queue_records must be from 1 to 256",
+        )),
+    }
+}
+
 impl Default for LosslessConfig {
     fn default() -> Self {
         Self {
             default_block_size: 8500,
+            queue_records: 4,
             session_mode: LosslessRuntimeSessionMode::Plain,
             data_bucket: None,
             ready_grace_ms: 15_000,
@@ -1108,8 +1122,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ineffective_dataplane_settings() {
+    fn rejects_invalid_or_ineffective_dataplane_settings() {
         for input in [
+            "[lossless_runtime_config]\nqueue_records = 0",
+            "[lossless_runtime_config]\nqueue_records = 257",
             "protocol = 'quic'",
             "scheduler_type = 'wrr'",
             "restart_on_disconnect = true",
@@ -1405,6 +1421,7 @@ mod tests {
         let lossless = cfg.lossless_runtime_config;
 
         assert_eq!(lossless.default_block_size, 8500);
+        assert_eq!(lossless.queue_records, 4);
         assert_eq!(lossless.ready_grace_ms, 15_000);
         assert_eq!(lossless.session_mode, LosslessRuntimeSessionMode::Plain);
         assert!(

@@ -115,6 +115,7 @@ impl Options {
     pub fn new(cfg: &crate::node::config::LocalConfig) -> Self {
         Self {
             quic: cfg.protocol == nextmini_messages::Protocol::Quic,
+            queue_records: cfg.lossless_runtime_config.queue_records,
             ready: Duration::from_millis(cfg.lossless_runtime_config.ready_grace_ms),
             ..Default::default()
         }
@@ -124,8 +125,7 @@ impl Options {
         open.check()?;
         if open.symbols != 1
             || open.trees != 1
-            || self.queue_records == 0
-            || self.queue_records > u32::MAX as usize
+            || !(1..=256).contains(&self.queue_records)
             || self.here.is_zero()
             || self.here >= self.silence
         {
