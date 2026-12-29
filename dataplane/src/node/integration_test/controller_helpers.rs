@@ -57,18 +57,16 @@ impl ControllerHarness {
         }
     }
 
-    pub(crate) async fn join_group(
-        &mut self,
-        group_id: usize,
-        timeout: Duration,
-    ) -> Result<(), String> {
+    pub(crate) async fn join_group(&mut self, id: usize, timeout: Duration) -> Result<(), String> {
         self.controller
-            .send(DataplaneToController::JoinGroup { group_id })
+            .send(DataplaneToController::JoinGroup { group_id: id })
             .await;
         self.wait_for_event_matching(Some(timeout), |event| {
-            matches!(event, PythonEvent::LocalMemberJoined {group_id: id, ..} if *id == group_id)
-        }).await.ok_or_else(|| format!("timed out joining group {group_id}"))?;
-        Ok(())
+            matches!(event, PythonEvent::LocalMemberJoined { group_id, .. } if *group_id == id)
+        })
+        .await
+        .map(|_| ())
+        .ok_or_else(|| format!("timed out joining group {id}"))
     }
 
     pub(crate) async fn set_group_routes(

@@ -86,29 +86,22 @@ pub fn packet(
     names: Vec<usize>,
     buffer: Option<std::sync::Arc<tokio::sync::Mutex<Vec<u8>>>>,
 ) -> Transfer {
-    let id = rand::random();
-    Transfer::start(id, move |mut stop| async move {
+    Transfer::start(rand::random(), move |mut stop| async move {
         let result = tokio::select! {
             result = session.wait_result() => result,
             _ = stop.recv() => { session.abort(); session.wait_result().await }
         };
-        let mut receivers = vec![];
+        let mut receipt = Receipt::default();
         if let Some(done) = session.delivered {
-            receivers.extend(done.borrow().iter().copied());
+            receipt.receivers.extend(done.borrow().iter().copied());
         }
-        let complete = matches!(result, Ok(SessionOutcome::Completed))
-            && names.iter().all(|n| receivers.contains(n));
-        let buffer = match buffer {
-            Some(data) => Some(Bytes::from(std::mem::take(&mut *data.lock().await))),
-            None => None,
-        };
-        Receipt {
-            complete,
-            receivers,
-            buffer,
-            error: result.err(),
-            ..Default::default()
+        receipt.complete = matches!(result, Ok(SessionOutcome::Completed))
+            && names.iter().all(|n| receipt.receivers.contains(n));
+        receipt.error = result.err();
+        if let Some(data) = buffer {
+            receipt.buffer = Some(Bytes::from(std::mem::take(&mut *data.lock().await)));
         }
+        receipt
     })
 }
 

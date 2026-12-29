@@ -248,10 +248,8 @@ async fn run_receiver(
     let receiver = transfer::receive(&processors, key, None, expected).await?;
     write_ready_marker(harness_cfg, config.node_id)?;
     if !receiver.wait(Some(harness_cfg.receive_timeout_ms)).await? {
-        return Err(format!(
-            "receiver {} stopped before object completion",
-            receiver.id
-        ));
+        let id = receiver.id;
+        return Err(format!("receiver {id} stopped before object completion"));
     }
     let done = receiver.result().unwrap();
     finish_receiver(&config, receiver.id, done.buffer, Some(done.elapsed))
