@@ -287,10 +287,12 @@ impl Answer {
                 if count > open.blocks().min(MAX_MISSING) {
                     return Err(InvalidData.into());
                 }
+                let mut body = vec![0; 8 * count as usize];
+                r.read_exact(&mut body).await?;
+                let mut fields = body.as_slice();
                 let mut pairs = Vec::with_capacity(count as usize);
                 for _ in 0..count {
-                    let block = r.read_u32().await?;
-                    let missing = r.read_u32().await?;
+                    let (block, missing) = (fields.get_u32(), fields.get_u32());
                     if block >= open.blocks()
                         || !(1..=open.k()).contains(&missing)
                         || pairs.last().is_some_and(|&(last, _)| last >= block)
@@ -320,13 +322,15 @@ impl Answer {
         dst.put_u8(kind);
         dst.put_u32(*node);
         dst.put_u64(value);
-        w.write_all(&bytes).await?;
         if let Self::Missing(_, _, pairs) = self {
+            let mut report = Vec::with_capacity(bytes.len() + 8 * pairs.len());
+            report.extend_from_slice(&bytes);
             for &(block, count) in pairs {
-                w.write_u32(block).await?;
-                w.write_u32(count).await?;
+                report.put_u32(block);
+                report.put_u32(count);
             }
+            return w.write_all(&report).await;
         }
-        Ok(())
+        w.write_all(&bytes).await
     }
 }

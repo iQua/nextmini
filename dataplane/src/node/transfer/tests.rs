@@ -351,3 +351,55 @@ async fn one_source_symbol_can_have_a_repair_and_a_plain_block_cannot() {
     open.block_size = 65536;
     assert!(open.check().is_err());
 }
+
+#[tokio::test]
+async fn missing_reports_send_all_deficits_together() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    #[derive(Default)]
+    struct Wire {
+        bytes: Vec<u8>,
+        writes: usize,
+        reads: usize,
+        position: usize,
+    }
+    impl AsyncWrite for Wire {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(input);
+            Poll::Ready(Ok(input.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+    impl AsyncRead for Wire {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            dst: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let n = dst.remaining().min(self.bytes.len() - self.position);
+            dst.put_slice(&self.bytes[self.position..self.position + n]);
+            self.position += n;
+            self.reads += 1;
+            Poll::Ready(Ok(()))
+        }
+    }
+    let mut open = opening(256 * 1024, 1024);
+    open.symbols = 4;
+    let reply = Answer::Missing(2, 3, (0..256).map(|i| (i, 4 - i % 4)).collect());
+    let mut wire = Wire::default();
+    reply.write(&mut wire).await.unwrap();
+    assert_eq!(Answer::read(&mut wire, open).await.unwrap(), reply);
+    assert_eq!((wire.writes, wire.reads), (1, 2));
+}
