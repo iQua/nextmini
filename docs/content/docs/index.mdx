@@ -9,13 +9,18 @@ Though Nextmini runs natively on Linux, the easiest way to get started with Next
 
 ### Bird's-eye architecture
 
-The following diagram shows the high-level structure of the repository and how the major runtime pieces interact.
+The first diagram shows the main parts of Nextmini and how they work together. The second follows a packet through one node.
 
 <figure className="my-6">
   <img
-    src="/images/birds-eye-view.svg"
-    alt="Nextmini architecture overview: application workloads, control plane, dataplane runtime, and shared protocol"
-    className="block w-full"
+    src="/images/birds-eye-view-light.svg"
+    alt="The controller, PostgreSQL and your algorithms form the control plane. Each node connects your application, user-space flows and Python programs with the other nodes."
+    className="block w-full dark:hidden"
+  />
+  <img
+    src="/images/birds-eye-view-dark.svg"
+    alt="The controller, PostgreSQL and your algorithms form the control plane. Each node connects your application, user-space flows and Python programs with the other nodes."
+    className="hidden w-full dark:block"
   />
   <figcaption className="mt-2 text-center text-sm text-fd-muted-foreground">
     Bird's-eye view of Nextmini's architectural design.
@@ -24,12 +29,17 @@ The following diagram shows the high-level structure of the repository and how t
 
 <figure className="my-6">
   <img
-    src="/images/dataplane-firstcut.svg"
-    alt="Nextmini dataplane: Controller/Network/Local/UserSpaceFlows interfaces feed Processor + routing table, Scheduler, and Network Interface to next hop"
-    className="block w-full"
+    src="/images/packet-path-light.svg"
+    alt="Links, the TUN interface, user-space flows and the Python API feed the processors. Each processor has a routing table and passes packets to the scheduler of the next node."
+    className="block w-full dark:hidden"
+  />
+  <img
+    src="/images/packet-path-dark.svg"
+    alt="Links, the TUN interface, user-space flows and the Python API feed the processors. Each processor has a routing table and passes packets to the scheduler of the next node."
+    className="hidden w-full dark:block"
   />
   <figcaption className="mt-2 text-center text-sm text-fd-muted-foreground">
-    Designing Nextmini: a first-cut starting point — interfaces feed processor tasks (with routing tables) into the scheduler and out to the next hop.
+    How a node forwards packets in normal mode. Packets for the node itself go back to the application, the user-space flow or the Python program.
   </figcaption>
 </figure>
 
