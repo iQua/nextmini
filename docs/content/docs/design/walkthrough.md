@@ -498,18 +498,18 @@ rg -n 'choose_lossless_path|lossless_flow_id|deliver_frame|build_control_packet'
 `Dataplane::new` disables TUN, starts the conductor and keeps handles to the controller, processors and lossless runtime. It registers a Python interface for ordinary packet delivery and controller events. Follow the [Python API](/docs/python-api) from `python-api/src/lib.rs`.
 
 ```bash
-rg -n 'struct (Dataplane|PyPayloadDelivery|PacketReceiver)|type .*Registry' python-api/src/lib.rs
+rg -n 'struct (Dataplane|PyPayloadDelivery|PacketReceiver|SessionRegistry)' python-api/src/lib.rs
 ```
 
 The main types are small.
 
-- `Dataplane` holds the node configuration, handles to the processors, controller interface and lossless runtime, and tables of open sessions and receive buffers. An event stash keeps controller events that arrived before anyone waited for them.
+- `Dataplane` holds the node configuration, handles to the processors, controller interface and lossless runtime, and a channel to the registry of transfers and receive buffers. An event stash keeps controller events that arrived before anyone waited for them.
 - `PacketReceiver` wraps the receiving end of a channel. `recv` releases the GIL while it waits and checks for Ctrl+C every 50 ms.
 - `PyPayloadDelivery` appears in Python as `PayloadDelivery`. It has the payload, the flow ID and both addresses and ports. `message_id`, `total_len` and `fragment_count` are `None` for every packet today.
 
 All calls share one Tokio runtime with threads named `nextmini-py`. Without `RUST_LOG` the module logs at `debug`.
 
-`send_data` and `send_data_from_file` call `send_source`. The caller supplies the group ID, destination IP, receiver IDs and buffer or path. `receive_data`, `receive_data_async` and `receive_data_to_file` call `start_receiver`. Both ends use `multicast_session_id(group_id, source_node_id)`. None of the five session calls takes ports. These calls use the shared packet links in either operating mode.
+`send_data` and `send_data_from_file` call `send_source`. The caller supplies the group ID, destination IP, receiver IDs and buffer or path. `receive_data`, `receive_data_async` and `receive_data_to_file` call `start_receiver`. Both ends use `multicast_session_id(group_id, source_node_id)` to match a transfer. Each call returns a new local ID and takes no ports. Plain transfers use dedicated streams in both operating modes.
 
 ```python
 # On a receiver that has joined the group
@@ -519,7 +519,7 @@ rx_id = receiver.receive_data(group_id, source_node_id)
 tx_id = source.send_data(group_id, group_ip, receiver_ids, frozen, block_size=8500)
 ```
 
-Use `lossless_wait` or `lossless_wait_async` with the returned ID to check completion. For an in-memory receiver, `get_data_buffer` returns the completed data.
+Use `lossless_wait` or `lossless_wait_async` with the returned ID to check completion. The sender can then call `lossless_receivers` for the confirmed node IDs. On an in-memory receiver, `get_data_buffer` returns the data received up to completion or failure.
 
 The packet API still uses ports. `send_to_node` builds an IPv4 packet of kind `0x0800`. The two `register_receiver_*` methods build a flow ID from the source and destination addresses and ports. A `PayloadDelivery` returns the same ports.
 

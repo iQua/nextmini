@@ -18,7 +18,7 @@ After that, `Conductor::run` is spawned in the same process. Startup handshake, 
 
 ## Where packets enter and exit
 
-`send_to_node` builds an IPv4 packet and waits for `ProcessorHandle::process_packet` to return. The lossless methods submit frames through the session runtime.
+`send_to_node` builds an IPv4 packet and waits for `ProcessorHandle::process_packet` to return. Plain lossless transfers use dedicated streams. FEC and Cloudcast submit frames through the session runtime.
 
 For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and register a receiver slot in `PythonInterfaceHandle`. For local IPv4 packets, `python_interface.deliver` sends the payload to a matching listener as `PayloadDelivery`. If no listener is ready, normal forwarding continues to the user-space sender or local socket. Lossless frames bypass these packet receivers even when the session runtime is unavailable.
 
@@ -43,16 +43,11 @@ Group and multicast calls (`create_group`, `join_group`, `leave_group`, `set_gro
 
 ## Lossless integration
 
-Lossless methods also run inside existing runtime state. `Dataplane` captures the shared `LosslessRuntimeHandle` from `Conductor` and delegates sender/receiver setup to it.
+`Dataplane` sends requests to the transfer registry over a channel. The registry keeps active handles and completed results under local IDs. The source and receivers derive a common lookup key from `(group_id, source_node_id)`.
 
-`send_data` validates the request (`receiver_ids`, `block_size`, non-empty buffer) and starts a sender session.
-Both ends derive a 64-bit session ID from `(group_id, source_node_id)`. The sender uses its local node ID. The receiver supplies `source_node_id`. The tunnel carries the session ID in the flow label of each `0x88B5` frame. Lossless frames have no IP or TCP header and use no ports.
+In plain mode the sender chooses a fresh transfer number and opens [one stream per hop](/docs/design/dataplane#lossless-transfer-streams). The receiver registers a buffer or file under the lookup key. FEC and Cloudcast still use the key as the session ID on shared packet links.
 
-`receive_data` and `receive_data_async` register an empty buffer under the session ID. The first manifest supplies the byte count and block size. `receive_data_to_file` writes to a file instead. Both buffer and file transfers use the shared packet links in normal and max mode.
-
-`lossless_wait` and `lossless_wait_async` poll runtime completion and then stop the session so handle state is cleaned up.
-
-`get_data_buffer(session_id, consume=True)` returns reconstructed bytes through the same immutable `PacketView` type used by normal send paths.
+`lossless_wait` and `lossless_wait_async` wait for a result. A timeout cancels the transfer. The sender can query `lossless_receivers` for the confirmed receivers. After a receive ends, `get_data_buffer(session_id, consume=True)` returns the available bytes as an immutable `PacketView`, including partial data after failure.
 
 ## What to remember
 
