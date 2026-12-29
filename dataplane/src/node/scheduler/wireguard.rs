@@ -214,7 +214,7 @@ async fn schedule(
     let mut bucket = None;
     let mut incoming = Vec::with_capacity(QUOTA);
     let mut open = true;
-    while open || queue.len > 0 {
+    while (open || queue.len > 0) && !out.is_closed() {
         let limit = if queue.backpressure {
             QUOTA.min(queue.capacity - queue.len)
         } else {
@@ -224,6 +224,9 @@ async fn schedule(
             biased;
             Some(update) = updates.recv() => match update {
                 Update::Weight(flow, weight) => queue.weight(flow, weight),
+                Update::Rate(spec) if spec.rate == 0 || spec.bucket_size == 0 => {
+                    warn!(node_id, ?spec, "Ignored invalid WireGuard rate limit");
+                }
                 Update::Rate(spec) => bucket = Some(TokenBucket::new(spec)),
             },
             Ok(permit) = out.reserve(), if queue.len > 0 => {
@@ -250,6 +253,7 @@ async fn schedule(
                     }
                 }
             }
+            else => return,
         }
     }
 }
@@ -362,25 +366,41 @@ mod tests {
         assert!(hops.recv(|_| true).await.is_none());
     }
 
+    #[tokio::test]
+    async fn dropping_both_senders_and_a_blocked_output_ends_the_worker() {
+        for backpressure in [true, false] {
+            let queue = Queue {
+                capacity: 1,
+                backpressure,
+                ..Default::default()
+            };
+            let (send, input) = mpsc::channel(1);
+            let (control, updates) = mpsc::channel(1);
+            let (out, ready) = mpsc::channel(1);
+            out.try_send(Batch::from_iter([packet(1)])).unwrap();
+            send.try_send(packet(2)).unwrap();
+            drop((send, control, ready));
+            schedule(1, queue, input, updates, &out).await;
+        }
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn pacing_is_per_hop_and_stop_interrupts_it() {
+    async fn pacing_stays_local_survives_invalid_updates_and_stops_promptly() {
         let mut hops = Hops::default();
         let (slow, control) = hops.replace(1, &LocalConfig::default()).await;
         let (fast, _ctrl) = hops.replace(2, &LocalConfig::default()).await;
         control.send(Update::Weight(1, 2)).await.unwrap();
-        control
-            .send(Update::Rate(TokenBucketSpec {
-                rate: 32,
-                bucket_size: 32,
-            }))
-            .await
-            .unwrap();
+        for (rate, bucket_size) in [(32, 32), (32, 0), (0, 32)] {
+            let spec = TokenBucketSpec { rate, bucket_size };
+            control.send(Update::Rate(spec)).await.unwrap();
+        }
         let start = Instant::now();
         slow.send(packet(1)).await.unwrap();
         fast.send(packet(2)).await.unwrap();
         assert_eq!(hops.recv(|_| true).await.unwrap().0, 2);
         assert_eq!(Instant::now(), start);
-        assert_eq!(hops.recv(|_| true).await.unwrap().0, 1);
+        let paced = timeout(Duration::from_secs(2), hops.recv(|_| true)).await;
+        assert_eq!(paced.unwrap().unwrap().0, 1);
         assert!(start.elapsed() >= Duration::from_secs(1));
         slow.send(packet(1)).await.unwrap();
         tokio::task::yield_now().await;
