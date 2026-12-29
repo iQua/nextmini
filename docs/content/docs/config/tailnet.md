@@ -234,10 +234,11 @@ even if PostgreSQL is offline. The relay refuses new connections from it, but
 [an existing relay connection](#list-and-remove-machines) can stay open. The
 machine keeps its name, addresses and owner for its return.
 
-Tailscale 1.104.7 gives no warning, but `tailscale status --json` contains
-the date as `KeyExpiry`. About ten seconds after the deadline, `tailscale status`
-on the machine changes to `Logged out.` Clients also check the date with their
-own clock, so keep it correct.
+Tailscale gives no warning, but `tailscale status --json` contains the date
+as `KeyExpiry`. After the deadline `tailscale status` on the machine changes
+to `Logged out.`, with version 1.104.7 about ten seconds later. Version 1.106.6
+changes at once and also says that the device "has been removed from the tailnet".
+Clients check the date with their own clock too, so keep it correct.
 
 To bring the machine back, wait for `Logged out.` Before that, `tailscale up`
 can exit without doing anything. Then [issue a join key](#issue-a-key-and-join)
