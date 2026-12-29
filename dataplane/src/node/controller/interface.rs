@@ -588,9 +588,7 @@ impl ControllerToDataplaneReceiver {
                 self.connected_scopes
                     .retain(|(peer, _)| *peer != remote_node_id);
                 self.group_routes.clear();
-            } else if self.config.protocol != nextmini_messages::Protocol::Quic
-                || self.config.max_server_port == 0
-            {
+            } else if self.config.protocol != nextmini_messages::Protocol::Quic {
                 return;
             }
             // A restarted flow peer can have exactly the same address.
@@ -1131,6 +1129,7 @@ mod tests {
     async fn reannouncing_the_same_address_notifies_the_flow_connector_again() {
         let mut receiver = state();
         receiver.config.protocol = nextmini_messages::Protocol::Quic;
+        receiver.config.max_server_port = 0;
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = peer.local_addr().unwrap().to_string();
         receiver.set_node_address(2, addr.clone()).await;

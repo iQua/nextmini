@@ -57,6 +57,33 @@ def net(request, mode, monkeypatch):
             yield network
 
 
+@pytest.mark.parametrize("mode", ["tcp", "quic"])
+def test_transfer_after_restarting_a_relay_at_the_same_address(mode, monkeypatch):
+    monkeypatch.setenv("RUST_LOG", "info")
+    monkeypatch.setenv("NO_COLOR", "1")
+    with Nextmini(mode, 3, flow_transport="lossless_unicast") as net:
+        sender, _, receiver = net.nodes
+
+        def send(size):
+            net.query(f"{INSERT} VALUES (1, 3, 'bytes', {size}, NULL)")
+            sender.wait_for(lambda: net.query("SELECT count(*) FROM flows WHERE NOT is_finished") == "0",
+                            "transfer finish")
+
+        send(100_001)
+        address = "SELECT private_network_addr FROM nodes WHERE id = 2"
+        before = net.query(address)
+        announcements = sender.log.read_bytes().count(b"AddNodeAddress")
+        start = time.monotonic()
+        net.restart_node(1, port=int(before.rsplit(":", 1)[1]))
+        assert net.query(address) == before
+        sender.wait_for(lambda: sender.log.read_bytes().count(b"AddNodeAddress") > announcements,
+                        "relay address announcement")
+        send(100_002)
+        assert time.monotonic() - start < 15  # Well before the old QUIC connection times out.
+        receiver.wait_for(lambda: received_sizes(receiver, True) == [100_001, 100_002],
+                          "both transfers delivered")
+
+
 @pytest.mark.parametrize("mode", ["tcp", "quic", "max"])
 def test_lossless_through_two_relays(net):
     namespace = isinstance(net, Namespaces)
