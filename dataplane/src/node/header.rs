@@ -4,6 +4,7 @@ pub const IPV4: u16 = 0x0800;
 pub const LOSSLESS: u16 = 0x88b5;
 pub const CONTROL: u16 = 0x88b6;
 pub const PROBE: u8 = 1;
+pub const MAX_HOPS: u8 = u8::MAX;
 
 /// Fixed Geneve header with one critical path option. Unknown kinds are
 /// structurally valid so a reader can skip them without losing the stream.
@@ -22,7 +23,7 @@ impl Header {
     const BASE: [u8; 2] = [0x05, 0x40];
     const OPTION: [u8; 4] = [0xff, 0x4e, 0x81, 0x04];
 
-    /// The source writes 64. Only a relay consumes a hop.
+    /// Only a relay consumes a hop. The last hop is for delivery.
     pub fn advance(&mut self) -> bool {
         if self.hops <= 1 {
             return false;

@@ -21,7 +21,6 @@ pub(crate) struct Home {
 pub(super) fn channel(config: &LocalConfig) -> Option<Homes> {
     (cfg!(target_os = "linux")
         && config.protocol == Protocol::Quic
-        && config.n_nodes == 1
         && !(config.feature == Feature::Concurrent && config.enforce_tcp_order))
         .then(|| {
             let workers = Home {
@@ -115,7 +114,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn only_standalone_linux_quic_moves_workers_without_a_reorder_buffer() {
+    async fn linux_quic_moves_workers_without_a_reorder_buffer_in_both_deployments() {
         let mut config = LocalConfig::default();
         assert!(channel(&config).is_none());
         config.protocol = Protocol::Udp;
@@ -123,7 +122,7 @@ mod tests {
         config.protocol = Protocol::Quic;
         assert_eq!(channel(&config).is_some(), cfg!(target_os = "linux"));
         config.n_nodes = 2;
-        assert!(channel(&config).is_none());
+        assert_eq!(channel(&config).is_some(), cfg!(target_os = "linux"));
         config.n_nodes = 1;
         config.feature = Feature::Concurrent;
         config.enforce_tcp_order = true;

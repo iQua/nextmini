@@ -12,7 +12,7 @@ use nextmini_messages::{
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::flow;
-use crate::node::header::{CONTROL, Header, IPV4, LOSSLESS};
+use crate::node::header::{CONTROL, Header, IPV4, LOSSLESS, MAX_HOPS};
 use crate::node::packet::Packet;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
@@ -318,7 +318,7 @@ impl RoutingTable {
         let header = Header {
             kind,
             path: choice.number as u32,
-            hops: 64,
+            hops: MAX_HOPS,
             source: source as u32,
             destination: destination as u32,
             label: choice.label,

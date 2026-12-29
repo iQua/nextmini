@@ -22,6 +22,7 @@ use super::udp::UdpServer;
 use crate::node::config::{LocalConfig, test_identity, test_signer};
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
+use crate::node::header::MAX_HOPS;
 use crate::node::home::Home;
 use crate::node::packet::Packet;
 use crate::node::processor::{ProcessorHandle, ProcessorMessage};
@@ -310,7 +311,7 @@ async fn max_socks_keeps_listening_while_seventy_flows_wait_for_the_last_node() 
             );
             let mut bytes = [0; 42];
             peer.read_exact(&mut bytes).await.unwrap();
-            assert_eq!((bytes[7], bytes[13], bytes[29]), (7, 63, 2));
+            assert_eq!((bytes[7], bytes[13], bytes[29]), (7, MAX_HOPS - 1, 2));
             pending.push((client, peer));
         }
     })
@@ -1305,7 +1306,7 @@ async fn largest_lossless_frame_crosses_tcp_and_quic_links() {
         assert_eq!(h.label, 321);
         assert_eq!(
             (h.kind, h.path, h.hops, h.source, h.destination),
-            (0x88b5, 41, 64, 2, 1)
+            (0x88b5, 41, MAX_HOPS, 2, 1)
         );
         assert_eq!(got.envelope.scope, TransportScope::Default);
         assert_eq!(got.bytes(), packet.bytes());

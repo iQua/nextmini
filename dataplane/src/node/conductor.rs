@@ -56,6 +56,27 @@ impl Drop for Conductor {
 }
 
 impl Conductor {
+    /// Both launch modes must observe startup failures and conductor panics.
+    pub async fn deploy(
+        config: LocalConfig,
+        interrupt: impl Future<Output = std::io::Result<()>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let node_id = config.node_id;
+        let mut task = tokio::spawn(async move {
+            Self::new(config).await?.run().await;
+            Ok::<_, String>(())
+        });
+        tokio::select! {
+            result = &mut task => result?.map_err(|e| format!("Failed to start Nextmini: {e}"))?,
+            signal = interrupt => {
+                signal?;
+                info!(node_id, "Received Ctrl+C, stopping Nextmini");
+                task.abort();
+            }
+        }
+        Ok(())
+    }
+
     pub async fn new(config: LocalConfig) -> Result<Self, String> {
         // connects the processors with its downstream local interface writers to send packets out
         let (controller_interface, lossless_runtime, reporter, flowstats_reporter) =

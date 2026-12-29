@@ -232,6 +232,10 @@ class Namespace(unittest.TestCase):
         self.finish(process, failure=f"nm{process.pid:x}-1a".encode())
         self.assertEqual(forwarding.read_text().strip(), "0")
 
+    def test_nat_still_requires_a_default_route(self):
+        process = self.start(auto_add_forward_rules=True, auto_add_nat=True)
+        self.finish(process, failure=b"No default IPv4")
+
     def test_shutdown_restores_forwarding_and_preserves_existing_rules(self):
         command("ip", "link", "add", "uplink", "type", "dummy")
         command("ip", "link", "set", "uplink", "up")

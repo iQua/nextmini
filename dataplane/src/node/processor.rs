@@ -1189,7 +1189,7 @@ impl FanoutDispatcherStats {
 }
 
 impl FanoutDispatcher {
-    fn new(scoped_node: ScopedNode, scheduler: SchedulerHandle, capacity: usize) -> Self {
+    fn new(scoped_node: ScopedNode, mut scheduler: SchedulerHandle, capacity: usize) -> Self {
         let (sender, mut receiver) = mpsc::channel(capacity);
         let stats = Arc::new(FanoutDispatcherStats::new(scoped_node));
         let drain_task = tokio::spawn(async move {
@@ -1255,7 +1255,7 @@ struct Processor {
     broadcast_receiver: broadcast::Receiver<ProcessorMessage>,
 
     // the local TUN interface
-    local_interface: Option<Arc<LocalInterfaceHandle>>,
+    local_interface: Option<LocalInterfaceHandle>,
 
     // channel senders for packets in user-space TCP flows
     user_space_senders: AHashMap<FlowId, UserSpaceSender>,
@@ -1413,7 +1413,7 @@ impl Processor {
                 self.schedulers.insert(scoped_node, scheduler);
             }
             ProcessorMessage::ConnectLocalInterface(local_interface) => {
-                self.local_interface = Some(Arc::new(local_interface));
+                self.local_interface = Some(local_interface);
             }
             ProcessorMessage::ConnectUserSpaceSender { flow_id, sender } => {
                 self.user_space_senders.insert(flow_id, sender);
@@ -1517,7 +1517,7 @@ impl Processor {
             if next_hop_id == self.routing_table.local_id {
                 if !run.envelope.lossless
                     && run.flow_id.dst_ip() == self.config.local_address
-                    && let Some(local_interface) = &self.local_interface
+                    && let Some(local_interface) = &mut self.local_interface
                 {
                     if let Some(header) = run.envelope.header
                         && (!self.routing_table.matches_inner(header, run.flow_id)
@@ -1535,7 +1535,7 @@ impl Processor {
                 }
             } else if let Some(scheduler) = self
                 .schedulers
-                .get(&ScopedNode::new(next_hop_id, run.envelope.scope))
+                .get_mut(&ScopedNode::new(next_hop_id, run.envelope.scope))
             {
                 return scheduler.send_run(run);
             }
@@ -1619,7 +1619,7 @@ impl Processor {
             // local TUN delivery: use the destination IP address to distinguish between the TUN interface
             // and user-space TCP clients or servers
             if packet.flow_id.dst_ip() == self.config.local_address {
-                if let Some(ref local_interface) = self.local_interface {
+                if let Some(ref mut local_interface) = self.local_interface {
                     local_interface.write_packet(packet);
                 } else {
                     error!("The local interface has not yet been connected.");
@@ -1653,7 +1653,7 @@ impl Processor {
             let key = ScopedNode::new(next_hop_id, scope);
             if let Some(dispatcher) = self.fanout_dispatchers.get(&key) {
                 dispatcher.send(packet).await;
-            } else if let Some(scheduler) = self.schedulers.get(&key) {
+            } else if let Some(scheduler) = self.schedulers.get_mut(&key) {
                 scheduler.send(packet).await;
             } else {
                 self.drops.add(
@@ -1672,7 +1672,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
-    use crate::node::header::{Header, TEST_HEADER};
+    use crate::node::header::{Header, MAX_HOPS, TEST_HEADER};
     use crate::node::scheduler::sched::SchedulerReaderMessage;
 
     fn base_config(operating_mode: OperatingMode) -> LocalConfig {
@@ -1950,7 +1950,7 @@ mod tests {
         let mut changes = homes.subscribe();
         let mut lane = multicast_processor(config, group, 3, vec![4]).await;
         let (out, mut link) = mpsc::channel(1);
-        let scheduler = SchedulerHandle::new_for_test(out, true);
+        let mut scheduler = SchedulerHandle::new_for_test(out, true);
         scheduler.send(make_multicast_fec_packet(group, 3, 0)).await;
         lane.schedulers
             .insert(ScopedNode::new(4, TransportScope::Tree(3)), scheduler);
@@ -2966,14 +2966,17 @@ mod tests {
         let header = chosen.envelope.header.unwrap();
         assert_eq!(
             (header.path, header.source, header.destination, header.hops),
-            (pinned, 1, 2, 64)
+            (pinned, 1, 2, MAX_HOPS)
         );
         relay.process_packet(chosen).await;
         assert!(b.is_empty());
         let forwarded = take(&mut c);
         assert_eq!(
             forwarded.envelope.header,
-            Some(Header { hops: 63, ..header })
+            Some(Header {
+                hops: MAX_HOPS - 1,
+                ..header
+            })
         );
         last.process_packet(forwarded).await;
         assert_eq!(delivered.try_recv().unwrap().bytes(), packet.bytes());
@@ -3078,14 +3081,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_node_loop_stops_after_64_links() {
+    async fn a_packet_crosses_200_hops() {
+        let original = ip(1, 2);
+        let mut packet = original.clone();
+        let mut node = 1;
+        for next in (3..=201).chain([2]) {
+            let mut relay = worker(node, vec![path(1, &[next])]);
+            let mut output = link(&mut relay, next);
+            relay.process_packet(packet).await;
+            packet = take(&mut output);
+            node = next;
+        }
+        assert_eq!(packet.envelope.header.unwrap().hops, 255 - 199);
+        let mut last = worker(2, vec![path(1, &[2])]);
+        let mut delivered = sink(&mut last, original.flow_id);
+        last.process_packet(packet).await;
+        assert_eq!(delivered.try_recv().unwrap().bytes(), original.bytes());
+    }
+
+    #[tokio::test]
+    async fn two_node_loop_stops_at_the_hop_limit() {
         let mut a = worker(1, vec![path(1, &[3])]);
         let mut b = worker(3, vec![path(1, &[1])]);
         let mut ab = link(&mut a, 3);
         let mut ba = link(&mut b, 1);
         a.process_packet(ip(1, 2)).await;
-        for hops in (1..=64).rev() {
-            let (worker, incoming) = if hops % 2 == 0 {
+        for hops in (1..=MAX_HOPS).rev() {
+            let (worker, incoming) = if hops % 2 == MAX_HOPS % 2 {
                 (&mut b, &mut ab)
             } else {
                 (&mut a, &mut ba)
@@ -3193,6 +3215,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn full_tun_and_scheduler_queues_report_totals_for_packets_and_runs() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let (mut tun, _local) = LocalInterfaceHandle::test_writer();
+        let (tx, _remote) = mpsc::channel(8);
+        let mut scheduler = SchedulerHandle::new_for_test(tx, false);
+        for _ in 0..9 {
+            tun.write_packet(ip(1, 2));
+            scheduler.send(ip(1, 2)).await;
+        }
+        let run = || Run::split(vec![ip(1, 2); 17]).next().unwrap();
+        tun.write_run(run());
+        scheduler.send_run(run());
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tun.write_packet(ip(1, 2));
+        scheduler.send(ip(1, 2)).await;
+        drop(guard);
+        let log = std::io::read_to_string(reader).unwrap();
+        assert_eq!(log.lines().count(), 4, "{log}");
+        assert_eq!(log.matches("drops=19").count(), 2, "{log}");
+        assert!(!log.contains("ERROR"), "{log}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn packet_drop_warnings_are_limited_to_twice_per_second_per_reader_and_worker() {
         let (tx, logs) = mpsc::unbounded_channel();
         let subscriber = tracing_subscriber::fmt()
@@ -3242,7 +3292,7 @@ mod tests {
             multicast_processor(base_config(OperatingMode::Normal), group, 0, vec![4]).await;
         let mut main = link(&mut relay, 4);
         let (tx, stalled) = mpsc::channel(1);
-        let tree = SchedulerHandle::new_for_test(tx, true);
+        let mut tree = SchedulerHandle::new_for_test(tx, true);
         tree.send(make_multicast_fec_packet(group, 0, 0)).await;
         relay
             .schedulers
@@ -3281,7 +3331,7 @@ mod tests {
     async fn lossless_without_runtime_skips_tun_and_user_space_even_for_local_runs() {
         let (tun, output) = LocalInterfaceHandle::test_writer();
         let mut last = worker(2, vec![path(1, &[2])]);
-        last.local_interface = Some(Arc::new(tun));
+        last.local_interface = Some(tun);
         for dst in [[10, 0, 0, 2], [192, 168, 0, 2]] {
             let packet = make_fec_packet(dst.into(), 0);
             let user = sink(&mut last, packet.flow_id);
@@ -3380,7 +3430,7 @@ mod tests {
         use crate::node::network::framing::{RunFinder, write_records};
         let (tun, mut output) = LocalInterfaceHandle::test_writer();
         let mut last = worker(2, vec![path(1, &[2])]);
-        last.local_interface = Some(Arc::new(tun));
+        last.local_interface = Some(tun);
         let packets = [1, 1, 9, 1].map(|src| {
             let mut packet = Packet::build_ipv4_tcp_packet(
                 [10, 0, 0, src].into(),
