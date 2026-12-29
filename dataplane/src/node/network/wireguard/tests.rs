@@ -333,31 +333,76 @@ async fn kernel_wireguard() -> std::io::Result<()> {
     timeout(Duration::from_secs(25), run).await?
 }
 
-#[test]
-fn old_data_cannot_confirm_a_rekey_and_expired_sessions_stop_sending() {
-    let (mut a, mut b) = pair();
-    let empty = || Packet::copy_from(&[][..]);
-    let init = tick(&mut a).pop().unwrap();
-    let reply = take(b.receive(addr(0), None, init));
-    a.start_turn();
-    b.receive(addr(0), None, take(a.receive(addr(0), None, reply)));
-    let late = a.seal(1, empty()).unwrap();
-    MockClock::advance(Duration::from_secs(25));
-    let keepalive = tick(&mut b).pop().unwrap();
-    assert_eq!(keepalive.len(), 32);
-    a.start_turn();
-    let init = a.initiate(1).unwrap();
+fn confirmation(a: &mut Peers, b: &mut Peers, init: Packet) -> Packet {
+    b.start_turn();
     let reply = take(b.receive(addr(1), None, init));
-    b.receive(addr(0), None, late);
-    assert!(b.seal(1, empty()).is_err());
+    a.start_turn();
+    take(a.receive(addr(1), None, reply))
+}
+
+fn connected() -> (Peers, Peers) {
+    let (mut a, mut b) = pair();
+    let init = tick(&mut a).pop().unwrap();
+    let confirm = confirmation(&mut a, &mut b, init);
+    b.receive(addr(1), None, confirm).unwrap();
+    (a, b)
+}
+
+#[test]
+fn losing_a_crossed_response_keeps_the_confirmed_sender() {
+    let (mut a, mut b) = pair();
+    let delayed = tick(&mut a).pop().unwrap();
+    let init = tick(&mut b).pop().unwrap();
+    let confirm = confirmation(&mut b, &mut a, init);
+    a.receive(addr(1), None, confirm).unwrap();
+    let _lost = take(b.receive(addr(1), None, delayed));
+    for _ in 0..6 {
+        MockClock::advance(Duration::from_secs(25));
+        b.receive(addr(1), None, tick(&mut a).pop().unwrap())
+            .unwrap();
+        let data = b.seal(1, Packet::default()).unwrap();
+        a.receive(addr(1), None, data).unwrap();
+    }
+}
+
+#[test]
+fn a_timer_rekey_keeps_sending_until_confirmation_and_expires_in_time() {
+    let (mut a, mut b) = connected();
+    MockClock::advance(Duration::from_secs(25));
+    assert_eq!(tick(&mut a)[0].len(), 32);
+    a.seal(1, Packet::copy_from(&[1][..])).unwrap();
+    a.receive(addr(1), None, tick(&mut b).pop().unwrap())
+        .unwrap();
+    MockClock::advance(Duration::from_secs(95));
+    let init = tick(&mut a).pop().unwrap();
+    let reply = take(b.receive(addr(1), None, init));
+    let old = b.seal(1, Packet::default()).unwrap();
+    a.receive(addr(1), None, old).unwrap();
     a.start_turn();
     let confirm = take(a.receive(addr(1), None, reply));
-    b.receive(addr(1), None, confirm);
-    assert!(b.seal(1, empty()).is_ok());
+    b.receive(addr(1), None, confirm).unwrap();
+    assert!(b.seal(1, Packet::default()).is_ok());
     MockClock::advance(Duration::from_secs(181));
     assert_eq!(tick(&mut b)[0][0], 1);
     assert!(!b.peers[&1].confirmed);
-    assert!(b.seal(1, empty()).is_err());
+    assert!(b.seal(1, Packet::default()).is_err());
+}
+
+#[test]
+fn old_data_cannot_confirm_the_replacement_when_the_ring_wraps() {
+    let (mut a, mut b) = connected();
+    let mut held = vec![];
+    for n in 1..=8 {
+        MockClock::advance(Duration::from_secs(1));
+        a.start_turn();
+        let init = a.initiate(1).unwrap();
+        held.push(confirmation(&mut a, &mut b, init));
+        assert_eq!(b.seal(1, Packet::default()).is_ok(), n < 8);
+    }
+    b.receive(addr(1), None, held.remove(0)).unwrap();
+    assert!(b.seal(1, Packet::default()).is_err());
+    b.receive(addr(1), None, held.pop().unwrap()).unwrap();
+    assert!(b.seal(1, Packet::default()).is_ok());
 }
 
 #[tokio::test]
