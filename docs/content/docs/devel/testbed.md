@@ -68,6 +68,16 @@ or replace `Nextmini` with `Headscale`. A separate Nextmini test starts a
 fresh client and checks its identity, single-use key and logout in a
 disposable PostgreSQL database.
 
+Pull requests use the pinned clients. The **Tailscale stable** workflow runs
+the tailnet tests every Tuesday with the latest release from Tailscale's
+stable feed. You can also start it from the Actions tab. A failure appears
+in that workflow and does not block pull requests. To repeat a run locally,
+replace 1.106.6 with the version printed in the workflow log.
+
+```bash
+TESTBED_TAILSCALE_VERSION=1.106.6 ./testbed/run e2e -k test_tailnet -v
+```
+
 A separate `derper` 1.104.7 process provides the only relay and STUN server.
 Both control servers send clients the SHA-256 hash of the relay's self-signed
 certificate. The relay checks each new connection with the selected server

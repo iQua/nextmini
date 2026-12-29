@@ -1,0 +1,26 @@
+name: Tailscale stable
+
+on:
+  schedule:
+    - cron: "37 6 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tailscale-stable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run the tailnet tests with the latest stable clients
+        shell: bash
+        run: |
+          # The Docker stable tag can lag behind the release feed.
+          version=$(curl -fsSL 'https://pkgs.tailscale.com/stable/?mode=json' |
+            jq -er '.ContainersVersion | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))')
+          echo "Testing Tailscale $version"
+          TESTBED_TAILSCALE_VERSION="$version" ./testbed/run e2e -k test_tailnet -v
