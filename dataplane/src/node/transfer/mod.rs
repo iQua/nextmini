@@ -410,13 +410,20 @@ where
                 up.alive(tree.send(record)).await?;
             }
             let Some(next) = up.read(&mut tree, &mut read, open).await? else {
-                return Ok(());
+                break;
             };
             if next.block == u32::MAX && !next.bytes.is_empty() {
                 return Err(ErrorKind::InvalidData.into());
             }
             record = next;
         }
+        // Repairs can still arrive. TCP discards an answer in flight when a
+        // socket closes on unread data. Let the writer send its last answers
+        // and end, and read on until the parent has them and ends the stream.
+        drop((up, answers, tree));
+        let mut sink = tokio::io::sink();
+        let _ = timeout(options.silence, tokio::io::copy(&mut read, &mut sink)).await;
+        return Ok(());
     }
     let mut data = (!open.group()).then_some(first);
     tree.local = sink.is_some();

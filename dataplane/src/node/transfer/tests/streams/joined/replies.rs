@@ -1,0 +1,105 @@
+use super::*;
+
+#[tokio::test(start_paused = true)]
+async fn a_false_here_or_a_failed_write_ends_only_its_own_hop_at_once() {
+    let mut open = group_opening();
+    open.trees = 37;
+    assert!(open.total > open.flight());
+    let opts = Options {
+        quic: true,
+        ..Default::default()
+    };
+    let (one, mut lies) = pipe(1 << 20);
+    let (two, mut good) = pipe(1024);
+    let (three, (_, _write)) = pipe(1024); // The third stops reading.
+    let next = [(peer(2), one), (peer(3), two), (peer(4), three)];
+    let mut tree = transfer::Tree::new(open, next.into(), opts, None);
+    tree.ready.extend([(2, 0), (3, 1), (4, 2)]);
+    tree.start(open);
+    let lie = Answer::Here(2, open.total);
+    lie.write(&mut lies.1).await.unwrap();
+    let actor = Actor::new(3);
+    let _done = actor.register(open.key, open.total, sink()).await.unwrap();
+    let got = Opening::read(&mut good.0, SECOND).await.unwrap();
+    tokio::spawn(actor.receive(got, good, opts));
+    let start = Instant::now();
+    for (block, bytes) in (0..).zip(synthetic(open)) {
+        let mut record = data(block, 0, b"");
+        record.bytes = bytes;
+        tree.send(record).await.unwrap();
+    }
+    tree.finish().await.unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(tree.done, BTreeSet::from([3]));
+}
+
+/// The parent's small window keeps the final answer in the child's kernel,
+/// behind a report that the parent has not read, while more repairs arrive.
+#[tokio::test]
+async fn a_leaf_and_a_relay_deliver_their_final_answer_while_repairs_still_arrive() {
+    for relay in [false, true] {
+        let mut open = coded();
+        open.total = 8 << 14;
+        let opts = Options::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let parent = TcpStream::connect(listener.local_addr().unwrap());
+        let (parent, child) = (parent.await.unwrap(), listener.accept().await.unwrap().0);
+        let (small, large) = (
+            socket2::SockRef::from(&parent),
+            socket2::SockRef::from(&child),
+        );
+        small.set_recv_buffer_size(1 << 15).unwrap();
+        large.set_send_buffer_size(1 << 18).unwrap();
+        link::arm(&child).unwrap();
+        let (mut parent, child) = (link::tcp(parent), link::tcp(child));
+        let actor = Actor::new(2);
+        let done = actor.register(open.key, open.total, sink()).await.unwrap();
+        let node = if relay {
+            let (next, mut leaf) = pipe(1 << 18);
+            let next = std::future::ready(Ok(to(2, next)));
+            tokio::spawn(async move {
+                let open = Opening::read(&mut leaf.0, SECOND).await.unwrap();
+                actor.receive(open, leaf, opts).await
+            });
+            tokio::spawn(transfer::forward(3, open, child, next, opts, None))
+        } else {
+            tokio::spawn(actor.receive(open, child, opts))
+        };
+        admitted(std::slice::from_mut(&mut parent), open).await;
+        put(&mut parent, data_mark(1)).await;
+        for i in 0..2 * open.blocks() {
+            put(&mut parent, data(i / 2, i % 2, b"abcd")).await;
+        }
+        done.await.unwrap().unwrap(); // Before any answer has been read.
+        // More than the sockets hold, so the child reads them or is gone.
+        let repair = [&data(0, 2, b"more").prefix()[..], b"more"].concat();
+        let _ = parent.1.write_all(&repair.repeat(1 << 20)).await;
+        let missing = Answer::Missing(2, 1, (0..open.blocks()).map(|b| (b, 2)).collect());
+        assert_eq!(read_answer(&mut parent, open).await, missing);
+        assert_eq!(read_answer(&mut parent, open).await, Answer::Done(2));
+        parent.1.shutdown().await.unwrap();
+        timeout(SECOND, node).await.unwrap().unwrap().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parent_that_never_ends_the_stream_holds_a_finished_receiver_only_until_silence() {
+    let mut open = coded();
+    open.total = 8;
+    let actor = Actor::new(2);
+    let done = actor.register(open.key, open.total, sink()).await.unwrap();
+    let ((mut read, mut write), child) = pipe(128);
+    let start = Instant::now();
+    let node = tokio::spawn(actor.receive(open, child, Options::default()));
+    for (block, symbol) in [(u32::MAX, 0), (0, 0), (0, 1), (0, 2)] {
+        let record = data(block, symbol, b"\0\0\0\x02");
+        record.write(&mut write).await.unwrap();
+    }
+    done.await.unwrap().unwrap();
+    for answer in [Answer::Ready(2), Answer::Done(2)] {
+        assert_eq!(Answer::read(&mut read, open).await.unwrap(), answer);
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    node.await.unwrap().unwrap();
+    assert_eq!(start.elapsed(), Options::default().silence);
+}

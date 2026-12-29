@@ -70,7 +70,7 @@ impl Hop {
         events: mpsc::Sender<Event>,
     ) -> Self {
         let (records, mut queue) = mpsc::channel::<Record>(opts.queue_records);
-        let (close, mut end) = oneshot::channel();
+        let (close, end) = oneshot::channel();
         let (here, mut progress) = watch::channel(0u64);
         let peer = target.id;
         let failed = events.clone();
@@ -171,22 +171,11 @@ impl Hop {
             };
             // Dropping a hop interrupts even a blocked write. Only a validated
             // Done lets the writer disarm the reset and send FIN.
-            let complete = tokio::select! {
-                done = &mut end => done.is_ok(),
-                Err(_) = send => {
-                    // Another tree can finish the object. The peer may stop
-                    // reading repairs before its Done reaches our reader.
-                    queue.close();
-                    if open.striped() && let Ok(done) = timeout(opts.silence, end).await {
-                        done.is_ok()
-                    } else {
-                        let _ = failed.send((slot, None)).await;
-                        false
-                    }
-                }
-            };
-            if complete {
-                let _ = timeout(opts.silence, write.shutdown()).await;
+            tokio::select! {
+                done = end => if done.is_ok() {
+                    let _ = timeout(opts.silence, write.shutdown()).await;
+                },
+                Err(_) = send => { let _ = failed.send((slot, None)).await; }
             }
             flush(sent);
         });
