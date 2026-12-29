@@ -42,7 +42,7 @@ Please cite the [Nextmini paper](https://iqua.ece.toronto.edu/papers/nextmini.pd
 @inproceedings{zhang2026nextmini,
   author    = {Xindan Zhang and Shengwen Chang and Baochun Li},
   title     = {{Nextmini: A New Research Testbed for Network Emulation and Experimentation}},
-  booktitle = {Proceedings of the IEEE Conference on Computer Communications (INFOCOM)},
+  booktitle = {Proceedings of the IEEE International Conference on Computer Communications (INFOCOM)},
   address   = {Tokyo, Japan},
   month     = may,
   year      = {2026}
