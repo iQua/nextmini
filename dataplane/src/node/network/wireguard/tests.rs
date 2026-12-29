@@ -349,6 +349,39 @@ fn connected() -> (Peers, Peers) {
 }
 
 #[test]
+fn only_an_unchanged_hint_preserves_the_learned_endpoint() {
+    let (mut a, mut b) = connected();
+    a.install(1, b.public, Some(addr(0)), vec![REMOTE]);
+    assert_eq!(a.peers[&1].endpoint(), Some(addr(1)));
+    a.install(1, b.public, Some(addr(2)), vec![REMOTE]);
+    assert_eq!(a.peers[&1].endpoint(), Some(addr(2)));
+    b.install(1, a.public, None, vec![LOCAL]);
+    assert_eq!(b.peers[&1].endpoint(), None);
+}
+
+#[test]
+fn failed_rekey_falls_back_to_the_direct_hint() {
+    let (mut a, _) = connected();
+    a.start_turn();
+    a.initiate(1).unwrap();
+    MockClock::advance(Duration::from_secs(90));
+    assert!(tick(&mut a).is_empty());
+    assert_eq!(a.peers[&1].endpoint(), Some(addr(0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_relay_stays_idle_until_needed() {
+    let (mut a, b) = pair();
+    a.install(1, b.public, None, vec![REMOTE]);
+    a.initiate(1).unwrap();
+    MockClock::advance(Duration::from_secs(90));
+    assert!(tick(&mut a).is_empty());
+    assert!(a.peers[&1].tunnel.is_none());
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(tick(&mut a).is_empty());
+}
+
+#[test]
 fn losing_a_crossed_response_keeps_the_confirmed_sender() {
     let (mut a, mut b) = pair();
     let delayed = tick(&mut a).pop().unwrap();

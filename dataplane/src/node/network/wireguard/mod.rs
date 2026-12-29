@@ -96,7 +96,7 @@ impl Peers {
             };
             self.indices.retain(|_, (owner, _)| *owner != id);
         }
-        if hint.is_none() {
+        if peer.hint != hint {
             peer.learned = None;
         }
         peer.hint = hint;
@@ -164,8 +164,13 @@ impl Peers {
                 }
                 Ok(Some(packet)) if p.confirmed => send(id, packet.into()),
                 Err(WireGuardError::ConnectionExpired) => {
-                    p.retry = Some(now + Duration::from_secs(30));
-                    self.tunnel(id).reset();
+                    p.learned = None;
+                    if p.hint.is_some() {
+                        p.retry = Some(now + Duration::from_secs(30));
+                        self.tunnel(id).reset();
+                    } else {
+                        p.tunnel = None;
+                    }
                 }
                 _ => {}
             }
