@@ -69,8 +69,26 @@ impl Opening {
         Ok(hops)
     }
 
+    // One denotes uncoded data. The otherwise out-of-range value keeps K=1
+    // FEC distinct from a plain transfer or a Cloudcast stripe.
+    pub fn k(self) -> u32 {
+        if self.symbols == u16::MAX {
+            1
+        } else {
+            self.symbols.into()
+        }
+    }
+
+    pub fn record_size(self) -> u32 {
+        self.block_size.div_ceil(self.k())
+    }
+
+    pub fn flight(self) -> u64 {
+        super::flight(self.record_size()).min((4 << 20) / u64::from(self.trees))
+    }
+
     pub fn check(self) -> io::Result<()> {
-        let symbols = u32::from(self.symbols);
+        let symbols = self.k();
         if self.header.kind != CONTROL
             || self.header.hops == 0
             || !(1..=MAX_WIRE_ID).contains(&(self.header.path as usize))
@@ -82,7 +100,7 @@ impl Opening {
             || self.total.div_ceil(u64::from(self.block_size)) > u64::from(END_ROUND)
             || !(1..=MAX_RAPTORQ_SOURCE_SYMBOLS).contains(&symbols)
             || symbols > self.block_size
-            || (symbols > 1 && self.block_size.div_ceil(symbols) > u16::MAX as u32)
+            || (self.symbols > 1 && self.record_size() > u16::MAX as u32)
             || !(1..=256).contains(&self.trees)
         {
             return Err(InvalidData.into());
@@ -155,32 +173,39 @@ impl Record {
     }
 
     pub async fn read(r: &mut (impl AsyncRead + Unpin), open: Opening) -> io::Result<Self> {
+        let (block, symbol, mut bytes) = Self::head(r, open).await?;
+        r.read_exact(&mut bytes).await?;
+        Self::finish(block, symbol, bytes)
+    }
+
+    pub async fn head(
+        r: &mut (impl AsyncRead + Unpin),
+        open: Opening,
+    ) -> io::Result<(u32, u32, Vec<u8>)> {
         let mut prefix = [0; 12];
         r.read_exact(&mut prefix).await?;
         let mut fields = &prefix[..];
         let (block, symbol, len) = (fields.get_u32(), fields.get_u32(), fields.get_u32());
         let valid = if block == END_ROUND {
-            if open.symbols > 1 {
-                len == 0
-            } else {
-                open.group()
+            (open.symbols > 1 && len == 0)
+                || (open.group()
                     && symbol == 0
                     && len.is_multiple_of(4)
-                    && (1..=super::MAX_RECEIVERS as u32).contains(&(len / 4))
-            }
+                    && (1..=super::MAX_RECEIVERS as u32).contains(&(len / 4)))
         } else if block >= open.blocks() {
             false
         } else if open.symbols == 1 {
             symbol == 0 && len as usize == open.block_len(block)
         } else {
-            symbol <= MAX_RAPTORQ_SYMBOL_ID
-                && len == open.block_size.div_ceil(u32::from(open.symbols))
+            symbol <= MAX_RAPTORQ_SYMBOL_ID && len == open.record_size()
         };
         if !valid {
             return Err(InvalidData.into());
         }
-        let mut bytes = vec![0; len as usize];
-        r.read_exact(&mut bytes).await?;
+        Ok((block, symbol, vec![0; len as usize]))
+    }
+
+    pub fn finish(block: u32, symbol: u32, bytes: Vec<u8>) -> io::Result<Self> {
         if block == END_ROUND {
             let (ids, _) = bytes.as_chunks::<4>();
             let max = (MAX_WIRE_ID as u32).to_be_bytes();
@@ -195,7 +220,7 @@ impl Record {
         })
     }
 
-    fn prefix(&self) -> [u8; 12] {
+    pub fn prefix(&self) -> [u8; 12] {
         let mut prefix = [0; 12];
         let mut dst = &mut prefix[..];
         dst.put_u32(self.block);
@@ -259,7 +284,7 @@ impl Answer {
                     let block = r.read_u32().await?;
                     let missing = r.read_u32().await?;
                     if block >= open.blocks()
-                        || !(1..=u32::from(open.symbols)).contains(&missing)
+                        || !(1..=open.k()).contains(&missing)
                         || pairs.last().is_some_and(|&(last, _)| last >= block)
                     {
                         return Err(InvalidData.into());

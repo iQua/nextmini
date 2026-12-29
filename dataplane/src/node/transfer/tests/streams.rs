@@ -1226,3 +1226,79 @@ async fn cancelling_while_a_branch_is_still_waiting_keeps_confirmed_names() {
     stop.send(()).unwrap();
     assert_eq!(task.await.unwrap().unwrap(), outcome(&[2], &[3]));
 }
+
+#[tokio::test(start_paused = true)]
+async fn even_one_large_cloudcast_stripe_obeys_its_quic_share() {
+    let mut open = group_opening();
+    open.total = 3 << 20;
+    open.block_size = 2 << 20;
+    open.trees = 4;
+    let opts = Options {
+        quic: true,
+        ..Default::default()
+    };
+    let (link, (mut read, mut write)) = pipe(64 << 10);
+    let mut tree = transfer::Tree::new(open, to(2, link), opts, None);
+    tree.ready.insert(2, 0);
+    tree.start(open);
+    let send = Record {
+        block: 0,
+        symbol: 0,
+        bytes: vec![0x5a; 2 << 20].into(),
+    };
+    tree.send(send).await.unwrap();
+    Opening::read(&mut read, SECOND).await.unwrap();
+    assert!(Record::read(&mut read, open).await.unwrap().includes(2));
+    let mut buf = vec![0; 1 << 20];
+    let mut prefix = [0; 12];
+    read.read_exact(&mut prefix).await.unwrap();
+    read.read_exact(&mut buf).await.unwrap();
+    assert!(buf.iter().all(|b| *b == 0x5a));
+    assert!(timeout(SECOND, read.read_u8()).await.is_err());
+    Answer::Here(2, 1 << 20).write(&mut write).await.unwrap();
+    buf.fill(0);
+    read.read_exact(&mut buf).await.unwrap();
+    assert!(buf.iter().all(|b| *b == 0x5a));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_coded_writer_counts_tail_padding_and_repairs_beyond_the_object_length() {
+    let mut open = group_opening();
+    open.total = 1;
+    open.block_size = 128 << 10;
+    open.symbols = 16;
+    open.trees = 37;
+    for quic in [false, true] {
+        let opts = Options {
+            quic,
+            ..Default::default()
+        };
+        let (link, (mut read, mut write)) = pipe(64 << 10);
+        let mut tree = transfer::Tree::new(open, to(2, link), opts, None);
+        tree.ready.insert(2, 0);
+        tree.start(open);
+        Opening::read(&mut read, SECOND).await.unwrap();
+        assert!(Record::read(&mut read, open).await.unwrap().includes(2));
+        for symbol in 0..20 {
+            let r = Record {
+                block: 0,
+                symbol,
+                bytes: vec![0; 8192].into(),
+            };
+            tree.send(r.clone()).await.unwrap();
+            assert_eq!(
+                timeout(SECOND, Record::read(&mut read, open))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                r
+            );
+            if symbol % 4 == 3 {
+                Answer::Here(2, u64::from(symbol + 1) * 8192)
+                    .write(&mut write)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+}

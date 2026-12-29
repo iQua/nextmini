@@ -261,7 +261,7 @@ impl Upstream {
             node,
             bytes: 0,
             quarter: if opts.quic {
-                flight(open.block_size) / 4
+                open.flight() / 4
             } else {
                 u64::MAX
             },
@@ -274,9 +274,9 @@ impl Upstream {
         report(&self.answers, Answer::Here(self.node, self.bytes))
     }
 
-    fn received(&mut self, record: &Record) -> io::Result<()> {
+    fn received(&mut self, size: usize) -> io::Result<()> {
         let before = self.bytes;
-        self.bytes += record.bytes.len() as u64;
+        self.bytes += size as u64;
         if self.bytes / self.quarter != before / self.quarter {
             self.here()?;
         }
@@ -289,9 +289,46 @@ impl Upstream {
         read: &mut (impl AsyncRead + Unpin),
         open: Opening,
     ) -> io::Result<Option<Record>> {
-        self.alive(tree.serve(Record::read(read, open)))
+        let limit = if self.quarter == u64::MAX {
+            u64::MAX
+        } else {
+            open.flight()
+        };
+        if u64::from(open.record_size()) <= limit {
+            let record = self
+                .alive(tree.serve(Record::read(read, open)))
+                .await?
+                .transpose()?;
+            if let Some(r) = &record
+                && r.block != u32::MAX
+            {
+                self.received(r.bytes.len())?;
+            }
+            return Ok(record);
+        }
+        // Large stripes still occupy one queue entry. Acknowledge each
+        // window inside the record so its writer can send the rest.
+        let Some((block, symbol, mut bytes)) = self
+            .alive(tree.serve(Record::head(read, open)))
             .await?
-            .transpose()
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        for chunk in bytes.chunks_mut(limit as usize) {
+            if self
+                .alive(tree.serve(tokio::io::AsyncReadExt::read_exact(read, chunk)))
+                .await?
+                .transpose()?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            if block != u32::MAX {
+                self.received(chunk.len())?;
+            }
+        }
+        Record::finish(block, symbol, bytes).map(Some)
     }
 
     async fn alive<T>(&mut self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
@@ -362,7 +399,6 @@ where
         if record.block != block {
             return Err(ErrorKind::InvalidData.into());
         }
-        up.received(&record)?;
         if let Some(reg) = &mut sink {
             let last = block + 1 == open.blocks();
             let result = reg

@@ -285,3 +285,69 @@ fn a_group_opening_is_checked_against_the_installed_tree_and_directory() {
 }
 
 mod streams;
+
+#[tokio::test]
+async fn a_coded_group_stream_distinguishes_admission_from_a_round_mark() {
+    let mut open = opening(150_000, 131_070);
+    open.header.path = nextmini_messages::FIRST_TREE_PATH as u32;
+    open.symbols = 2;
+    open.trees = 37;
+    open.check().unwrap();
+    for (symbol, bytes, ok) in [
+        (0, vec![0, 0, 0, 2, 0, 0, 0, 3], true),
+        (1, vec![], true),
+        (0, vec![0, 0, 0, 3, 0, 0, 0, 2], false),
+        (2, vec![0, 0, 0, 2], false),
+        (0, vec![1, 2, 3], false),
+    ] {
+        let mut wire = vec![];
+        let record = Record {
+            block: u32::MAX,
+            symbol,
+            bytes: bytes.into(),
+        };
+        record.write(&mut wire).await.unwrap();
+        let result = Record::read(&mut wire.as_slice(), open).await;
+        assert_eq!(result.is_ok(), ok, "{record:?}");
+        if ok {
+            assert_eq!(result.unwrap(), record);
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_tree_has_its_own_share_of_quic_credit() {
+    let mut open = opening(32 << 20, 128 << 10);
+    open.symbols = 16;
+    open.trees = 37;
+    let up = super::Upstream::new(
+        2,
+        open,
+        tokio::io::sink(),
+        super::Options {
+            quic: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(up.quarter, (4 << 20) / 37 / 4);
+}
+
+#[tokio::test]
+async fn one_source_symbol_can_have_a_repair_and_a_plain_block_cannot() {
+    let mut open = opening(6, 6);
+    let mut wire = vec![];
+    Record {
+        block: 0,
+        symbol: 1,
+        bytes: Bytes::from_static(b"repair"),
+    }
+    .write(&mut wire)
+    .await
+    .unwrap();
+    assert!(Record::read(&mut wire.as_slice(), open).await.is_err());
+    open.symbols = u16::MAX;
+    assert!(open.check().is_ok());
+    assert!(Record::read(&mut wire.as_slice(), open).await.is_ok());
+    open.block_size = 65536;
+    assert!(open.check().is_err());
+}

@@ -95,11 +95,7 @@ impl Hop {
                     Record::write_many(&[names], &mut write).await?;
                     write.flush().await?;
                 }
-                let limit = if opts.quic {
-                    super::flight(open.block_size)
-                } else {
-                    open.total
-                };
+                let limit = if opts.quic { open.flight() } else { u64::MAX };
                 let mut read = 0;
                 let mut pacing = target.pacing.map(TokenBucket::new);
                 // Never combine grants or save up records for a later burst.
@@ -113,23 +109,13 @@ impl Hop {
                     // Send the records that fit now. If the next full block
                     // would not fit, check that record (possibly a short tail)
                     // against Here on its own.
-                    let room = (read + limit - sent) / u64::from(open.block_size);
+                    let room = (read + limit - sent) / u64::from(open.record_size());
                     let take = room.clamp(1, depth as u64) as usize;
                     batch.clear();
                     if queue.recv_many(&mut batch, take).await == 0 {
                         break;
                     }
                     let size = batch.iter().map(|r| r.bytes.len()).sum::<usize>();
-                    let end = sent + size as u64;
-                    if end > read + limit {
-                        read = *progress
-                            .wait_for(|n| end <= n + limit)
-                            .await
-                            .map_err(io::Error::other)?;
-                        if read > sent {
-                            return Err(ErrorKind::InvalidData.into());
-                        }
-                    }
                     if let Some(bucket) = &mut pacing {
                         bucket.wait_for_record(size).await?;
                     }
@@ -140,8 +126,35 @@ impl Hop {
                             .map_err(|_| ErrorKind::BrokenPipe)?;
                         ready.await.map_err(io::Error::other)?;
                     }
-                    Record::write_many(&batch, &mut write).await?;
-                    sent = end;
+                    let split = size as u64 > limit;
+                    if split {
+                        write.write_all(&batch[0].prefix()).await?;
+                    }
+                    let mut offset = 0;
+                    loop {
+                        let n = (size - offset).min(limit as usize);
+                        let end = sent + n as u64;
+                        if end > read + limit {
+                            read = *progress
+                                .wait_for(|n| *n >= end - limit)
+                                .await
+                                .map_err(io::Error::other)?;
+                            if read > sent {
+                                return Err(ErrorKind::InvalidData.into());
+                            }
+                        }
+                        if split {
+                            write.write_all(&batch[0].bytes[offset..offset + n]).await?;
+                            write.flush().await?;
+                        } else {
+                            Record::write_many(&batch, &mut write).await?;
+                        }
+                        sent = end;
+                        offset += n;
+                        if offset == size {
+                            break;
+                        }
+                    }
                     if target.metrics.is_some() && last.elapsed() >= Duration::from_secs(1) {
                         flush(sent);
                         last = Instant::now();
@@ -165,7 +178,10 @@ impl Hop {
         let reader = tokio::spawn(async move {
             while let Ok(Ok(answer)) = timeout(opts.silence, Answer::read(&mut read, open)).await {
                 if let Answer::Here(node, bytes) = answer {
-                    if node != peer || bytes > open.total || bytes < *here.borrow() {
+                    if node != peer
+                        || (open.symbols == 1 && bytes > open.total)
+                        || bytes < *here.borrow()
+                    {
                         break;
                     }
                     here.send_replace(bytes);
