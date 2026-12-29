@@ -11,7 +11,7 @@ use rtnetlink::{
 };
 use tokio::time::timeout;
 use tokio::time::{Duration, sleep};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Debug)]
 pub enum NetworkError {
@@ -195,7 +195,11 @@ impl RunNetwork {
             .add(index, ip.into(), subnet)
             .execute()
             .await?;
-        self.bring_up(index).await?;
+        // Pin a local unicast MAC so adding ports keeps existing ARP entries valid.
+        let mut mac = vec![0x02, 0x00];
+        mac.extend(index.to_be_bytes());
+        let bridge = LinkUnspec::new_with_index(index).address(mac).up().build();
+        self.handle.link().set(bridge).execute().await?;
         Ok(index)
     }
 
@@ -328,13 +332,20 @@ impl RunNetwork {
     pub(super) fn add_forward_rules(
         &mut self,
         bridge: &str,
-        outbound: &str,
+        outbound: Option<&str>,
     ) -> Result<(), NetworkError> {
         self.add_rule(
             "filter",
             "FORWARD",
             &["-i", bridge, "-o", bridge, "-j", "ACCEPT"],
         )?;
+        let Some(outbound) = outbound else {
+            warn!(
+                bridge,
+                "No default IPv4 route, forwarding only within the bridge"
+            );
+            return Ok(());
+        };
         self.add_rule(
             "filter",
             "FORWARD",
@@ -389,19 +400,20 @@ impl RunNetwork {
     }
 }
 
-pub(super) fn outbound_interface() -> Result<String, NetworkError> {
+pub(super) fn outbound_interface() -> Result<Option<String>, NetworkError> {
     let output = Command::new("ip")
         .args(["-4", "route", "show", "default"])
         .output()?;
-    let route = String::from_utf8_lossy(&output.stdout);
-    route
+    if !output.status.success() {
+        return Err(NetworkError::OperationError(
+            "Could not query the default IPv4 route".into(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
         .skip_while(|word| *word != "dev")
         .nth(1)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            NetworkError::OperationError("No default IPv4 interface for forwarding or NAT".into())
-        })
+        .map(str::to_owned))
 }
 
 impl RunNetwork {

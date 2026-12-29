@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::error::Error;
+use std::io;
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
@@ -188,9 +190,6 @@ impl NamespaceManager {
                     return Ok(());
                 }
                 signals.remove(Signal::SIGCHLD);
-                let mut child_signal = SigSet::empty();
-                child_signal.add(Signal::SIGCHLD);
-                child_signal.thread_unblock()?;
                 self.supervise(launcher, signals)
             }
         }
@@ -200,16 +199,11 @@ impl NamespaceManager {
         let rt = runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let fd = SignalFd::with_flags(&signals, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
         let (shutdown, mut network) = {
             let _guard = rt.enter();
-            // SAFETY: SignalFd owns one descriptor for the lifetime of this registration.
-            (
-                unsafe { AsyncFd::register(fd)? },
-                RunNetwork::new(launcher)?,
-            )
+            (signal_fd(signals)?, RunNetwork::new(launcher)?)
         };
-        let mut children = Vec::new();
+        let mut children = HashMap::new();
         let result = self.spawn_nodes(&rt, launcher, &shutdown, &mut network, &mut children);
         rt.block_on(async {
             stop_children(children).await;
@@ -224,7 +218,7 @@ impl NamespaceManager {
         launcher: Pid,
         shutdown: &AsyncFd<SignalFd>,
         network: &mut RunNetwork,
-        children: &mut Vec<Pid>,
+        children: &mut HashMap<Pid, usize>,
     ) -> Result<(), Box<dyn Error>> {
         const SHARD_SIZE: u32 = 1 << (32 - BRIDGE_SHARD_SUBNET);
         const MAX_NODES: u32 = SHARD_SIZE - BRIDGE_NODE_OFFSET - 2;
@@ -244,7 +238,13 @@ impl NamespaceManager {
         let outbound = if self.config.auto_add_forward_rules || self.config.auto_add_nat {
             outbound_interface()?
         } else {
-            String::new()
+            None
+        };
+        let outbound = outbound.as_deref();
+        let nat = if self.config.auto_add_nat {
+            Some(outbound.ok_or("No default IPv4 interface for NAT")?)
+        } else {
+            None
         };
         let prefix = format!("nm{:x}-", launcher.as_raw());
         let base = if self.config.bridge_name == "isobr0" {
@@ -284,11 +284,13 @@ impl NamespaceManager {
                             network.enable_forwarding()?;
                         }
                         if self.config.auto_add_forward_rules {
-                            network.add_forward_rules(&name, &outbound)?;
+                            network.add_forward_rules(&name, outbound)?;
                         }
-                        if shard == 0 && self.config.auto_add_nat {
+                        if shard == 0
+                            && let Some(interface) = nat
+                        {
                             let cidr = self.namespace_subnet_cidr().ok_or("Invalid NAT subnet")?;
-                            network.add_nat(&cidr, &outbound)?;
+                            network.add_nat(&cidr, interface)?;
                         }
                         bridge = Some(index);
                         index
@@ -316,13 +318,13 @@ impl NamespaceManager {
             };
 
             let mut config = self.config.clone();
-            // Preserve n_nodes so each child keeps the namespace worker layout.
             config.node_id = self
                 .config
                 .node_id_offset
                 .checked_add(idx + 1)
                 .ok_or("Node ID overflow")?;
             config.subnet = BRIDGE_SHARD_SUBNET;
+            let node_id = config.node_id;
             let (read_fd, write_fd) = unistd::pipe()?;
             let child = spawn_child(ChildProcessArgs {
                 config,
@@ -331,7 +333,7 @@ impl NamespaceManager {
                 handshake_fd: write_fd,
                 bridge_ip: bridge_ip.to_string(),
             })?;
-            children.push(child);
+            children.insert(child, node_id);
             rt.block_on(network.join_veth_to_ns(peer, child.as_raw() as u32))?;
 
             let ready = rt.block_on(async {
@@ -348,8 +350,16 @@ impl NamespaceManager {
             }
             position += 1;
         }
-        let _ready = rt.block_on(shutdown.readable())?;
-        Ok(())
+        rt.block_on(async {
+            tokio::select! {
+                biased;
+                result = shutdown.readable() => result.map(drop).map_err(Into::into),
+                result = wait_for_children(children, true) => {
+                    result?;
+                    Err("All namespace nodes exited".into())
+                }
+            }
+        })
     }
 
     async fn wait_for_node(
@@ -387,11 +397,12 @@ fn spawn_child(args: ChildProcessArgs) -> nix::Result<Pid> {
         // Close the race where the supervisor dies just before prctl.
         if prctl::set_pdeathsig(Signal::SIGKILL).is_err()
             || unistd::getppid() != supervisor
-            || SigSet::empty().thread_set_mask().is_err()
+            || SigSet::from(Signal::SIGINT).thread_set_mask().is_err()
         {
             return 1;
         }
-        child_process(args.take().expect("clone callback runs once"))
+        // Returning from clone ends only this thread. Open QUIC flows can keep others alive.
+        std::process::exit(child_process(args.take().expect("clone callback runs once")) as i32)
     });
     let mut stack = MmapStack::new(STACK_SIZE)?;
     // SAFETY: the supervisor is single-threaded and outside the Tokio runtime.
@@ -406,28 +417,52 @@ fn spawn_child(args: ChildProcessArgs) -> nix::Result<Pid> {
     }
 }
 
-async fn stop_children(mut children: Vec<Pid>) {
-    let mut exited = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
-    for pid in &children {
-        let _ = kill(*pid, Signal::SIGTERM);
-    }
-    if let Some(ref mut exited) = exited {
-        let _ = timeout(Duration::from_secs(2), async {
-            loop {
-                children.retain(|pid| {
-                    !matches!(
-                        waitpid(*pid, Some(WaitPidFlag::WNOHANG)),
-                        Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(Errno::ECHILD)
-                    )
-                });
-                if children.is_empty() || exited.recv().await.is_none() {
-                    break;
+// Cloned processes inherit Tokio's signal pipe. A different process can drain it.
+fn signal_fd(signals: SigSet) -> io::Result<AsyncFd<SignalFd>> {
+    let fd = SignalFd::with_flags(&signals, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
+    // SAFETY: SignalFd owns one descriptor for the lifetime of this registration.
+    unsafe { Ok(AsyncFd::register(fd)?) }
+}
+
+async fn wait_for_children(children: &mut HashMap<Pid, usize>, report: bool) -> io::Result<()> {
+    let exited = signal_fd(Signal::SIGCHLD.into())?;
+    // A child may already have exited, and one SIGCHLD can cover several exits.
+    while !children.is_empty() {
+        match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => {
+                let mut ready = exited.readable().await?;
+                if exited.get_ref().read_signal()?.is_none() {
+                    ready.clear_ready();
                 }
             }
-        })
-        .await;
+            Ok(WaitStatus::Exited(pid, code)) => {
+                if let Some(node) = children.remove(&pid)
+                    && report
+                {
+                    warn!(%pid, "Namespace node {node} exited with code {code}");
+                }
+            }
+            Ok(WaitStatus::Signaled(pid, signal, _)) => {
+                if let Some(node) = children.remove(&pid)
+                    && report
+                {
+                    warn!(%pid, "Namespace node {node} exited on signal {signal}");
+                }
+            }
+            Ok(_) | Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    for pid in children {
+    Ok(())
+}
+
+async fn stop_children(mut children: HashMap<Pid, usize>) {
+    for &pid in children.keys() {
+        let _ = kill(pid, Signal::SIGTERM);
+    }
+    let wait = wait_for_children(&mut children, false);
+    let _ = timeout(Duration::from_secs(2), wait).await;
+    for pid in children.into_keys() {
         let _ = kill(pid, Signal::SIGKILL);
         let _ = waitpid(pid, None);
     }
@@ -549,16 +584,13 @@ fn child_process(args: ChildProcessArgs) -> isize {
             );
         }
 
-        // starts the conductor
-        let conductor = Conductor::new(config).await?;
-        conductor.run().await;
-
-        Ok::<(), Box<dyn std::error::Error>>(())
+        let interrupt = signal_fd(Signal::SIGINT.into())?;
+        Conductor::deploy(config, async { interrupt.readable().await.map(drop) }).await
     });
 
     if let Err(e) = process {
         error!("Child process error: {}.", e);
-        return -1;
+        return 1;
     }
 
     info!("Child process finished.");

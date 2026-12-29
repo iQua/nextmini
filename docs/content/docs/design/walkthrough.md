@@ -886,7 +886,7 @@ At this point the controller side is fully covered: startup, per-node onboarding
 
 ### Step 6 moves to dataplane startup.
 
-`dataplane/src/main.rs` decides single-node vs multi-namespace deployment, creates Tokio runtime, starts `Conductor`, and coordinates graceful shutdown with `TaskTracker`.
+`dataplane/src/main.rs` starts a standalone node or the Linux namespace manager. Each node calls `Conductor::deploy` on its own Tokio runtime. It stops on Ctrl+C and reports startup errors or a conductor panic to its caller.
 
 ```bash
 sed -n '1,140p' dataplane/src/main.rs
@@ -898,14 +898,11 @@ sed -n '1,140p' dataplane/src/main.rs
 /// Single-node deployment: runs a single dataplane node, typically within a Docker container.
 /// Multiple-node deployment: deploys multiple dataplane nodes in isolated network namespaces.
 mod node;
-mod tests;
 
 use std::error::Error;
 
 use tokio::runtime;
-use tokio::signal;
-use tokio_util::task::task_tracker::TaskTracker;
-use tracing::info;
+use tracing::{error, info};
 
 use node::conductor::Conductor;
 use node::config::LocalConfig;
@@ -940,8 +937,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     info!("Started deploying a single dataplane node.");
     let rt = runtime::Runtime::new().expect("Failed to create the Tokio runtime.");
 
-    rt.block_on(deploy(config));
-
+    if let Err(e) = rt.block_on(Conductor::deploy(config, tokio::signal::ctrl_c())) {
+        error!("{e}");
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -951,41 +950,6 @@ fn deploy_multiple(config: LocalConfig) {
     let mut manager = NamespaceManager::new(config);
 
     manager.spawn_all_nodes();
-}
-
-// Deploys a single dataplane node.
-//
-// We use TaskTracker in Tokio (https://tokio.rs/tokio/topics/shutdown) to manage graceful
-// shutdowns, similar to fork/join data parallelism or a structured concurrency model.
-//
-// Reference:
-// https://vorpus.org/blog/notes-on-structured-concurrency-or-go-statement-considered-harmful/
-async fn deploy(config: LocalConfig) {
-    let tracker = TaskTracker::new();
-
-    // spawns the Conductor task with the receiver
-    tracker.spawn(async move {
-        match Conductor::new(config).await {
-            Ok(conductor) => conductor.run().await,
-            Err(e) => {
-                error!("Failed to start Nextmini: {e}");
-                // The tracker treats a task that returns as a normal finish.
-                std::process::exit(1);
-            }
-        }
-    });
-
-    tracker.close();
-
-    tokio::select! {
-        _ = tracker.wait() => {
-            info!("Nextmini finished normally.");
-        },
-        _ = signal::ctrl_c() => {
-            info!("Received Ctrl + C. Shutting down Nextmini gracefully...");
-            tracker.wait().await;
-        },
-    }
 }
 ```
 
@@ -1335,13 +1299,13 @@ Start in `dataplane/src/node/`. The files below trace a QUIC link in normal mode
 
 The dialer sends the [eight-byte hello](/docs/design/dataplane#link-hello) from `network/scope.rs`. The listener in `network/listener.rs` answers before checking the version. The dialer's reader in `network/interface.rs` checks the answer while the writer can already send records.
 
-On standalone Linux nodes, `home.rs` starts one thread per QUIC socket. Dialing 64 neighbors adds 64 threads. Each listener adds one thread shared by all links it accepts. The socket, reader, writer and scheduler run together. The controller and sessions stay on the ordinary Tokio workers. Namespace mode, macOS, TCP, UDP and concurrent mode with `enforce_tcp_order` keep their existing workers.
+On Linux, `home.rs` starts one thread per QUIC socket for both standalone and namespace nodes. Dialing 64 neighbors adds 64 threads. Each listener adds one thread shared by all links it accepts. The socket, reader, writer and scheduler run together. The controller and sessions stay on the ordinary Tokio workers. macOS, TCP, UDP and concurrent mode with `enforce_tcp_order` keep their existing workers.
 
 In `processor.rs`, a watch channel belongs to one node. The newest established link picks the thread for all its lanes. Losing that link leaves the lanes running there until the next link opens. Each lane moves between messages. In `local/socket.rs`, readers and writers follow the lanes and move independently to the node's one TUN thread at 64 packets in 1 ms. An actor returns to the lanes when it handles fewer than 64 packets in 100 ms. See [QUIC threads on Linux](/docs/design/dataplane#quic-threads-on-linux).
 
 1. **Read from the application.** In `local/interface.rs`, `LocalInterfaceHandle` starts a reader and a writer for each TUN queue. On Linux, `local/reader_tso.rs` can receive several packets in one read. Each reader [remembers recent TCP flow starts](/docs/design/dataplane#local-delivery-and-max-mode) across reads and reports every FIN or RST immediately.
 2. **Select a processor.** In `processor.rs`, `ProcessorHandle` sends consecutive packets on the same path to the same sequential lane. With backpressure off, `run.rs` lets them travel together in a run that reserves one channel slot per eight packets, rounded up. In [max mode](/docs/design/dataplane#max-mode), the connector receives individual IPv4 packets that this node sends to other nodes. Relayed packets and lossless frames stay on the processor lanes.
-3. **Forward to the next hop.** The source selects a path in `route.rs` and writes its endpoints, label and 64 hops into the header. A relay checks the endpoints against that path number and subtracts one hop before forwarding. A run with one remote next hop can travel intact to its scheduler. For multicast with several next hops, the processor handles each packet separately and sends one copy to each hop.
+3. **Forward to the next hop.** The source selects a path in `route.rs` and writes its endpoints, label and a hop limit of 255 into the header. A path can have at most 255 hops. A relay checks the endpoints against that path number and subtracts one hop before forwarding. A run with one remote next hop can travel intact to its scheduler. For multicast with several next hops, the processor handles each packet separately and sends one copy to each hop.
 4. **Schedule the packets.** In `scheduler/reader.rs`, the reader takes a run apart before applying the drop policy and inserting packets into the FIFO or weighted round-robin queue. In `scheduler/writer.rs`, the writer sends at most 256 packets per turn, or 32 when a rate limit applies.
 5. **Cross the QUIC link.** In `network/quic.rs`, the writer starts each record with a four-byte length. It sends the [28-byte header](/docs/design/dataplane#link-records) before the first inner packet on the stream and again only when the header changes. Otherwise it sets the high bit of the length and omits the header. In `network/framing.rs`, `RunFinder` starts a run at each explicit header. Records without a header continue the run. A packet can span reads. A relay uses the path number from the header even if its own choice for that flow differs.
 6. **Deliver to the application.** At the last node the processor checks both inner IPv4 addresses against the selected path. Packets for the local TUN address go to the writer chosen by the flow hash. On Linux, `local/writer_tso.rs` merges compatible consecutive packets. If the kernel rejects a merged write with `EINVAL`, the writer sends subsequent packets separately on that queue. It cannot tell which packets in the failed write reached the kernel, so it never retries that write.

@@ -8,6 +8,7 @@ use nextmini_messages::{SchedulingDiscipline, TokenBucketSpec};
 
 use crate::node::FlowId;
 use crate::node::config::LocalConfig;
+use crate::node::network::framing::Drops;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::packet::Packet;
 use crate::node::run::Run;
@@ -40,11 +41,14 @@ pub struct SchedulerHandle {
     reader_sender: mpsc::Sender<SchedulerReaderMessage>,
     writer_sender: mpsc::UnboundedSender<SchedulerWriterMessage>,
     backpressure: bool,
+    drops: Drops,
     // Dropping the last handle must also interrupt a blocked socket write or a rate-limit wait.
     _in_use: Arc<oneshot::Sender<()>>,
 }
 
 impl SchedulerHandle {
+    const DROP_REASON: &str = "scheduler channel full or closed";
+
     pub fn new(config: LocalConfig, mut net_interface: NetworkInterfaceHandle) -> Self {
         let (reader_sender, reader_receiver) = mpsc::channel(config.channel_capacity);
         let (writer_sender, writer_receiver) = mpsc::unbounded_channel();
@@ -129,6 +133,7 @@ impl SchedulerHandle {
             reader_sender,
             writer_sender,
             backpressure,
+            drops: Drops::default(),
             _in_use: Arc::new(in_use),
         }
     }
@@ -146,34 +151,36 @@ impl SchedulerHandle {
             reader_sender,
             writer_sender,
             backpressure,
+            drops: Drops::default(),
             _in_use: Arc::new(oneshot::channel().0),
         }
     }
 
     /// Sends a packet to the scheduler.
-    pub async fn send(&self, packet: Packet) {
+    pub async fn send(&mut self, packet: Packet) {
+        let flow_id = packet.flow_id;
         let msg = SchedulerReaderMessage::InboundPacket(packet);
-
-        if self.backpressure {
-            if let Err(e) = self.reader_sender.send(msg).await {
-                error!("SchedulerHandle: reader channel closed; dropping packet: {e}");
-            }
-        } else if let Err(e) = self.reader_sender.try_send(msg) {
-            error!("SchedulerHandle: Error sending a packet to the scheduler: {e}.");
+        let dropped = if self.backpressure {
+            self.reader_sender.send(msg).await.is_err()
+        } else {
+            self.reader_sender.try_send(msg).is_err()
+        };
+        if dropped {
+            self.drops.add(1, Self::DROP_REASON, None, Some(flow_id));
         }
     }
 
     /// Sends a run without waiting for room.
-    pub fn send_run(&self, run: Run) {
+    pub fn send_run(&mut self, run: Run) {
         let flow_id = run.flow_id;
-        let packets = run.count();
         let dropped = run.try_send(
             &self.reader_sender,
             SchedulerReaderMessage::InboundRun,
             SchedulerReaderMessage::InboundPacket,
         );
         if dropped > 0 {
-            error!(%flow_id, packets, dropped, "Scheduler channel full or closed");
+            self.drops
+                .add(dropped, Self::DROP_REASON, None, Some(flow_id));
         }
     }
 
@@ -415,10 +422,10 @@ mod tests {
         // Each sender sends ten groups of one single packet and a 24-packet run.
         const SLOTS: usize = 4 * 10 * (1 + 3);
         let (tx, mut rx) = mpsc::channel(SLOTS);
-        let scheduler = SchedulerHandle::new_for_test(tx.clone(), false);
+        let mut scheduler = SchedulerHandle::new_for_test(tx.clone(), false);
         let mut senders = tokio::task::JoinSet::new();
         for port in 0..4 {
-            let link = scheduler.clone();
+            let mut link = scheduler.clone();
             senders.spawn(async move {
                 let packet = |id| {
                     Packet::build_ipv4_tcp_packet(
@@ -462,7 +469,7 @@ mod tests {
     #[tokio::test]
     async fn a_partially_admitted_run_uses_ordinary_packets_for_the_prefix() {
         let (tx, mut rx) = mpsc::channel(2);
-        let link = SchedulerHandle::new_for_test(tx, false);
+        let mut link = SchedulerHandle::new_for_test(tx, false);
         let packets = (0..17).map(|id| Packet::from_vec(vec![id])).collect();
         link.send_run(Run::split(packets).next().unwrap());
         for id in 0..2 {

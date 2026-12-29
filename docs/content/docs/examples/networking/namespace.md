@@ -5,6 +5,8 @@ description: "Start a ring of namespace nodes and measure registration time and 
 
 The launcher in `examples/namespace` runs one dataplane process per Linux network namespace. Docker Compose runs the controller and PostgreSQL. This example disables the per-node TUN interface to measure startup and memory use.
 
+Namespace nodes support TCP, QUIC and UDP links, max mode, split TCP through the SOCKS5 proxy, and [lossless transfers](/docs/examples/networking/ns-lossless) over one or more trees. Enable `enable_local_interface` for application traffic through TUN. QUIC uses the same [socket threads](/docs/design/dataplane#quic-threads-on-linux) as a standalone Linux node. The [Python API](/docs/python-api) starts one ordinary node and does not create network namespaces.
+
 Use a dedicated Linux test machine with Rust, Docker Compose, `sudo`, `tmux`, `nc` and `free`. The dataplane needs permission to create namespaces, bridges and veth pairs. The controller publishes TCP port `3000` on the host, so run on a trusted network. PostgreSQL is available to the controller as `postgres` on the Compose network only.
 
 ## Start a run
@@ -55,9 +57,11 @@ The monitor appends the before and after memory readings to `examples/namespace/
 
 ## Address assignment and cleanup
 
-Each node gets ID `idx + node_id_offset + 1`, where `idx` starts at zero. The default bridge address is `172.16.8.1` and the first node gets `172.16.8.2`. Each bridge uses a `/22` subnet. The `subnet` setting only controls the source range for the optional NAT rule.
+Each node gets ID `idx + node_id_offset + 1`, where `idx` starts at zero. The default bridge address is `172.16.8.1` and the first node gets `172.16.8.2`. Each bridge uses a `/22` subnet and keeps its own MAC address as nodes join or leave. The `subnet` setting only controls the source range for the optional NAT rule.
 
 The manager uses the launcher's PID in hexadecimal as part of each default bridge and veth name. For example, PID 42 uses bridge `nm2a-br0` and the first veth pair `nm2a-0a` and `nm2a-0b`. The host ends carry the alias `nextmini:42`. If you configure a different `bridge_name`, the name must be free. The manager refuses a collision and leaves the existing device alone. Choose separate `bridge_ip` subnets for concurrent runs.
+
+If a node exits after startup, the supervisor collects it and logs its number, PID and exit code or signal. For example, `Namespace node 3 exited on signal SIGKILL` means the other nodes keep running without node 3. The supervisor does not restart it. If all nodes exit, the launcher cleans up and returns an error.
 
 Press `Ctrl+C` in the dataplane pane or send `SIGTERM` to the launcher, even during startup. The supervisor stops the nodes and removes the devices it created. It also handles a terminal hangup or the death of the launcher. Let the supervisor finish before starting another run with the same explicit bridge name. Killing the whole process group with `SIGKILL` prevents this cleanup.
 
