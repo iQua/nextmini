@@ -19,6 +19,7 @@ use crate::node::NodeIdExt;
 use crate::node::config::{IntegrationNodeRole, IntegrationTestConfig, LocalConfig};
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::python::interface::PythonInterfaceHandle;
+use crate::node::python::transfer;
 use crate::node::session::api::{LosslessRuntimeHandle, SessionOutcome};
 use crate::node::session::runtime::{
     ReceiverProgress, ReceiverRequest, SenderRequest, SessionConfig, TransportRoute,
@@ -94,6 +95,7 @@ async fn run_source(
 ) -> Result<(), String> {
     let harness_cfg = &config.integration_test;
     let timeout = Duration::from_millis(harness_cfg.group_timeout_ms);
+    let processors = controller.processors.clone();
     let mut control = ControllerHarness::new(controller, events);
 
     if !control.wait_for_topology_ready(timeout).await {
@@ -186,24 +188,32 @@ async fn run_source(
         peer_report_timeout_ms: config.lossless_runtime_config.peer_report_timeout_ms,
     };
 
-    let mut session = lossless_runtime
-        .start_sender(sender_cfg)
-        .await
-        .map_err(|err| format!("lossless sender preflight rejected session {sid}: {err}"))?;
-    let session_id = session.id();
     let transfer_started_at = Instant::now();
-
-    let outcome = tokio::time::timeout(
-        Duration::from_millis(harness_cfg.receive_timeout_ms),
-        session.wait(),
-    )
-    .await
-    .map_err(|_| format!("sender session {session_id} timed out waiting for completion"))?;
-
-    if outcome != SessionOutcome::Completed {
-        return Err(format!(
-            "sender session {session_id} did not complete successfully"
-        ));
+    if transfer::plain(&config)? {
+        let mut sender = transfer::send(&processors, sender_cfg).await?;
+        if !sender.wait(Some(harness_cfg.receive_timeout_ms)).await? {
+            let received = sender.result().unwrap().receivers;
+            let missing: Vec<_> = harness_cfg
+                .receiver_ids
+                .iter()
+                .filter(|id| !received.contains(id))
+                .collect();
+            return Err(format!(
+                "transfer {} missing receivers {missing:?}",
+                sender.id
+            ));
+        }
+    } else {
+        let mut session = lossless_runtime
+            .start_sender(sender_cfg)
+            .await
+            .map_err(|err| format!("lossless sender preflight rejected session {sid}: {err}"))?;
+        let deadline = Duration::from_millis(harness_cfg.receive_timeout_ms);
+        if tokio::time::timeout(deadline, session.wait()).await != Ok(SessionOutcome::Completed) {
+            return Err(format!(
+                "sender session {sid} did not complete successfully"
+            ));
+        }
     }
 
     write_performance_metrics(
@@ -223,7 +233,7 @@ async fn run_source(
     info!(
         case = %harness_cfg.case_name,
         node_id = config.node_id,
-        session_id,
+        session_id = sid,
         "Integration test source finished successfully."
     );
     Ok(())
@@ -237,6 +247,7 @@ async fn run_receiver(
 ) -> Result<(), String> {
     let harness_cfg = &config.integration_test;
     let timeout = Duration::from_millis(harness_cfg.group_timeout_ms);
+    let processors = controller.processors.clone();
     let mut control = ControllerHarness::new(controller, events);
 
     if !control.wait_for_topology_ready(timeout).await {
@@ -244,8 +255,24 @@ async fn run_receiver(
     }
 
     let (group_id, _, _) = wait_for_group_info(harness_cfg, timeout).await?;
-    control.join_group(group_id).await;
-    receive_group(&config, &lossless_runtime, group_id).await
+    control.join_group(group_id, timeout).await?;
+    if !transfer::plain(&config)? {
+        return receive_group(&config, &lossless_runtime, group_id).await;
+    }
+    let key = multicast_session_id(group_id as u64, harness_cfg.source_node_id);
+    let expected = harness_cfg
+        .synthetic_payload
+        .then_some(harness_cfg.payload_size);
+    let mut receiver = transfer::receive(&processors, key, None, expected).await?;
+    write_ready_marker(harness_cfg, config.node_id)?;
+    if !receiver.wait(Some(harness_cfg.receive_timeout_ms)).await? {
+        return Err(format!(
+            "receiver {} stopped before object completion",
+            receiver.id
+        ));
+    }
+    let done = receiver.result().unwrap();
+    finish_receiver(&config, receiver.id, done.buffer, Some(done.elapsed))
 }
 
 async fn receive_group(
@@ -295,6 +322,24 @@ async fn receive_group(
             return Err(format!("receiver session {session_id} timed out waiting for object completion"));
         }
     }
+    let elapsed = progress
+        .first_payload_unit_at()
+        .zip(progress.object_complete_at())
+        .map(|(start, end)| end.saturating_duration_since(start));
+    let data = match sink {
+        Some(sink) => Some(Bytes::from(std::mem::take(&mut *sink.lock().await))),
+        None => None,
+    };
+    finish_receiver(config, session_id, data, elapsed)
+}
+
+fn finish_receiver(
+    config: &LocalConfig,
+    session_id: u64,
+    data: Option<Bytes>,
+    elapsed: Option<Duration>,
+) -> Result<(), String> {
+    let harness_cfg = &config.integration_test;
     if harness_cfg.synthetic_payload {
         write_synthetic_marker(
             harness_cfg,
@@ -313,11 +358,10 @@ async fn receive_group(
             return Err("source file is empty".to_string());
         }
 
-        let Some(sink) = &sink else {
+        let Some(sink_bytes) = data else {
             return Err("receiver sink missing for file-backed payload".to_string());
         };
-        let sink_bytes = sink.lock().await;
-        if *sink_bytes != source_bytes {
+        if sink_bytes != source_bytes {
             return Err(format!(
                 "receiver session {session_id} payload differs from the source file"
             ));
@@ -328,10 +372,7 @@ async fn receive_group(
             &sink_bytes,
         )?;
     }
-    if let (Some(transfer_started_at), Some(transfer_finished_at)) = (
-        progress.first_payload_unit_at(),
-        progress.object_complete_at(),
-    ) {
+    if let Some(elapsed) = elapsed {
         write_performance_metrics(
             harness_cfg,
             config.node_id,
@@ -348,7 +389,7 @@ async fn receive_group(
                     })?
                     .len()
             },
-            transfer_finished_at.saturating_duration_since(transfer_started_at),
+            elapsed,
         )?;
     }
     write_status(

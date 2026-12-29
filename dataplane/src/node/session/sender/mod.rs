@@ -107,7 +107,7 @@ enum SenderMode {
 
 /// Source object wrapper used to derive block payloads and source symbols.
 #[derive(Clone)]
-pub(super) struct BlockSource {
+pub(crate) struct BlockSource {
     bytes: Bytes,
     total_bytes: u64,
     synthetic: bool,
@@ -115,7 +115,7 @@ pub(super) struct BlockSource {
 
 impl BlockSource {
     /// Wrap the transfer bytes used by the sender.
-    fn new(bytes: Bytes, total_bytes: u64) -> Self {
+    pub(crate) fn new(bytes: Bytes, total_bytes: u64) -> Self {
         let synthetic = bytes.is_empty() && total_bytes > 0;
         Self {
             bytes,
@@ -128,7 +128,7 @@ impl BlockSource {
     ///
     /// In-range spans are zero-copy slices of the source; synthetic and short-tail spans are
     /// freshly allocated.
-    fn block_payload(&self, span: BlockSpan) -> Bytes {
+    pub(crate) fn block_payload(&self, span: BlockSpan) -> Bytes {
         let len = span.len();
         if self.synthetic {
             let mut out = vec![0u8; len];
@@ -173,7 +173,7 @@ impl BlockSource {
     }
 }
 
-pub(super) fn synthetic_payload_byte(offset: u64) -> u8 {
+pub(crate) fn synthetic_payload_byte(offset: u64) -> u8 {
     (offset as u8).wrapping_mul(31).wrapping_add(7)
 }
 

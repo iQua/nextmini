@@ -49,6 +49,7 @@ pub enum ConnectorMessage {
     InboundMaxRequest(FlowId, Option<(Header, u8)>, TcpStream),
     InboundTransfer(Opening, NetworkStream),
     ExpectTransfer(u64, u64),
+    TransferActor(oneshot::Sender<Actor>),
     RouteTransfer(
         FlowId,
         Option<usize>,
@@ -191,6 +192,9 @@ impl Connector {
             }
             ConnectorMessage::RouteTransfer(id, pin, reply) => {
                 let _ = reply.send(self.route_transfer(id, pin));
+            }
+            ConnectorMessage::TransferActor(reply) => {
+                let _ = reply.send(self.transfers.clone());
             }
             ConnectorMessage::ExpectTransfer(key, total_bytes) => {
                 let actor = self.transfers.clone();

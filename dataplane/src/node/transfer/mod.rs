@@ -37,6 +37,7 @@ pub(crate) async fn route(
     pin: Option<usize>,
     key: u64,
     total: u64,
+    size: usize,
 ) -> Result<(Opening, Vec<(Peer, Link)>), String> {
     let (reply, route) = oneshot::channel();
     let request = ConnectorMessage::RouteTransfer(flow, pin, reply);
@@ -46,17 +47,13 @@ pub(crate) async fn route(
         .await
         .map_err(|_| "connector stopped")?;
     let route = route.await.map_err(|_| "connector stopped")??;
-    let size = processors
-        .config()
-        .lossless_runtime_config
-        .default_block_size;
     let size = u32::try_from(size).map_err(|_| "block size too large")?;
     let open = Opening::plain(route.header, route.id, key, total, size);
     open.check().map_err(|e| e.to_string())?;
     Ok((open, route.next))
 }
 
-const MAX_RECEIVERS: usize = 1024;
+pub(crate) const MAX_RECEIVERS: usize = 1024;
 
 pub(crate) async fn dial(
     next: Vec<(Peer, Link)>,

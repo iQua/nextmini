@@ -23,7 +23,7 @@ enum Request {
 }
 
 #[derive(Clone)]
-pub(crate) struct Actor {
+pub struct Actor {
     node: u32,
     requests: mpsc::Sender<Request>,
 }
@@ -114,7 +114,7 @@ impl Actor {
         Ok(rx)
     }
 
-    pub async fn receive(
+    pub(crate) async fn receive(
         self,
         open: Opening,
         socket: (
