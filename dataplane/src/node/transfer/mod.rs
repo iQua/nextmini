@@ -14,7 +14,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::join_all;
 use nextmini_messages::TokenBucketSpec;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout, timeout_at};
@@ -66,12 +66,9 @@ pub(crate) async fn dial(
     next: Vec<(Peer, Link)>,
     opts: Options,
 ) -> io::Result<Vec<(Peer, link::Socket)>> {
-    let dials = next.into_iter().map(|(mut peer, link)| async move {
+    let dials = next.into_iter().map(|(peer, link)| async move {
         match link::connect(link, opts).await {
-            Ok((pair, runtime)) => {
-                peer.runtime = runtime.or(peer.runtime);
-                return Some((peer, pair));
-            }
+            Ok(pair) => return Some((peer, pair)),
             Err(error) => tracing::warn!(peer = peer.id, %error, "Failed to open transfer hop"),
         }
         None
@@ -271,14 +268,9 @@ fn report(tx: &mpsc::Sender<Answer>, answer: Answer) -> io::Result<()> {
 }
 
 impl Upstream {
-    fn new(
-        node: u32,
-        open: Opening,
-        mut w: impl AsyncWrite + Unpin + Send + 'static,
-        opts: Options,
-    ) -> Self {
+    fn new(node: u32, open: Opening, mut w: impl link::Output, opts: Options) -> Self {
         let (answers, mut rx) = mpsc::channel::<Answer>(2 * MAX_RECEIVERS + 16);
-        let writer = tokio::spawn(async move {
+        let writer = w.runtime().spawn(async move {
             let mut done = false;
             while let Some(answer) = rx.recv().await {
                 done |= matches!(answer, Answer::Done(_));
@@ -399,10 +391,7 @@ impl Upstream {
 pub(crate) async fn forward<R, W>(
     node: u32,
     mut open: Opening,
-    (read, write): (
-        impl AsyncRead + Unpin,
-        impl AsyncWrite + Unpin + Send + 'static,
-    ),
+    (read, write): (impl AsyncRead + Unpin, impl link::Output),
     next: impl Future<Output = io::Result<Vec<(Peer, (R, W))>>>,
     options: Options,
     local: Option<actor::Actor>,

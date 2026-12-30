@@ -69,6 +69,7 @@ use crate::node::transfer::{self, Link, link};
 use tokio::task::JoinHandle;
 
 impl link::Output for DuplexStream {}
+impl link::Output for tokio::io::Sink {}
 impl link::Output for OwnedWriteHalf {}
 impl link::Output for tokio::io::BufWriter<DuplexStream> {}
 
@@ -76,10 +77,7 @@ impl Actor {
     pub(crate) async fn receive(
         self,
         open: Opening,
-        socket: (
-            impl AsyncRead + Unpin,
-            impl AsyncWrite + Unpin + Send + 'static,
-        ),
+        socket: (impl AsyncRead + Unpin, impl link::Output),
         options: Options,
     ) -> io::Result<()> {
         let next = std::future::ready(Ok(Vec::<(Peer, link::Socket)>::new()));
@@ -110,7 +108,7 @@ async fn hop(from: usize, to: usize, quic: bool) -> (Link, JoinHandle<link::Sock
     let accept = tokio::spawn(async move {
         let mut conn = server.accept().await.unwrap();
         let stream = conn.accept_bidirectional_stream().await.unwrap().unwrap();
-        link::quic(stream, None, &tokio::runtime::Handle::current())
+        link::quic(stream, None, tokio::runtime::Handle::current())
     });
     (Link::Quic(dial), accept)
 }
@@ -162,6 +160,39 @@ async fn two_relays_deliver_every_synthetic_byte_over_tcp_and_quic() {
     for quic in [false, true] {
         timeout(15 * SECOND, transfer_bytes(quic)).await.unwrap();
     }
+}
+
+#[test]
+fn quic_replies_run_on_the_incoming_connections_runtime() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let connection = runtime();
+    let caller = runtime();
+    connection.block_on(async {
+        let opts = Options {
+            quic: true,
+            ..Default::default()
+        };
+        let (dial, accept) = hop(1, 2, true).await;
+        let mut parent = link::connect(dial, opts).await.unwrap();
+        opening(32, 32).write(&mut parent.1, SECOND).await.unwrap();
+        let (open, (_read, write)) = incoming(accept).await;
+        // Only the connection runtime is driven after the caller starts the writer.
+        let up = {
+            let _guard = caller.enter();
+            transfer::Upstream::new(2, open, write, opts)
+        };
+        up.here().unwrap();
+        let answer = timeout(SECOND, Answer::read(&mut parent.0, open))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, Answer::Here(2, 0));
+    });
 }
 
 #[tokio::test(start_paused = true)]
@@ -1203,7 +1234,7 @@ async fn two_streams(quic: bool) -> (Link, mpsc::Receiver<link::Socket>, JoinHan
         let mut conn = server.accept().await.unwrap();
         for _ in 0..2 {
             let stream = conn.accept_bidirectional_stream().await.unwrap().unwrap();
-            tx.send(link::quic(stream, None, &tokio::runtime::Handle::current()))
+            tx.send(link::quic(stream, None, tokio::runtime::Handle::current()))
                 .await
                 .unwrap();
         }

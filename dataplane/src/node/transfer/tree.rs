@@ -49,7 +49,7 @@ impl Limiter {
 #[derive(Clone, Default)]
 pub(crate) struct Peer {
     pub id: u32,
-    // QUIC connection runtime or a relay's TCP writer runtime.
+    // Only a relay's outgoing TCP hop has a separate writer runtime.
     pub runtime: Option<Handle>,
     pub rate: Option<Grants>,
     pub pacing: Option<TokenBucketSpec>,
@@ -80,7 +80,7 @@ impl Hop {
         let (here, mut progress) = watch::channel(0u64);
         let peer = target.id;
         let failed = events.clone();
-        let runtime = target.runtime.clone().unwrap_or_else(Handle::current);
+        let runtime = target.runtime.clone().unwrap_or_else(|| write.runtime());
         runtime.spawn(async move {
             let mut sent = 0;
             let mut reported = 0;

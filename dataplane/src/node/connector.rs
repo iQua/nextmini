@@ -272,7 +272,7 @@ impl Connector {
                 tokio::spawn(async move {
                     let pair = match stream {
                         NetworkStream::Tcp(stream) => transfer::tcp(stream),
-                        NetworkStream::Quic(stream) => transfer::quic(stream, None, &runtime),
+                        NetworkStream::Quic(stream) => transfer::quic(stream, None, runtime),
                         _ => return,
                     };
                     let next = transfer::dial(next, opts);

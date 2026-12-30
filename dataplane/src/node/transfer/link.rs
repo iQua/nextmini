@@ -45,13 +45,13 @@ pub(crate) enum Link {
     Quic(Dial),
 }
 
-pub(super) async fn connect(link: Link, opts: Options) -> io::Result<(Socket, Option<Handle>)> {
+pub(super) async fn connect(link: Link, opts: Options) -> io::Result<Socket> {
     match link {
         Link::Tcp(addr) => {
             let stream = timeout(opts.handshake, TcpStream::connect(addr)).await??;
             stream.set_nodelay(true)?;
             arm(&stream)?;
-            Ok((tcp(stream), None))
+            Ok(tcp(stream))
         }
         Link::Quic(mut dial) => {
             timeout(flow_stream::OPEN_TIMEOUT, async {
@@ -61,11 +61,7 @@ pub(super) async fn connect(link: Link, opts: Options) -> io::Result<(Socket, Op
                     .map_err(io::Error::other)?
                     .clone()
                     .unwrap();
-                let runtime = link.runtime();
-                Ok((
-                    quic(link.stream().await?, Some(dial), &runtime),
-                    Some(runtime),
-                ))
+                Ok(quic(link.stream().await?, Some(dial), link.runtime()))
             })
             .await?
         }
@@ -82,11 +78,15 @@ pub(crate) fn tcp(stream: TcpStream) -> Socket {
     (Box::new(read), Writer::Tcp(Some(write)))
 }
 
-pub(crate) fn quic(stream: BidirectionalStream, dial: Option<Dial>, runtime: &Handle) -> Socket {
+pub(crate) fn quic(stream: BidirectionalStream, dial: Option<Dial>, runtime: Handle) -> Socket {
     let (read, write) = stream.split();
     (
-        Box::new(pump(read, runtime)),
-        Writer::Quic { write, _dial: dial },
+        Box::new(pump(read, &runtime)),
+        Writer::Quic {
+            write,
+            runtime,
+            _dial: dial,
+        },
     )
 }
 
@@ -141,17 +141,30 @@ pub(crate) enum Writer {
     // Keep the dial alive across address updates until this stream ends.
     Quic {
         write: SendStream,
+        runtime: Handle,
         _dial: Option<Dial>,
     },
 }
 
 pub(crate) trait Output: AsyncWrite + Unpin + Send + 'static {
+    fn runtime(&self) -> Handle {
+        Handle::current()
+    }
+
     fn quic_send(&mut self) -> Option<&mut SendStream> {
         None
     }
 }
 
 impl Output for Writer {
+    // Everything that touches a QUIC stream runs on its connection's thread.
+    fn runtime(&self) -> Handle {
+        match self {
+            Self::Quic { runtime, .. } => runtime.clone(),
+            Self::Tcp(_) => Handle::current(),
+        }
+    }
+
     fn quic_send(&mut self) -> Option<&mut SendStream> {
         match self {
             Self::Quic { write, .. } => Some(write),

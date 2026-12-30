@@ -99,7 +99,7 @@ The listener releases its handshake slot before a relay dials. The connector fol
 
 The first TCP transfer that needs forwarding starts two writer threads at that node. The connector assigns outgoing relay hops to them in turn. Socket registration, readers and source writers stay on the ordinary workers. Both writer threads stop with the node.
 
-A QUIC reader on the connection worker passes up to 256 KiB or 64 available chunks per message through a two-message queue. It sends a short message as soon as no more bytes are ready.
+QUIC stream readers, data writers and reply writers all run on the connection worker. The reader passes up to 256 KiB or 64 available chunks per message through a two-message queue. It sends a short message as soon as no more bytes are ready.
 
 A QUIC writer limits outstanding payload to 4 MiB divided by the tree count, or less if the record headers need more room in its 5 MiB stream window. A record larger than this share is sent in parts. QUIC announces credit in batches. For 512 active streams the listener allows 576 bidirectional streams. A finished stream can still hold unread data, so the connection window allows another eighth on top of those 576 windows, or 648 × 5 MiB = 3,240 MiB.
 
