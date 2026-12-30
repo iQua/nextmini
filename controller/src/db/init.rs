@@ -6,7 +6,7 @@ use tracing::{info, warn};
 use crate::config::Config;
 use crate::utils::merge_all_routes;
 
-use super::schema::{apply_schema, reset_db};
+use super::schema::{apply_schema, refuse_probes, reset_db};
 
 pub fn connect_options(config: &Config) -> PgConnectOptions {
     let db = &config.db;
@@ -37,6 +37,9 @@ async fn initialize(pool: &PgPool, config: &Config, reset: bool) -> Result<()> {
         reset_db(&mut tx).await?;
     }
     apply_schema(&mut tx).await?;
+    if config.protocol != nextmini_messages::Protocol::Tcp {
+        refuse_probes(&mut tx).await?;
+    }
     if config.tailnet.is_some() {
         controller::tailnet::store::create_tables(&mut *tx).await?;
     }
@@ -146,6 +149,34 @@ mod tests {
         assert_eq!(counts().fetch_one(&pool).await?, (1, 1));
         initialize(&pool, &config, true).await?;
         assert_eq!(counts().fetch_one(&pool).await?, (0, 0));
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn a_probe_is_refused_at_once_with_the_reason_unless_links_use_tcp(
+        pool: PgPool,
+    ) -> Result<()> {
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await?;
+        listener.listen("probe_requested").await?;
+        let probe = || {
+            sqlx::query("INSERT INTO probe_requests (from_node_id, to_node_id) VALUES (2, 1)")
+                .execute(&pool)
+        };
+        for protocol in ["udp", "quic", "tcp"] {
+            let config = toml::from_str(&format!("protocol = '{protocol}'"))?;
+            initialize(&pool, &config, false).await?;
+            if protocol != "tcp" {
+                let error = probe().await.unwrap_err().to_string();
+                assert!(error.contains("protocol = \"tcp\""), "{error}");
+            }
+        }
+        probe().await?;
+        let request = listener.recv().await?;
+        assert!(request.payload().contains(r#""from_node_id":"2""#));
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM probe_requests")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(stored, 1);
         Ok(())
     }
 

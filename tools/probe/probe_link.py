@@ -61,11 +61,15 @@ def main():
         sys.exit(1)
 
     # Insert probe request
-    cur.execute(
-        "INSERT INTO probe_requests (from_node_id, to_node_id, probe_bytes) "
-        "VALUES (%s, %s, %s) RETURNING id",
-        (args.from_node, args.to_node, args.bytes),
-    )
+    try:
+        cur.execute(
+            "INSERT INTO probe_requests (from_node_id, to_node_id, probe_bytes) "
+            "VALUES (%s, %s, %s) RETURNING id",
+            (args.from_node, args.to_node, args.bytes),
+        )
+    except psycopg2.Error as error:
+        print(f"FAIL: {error.diag.message_primary or error}")
+        sys.exit(1)
     req_id = cur.fetchone()[0]
     print(f"probe_request id={req_id}: node {args.from_node} -> node {args.to_node}, "
           f"{args.bytes} bytes")
