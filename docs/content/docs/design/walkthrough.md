@@ -373,8 +373,9 @@ fn new_connection(&mut self) {
 ```
 
 A repeated `AddNode` for the same address can reuse a link the node dialed
-or knew when its topology was ready. After an address change the node dials
-that peer again and installs the next group routes even if they are unchanged.
+or knew when its topology was ready. After an address change, the next
+`AddNode` opens a new link and the node installs the next group routes even if
+they are unchanged.
 
 Identical routes leave running flows pinned to their paths. The node still
 counts the routes as installed and checks whether it can report ready.
@@ -392,9 +393,9 @@ ControllerToDataplane::InstallRoutes { routes } => {
 }
 ```
 
-An unchanged group route snapshot on reconnect keeps lossless admission
-open. Replayed state and readiness produce no extra Python events. Live group route updates still notify Python,
-even when the routes match.
+An unchanged group route snapshot on reconnect keeps lossless admission open.
+Replayed state and readiness produce no extra Python events. Live group route
+updates still notify Python, even when the routes match.
 
 The node remembers every controller flow ID it accepts, including flows
 waiting for readiness. Restart the nodes after `--reset-db` or a database
