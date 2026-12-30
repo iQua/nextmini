@@ -1,5 +1,5 @@
 /// Defines configuration structs and loading logic.
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::net::Ipv4Addr;
 
@@ -224,6 +224,18 @@ pub fn get_config(filename: &str) -> Result<Config> {
             anyhow!("{filename}: flows[{index}].flow_spec: {detail}")
         })?;
     }
+    // The route table is keyed by one source and one destination. Any other end would be dropped.
+    for (index, route) in config.routes.iter().enumerate() {
+        let starts: BTreeSet<u32> = route.route.iter().map(|&(from, _)| from).collect();
+        let ends: BTreeSet<u32> = route.route.iter().map(|&(_, to)| to).collect();
+        let sources: Vec<_> = starts.difference(&ends).collect();
+        let destinations: Vec<_> = ends.difference(&starts).collect();
+        if sources.len() != 1 || destinations.len() != 1 {
+            bail!(
+                "{filename}: routes[{index}].route: a route needs exactly one source and one destination, found sources {sources:?} and destinations {destinations:?}"
+            );
+        }
+    }
     let max_node = config
         .nodes
         .iter()
@@ -385,6 +397,24 @@ mod tests {
             );
         }
         load("protocol", NODES).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_route_without_exactly_one_source_and_one_destination() {
+        for (route, found) in [
+            ("[[1, 2], [1, 3]]", "destinations [2, 3]"),
+            ("[[1, 3], [2, 3]]", "sources [1, 2]"),
+            ("[1, 2, 1]", "sources []"),
+        ] {
+            let settings = format!("[[routes]]\nroute = [1, 2]\n[[routes]]\nroute = {route}");
+            let error = load("route-ends", &settings).unwrap_err().to_string();
+            assert!(
+                error.contains("routes[1]") && error.contains(found),
+                "{error}"
+            );
+        }
+        let diamond = "[[routes]]\nroute = [[1, 2], [2, 4], [1, 3], [3, 4]]";
+        load("route-ends", diamond).unwrap();
     }
 
     #[test]

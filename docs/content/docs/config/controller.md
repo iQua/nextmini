@@ -159,6 +159,8 @@ route = [1, 2, 3, 4]
 route = [[1, 2], [2, 4], [1, 3], [3, 4]]
 ```
 
+A route needs exactly one node where it starts and one where it ends. The controller refuses other routes at startup. Add one route for each pair, or use a [multicast group](/docs/design/dataplane#processor-route-resolution) to reach several receivers.
+
 ## Link Rate Configuration
 
 ```toml
