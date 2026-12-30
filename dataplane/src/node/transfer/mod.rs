@@ -143,14 +143,11 @@ impl Options {
         }
     }
 
-    /// A hop passes its queue to the socket in one write. Small records need a
-    /// deep queue for that, while each extra one on a stalled tree costs a repair.
+    /// Target 512 KiB per hop so the writer can batch small records. Keep at
+    /// least two slots for large blocks and bound the backlog on stalled trees.
     fn depth(self, open: Opening) -> usize {
-        self.queue_records.unwrap_or(if open.striped() {
-            ((128 << 10) / open.record_size() as usize).clamp(4, 64)
-        } else {
-            (QUEUE_BYTES / open.record_size() as usize).clamp(2, 64)
-        })
+        self.queue_records
+            .unwrap_or_else(|| (QUEUE_BYTES / open.record_size() as usize).clamp(2, 64))
     }
 
     fn check(self, open: Opening) -> io::Result<()> {

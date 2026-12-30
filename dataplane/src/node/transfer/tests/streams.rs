@@ -261,20 +261,21 @@ async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
 #[test]
 fn the_default_queue_depth_follows_the_wire_record_size() {
     let opts = Options::default();
-    for (size, symbols, plain, coded, striped) in [
-        (1024, 32, 64, 64, 64),
-        (8192, 32, 64, 64, 16),
-        (8500, 32, 61, 64, 15),
-        (64 << 10, 32, 8, 64, 4),
-        (128 << 10, 16, 4, 16, 4),
-        (256 << 10, 32, 2, 16, 4),
-        (4 << 20, 128, 2, 4, 4),
+    for (size, symbols, uncoded, coded) in [
+        (1024, 32, 64, 64),
+        (8192, 32, 64, 64),
+        (8500, 32, 61, 64),
+        (64 << 10, 32, 8, 64),
+        (128 << 10, 16, 4, 64),
+        ((128 << 10) + 1, 16, 3, 63),
+        (256 << 10, 32, 2, 64),
+        (4 << 20, 128, 2, 16),
     ] {
         let open = opening(1 << 30, size);
         let fec = Opening { symbols, ..open };
-        assert_eq!(opts.depth(open), plain, "{size}");
+        assert_eq!(opts.depth(open), uncoded, "{size}");
         assert_eq!(opts.depth(fec), coded, "{size}");
-        assert_eq!(opts.depth(Opening { trees: 2, ..open }), striped, "{size}");
+        assert_eq!(opts.depth(Opening { trees: 2, ..open }), uncoded, "{size}");
         let set = Options {
             queue_records: Some(9),
             ..opts
