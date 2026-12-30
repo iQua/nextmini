@@ -37,7 +37,8 @@ Each object is one node. The constructor always turns the TUN interface off, so 
 A node runs as long as its `Dataplane` object. When the last reference goes, for example with `del dp`, the node stops in the background and closes its ports, its links and its controller connection. A call that is running in another thread also holds a reference. Receivers and awaited calls do not.
 
 - Receivers that Python still holds and awaited calls that are still running raise `RuntimeError`. Transfers through the node end on the other nodes too, without success. TCP neighbors see the closed connections at once. Over QUIC, a stopped node looks like one whose process has died. The sending side of a transfer notices within about 10 seconds and the receiving side within about 30.
-- A new `Dataplane` in the same process first waits until earlier nodes have stopped, so it can use the same ports. This wait takes at most 5 seconds for each node.
+- A new `Dataplane` in the same process first waits until earlier nodes have stopped, so it can use the same ports. This wait takes at most 5 seconds for each node. In an asyncio program, use `await asyncio.to_thread(nm.Dataplane, path)`, because the constructor blocks the event loop.
+- A stop discards everything that the node has not sent yet. Calls such as `send_to_node` and `set_group_routes` only queue a message, so wait for its confirmation before the last reference goes, for example with `wait_for_group_routes`. Keep a receiver or a relay until the sender's wait has ended. Its own wait can end before the sender has its confirmation, and other receivers may still need the data that it forwards.
 
 ### Processes and forks
 
@@ -92,6 +93,7 @@ dp.wait_for_topology_ready(timeout_ms=30_000)
 
 payload = nm.PacketView(b"hello")
 dp.send_to_node(dst_node_id=2, frozen=payload, src_port=40000, dst_port=50000)
+input("Press Enter when node 2 has printed the packet. ")
 ```
 
 `register_receiver_from_node` subscribes to a `(src_node_id, src_port, dst_port)` flow. If you omit the ports, both calls use `user_space_client_port` (45535) and `user_space_server_port` (8888) from the node file. `send_to_node` sends one `PacketView` as an IPv4/TCP payload. It raises `RuntimeError` before sending if the payload exceeds 65,495 bytes. The packet is not acknowledged or sent again if it is lost. Use a [lossless session](#lossless-sessions) when every byte must arrive.
@@ -210,6 +212,7 @@ asyncio.run(wait_for_session())
 payload = dp_dst.get_data_buffer(recv_sid, consume=True)
 payload_bytes = bytes(payload.read())
 print(len(payload_bytes), payload_bytes)
+input("Press Enter when node 1 has printed its result. ")
 ```
 
 Register with `receive_data(group_id, source_node_id)` or `await receive_data_async(group_id, source_node_id)`. The receiver learns the length and block size from the sender. Neither receive method accepts `expected_bytes` or `block_size`. To write directly to a file, use `receive_data_to_file(group_id, source_node_id, output_path)`. It creates missing parent folders and empties an existing file.
