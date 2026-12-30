@@ -122,6 +122,7 @@ derp:
 class Nextmini(Control):
     used_key_error = "Invalid or expired auth key"
     db = None
+    tailnet_settings = ""
 
     def start(self, relay):
         if self.db is None:
@@ -142,6 +143,7 @@ key_file = "tailnet.key"
 tls_cert = "{self.endpoint.cert}"
 tls_key = "tls.key"
 relays = "relays.json"
+{self.tailnet_settings}
 """)
         self.server = self.host.start("controller", "controller", NEXTMINI_TEST_SHORT_EPHEMERAL="1")
         self.server.wait_for(
@@ -159,3 +161,11 @@ relays = "relays.json"
 
     def nodes(self, *args):
         return self.host.run("controller", "tailnet-nodes", *args, cwd=self.host.lab.path)
+
+    def approve(self, login_id, user):
+        try:
+            return self.host.run(
+                "controller", "tailnet-approve", login_id, "--user", user, cwd=self.host.lab.path
+            )
+        except RuntimeError as error:
+            raise RuntimeError(str(error).replace(login_id, "[redacted]")) from None

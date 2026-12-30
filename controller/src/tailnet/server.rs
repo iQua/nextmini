@@ -36,7 +36,9 @@ use super::messages::{
     DerpMap, KeyResponse, Login, MapRequest, RegisterRequest, RegisterResponse, User,
 };
 use super::noise::{Handshake, handshake};
-use super::state::{Answer, Tailnet};
+use super::policy::Policy;
+use super::state::{Answer, Operator, Tailnet};
+use super::store;
 use super::stream::NoiseStream;
 
 const MAX_CONNECTIONS: usize = 600;
@@ -58,6 +60,9 @@ pub struct Server {
     key: Arc<ServerKey>,
     tls: Option<TlsAcceptor>,
     relays: DerpMap,
+    policy: Option<Policy>,
+    key_days: Option<i32>,
+    login_url: Option<String>,
 }
 
 struct Client {
@@ -147,6 +152,8 @@ impl Server {
     pub async fn bind(config: &TailnetConfig) -> Result<Self> {
         let tls = config.tls()?;
         let relays = config.relays()?;
+        let policy = config.policy()?;
+        let key_days = config.node_key_days()?;
         let key = Arc::new(ServerKey::load_or_create(&config.key_file)?);
         let listener = TcpListener::bind(config.listen)
             .await
@@ -156,17 +163,26 @@ impl Server {
             key,
             tls,
             relays,
+            policy,
+            key_days,
+            login_url: config.login_url(),
         })
     }
 
     pub async fn start(mut self, pool: PgPool) -> Result<()> {
-        let state = Tailnet::start(pool, std::mem::take(&mut self.relays)).await?;
+        let state = Tailnet::start(
+            pool.clone(),
+            std::mem::take(&mut self.relays),
+            self.policy.take(),
+            self.key_days,
+        )
+        .await?;
         info!(address = %self.listener.local_addr()?, "Listening for Tailscale clients");
-        tokio::spawn(self.run(state, MAX_CONNECTIONS));
+        tokio::spawn(self.run(state, pool, MAX_CONNECTIONS));
         Ok(())
     }
 
-    async fn run(self, state: Tailnet, capacity: usize) {
+    async fn run(self, state: Tailnet, pool: PgPool, capacity: usize) {
         let mut clients = Clients::new(capacity);
         let (changes, mut updates) = mpsc::channel(capacity);
         loop {
@@ -187,7 +203,10 @@ impl Server {
                         }
                     };
                     let (key, tls) = (self.key.clone(), self.tls.clone());
-                    let (state, changes) = (state.clone(), changes.clone());
+                    let (mut state, changes) = (state.clone(), changes.clone());
+                    state.operator = self.login_url.as_ref().map(|prefix| Operator {
+                        prefix: prefix.clone(), network: network(peer.ip()), pool: pool.clone(),
+                    });
                     clients.admit(peer.ip(), async move {
                         if let Ok(Some(session)) = accept(socket, tls, &key, &state).await {
                             serve(session, state, changes).await;
@@ -241,6 +260,42 @@ async fn upgrade(
     Ok(Some((stream, handshake.machine, handshake.version)))
 }
 
+async fn login_page(pool: &PgPool, id: &str) -> Reply {
+    let mut reply = match store::login_name(pool, id).await {
+        Ok(Some(host)) => {
+            let name = host
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;");
+            let body = format!(
+                "<!doctype html><title>Join the tailnet</title>\
+                 <p>The machine says its name is <bdi>{name}</bdi>.</p>\
+                 <p>Opening this page grants no access. As the operator, verify the requester \
+                 and ID over a trusted channel. Replace NAME with the owner's name and run this command.</p>\
+                 <pre>controller tailnet-approve {id} --user NAME</pre>"
+            );
+            response(StatusCode::OK, body)
+        }
+        Ok(None) => response(StatusCode::NOT_FOUND, ""),
+        Err(_) => unavailable(),
+    };
+    let headers = reply.headers_mut();
+    let policy = "default-src 'none'; frame-ancestors 'none'";
+    for (name, value) in [
+        ("content-type", "text/html; charset=utf-8"),
+        ("cache-control", "no-store"),
+        ("content-security-policy", policy),
+        ("x-frame-options", "DENY"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    reply
+}
+
 async fn outer(
     mut req: Request<Incoming>,
     key: &ServerKey,
@@ -265,6 +320,12 @@ async fn outer(
     }
     if !req.body().is_end_stream() {
         return response(StatusCode::PAYLOAD_TOO_LARGE, "");
+    }
+    if req.method() == Method::GET
+        && let Some(op) = &state.operator
+        && let Some(id) = req.uri().path().strip_prefix("/login/")
+    {
+        return login_page(&op.pool, id).await;
     }
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/key") => {
@@ -316,6 +377,15 @@ async fn serve(
         let id = tokio::task::id();
         let mut registered = false;
         while let Some((req, mut reply)) = calls.recv().await {
+            let interactive = matches!(&req, Action::Register(r) if state.operator.is_some()
+                && r.auth.is_none() && Tailnet::is_logout(r) == Some(false));
+            if registered
+                && interactive
+                && matches!(&req, Action::Register(r) if r.followup.as_deref().is_some_and(|s| !s.is_empty()))
+            {
+                registered = false;
+                let _ = changes.send((id, machine, false)).await;
+            }
             // Returning clients can skip registration. Protect them immediately,
             // even if saving their first endpoint report has to wait for a row lock.
             if !registered && let Action::Map(map) = &req {
@@ -339,7 +409,14 @@ async fn serve(
                     }
                 } => answer,
             };
-            if matches!(answer, Answer::Registered(_) | Answer::LoggedOut) {
+            if interactive && matches!(answer, Answer::Busy) {
+                // Retry-After makes tailscale up exit on a transient registration failure.
+                let _ = reply.send(response(StatusCode::SERVICE_UNAVAILABLE, ""));
+                continue;
+            }
+            if matches!(answer, Answer::Registered(_) | Answer::LoggedOut)
+                || (registered && matches!(answer, Answer::Link(_)))
+            {
                 registered = matches!(answer, Answer::Registered(_));
                 let _ = changes.send((id, machine, registered)).await;
             }
@@ -408,7 +485,12 @@ async fn inner(req: Request<Incoming>, tx: mpsc::Sender<Call>) -> Reply {
 async fn answer_for(answer: Answer, state: &Tailnet) -> Reply {
     if matches!(
         answer,
-        Answer::Refused | Answer::MissingKey | Answer::NotFound | Answer::Invalid | Answer::Failed
+        Answer::Link(_)
+            | Answer::Refused
+            | Answer::MissingKey
+            | Answer::NotFound
+            | Answer::Invalid
+            | Answer::Failed
     ) {
         sleep(Duration::from_secs(1)).await;
     }
@@ -440,6 +522,11 @@ async fn answer_for(answer: Answer, state: &Tailnet) -> Reply {
             })
         }
         Answer::LoggedOut => json(&serde_json::json!({})),
+        Answer::Expired => json(&serde_json::json!({"NodeKeyExpired": true})),
+        Answer::Link(id) => match &state.operator {
+            Some(op) => json(&serde_json::json!({"AuthURL": format!("{}{id}", op.prefix)})),
+            None => unavailable(),
+        },
         Answer::Refused => json(&RegisterResponse::Refused {
             error: "Invalid or expired auth key".into(),
         }),

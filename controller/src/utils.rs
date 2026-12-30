@@ -838,6 +838,19 @@ mod tests {
     }
 
     #[test]
+    fn equal_length_routes_are_stable_across_topology_loads() {
+        let routes = || {
+            let diamond: config::Topology =
+                toml::from_str("edges = [[1, 3], [4, 2], [2, 1], [3, 4], [1, 2]]").unwrap();
+            build_routes_from_topology(&diamond.edges, &Some(config::RoutingProtocol::ShortestPath))
+        };
+        let first = routes();
+        for _ in 0..16 {
+            assert_eq!(routes(), first);
+        }
+    }
+
+    #[test]
     fn shortest_path_skips_unreachable_pairs() {
         let protocol = Some(config::RoutingProtocol::ShortestPath);
         let routes = build_routes_from_topology(&[(1, 2), (3, 4)], &protocol);

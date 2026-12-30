@@ -72,24 +72,53 @@ pub async fn issue(args: &[std::ffi::OsString]) -> Result<()> {
 }
 
 #[derive(Parser)]
+#[command(name = "controller tailnet-approve")]
+struct Approval {
+    id: String,
+    #[arg(long)]
+    user: String,
+}
+
+pub async fn approve(args: &[std::ffi::OsString]) -> Result<()> {
+    let cmd = Approval::parse_from(args);
+    let config = get_config("config.toml")?;
+    config
+        .tailnet
+        .as_ref()
+        .and_then(|tailnet| tailnet.login_url())
+        .context("Enable operator login under [tailnet] first")?;
+    let mut db = connect(&config).await?;
+    store::create_tables(&mut db).await?;
+    let host = store::approve(&mut db, &cmd.id, &cmd.user)
+        .await?
+        .context("Login ID is unknown or expired")?;
+    writeln!(std::io::stdout().lock(), "Approved login for {host:?}")?;
+    Ok(())
+}
+
+#[derive(Parser)]
 #[command(
     name = "controller tailnet-nodes",
-    about = "List or remove registered Tailscale machines"
+    about = "List or remove registered Tailscale machines, or let a key last forever"
 )]
 struct NodesCommand {
     #[arg(long, value_name = "NAME")]
     remove: Option<String>,
+    #[arg(long, value_name = "NAME", conflicts_with = "remove")]
+    no_expiry: Option<String>,
 }
 
 pub async fn nodes(args: &[std::ffi::OsString]) -> Result<()> {
     let cmd = NodesCommand::parse_from(args);
     let mut db = connect(&get_config("config.toml")?).await?;
     store::create_tables(&mut db).await?;
-    if let Some(name) = cmd.remove {
-        ensure!(
-            store::remove_by_name(&mut db, &name).await?,
-            "No tailnet node named {name:?}"
-        );
+    if let Some(name) = cmd.remove.as_ref().or(cmd.no_expiry.as_ref()) {
+        let found = if cmd.remove.is_some() {
+            store::remove_by_name(&mut db, name).await?
+        } else {
+            store::never_expire(&mut db, name).await?
+        };
+        ensure!(found, "No tailnet node named {name:?}");
         return Ok(());
     }
     let nodes = store::load_nodes(&mut db).await?;

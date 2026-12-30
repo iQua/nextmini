@@ -18,6 +18,10 @@ def local_dns(host):
     host.lab.callback(shutil.rmtree, etc)
     (etc / "hosts").write_text("127.0.0.1 localhost\n")
     (etc / "resolv.conf").write_text("nameserver 127.0.0.1\n")
+    # A starting tailscaled can remove another client's backup unless both paths are private.
+    backup = Path("/etc/resolv.pre-tailscale-backup.conf")
+    backup.touch()
+    (etc / backup.name).touch()
 
 
 class Relay:
@@ -80,7 +84,7 @@ class Client:
                 {
                     "Version": "alpha0",
                     "ServerURL": net.endpoint.url,
-                    "AuthKey": f"file:{key}",
+                    **({"AuthKey": f"file:{key}"} if key else {"Enabled": False}),
                     "Hostname": name,
                     "Locked": locked,
                     "acceptDNS": False,
@@ -120,6 +124,13 @@ class Client:
 
     def cli(self, *args):
         return self.host.run("tailscale", f"--socket={self.sock}", *args)
+
+    def up(self, *args):
+        self.daemon.wait_for(self.sock.is_socket, "tailscaled socket")
+        return self.host.start(
+            f"up-{self.name}", "tailscale", f"--socket={self.sock}", "up",
+            f"--login-server={self.net.endpoint.url}", f"--hostname={self.name}", "--accept-dns=false", *args,
+        )
 
     def status(self):
         return json.loads(self.cli("status", "--json"))

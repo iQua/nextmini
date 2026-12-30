@@ -17,12 +17,20 @@ async fn listen(pool: &PgPool) -> (SocketAddr, MachineKey) {
 }
 
 async fn listen_with_capacity(pool: &PgPool, capacity: usize) -> (SocketAddr, MachineKey) {
+    listen_with_login(pool, capacity, None).await
+}
+
+async fn listen_with_login(
+    pool: &PgPool,
+    capacity: usize,
+    login: Option<&str>,
+) -> (SocketAddr, MachineKey) {
     store::create_tables(pool).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let key = Arc::new(ServerKey::generate().unwrap());
     let public = key.public();
-    let state = Tailnet::start(pool.clone(), Default::default())
+    let state = Tailnet::start(pool.clone(), Default::default(), None, None)
         .await
         .unwrap();
     tokio::spawn(
@@ -31,8 +39,11 @@ async fn listen_with_capacity(pool: &PgPool, capacity: usize) -> (SocketAddr, Ma
             tls: None,
             key,
             relays: Default::default(),
+            policy: None,
+            key_days: None,
+            login_url: login.map(str::to_owned),
         }
-        .run(state, capacity),
+        .run(state, pool.clone(), capacity),
     );
     (addr, public)
 }
@@ -802,6 +813,147 @@ async fn stock_paths_register_reconnect_rotate_and_log_out(pool: PgPool) -> anyh
     assert_eq!(store::load_nodes(&pool).await?.len(), 1);
     register(&a, logout, ok).await;
     assert!(store::load_nodes(&pool).await?.is_empty());
+    Ok(())
+}
+
+#[sqlx::test]
+async fn four_blocked_logins_leave_room_for_renewal(pool: PgPool) -> Result<()> {
+    // The default test pool has only five connections, including the listener.
+    let db = PgPool::connect_with((*pool.connect_options()).clone()).await?;
+    let endpoint = listen_with_login(&db, MAX_CONNECTIONS, Some("https://local/login/")).await;
+    let owner = join(&pool, endpoint, 1, "alice").await;
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE tailnet_logins IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let rotate = |n| json!({"NodeKey":NodeKey([n;32]), "OldNodeKey":NodeKey([1;32])});
+    let mut attempts = JoinSet::new();
+    for n in 2..=6 {
+        let c = client(endpoint, n).await;
+        let body = serde_json::to_vec(&rotate(n))?;
+        attempts.spawn(async move { send(&c, "/machine/register", body).await });
+    }
+    let busy = timeout(Duration::from_secs(5), attempts.join_next())
+        .await?
+        .unwrap()?;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!busy.headers().contains_key(RETRY_AFTER));
+    let renewed = register(&owner, rotate(7), StatusCode::OK).await;
+    assert_eq!(renewed["Login"]["LoginName"], "alice");
+    lock.rollback().await?;
+    for reply in attempts.join_all().await {
+        assert_eq!(reply.status(), StatusCode::OK);
+    }
+    db.close().await;
+    Ok(())
+}
+
+#[sqlx::test]
+async fn approval_binds_both_keys_and_retries_without_another_node(pool: PgPool) -> Result<()> {
+    let endpoint = listen_with_login(&pool, MAX_CONNECTIONS, Some("https://local/login/")).await;
+    let (a, b) = tokio::join!(client(endpoint, 1), client(endpoint, 2));
+    let ok = StatusCode::OK;
+    let bad = register(&a, request(1, "wrong"), ok).await;
+    assert_eq!(bad["Error"], "Invalid or expired auth key");
+    let mut req = json!({"NodeKey":NodeKey([1;32]), "Hostinfo":{"Hostname":"<a>&\"'"}});
+    let start = Instant::now();
+    let stale = register(&a, req.clone(), ok).await;
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    let link = register(&a, req.clone(), ok).await;
+    req["Followup"] = stale["AuthURL"].clone();
+    register(&a, req.clone(), StatusCode::NOT_FOUND).await;
+    let url = link["AuthURL"].as_str().context("missing login link")?;
+    let id = url
+        .strip_prefix("https://local/login/")
+        .context("wrong origin")?;
+    let get = format!("GET /login/{id} HTTP/1.1\r\nHost: local\r\n\r\n");
+    let page = outer(endpoint.0, &get).await;
+    for expected in [
+        "&lt;a&gt;&amp;&quot;&#39;",
+        "cache-control: no-store",
+        "x-content-type-options: nosniff",
+        "default-src 'none'",
+        "frame-ancestors 'none'",
+    ] {
+        assert!(page.contains(expected), "missing {expected}");
+    }
+    use sha2::{Digest, Sha256};
+    let (hash, row, fresh): (Vec<u8>, String, bool) = sqlx::query_as(
+        "SELECT id_hash, row_to_json(l)::text,
+         expires_at BETWEEN now() + interval '4 min' AND now() + interval '5 min'
+         FROM tailnet_logins l",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(fresh && !row.contains(id) && hash == Sha256::digest(id).as_slice());
+    assert!(store::approve(&pool, id, " ").await.is_err());
+    assert!(store::approve(&pool, id, "alice").await?.is_some());
+    assert!(store::approve(&pool, id, "bob").await?.is_none());
+    assert!(outer(endpoint.0, &get).await.starts_with("HTTP/1.1 404"));
+    req["Followup"] = url.into();
+    let other = json!({"NodeKey":NodeKey([2;32]), "Followup":url});
+    tokio::join!(
+        register(&b, req.clone(), StatusCode::NOT_FOUND),
+        register(&a, other, StatusCode::NOT_FOUND)
+    );
+    // The first INSERT fails. Rolling it back must also restore the approval.
+    sqlx::query("ALTER TABLE tailnet_nodes ADD CHECK (id <> 1)")
+        .execute(&pool)
+        .await?;
+    register(&a, req.clone(), StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert!(store::load_nodes(&pool).await?.is_empty());
+    let first = register(&a, req.clone(), ok).await;
+    assert_eq!(first["Login"]["LoginName"], "alice");
+    let retry = client(endpoint, 1).await;
+    assert_eq!(register(&retry, req, ok).await, first);
+    assert_eq!(store::load_nodes(&pool).await?.len(), 1);
+    Ok(())
+}
+
+#[sqlx::test]
+async fn an_expired_key_loses_its_stream_and_relay_until_approved_for_its_owner(
+    pool: PgPool,
+) -> Result<()> {
+    let endpoint = listen_with_login(&pool, MAX_CONNECTIONS, Some("https://local/login/")).await;
+    let a = join(&pool, endpoint, 1, "alice").await;
+    let b = join(&pool, endpoint, 2, "alice").await;
+    let mut stream = maps(&b, 2).await;
+    let old = read_map(&mut stream).await;
+    sqlx::raw_sql(
+        "UPDATE tailnet_nodes SET key_expires_at = now() WHERE id = 2;
+         SELECT pg_notify('tailnet_removed', '')",
+    )
+    .execute(&pool)
+    .await?;
+    while let Some(chunk) = timeout(Duration::from_secs(5), stream.data()).await? {
+        chunk?;
+    }
+    let relay = json!({"NodePublic":NodeKey([2;32])}).to_string();
+    verify(endpoint.0, relay, false).await;
+    let map = serde_json::to_vec(&json!({"NodeKey":NodeKey([2;32]), "Stream":true}))?;
+    assert_eq!(post(&b, MAP, map).await.0, StatusCode::NOT_FOUND);
+
+    let ok = StatusCode::OK;
+    let expired = json!({"NodeKey":NodeKey([2;32])});
+    let reply = register(&b, expired.clone(), ok).await;
+    assert_eq!(reply, json!({"NodeKeyExpired":true}));
+    register(&a, expired, StatusCode::NOT_FOUND).await;
+    let mut req = json!({"NodeKey":NodeKey([3;32]), "OldNodeKey":NodeKey([2;32])});
+    let mut reply = register(&b, req.clone(), ok).await;
+    for user in ["bob", "alice"] {
+        let link = reply["AuthURL"].as_str().context("missing link")?;
+        let id = link.rsplit('/').next().unwrap();
+        assert!(store::approve(&pool, id, user).await?.is_some());
+        req["Followup"] = link.into();
+        let next = register(&b, req.clone(), ok).await;
+        assert_ne!(next["AuthURL"], reply["AuthURL"]);
+        reply = next;
+    }
+    assert_eq!(reply["Login"]["LoginName"], "alice");
+    let new = read_map(&mut maps(&b, 3).await).await;
+    for field in ["ID", "Name", "Addresses"] {
+        assert_eq!(new["Node"][field], old["Node"][field]);
+    }
     Ok(())
 }
 

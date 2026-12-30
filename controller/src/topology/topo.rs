@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
@@ -91,7 +91,8 @@ impl TryFrom<TopologyConfig> for Topology {
         }
 
         // Count actual endpoints, including custom edges and non-contiguous node IDs.
-        let mut links = HashSet::new();
+        // The graph's insertion order breaks ties between equal-length routes.
+        let mut links = BTreeSet::new();
         for (a, b) in edges.into_iter().chain(input.edges) {
             node_ids.extend([a, b]);
             links.insert((a.min(b), a.max(b)));
