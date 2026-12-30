@@ -12,6 +12,12 @@ EXAMPLES = ROOT / "examples"
 PAGES = ROOT / "docs/content/docs/examples"
 
 
+def has_compose():
+    return bool(shutil.which("docker")) and not subprocess.run(
+        ["docker", "compose", "version"], capture_output=True
+    ).returncode
+
+
 class ExampleSafety(unittest.TestCase):
     def test_examples_do_not_ship_ssh_credentials(self):
         for directory in EXAMPLES.rglob("ssh"):
@@ -28,7 +34,7 @@ class ExampleSafety(unittest.TestCase):
                     with self.subTest(example=str(path.relative_to(ROOT))):
                         self.assertTrue(port.startswith("127.0.0.1:"), port)
 
-    @unittest.skipUnless(shutil.which("docker"), "Docker Compose reads the files")
+    @unittest.skipUnless(has_compose(), "Docker Compose reads the files")
     def test_compose_files_are_valid(self):
         files = subprocess.check_output(
             ["git", "ls-files", "*compose*.yml", "*swarm*.yml"], cwd=ROOT, text=True
