@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::join_all;
+use nextmini_messages::TokenBucketSpec;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -95,7 +96,22 @@ pub(crate) async fn send(
     .await
 }
 
-const QUEUE_BYTES: usize = 512 << 10;
+const PLAIN_BLOCK: usize = 256 << 10;
+const QUEUE_BYTES: usize = 2 * PLAIN_BLOCK;
+
+// A slow link can take many seconds to earn a block. Limit each burst to
+// a tenth of a second's credit, or the bucket if it is smaller.
+fn grant_size(spec: &TokenBucketSpec) -> usize {
+    (spec.rate / 10).min(spec.bucket_size).max(1)
+}
+
+pub(crate) fn plain_size(size: usize, pacing: Option<&TokenBucketSpec>) -> usize {
+    if !(1..=wire::MAX_BLOCK as usize).contains(&size) {
+        return size; // Leave invalid settings for route to reject.
+    }
+    let size = size.max(PLAIN_BLOCK);
+    pacing.map_or(size, |spec| size.min(grant_size(spec)))
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
@@ -136,7 +152,7 @@ impl Options {
         self.queue_records.unwrap_or(if open.striped() {
             4
         } else {
-            (QUEUE_BYTES / open.record_size() as usize).clamp(4, 64)
+            (QUEUE_BYTES / open.record_size() as usize).clamp(2, 64)
         })
     }
 

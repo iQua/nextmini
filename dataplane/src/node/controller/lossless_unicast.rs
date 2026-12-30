@@ -78,14 +78,14 @@ impl LosslessUnicastFlowManager {
             }
             info!(%flow_id, dst, total, "Lossless sender started");
             let send = async {
-                let size = cfg.lossless_runtime_config.default_block_size;
+                let config = &cfg.lossless_runtime_config;
+                let pacing = bucket_from_flow_rate(flow.flow_spec.flow_rate, &config.data_bucket);
+                let size = transfer::plain_size(config.default_block_size, pacing.as_ref());
                 let route =
                     transfer::route(&processors, flow_id, flow.route_id, None, key, total, size);
                 let (open, mut next) = route.await?;
-                let rate = flow.flow_spec.flow_rate;
-                let default = &cfg.lossless_runtime_config.data_bucket;
                 for (peer, _) in &mut next {
-                    peer.pacing = bucket_from_flow_rate(rate, default);
+                    peer.pacing = pacing.clone();
                 }
                 transfer::send(open, next, Options::new(&cfg))
                     .await

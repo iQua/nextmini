@@ -8,12 +8,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{Answer, MAX_RECEIVERS, Opening, Options, Record, report};
+use super::{Answer, MAX_RECEIVERS, Opening, Options, Record, grant_size, report};
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::scheduler::token_bucket::TokenBucket;
 
 type Event = (usize, Option<Answer>);
-type Grants = mpsc::Sender<(usize, oneshot::Sender<()>)>;
+type Grants = mpsc::Sender<(usize, oneshot::Sender<usize>)>;
 
 pub(crate) struct Limiter {
     pub grants: Grants,
@@ -23,16 +23,20 @@ pub(crate) struct Limiter {
 impl Limiter {
     pub fn new(spec: TokenBucketSpec) -> Self {
         let (changes, mut updates) = watch::channel(spec.clone());
-        let (grants, mut requests) = mpsc::channel::<(usize, oneshot::Sender<()>)>(64);
+        let (grants, mut requests) = mpsc::channel::<(usize, oneshot::Sender<usize>)>(64);
         tokio::spawn(async move {
+            let mut burst = grant_size(&spec);
             let mut bucket = TokenBucket::new(spec);
             while let Some((bytes, mut reply)) = requests.recv().await {
                 if matches!(updates.has_changed(), Ok(true)) {
-                    bucket = TokenBucket::new(updates.borrow_and_update().clone());
+                    let spec = updates.borrow_and_update().clone();
+                    burst = grant_size(&spec);
+                    bucket = TokenBucket::new(spec);
                 }
+                let bytes = bytes.min(burst);
                 tokio::select! {
                     _ = reply.closed() => {}
-                    result = bucket.wait_for_record(bytes) => if result.is_ok() { let _ = reply.send(()); }
+                    result = bucket.wait_for_record(bytes) => if result.is_ok() { let _ = reply.send(bytes); }
                 }
             }
         });
@@ -126,20 +130,16 @@ impl Hop {
                     if let Some(bucket) = &mut pacing {
                         bucket.wait_for_record(size).await?;
                     }
-                    if let Some(rate) = &target.rate {
-                        let (grant, ready) = oneshot::channel();
-                        rate.send((size, grant))
-                            .await
-                            .map_err(|_| ErrorKind::BrokenPipe)?;
-                        ready.await.map_err(io::Error::other)?;
-                    }
-                    let split = size as u64 > limit;
-                    if split {
-                        write.write_all(&batch[0].prefix()).await?;
-                    }
                     let mut offset = 0;
                     loop {
-                        let n = (size - offset).min(limit as usize);
+                        let mut n = (size - offset).min(limit as usize);
+                        if let Some(rate) = &target.rate {
+                            let (grant, ready) = oneshot::channel();
+                            rate.send((n, grant))
+                                .await
+                                .map_err(|_| ErrorKind::BrokenPipe)?;
+                            n = ready.await.map_err(io::Error::other)?;
+                        }
                         let end = sent + n as u64;
                         if end > read + limit {
                             read = *progress
@@ -150,7 +150,10 @@ impl Hop {
                                 return Err(ErrorKind::InvalidData.into());
                             }
                         }
-                        if split {
+                        if n < size {
+                            if offset == 0 {
+                                write.write_all(&batch[0].prefix()).await?;
+                            }
                             write.write_all(&batch[0].bytes[offset..offset + n]).await?;
                             write.flush().await?;
                         } else {

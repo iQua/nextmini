@@ -226,7 +226,13 @@ async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
 #[test]
 fn the_default_queue_depth_follows_the_record_size_of_plain_transfers() {
     let opts = Options::default();
-    for (size, depth) in [(1024, 64), (8500, 61), (64 << 10, 8), (4 << 20, 4)] {
+    for (size, depth) in [
+        (1024, 64),
+        (8500, 61),
+        (64 << 10, 8),
+        (256 << 10, 2),
+        (4 << 20, 2),
+    ] {
         let open = opening(1 << 30, size);
         assert_eq!(opts.depth(open), depth, "{size}");
         assert_eq!(

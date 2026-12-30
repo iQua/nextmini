@@ -18,7 +18,7 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 | Field | Default | Description |
 |-------|---------|-------------|
 | `default_block_size` | `8500` | Block size in bytes for controller-managed transfers. |
-| `queue_records` | Omitted | Records queued per outgoing transfer stream at a source or relay. Without a value, coded and Cloudcast transfers queue 4 records, and plain ones as many as fit into 512 KiB, but at least 4 and at most 64. An integer from 1 through 256 applies to every transfer. A full queue makes the producer wait. Without a rate limit or pacing, one write can take the whole queue, so the producer runs ahead by at most twice this number plus one. A higher value costs memory and extra FEC symbols. |
+| `queue_records` | Omitted | Records queued per outgoing transfer stream at a source or relay. The default is 4 records for coded or striped transfers and 2 blocks for a plain transfer with 256 KiB or larger blocks. Smaller plain blocks queue as many as fit in 512 KiB, up to 64. An explicit value from 1 through 256 counts wire records, so each plain slot can now hold 256 KiB even when the caller asks for 8 KiB. A full queue makes the producer wait. Without a rate limit or pacing, one write can take the whole queue, so the producer runs ahead by at most twice this number plus one. A higher value costs memory and extra FEC symbols. |
 | `session_mode` | `"plain"` | Cloudcast (`"cloudcast"`) stripes plain blocks across trees. With `"plain"` or `"fec"`, the `fec_enabled` flag selects the wire mode. |
 | `data_bucket` | Omitted | Optional pacing table with `rate` in bytes per second and `bucket_size` in bytes. |
 | `ready_grace_ms` | `15000` | Maximum time in milliseconds to wait for configured receivers to send `Ready`. |
@@ -33,6 +33,8 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 ## Block size limits
 
 On a transfer stream the block size is 1 byte through 4 MiB. The total is at most 1 TiB and must fit in 4,294,967,295 blocks. Plain and Cloudcast transfers send only the remaining bytes of a short final block.
+
+For a plain transfer on one tree, the sender raises smaller blocks to 256 KiB. When paced, it caps the result at the smaller of the bucket size and 100 ms of data, with a minimum of one byte. A rate-limited hop can send one block in several grants of that size. FEC and Cloudcast keep the requested block size.
 
 FEC divides a block into `fec_default_symbols_per_block` equal symbols, rounding the symbol size up to a whole byte. The sender pads the last symbol and any short final block with zeros. The receiver removes the padding. Each symbol must fit in 65,535 bytes, and a block must have at least as many bytes as source symbols. The sender checks the configured size even if the object is smaller.
 

@@ -129,7 +129,7 @@ A transfer uses a [dedicated stream](/docs/design/dataplane#lossless-transfer-st
 
 **Breaking change.** Remove `src_port` and `dst_port` from calls to `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`. Passing either keyword raises `TypeError`. The packet methods `send_to_node`, `register_receiver_from_node` and `register_receiver_for_group` still accept both ports.
 
-`send_data` and `send_data_from_file` return a new local ID on every call. Receivers get their own IDs. The group and source identify which transfers to match. Sends with the same key run in order. Both calls take a positive `block_size` in bytes, defaulting to 8,500. The maximum is 4 MiB for plain transfers and Cloudcast. See [block size limits](/docs/config/lossless#block-size-limits) for FEC.
+`send_data` and `send_data_from_file` return a new local ID on every call. Receivers get their own IDs. The group and source identify which transfers to match. Sends with the same key run in order. Both calls take a positive `block_size` in bytes, defaulting to 8,500. Plain transfers on one tree use at least 256 KiB per block on the wire unless paced. The maximum is 4 MiB for plain transfers and Cloudcast. See [block size limits](/docs/config/lossless#block-size-limits) for pacing and FEC.
 
 Both calls raise `RuntimeError` at startup if the requested block size exceeds the limit, even for a smaller buffer or file. A block over 4 MiB raises an error that includes the maximum in bytes.
 

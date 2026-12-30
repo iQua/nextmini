@@ -454,7 +454,7 @@ async fn repairs_behind_stalled_writer(quic: bool, depth: usize) {
     other.header.path += 1;
     let routes = vec![(open, vec![(slow, a)]), (other, to(3, b))];
     let data = BlockSource::new(Bytes::from(vec![42; open.total as usize]), open.total);
-    let send = tokio::spawn(transfer::striped::send(
+    let mut send = Box::pin(transfer::striped::send(
         routes,
         &[2],
         opts,
@@ -463,14 +463,20 @@ async fn repairs_behind_stalled_writer(quic: bool, depth: usize) {
         None,
         std::future::pending::<()>(),
     ));
-    let (_, mut slow) = incoming(first).await;
-    let (_, mut fast) = incoming(second).await;
-
-    // Hold the first writer at its rate grant. It now owns one symbol
-    // and the queue can retain exactly 'depth' more before the first mark.
-    Answer::Ready(2).write(&mut slow.1).await.unwrap();
-    slow.1.flush().await.unwrap();
-    let _grant = pending.recv().await.unwrap();
+    let (_slow, mut fast, _grant) = tokio::select! {
+        result = &mut send => panic!("sender ended before the first grant: {result:?}"),
+        ready = async {
+            let (_, mut slow) = incoming(first).await;
+            let (_, fast) = incoming(second).await;
+            Answer::Ready(2).write(&mut slow.1).await.unwrap();
+            slow.1.flush().await.unwrap();
+            (slow, fast, pending.recv().await.unwrap())
+        } => ready,
+    };
+    // The writer owns the first symbol. Drive the sender until it fills the
+    // slots just freed by the roster and that symbol before admitting tree two.
+    assert!(futures_util::poll!(&mut send).is_pending());
+    let send = tokio::spawn(send);
     Answer::Ready(2).write(&mut fast.1).await.unwrap();
     fast.1.flush().await.unwrap();
     assert!(Record::read(&mut fast.0, open).await.unwrap().includes(2));

@@ -94,9 +94,13 @@ pub async fn send(
     {
         return Err("invalid lossless receiver list".into());
     }
-    let size = req.session.block_size;
     let cloud = cfg.session_mode.is_cloudcast();
     let coded = cfg.fec_enabled && !cloud;
+    let size = if coded || cloud {
+        req.session.block_size
+    } else {
+        transfer::plain_size(req.session.block_size, req.pacing.as_ref())
+    };
     let mut ids = if coded || cloud {
         fec_policy::derive_sender_tree_ids(cfg).map_err(|e| e.to_string())?
     } else {
