@@ -13,6 +13,8 @@ The design intentionally targets one-source groups first. In this release, `*, G
 
 The controller requires explicit DAG guidance for each group. That lets routing and rollout stay deterministic and makes tree behavior predictable under testing and production control.
 
+The [Spring example](/docs/examples/networking/spring) computes several trees for one group, installs them with `set_group_routes_multi` and checks the file at every receiver.
+
 ## Group data model
 
 The controller maps each group to two logical artifacts:
