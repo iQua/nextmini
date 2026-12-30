@@ -128,7 +128,7 @@ def plan_case(cfg: dict, case_name: str) -> None:
                 network_interface=node["network_interface"],
                 node_id=node_id,
                 block_size=int(case["block_size"]),
-                fec_enabled=str(case["mode"] == "fec").lower(),
+                session_mode="fec" if case["mode"] == "fec" else "plain",
                 tree_ids=", ".join(str(tree_id) for tree_id in tree_ids),
                 symbols_per_block=int(case["symbols_per_block"]),
             )

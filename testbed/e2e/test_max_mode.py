@@ -115,7 +115,6 @@ channel_backpressure = true
 [lossless_runtime_config]
 ready_grace_ms = 3000
 session_mode = "fec"
-fec_enabled = true
 fec_default_tree_ids = [0, 1]
 [integration_test]
 enabled = true

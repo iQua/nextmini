@@ -83,7 +83,7 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(config["queue_capacity"], 4)
         runtime = config["lossless_runtime_config"]
         self.assertEqual(runtime["fec_default_tree_ids"], [0, 1])
-        self.assertTrue(runtime["fec_enabled"])
+        self.assertEqual(runtime["session_mode"], "fec")
         self.assertNotIn("fec_default_tree_weights", runtime)
         self.assertEqual(runtime["fec_default_symbols_per_block"], 16)
         self.assertEqual(runtime["default_block_size"], 128 * 1024)
@@ -91,7 +91,7 @@ class DemoTests(unittest.TestCase):
     def test_cloudcast_assigns_whole_stripes_before_sending(self) -> None:
         config = tomllib.loads(node_config(2, [5, 3], "cloudcast", 1))
         runtime = config["lossless_runtime_config"]
-        self.assertFalse(runtime["fec_enabled"])
+        self.assertEqual(runtime["session_mode"], "cloudcast")
         self.assertEqual(runtime["cloudcast_stripe_tree_ids"], [0] * 10 + [1] * 6)
         self.assertEqual(stripe_ids([80, 80]), [0] * 8 + [1] * 8)
 

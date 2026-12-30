@@ -56,13 +56,6 @@ pub enum LosslessRuntimeSessionMode {
     Cloudcast,
 }
 
-impl LosslessRuntimeSessionMode {
-    #[cfg(feature = "python-extension")]
-    pub const fn is_cloudcast(self) -> bool {
-        matches!(self, Self::Cloudcast)
-    }
-}
-
 fn normalized_address(value: &str) -> String {
     let address = value.trim();
     if address.is_empty() || address.contains("://") {
@@ -465,7 +458,16 @@ impl LocalConfig {
     fn parse_file(input: &str) -> Result<Self, String> {
         let mut config = toml::from_str::<<Self as ClapSerde>::Opt>(input)
             .map(Self::from)
-            .map_err(|e| config_diagnostic(input, e.span(), e.message()))?;
+            .map_err(|e| {
+                let hint = if e.message().contains("`fec_enabled`") {
+                    ". Write session_mode = \"fec\" for coded blocks. Otherwise remove the line"
+                } else if e.message().contains("`peer_report_timeout_ms`") {
+                    ". Remove the line, it had no effect"
+                } else {
+                    ""
+                };
+                config_diagnostic(input, e.span(), e.message()) + hint
+            })?;
         if !config.controller_addr.is_empty() {
             config.normalize_controller_addr();
             config.controller_url()?;
@@ -831,7 +833,8 @@ pub struct LosslessConfig {
     #[serde(deserialize_with = "queue_records")]
     pub queue_records: Option<usize>,
 
-    /// `cloudcast` stripes plain blocks across trees. Otherwise `fec_enabled` selects the coding.
+    /// `plain` sends blocks on one tree, `fec` sends RaptorQ symbols across trees, and
+    /// `cloudcast` stripes plain blocks across trees.
     pub session_mode: LosslessRuntimeSessionMode,
 
     /// Optional token-bucket for data pacing (bytes/sec, bucket size bytes).
@@ -839,12 +842,6 @@ pub struct LosslessConfig {
 
     /// Time (ms) to wait at the start until every receiver is ready.
     pub ready_grace_ms: u64,
-
-    /// No effect. It is accepted so that existing configuration files still load.
-    pub peer_report_timeout_ms: u64,
-
-    /// Whether to send RaptorQ symbols. Without it, transfers send plain blocks.
-    pub fec_enabled: bool,
 
     /// Number of source symbols in each coded block.
     pub fec_default_symbols_per_block: u32,
@@ -879,8 +876,6 @@ impl Default for LosslessConfig {
             session_mode: LosslessRuntimeSessionMode::Plain,
             data_bucket: None,
             ready_grace_ms: 15_000,
-            peer_report_timeout_ms: 15_000,
-            fec_enabled: false,
             fec_default_symbols_per_block: 32,
             fec_default_tree_ids: vec![0],
             fec_default_tree_weights: Vec::new(),
@@ -1328,11 +1323,30 @@ mod tests {
     }
 
     #[test]
+    fn removed_lossless_settings_say_what_to_write_instead() {
+        for (setting, hint) in [
+            ("fec_enabled = true", "session_mode = \"fec\""),
+            ("fec_enabled = false", "session_mode = \"fec\""),
+            ("peer_report_timeout_ms = 15000", "Remove the line"),
+        ] {
+            let input = format!("[lossless_runtime_config]\n{setting}");
+            let error = LocalConfig::parse_file(&input).unwrap_err();
+            let name = setting.split(' ').next().unwrap();
+            assert!(
+                error.contains("line 2") && error.contains(name) && error.contains(hint),
+                "{error}"
+            );
+        }
+        let error = LocalConfig::parse_file("[lossless_runtime_config]\nfec_enable = 1");
+        assert!(!error.unwrap_err().contains("session_mode = "));
+    }
+
+    #[test]
     fn partial_lossless_config_inherits_field_defaults() {
         let config: <LocalConfig as ClapSerde>::Opt =
-            toml::from_str("[lossless_runtime_config]\nfec_enabled = true").unwrap();
+            toml::from_str("[lossless_runtime_config]\nsession_mode = 'fec'").unwrap();
         let lossless = LocalConfig::from(config).lossless_runtime_config;
-        assert!(lossless.fec_enabled);
+        assert_eq!(lossless.session_mode, LosslessRuntimeSessionMode::Fec);
         assert_eq!(
             lossless.default_block_size,
             LosslessConfig::default().default_block_size
@@ -1505,10 +1519,6 @@ mod tests {
         assert_eq!(lossless.queue_records, None);
         assert_eq!(lossless.ready_grace_ms, 15_000);
         assert_eq!(lossless.session_mode, LosslessRuntimeSessionMode::Plain);
-        assert!(
-            !lossless.fec_enabled,
-            "FEC must be explicit opt-in by default"
-        );
         assert_eq!(lossless.fec_default_symbols_per_block, 32);
         assert_eq!(lossless.fec_default_tree_ids, vec![0]);
         assert!(lossless.fec_default_tree_weights.is_empty());

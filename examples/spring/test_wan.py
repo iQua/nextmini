@@ -51,7 +51,7 @@ class InventoryTests(unittest.TestCase):
         node = tomllib.loads((self.folder / "node4.toml").read_text())
         self.assertEqual(node["controller_addr"], f"ws://{IPv4Address(5)}:3000")
         self.assertEqual(node["public_network_addr"], str(IPv4Address(4)))
-        self.assertTrue(node["lossless_runtime_config"]["fec_enabled"])
+        self.assertEqual(node["lossless_runtime_config"]["session_mode"], "fec")
 
     def test_missing_and_duplicate_measurements_are_rejected(self) -> None:
         for rows in ("1,2,5\n", "1,2,5\n1,2,6\n"):

@@ -14,7 +14,7 @@ def setup_transfer(path, *, cloudcast=False, missing=False, paced=False, trees=(
     payload = path / "input.bin"
     payload.write_bytes(data)
     settings = 'session_mode = "cloudcast"\ncloudcast_stripes = 3\nfec_default_tree_weights = [2.0, 1.0]' if cloudcast else (
-        'fec_enabled = true\nfec_default_symbols_per_block = 2'
+        'session_mode = "fec"\nfec_default_symbols_per_block = 2'
     )
     if paced:
         settings += '\ndata_bucket = { rate = 2097152, bucket_size = 262144 }'

@@ -19,16 +19,24 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 |-------|---------|-------------|
 | `default_block_size` | `8500` | Block size in bytes for controller-managed transfers. |
 | `queue_records` | Omitted | Records queued per outgoing transfer stream at a source or relay. By default, each queue holds as many whole wire records as fit in 512 KiB, with a minimum of 2 and a maximum of 64. A record is one FEC symbol or one plain or striped block. For example, a queue holds 64 symbols of 8 KiB each or 2 plain blocks of 256 KiB each. An explicit value from 1 through 256 overrides this count. A full queue makes the producer wait. Without pacing or a rate limit, the writer can take a whole queue in one batch, so the producer runs ahead by at most twice the queue depth plus one record. Larger queues can use more memory and increase the number of extra FEC symbols. |
-| `session_mode` | `"plain"` | Cloudcast (`"cloudcast"`) stripes plain blocks across trees. With `"plain"` or `"fec"`, the `fec_enabled` flag selects the wire mode. |
+| `session_mode` | `"plain"` | How this node sends. `"plain"` sends blocks on one tree. `"fec"` sends RaptorQ symbols on every tree in `fec_default_tree_ids`. `"cloudcast"` stripes plain blocks across those trees. Receivers and relays learn the mode from the sender. |
 | `data_bucket` | Omitted | Optional pacing table with `rate` in bytes per second and `bucket_size` in bytes. |
 | `ready_grace_ms` | `15000` | Maximum time in milliseconds to wait for configured receivers to send `Ready`. |
-| `peer_report_timeout_ms` | `15000` | No effect. It is accepted so that existing configuration files still load. |
-| `fec_enabled` | `false` | Enable RaptorQ on the sender. Receivers learn the coding parameters from the opening. |
 | `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block, from 1 to 56,403. |
 | `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs from 0 to 255 in ascending order. |
 | `fec_default_tree_weights` | `[]` | Relative weights for Cloudcast, in tree ID order. The runtime uses equal weights if the number of weights differs from the number of trees. |
 | `cloudcast_stripes` | `0` | Number of stripes for the weighted tree assignment. Zero uses the number of trees. |
 | `cloudcast_stripe_tree_ids` | `[]` | Explicit tree ID for each stripe. The runtime keeps IDs in `fec_default_tree_ids` and uses the weighted assignment if none remain. |
+
+## Settings from older versions
+
+A node does not start if this table contains `fec_enabled` or `peer_report_timeout_ms`.
+
+- Replace `fec_enabled = true` with `session_mode = "fec"`. If the file already sets `session_mode = "cloudcast"`, keep that and remove `fec_enabled`.
+- Remove `fec_enabled = false`. If the file also sets `session_mode = "fec"`, change that to `"plain"` to keep sending plain blocks.
+- Remove `peer_report_timeout_ms`. It had no effect.
+
+In older versions, `session_mode = "fec"` without `fec_enabled = true` sent plain blocks. It now sends coded symbols.
 
 ## Block size limits
 
@@ -40,13 +48,12 @@ FEC divides a block into `fec_default_symbols_per_block` equal symbols, rounding
 
 ## Example
 
-To use FEC on a single tree, enable it on the sender. This example paces the sender at 50 million bytes per second.
+To use FEC on a single tree, set the mode on the sender. This example paces the sender at 50 million bytes per second.
 
 ```toml
 [lossless_runtime_config]
 default_block_size = 8500 # Explicit for compatibility with parsers that require this field.
 session_mode = "fec"
-fec_enabled = true
 fec_default_symbols_per_block = 32
 fec_default_tree_ids = [0]
 
