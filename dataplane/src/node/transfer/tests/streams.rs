@@ -1469,51 +1469,75 @@ async fn a_claimed_or_excess_ready_does_not_close_a_sibling() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn too_many_answers_before_admission_only_disconnect_their_own_hop() {
+async fn repeated_answers_before_admission_reach_the_parent_once_and_leave_the_siblings() {
     for trees in [1, 2] {
         let mut open = group_opening();
         open.trees = trees;
-        let (one, (mut read1, mut write1)) = pipe(128);
-        let (two, (mut read2, mut write2)) = pipe(128);
+        let (one, (_read, mut noisy)) = pipe(1 << 16);
+        let (two, (mut list, mut honest)) = pipe(1 << 16);
+        let next = vec![(peer(2), one), (peer(3), two)];
         let (parent, mut answers) = mpsc::channel(2 * transfer::MAX_RECEIVERS + 16);
-        let mut tree = transfer::Tree::new(
-            open,
-            vec![(peer(2), one), (peer(3), two)],
-            Options::default(),
-            Some(parent),
-        );
-        Opening::read(&mut read1, SECOND).await.unwrap();
-        Opening::read(&mut read2, SECOND).await.unwrap();
-        Answer::Ready(3).write(&mut write2).await.unwrap();
+        let mut tree = transfer::Tree::new(open, next, Options::default(), Some(parent));
+        Opening::read(&mut list, SECOND).await.unwrap();
+        Answer::Ready(3).write(&mut honest).await.unwrap();
         tree.answer(|_| true).await.unwrap();
-        for i in 0..=transfer::MAX_RECEIVERS {
-            let event = if i % 2 == 0 {
-                Answer::Ready(2)
-            } else {
-                Answer::Lost(2)
-            };
-            event.write(&mut write1).await.unwrap();
-            tree.answer(|_| true).await.unwrap();
+        for _ in 0..1000 {
+            for answer in [Answer::Ready(2), Answer::Lost(2)] {
+                answer.write(&mut noisy).await.unwrap();
+            }
         }
-        assert_eq!(
-            timeout(SECOND, read1.read_u8())
-                .await
-                .unwrap()
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-        Answer::Ready(5).write(&mut write2).await.unwrap();
-        while !tree.ready.contains_key(&5) {
-            timeout(SECOND, tree.answer(|_| true))
-                .await
-                .unwrap()
-                .unwrap();
+        // Take everything the noisy hop has sent before the next honest answer.
+        while timeout(SECOND, tree.answer(|_| true)).await.is_ok() {}
+        Answer::Ready(5).write(&mut honest).await.unwrap();
+        timeout(SECOND, tree.answer(|_| true))
+            .await
+            .unwrap()
+            .unwrap();
+        for expected in [
+            Answer::Ready(3),
+            Answer::Ready(2),
+            Answer::Lost(2),
+            Answer::Ready(5),
+        ] {
+            assert_eq!(answers.try_recv(), Ok(expected));
         }
-        assert_eq!(tree.ready.keys().copied().collect::<Vec<_>>(), [3, 5]);
-        assert_eq!(answers.recv().await, Some(Answer::Ready(3)));
+        assert!(answers.is_empty());
         tree.start(open);
-        assert!(Record::read(&mut read2, open).await.unwrap().includes(3));
+        let list = Record::read(&mut list, open).await.unwrap();
+        assert!(list.includes(3) && list.includes(5));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receiver_that_comes_and_goes_does_not_cost_the_source_its_relay() {
+    for trees in [1, 2] {
+        let mut open = group_opening();
+        open.trees = trees;
+        let opts = Options::default();
+        let (link, mut relay) = pipe(1 << 16);
+        let mut source = transfer::Tree::new(open, to(2, link), opts, None);
+        let got = Opening::read(&mut relay.0, SECOND).await.unwrap();
+        let (three, mut honest) = pipe(1 << 16);
+        let (four, (_read, mut noisy)) = pipe(1 << 16);
+        let next = std::future::ready(Ok(vec![(peer(3), three), (peer(4), four)]));
+        tokio::spawn(transfer::forward(2, got, relay, next, opts, None));
+        for _ in 0..transfer::MAX_RECEIVERS / 2 {
+            for answer in [Answer::Ready(4), Answer::Lost(4)] {
+                // A single tree has dropped the noisy hop by now.
+                let _ = answer.write(&mut noisy).await;
+            }
+        }
+        while timeout(SECOND, source.answer(|_| true)).await.is_ok() {}
+        Answer::Ready(3).write(&mut honest.1).await.unwrap();
+        timeout(SECOND, source.answer(|_| true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.ready.keys().copied().collect::<Vec<_>>(), [3]);
+        source.start(open);
+        Opening::read(&mut honest.0, SECOND).await.unwrap();
+        let list = Record::read(&mut honest.0, open).await.unwrap();
+        assert!(list.includes(3) && !list.includes(4));
     }
 }
 

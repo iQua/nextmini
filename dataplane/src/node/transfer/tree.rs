@@ -54,7 +54,6 @@ struct Hop {
     close: oneshot::Sender<()>,
     _reader: AbortOnDropHandle<()>,
     can_complete: bool,
-    admission_answers: usize,
 }
 
 impl Hop {
@@ -202,7 +201,6 @@ impl Hop {
             close,
             _reader: AbortOnDropHandle::new(reader),
             can_complete: open.striped(),
-            admission_answers: 0,
         }
     }
 }
@@ -215,6 +213,8 @@ pub(super) struct Tree {
     // Missing answers passed on for each receiver since the last round marker.
     asked: BTreeMap<u32, u8>,
     pub done: BTreeSet<u32>,
+    // Nodes that have given their final answer. None of them is admitted again.
+    over: BTreeSet<u32>,
     pub local: bool,
     pub started: bool,
     several: bool,
@@ -245,6 +245,7 @@ impl Tree {
             ready: BTreeMap::new(),
             asked: BTreeMap::new(),
             done: BTreeSet::new(),
+            over: BTreeSet::new(),
             local: false,
             started: false,
             several: open.trees > 1,
@@ -301,8 +302,8 @@ impl Tree {
     }
 
     pub async fn answer(&mut self, requested: impl Fn(u32) -> bool) -> io::Result<Option<Answer>> {
-        let (i, mut answer) = self.events.recv().await.ok_or(ErrorKind::BrokenPipe)?;
-        let Some(hop) = &mut self.hops[i] else {
+        let (i, answer) = self.events.recv().await.ok_or(ErrorKind::BrokenPipe)?;
+        let Some(hop) = &self.hops[i] else {
             return Ok(None);
         };
         // Ignore a claim that cannot be admitted. Reserve space upstream for
@@ -311,8 +312,8 @@ impl Tree {
             && (self.started
                 || !requested(node)
                 || self.ready.contains_key(&node)
-                || self.done.contains(&node)
-                || self.ready.len() + self.done.len() >= MAX_RECEIVERS
+                || self.over.contains(&node)
+                || self.ready.len().max(self.over.len()) >= MAX_RECEIVERS
                 || self
                     .parent
                     .as_ref()
@@ -323,14 +324,6 @@ impl Tree {
         // With several trees, a receiver can end a round or the whole transfer
         // before this tree gets its first record.
         let valid = self.started || self.several;
-        if !self.started
-            && (!self.several || matches!(answer, Some(Answer::Ready(_) | Answer::Lost(_))))
-        {
-            hop.admission_answers += 1;
-            if hop.admission_answers > MAX_RECEIVERS {
-                answer = None;
-            }
-        }
         match answer {
             Some(Answer::Done(node) | Answer::Lost(node) | Answer::Missing(node, ..))
                 if valid && !self.ready.contains_key(&node) =>
@@ -359,10 +352,12 @@ impl Tree {
             {
                 self.ready.remove(&node);
                 self.done.insert(node);
+                self.over.insert(node);
                 self.notify(Answer::Done(node))?;
             }
             Some(Answer::Lost(node)) if self.ready.get(&node) == Some(&i) => {
                 self.ready.remove(&node);
+                self.over.insert(node);
                 self.notify(Answer::Lost(node))?;
             }
             _ => {
