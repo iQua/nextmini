@@ -241,8 +241,12 @@ impl AsyncWrite for Capture {
     ) -> Poll<io::Result<usize>> {
         self.start.get_or_insert_with(Instant::now);
         if let Some(total) = self.expected {
-            let pattern = (self.offset..).map(synthetic_payload_byte).take(buf.len());
-            if self.offset + buf.len() as u64 > total || pattern.ne(buf.iter().copied()) {
+            // The pattern repeats every 256 bytes. Comparing whole runs keeps the check cheap.
+            let pattern: [u8; 256] =
+                std::array::from_fn(|i| synthetic_payload_byte(self.offset + i as u64));
+            if self.offset + buf.len() as u64 > total
+                || buf.chunks(256).any(|run| run != &pattern[..run.len()])
+            {
                 return Poll::Ready(Err(io::Error::other("synthetic payload mismatch")));
             }
         } else {

@@ -127,7 +127,7 @@ The `*.status` files record success or the cause of a failure. The sender's `Los
 - symbol geometry through `symbols_per_block`
 - traffic control on the relay links through `--tc-profile` and the other `--tc-*` options
 
-`--solution-json` takes the trees from a solver's result. `--synthetic-payload` generates the data inside the dataplane and writes no large files. `--calibration` runs a case without traffic control. A run is marked invalid if the host's CPU use exceeds `--cpu-ceiling-pct` (75 by default). Run `./examples/ns-lossless/run.sh --help` for all options and defaults. Streams ignore `--peer-report-timeout-ms`.
+`--solution-json` takes the trees from a solver's result. `--synthetic-payload` generates the data inside the dataplane and writes no large files. `--calibration` runs a case without traffic control. With the `solution-*` profiles, a link may send up to 5 ms of its rate at once. A run is marked invalid if the host's CPU use exceeds `--cpu-ceiling-pct` (75 by default). Run `./examples/ns-lossless/run.sh --help` for all options and defaults. Streams ignore `--peer-report-timeout-ms`.
 
 ## Artifacts
 

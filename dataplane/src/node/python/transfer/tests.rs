@@ -50,6 +50,22 @@ async fn synthetic_receivers_check_each_byte_and_length_before_acknowledging() {
     assert!(received.recv().await.unwrap().0.is_empty());
 }
 
+#[tokio::test]
+async fn synthetic_receivers_check_every_run_of_a_large_block() {
+    let block: Vec<u8> = (0..1002).map(synthetic_payload_byte).collect();
+    let (mut sink, _received) = capture(Some(1001));
+    sink.write_all(&block[..301]).await.unwrap();
+    for at in [301, 556, 557, 1000] {
+        let mut wrong = block[301..1001].to_vec();
+        wrong[at - 301] ^= 1;
+        assert!(sink.write_all(&wrong).await.is_err());
+    }
+    assert!(sink.write_all(&block[302..1001]).await.is_err());
+    assert!(sink.write_all(&block[301..]).await.is_err());
+    sink.write_all(&block[301..1001]).await.unwrap();
+    sink.flush().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn timeouts_cancel_and_wait_for_the_partial_buffer() {
     let t = Transfer::start(17, |mut stop| async move {
