@@ -21,7 +21,7 @@ The harness should stay small. It should not become a second test framework, and
 - The controller should run as a host-local process.
 - The dataplane must run in actual namespace mode through [main.rs](/Users/bli/Playground/nextmini/dataplane/src/main.rs) and [manager.rs](/Users/bli/Playground/nextmini/dataplane/src/node/namespace/manager.rs), not through a separate hand-rolled namespace stack.
 - The current namespace launcher only spawns Rust dataplane children. It cannot directly reuse the existing Python lossless demo driver in [multicast_node.py](/Users/bli/Playground/nextmini/examples/multicast-docker/scripts/multicast_node.py).
-- `symbol_size` is not a first-class runtime config knob today. It is derived from `block_size` and `symbols_per_block` in [plan.rs](/Users/bli/Playground/nextmini/dataplane/src/node/session/plan.rs).
+- `symbol_size` is not a first-class runtime config knob today. It is derived from `block_size` and `symbols_per_block`.
 
 ## Design Decisions
 

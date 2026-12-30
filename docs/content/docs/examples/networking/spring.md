@@ -89,7 +89,7 @@ The tests need neither Docker nor a commercial solver. The plot command reads th
 | --- | --- | --- |
 | Sections I and II, Figure 1, Table I | This guide, `node.py`, `wan.py` | The architecture and comparison with prior work have no measurement series. |
 | Sections III and IV A–B | `cflow_steiner_decompose.py`, `plan.py`, `network.json`, `test_planner.py` | The bound, tree packing, realization check and export. |
-| Sections IV C–D, Figure 2 | `node.py`, `test_node.py`, repository path `dataplane/src/node/session/` | The handshake, symbol scheduling, feedback and decoding diagram. |
+| Sections IV C–D, Figure 2 | `node.py`, `test_node.py`, repository path `dataplane/src/node/transfer/` | The handshake, symbol scheduling, feedback and decoding diagram. |
 | Section V A–B, Figure 3 | `study.py`, `data/overlays.json`, `data/fig3-planner.csv` | Median solve time, tree count and rate for each size and forwarding policy. |
 | Section V C, Figure 4 | `data/local.json`, `data/fig4-buffers.csv` | Pruning, buffer size, throughput and extra symbols. |
 | Sections V D–E, Figure 5 | `data/local.json`, `data/fig5-local.csv`, `links.py` | Relay scaling in panel a and the two-tree slowdown in panel b. |

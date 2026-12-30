@@ -109,7 +109,7 @@ The transfer key is predictable. TCP does not authenticate it. Use trusted netwo
 
 ### QUIC threads on Linux
 
-On Linux, standalone and namespace nodes use one thread per QUIC socket. Each link the node dials runs its socket, reader, writer and scheduler together. Dialing 64 neighbors takes 64 threads, plus one thread per listening socket. All links accepted on one socket share its thread. The controller, sessions and connector stay on the ordinary Tokio workers.
+On Linux, standalone and namespace nodes use one thread per QUIC socket. Each link the node dials runs its socket, reader, writer and scheduler together. Dialing 64 neighbors takes 64 threads, plus one thread per listening socket. All links accepted on one socket share its thread. The controller and connector stay on the ordinary Tokio workers.
 
 Processor lanes start on the ordinary workers. Each established link, including a redial, moves all lanes to its socket's thread. Each lane finishes its current work before moving with its queue, routes and flow state. A sequential flow keeps the same lane and queue order. Packets already in flight over an old link can arrive after packets on its replacement. Concurrent processing can also reorder packets.
 
@@ -121,7 +121,7 @@ Nodes on macOS, TCP and UDP links, and concurrent processing with `enforce_tcp_o
 
 A Linux TUN read or a QUIC stream read can contain several consecutive packets of one flow. In normal sequential mode with backpressure off, packets that follow the same path can travel through the processor as a run. A run and an individual packet of the same flow use the same lane.
 
-On a QUIC link, each explicit header starts a run. The following records share it until the next explicit header. Each packet has its own length and payload. The reader can pass on a run at the end of a read and use the same header for the next read. For IPv4 it reads the first inner packet of each run for the flow ID. For a lossless run the processor builds the ID from the path and label before queueing the run.
+On a QUIC link, each explicit header starts a run. The following records share it until the next explicit header. Each packet has its own length and payload. The reader can pass on a run at the end of a read and use the same header for the next read. It reads the first inner packet of each run for the flow ID.
 
 When a Linux TUN read yields several packets, they share one buffer. Its size is the sum of the packet lengths, including the headers repeated on each segment. A single queued packet can keep that whole buffer alive. A read that yields just one packet allocates only that packet's bytes.
 
