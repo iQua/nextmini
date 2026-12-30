@@ -183,7 +183,7 @@ async fn a_quic_writer_waits_for_here_after_four_mib() {
 
 #[tokio::test(start_paused = true)]
 async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
-    let open = opening(300 * 1024, 1024);
+    let open = opening(600 * 1024, 1024);
     for depth in [1, 4, 16, 256] {
         let input = format!("queue_records = {depth}");
         let opts = Options::new(&crate::node::config::LocalConfig {
@@ -196,11 +196,17 @@ async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
         let sender = tokio::spawn(source(open, &[2], to(2, link), opts, blocks));
         assert_eq!(Opening::read(&mut read, SECOND).await.unwrap(), open);
         Answer::Ready(2).write(&mut write).await.unwrap();
-        // The writer holds one record, the source is trying to enqueue one more.
-        for _ in 0..depth + 2 {
-            assert_eq!(produced.recv().await, Some(1024));
+        // The writer holds one full batch and the queue another one. The source is
+        // trying to enqueue one more. With 256, the writer starts before the queue
+        // is full, so its batch is smaller.
+        let mut ahead = 0;
+        while let Ok(size) = timeout(SECOND, produced.recv()).await {
+            assert_eq!(size, Some(1024));
+            ahead += 1;
         }
-        assert!(timeout(SECOND, produced.recv()).await.is_err());
+        let most = 2 * depth + 1;
+        let least = if depth == 256 { depth + 2 } else { most };
+        assert!((least..=most).contains(&ahead), "{depth}: {ahead}");
         for block in 0..open.blocks() {
             let record = Record::read(&mut read, open).await.unwrap();
             assert_eq!(record.block, block);
@@ -325,8 +331,63 @@ where
     assert_eq!(end.await.unwrap().unwrap(), open.header.label);
 }
 
+/// Counts the reads that a stream needs while all of its bytes are there.
+struct Reads<R>(R, mpsc::UnboundedSender<usize>);
+
+impl<R: AsyncRead + Unpin> AsyncRead for Reads<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut self.0).poll_read(cx, buf);
+        if result.is_ready() {
+            let _ = self.1.send(buf.filled().len() - before);
+        }
+        result
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn batches_ready_quic_and_group_tcp_records_only_without_pacing_or_link_rate() {
+async fn one_read_takes_several_records_from_tcp_and_a_stopped_sink_stops_the_reads() {
+    let open = opening(400 * 1024, 1024);
+    let ((mut answers, mut write), child) = pipe(1 << 20);
+    let (sink, mut file) = duplex(2048);
+    let actor = Actor::new(2);
+    let done = actor.register(open.key, open.total, sink).await.unwrap();
+    let (count, mut reads) = mpsc::unbounded_channel();
+    let child = (Reads(child.0, count), child.1);
+    tokio::spawn(actor.receive(open, child, Options::default()));
+    let ready = Answer::read(&mut answers, open).await.unwrap();
+    assert_eq!(ready, Answer::Ready(2));
+    let mut input = vec![];
+    for (block, bytes) in (0..).zip(synthetic(open)) {
+        let symbol = 0;
+        let record = Record {
+            block,
+            symbol,
+            bytes,
+        };
+        record.write(&mut input).await.unwrap();
+    }
+    write.write_all(&input).await.unwrap(); // All of it at once.
+    tokio::time::sleep(SECOND).await;
+    let mut taken = vec![];
+    while let Ok(n) = reads.try_recv() {
+        taken.push(n);
+    }
+    assert_eq!(taken, [transfer::READ_BUFFER]);
+    let mut bytes = vec![0; open.total as usize];
+    file.read_exact(&mut bytes).await.unwrap();
+    assert!(bytes.iter().all(|byte| *byte == 0xaa));
+    assert!(done.await.unwrap().is_ok());
+    let reads = std::iter::from_fn(|| reads.try_recv().ok()).count();
+    assert!(reads <= 410 * 1024 / transfer::READ_BUFFER + 2, "{reads}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn batches_ready_records_only_without_pacing_or_link_rate() {
     use nextmini_messages::TokenBucketSpec;
     use std::io::IoSlice;
     use std::pin::Pin;
@@ -366,10 +427,14 @@ async fn batches_ready_quic_and_group_tcp_records_only_without_pacing_or_link_ra
         }
     }
 
-    for (paced, limited, records) in [(true, false, 1), (false, true, 1), (false, false, 4)] {
+    let cases = [(true, false, 1), (false, true, 1), (false, false, 4)];
+    for (quic, (paced, limited, records)) in [true, false]
+        .into_iter()
+        .flat_map(|quic| cases.map(|case| (quic, case)))
+    {
         let open = opening(301, 100);
         let opts = Options {
-            quic: true,
+            quic,
             ..Default::default()
         };
         let spec = TokenBucketSpec {
@@ -396,7 +461,7 @@ async fn batches_ready_quic_and_group_tcp_records_only_without_pacing_or_link_ra
         Answer::Done(2).write(&mut replies).await.unwrap();
         assert!(sender.await.unwrap().unwrap().done.contains(&2));
     }
-    for (paced, limited, records) in [(true, false, 1), (false, true, 1), (false, false, 4)] {
+    for (paced, limited, records) in cases {
         let mut open = group_opening();
         open.total = 301;
         open.block_size = 100;

@@ -231,6 +231,9 @@ struct Upstream {
     writer: JoinHandle<bool>,
 }
 
+/// Kept by each incoming TCP stream.
+const READ_BUFFER: usize = 64 << 10;
+
 fn report(tx: &mpsc::Sender<Answer>, answer: Answer) -> io::Result<()> {
     tx.try_send(answer)
         .map_err(|_| ErrorKind::BrokenPipe.into())
@@ -363,7 +366,7 @@ impl Upstream {
 pub(crate) async fn forward<R, W>(
     node: u32,
     mut open: Opening,
-    (mut read, write): (
+    (read, write): (
         impl AsyncRead + Unpin,
         impl AsyncWrite + Unpin + Send + 'static,
     ),
@@ -376,6 +379,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     options.check(open)?;
+    // One read takes several records from a TCP socket. QUIC has its own
+    // buffer, and a size of 1 makes every read of a record pass this one by.
+    let size = if options.quic { 1 } else { READ_BUFFER };
+    let mut read = tokio::io::BufReader::with_capacity(size, read);
     let mut up = Upstream::new(node, open, write, options);
     let next = up.alive(next).await?;
     if !next.is_empty() && !open.header.advance() {
