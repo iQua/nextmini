@@ -90,7 +90,7 @@ fn reset_requested(args: &[std::ffi::OsString], env: Option<&str>) -> AnyResult<
         [] => Ok(matches!(env, Some("1" | "true" | "yes"))),
         [flag] if flag == "--reset-db" => Ok(true),
         _ => anyhow::bail!(
-            "Usage: controller [--reset-db] | controller invite | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h] | controller tailnet-nodes [--remove NAME]"
+            "Usage: controller [--reset-db] | controller invite | controller tailnet-key --user NAME [--ephemeral] [--reusable] [--expires 1h] | controller tailnet-approve ID --user NAME | controller tailnet-nodes [--remove NAME | --no-expiry NAME]"
         ),
     }
 }
@@ -107,6 +107,9 @@ async fn main() -> AnyResult<()> {
     }
     if args.first().is_some_and(|arg| arg == "tailnet-key") {
         return tailnet_key::issue(&args).await;
+    }
+    if args.first().is_some_and(|arg| arg == "tailnet-approve") {
+        return tailnet_key::approve(&args).await;
     }
     if args.first().is_some_and(|arg| arg == "tailnet-nodes") {
         return tailnet_key::nodes(&args).await;

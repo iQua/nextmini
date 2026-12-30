@@ -27,3 +27,5 @@ pub mod udp;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wireguard;

@@ -10,6 +10,15 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use super::messages::{DerpMap, DerpNode};
+use super::policy::Policy;
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Login {
+    #[default]
+    Off,
+    Operator,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +29,10 @@ pub struct TailnetConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub relays: Option<PathBuf>,
+    policy: Option<PathBuf>,
+    node_key_days: Option<i32>,
+    #[serde(default)]
+    login: Login,
 }
 
 impl std::fmt::Debug for TailnetConfig {
@@ -31,6 +44,30 @@ impl std::fmt::Debug for TailnetConfig {
 }
 
 impl TailnetConfig {
+    pub(super) fn policy(&self) -> Result<Option<Policy>> {
+        let Some(path) = &self.policy else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("Cannot read tailnet.policy {}", path.display()))?;
+        Policy::parse(&text)
+            .map(Some)
+            .with_context(|| format!("Invalid tailnet.policy {}", path.display()))
+    }
+
+    pub(super) fn node_key_days(&self) -> Result<Option<i32>> {
+        ensure!(
+            self.node_key_days.is_none_or(|n| (1..=3650).contains(&n)),
+            "Set tailnet.node_key_days to a number of days from 1 to 3650"
+        );
+        Ok(self.node_key_days)
+    }
+
+    pub fn login_url(&self) -> Option<String> {
+        (self.login == Login::Operator)
+            .then(|| format!("{}/login/", self.server_url.trim_end_matches('/')))
+    }
+
     pub(super) fn relays(&self) -> Result<DerpMap> {
         let Some(path) = &self.relays else {
             tracing::info!("No tailnet.relays configured. Clients have no relay or STUN");
@@ -88,6 +125,10 @@ impl TailnetConfig {
         ensure!(!self.server_url.contains(['@', '#']), invalid);
         let authority = url.authority().context(invalid)?;
         let host = authority.host();
+        ensure!(
+            self.login == Login::Off || url.scheme_str() == Some("https"),
+            "Operator login requires HTTPS for tailnet.server_url"
+        );
         ensure!(
             !host.is_empty()
                 && (authority.as_str() == host || authority.port_u16().is_some())
@@ -169,6 +210,100 @@ mod tests {
     }
 
     #[test]
+    fn policy_rejects_unknown_or_incomplete_grants_at_their_location() -> Result<()> {
+        use serde_json::json;
+        let path = std::env::temp_dir().join(format!("policy-{}.json", std::process::id()));
+        let mut config = settings("http://localhost");
+        assert!(config.policy()?.is_none());
+        config.policy = Some(path.clone());
+        let failure = || format!("{:#}", config.policy().err().expect("policy must fail"));
+        assert!(failure().contains(&path.display().to_string()));
+        let valid = json!({"src":["李","later"], "dst":["autogroup:self"], "ip":["tcp:1"]});
+        fs::write(&path, json!({"grants":[valid]}).to_string())?;
+        assert!(config.policy()?.is_some());
+        for text in [
+            "{}",
+            r#"{"grants":[]}"#,
+            r#"{"grants":[],"grants":[]}"#,
+            r#"{"grants":[{"src":["*"],"dst":["*"],"ip":["*"]}],"acls":[]}"#,
+            r#"{"grants":[[["*"],["*"],["*"]]]}"#,
+            r#"[[{"src":["*"],"dst":["*"],"ip":["*"]}]]"#,
+        ] {
+            fs::write(&path, text)?;
+            let error = failure();
+            assert!(
+                error.contains("grants") || error.contains("line"),
+                "{error}"
+            );
+        }
+        for (field, value) in [
+            ("src", json!([])),
+            ("dst", json!([])),
+            ("ip", json!([])),
+            ("src", json!(["alice", "*"])),
+            ("src", json!(["autogroup:self"])),
+            ("dst", json!(["autogroup:member"])),
+            ("src", json!(["group:ops"])),
+            ("dst", json!(["tag:web"])),
+            ("dst", json!(["100.64.0.1"])),
+            ("src", json!(["alice*"])),
+            ("dst", json!([" "])),
+            ("src", json!(["a".repeat(129)])),
+            ("unexpected", json!(true)),
+        ] {
+            let mut grant = valid.clone();
+            grant[field] = value.clone();
+            fs::write(&path, json!({"grants":[valid,grant]}).to_string())?;
+            let error = failure();
+            assert!(
+                error.contains("grants[1]") && error.contains(field),
+                "{error}"
+            );
+            if value == json!(["alice", "*"]) {
+                assert!(error.contains("autogroup:member"), "{error}");
+            }
+        }
+        for port in [
+            "tcp:0",
+            "tcp:65536",
+            "udp:2-1",
+            "udp:1-65536",
+            "udp:0-1",
+            "tcp:+1",
+            "tcp:1-2-3",
+            "tcp:*",
+            "TCP:1",
+            "icmp:1",
+            "tcp:",
+            "80",
+            "udp:1 ",
+        ] {
+            let mut grant = valid.clone();
+            grant["ip"] = json!(["*", port]);
+            fs::write(&path, json!({"grants":[grant]}).to_string())?;
+            assert!(failure().contains("grants[0].ip[1]"), "{port}");
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn node_keys_last_forever_or_between_one_day_and_ten_years() {
+        let mut config = settings("http://localhost");
+        assert_eq!(config.node_key_days().unwrap(), None);
+        for (days, valid) in [
+            (-1, false),
+            (0, false),
+            (1, true),
+            (3650, true),
+            (3651, false),
+        ] {
+            config.node_key_days = Some(days);
+            assert_eq!(config.node_key_days().is_ok(), valid, "{days}");
+        }
+    }
+
+    #[test]
     fn missing_relay_setting_disables_derp_and_stun() -> Result<()> {
         let map = settings("http://localhost").relays()?;
         assert!(map.regions.is_empty() && map.omit_default_regions);
@@ -237,6 +372,18 @@ mod tests {
         fs::remove_dir_all(dir)?;
         assert_eq!(rejected, [true, true], "duplicate and oversized region IDs");
         Ok(())
+    }
+
+    #[test]
+    fn operator_login_requires_https_and_rejects_unknown_modes() {
+        let parse = |mode: &str| {
+            toml::from_str::<TailnetConfig>(&format!(
+                "listen='127.0.0.1:0'\nserver_url='http://localhost'\nkey_file='noise'\nlogin='{mode}'"
+            ))
+        };
+        assert!(parse("off").unwrap().tls().is_ok());
+        assert!(parse("operator").unwrap().tls().is_err());
+        assert!(parse("other").is_err());
     }
 
     #[test]

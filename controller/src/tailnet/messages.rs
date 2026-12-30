@@ -22,6 +22,7 @@ pub struct RegisterRequest {
     pub old_node_key: NodeKey,
     #[serde(default, deserialize_with = "auth")]
     pub auth: Option<RegisterAuth>,
+    pub followup: Option<String>,
     #[serde(default, deserialize_with = "expiry")]
     pub expiry: Option<String>,
     pub hostinfo: Option<Hostinfo>,
@@ -206,6 +207,8 @@ pub struct Node {
     pub hostinfo: Hostinfo,
     #[serde(skip_serializing_if = "zero_time")]
     pub created: String,
+    #[serde(skip_serializing_if = "zero_time")]
+    pub key_expiry: String,
     pub cap: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
@@ -297,12 +300,15 @@ pub struct FilterRule {
     pub src_ips: Vec<String>,
     #[serde(rename = "DstPorts")]
     pub dst_ports: Vec<NetPortRange>,
+    #[serde(rename = "IPProto", skip_serializing_if = "Vec::is_empty")]
+    pub ip_proto: Vec<u8>,
 }
 
 impl FilterRule {
     pub(super) fn allow_all() -> Self {
         Self {
             src_ips: vec!["*".into()],
+            ip_proto: Vec::new(),
             dst_ports: vec![NetPortRange {
                 ip: "*".into(),
                 ports: PortRange {
@@ -322,7 +328,7 @@ pub struct NetPortRange {
     pub ports: PortRange,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PortRange {
     pub first: u16,

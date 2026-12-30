@@ -1,12 +1,16 @@
 """Exercise the control service through unmodified Tailscale clients."""
 
 import errno
+import http.client
 import json
 import os
+import re
 import signal
 import socket
+import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 
@@ -296,8 +300,11 @@ def user_clients(request):
 
         for client in clients.values():
             client.wait_ready()
+        for client in clients.values():
             client.cli("set", "--accept-dns=true")
-            until(lambda: "100.100.100.100" in client.host.run("cat", "/etc/resolv.conf"), "DNS")
+            client.daemon.wait_for(
+                lambda: "100.100.100.100" in client.host.run("cat", "/etc/resolv.conf"), "Tailscale DNS"
+            )
 
         rows = [line.split() for line in net.control.nodes().splitlines()[2:]]
         assert {row[0]: row[3] for row in rows} == {f"node{i}": user for i, user in users.items()}
@@ -408,6 +415,335 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10) as s:
         assert echo.process.wait(timeout=10) == 0, echo.logs()
 
 
+class WithPolicy(Nextmini):
+    tailnet_settings = 'policy = "policy.json"'
+
+
+def policy_clients(lab, users, grant):
+    if grant:
+        (lab.path / "policy.json").write_text(json.dumps({"grants": [grant]}))
+    net = tailscale.Tailnet(lab, lab.segment("lan"), server=WithPolicy if grant else Nextmini)
+    clients = []
+    for i, user in enumerate(users, 1):
+        client = net.client(host(net, i), f"node{i}", key=net.control.join_key(user))
+        client.wait_ready()
+        clients.append(client)
+    return clients
+
+
+@contextmanager
+def service(client, proto="tcp", ports=("80", "443")):
+    # The client filters the real destination port before Linux redirects it to our socket.
+    kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    with client.host.bind(client.ip, kind) as sock:
+        for port in ports:
+            client.host.run(
+                "iptables", "-t", "nat", "-A", "PREROUTING", "-i", "tailscale0",
+                "-p", proto, "--dport", port, "-j", "REDIRECT", "--to-ports", str(sock.getsockname()[1]),
+            )
+        sock.settimeout(5)
+        if proto == "tcp":
+            sock.listen()
+        yield sock
+
+
+def blocked(src, dst, port):
+    with src.host.bind(src.ip) as sock:
+        sock.settimeout(2)
+        assert sock.connect_ex((dst.ip, port)) == errno.EAGAIN
+
+
+def test_nextmini_policy_allows_only_the_granted_tcp_direction_and_port():
+    with Lab() as lab:
+        grant = {"src": ["alice"], "dst": ["bob"], "ip": ["tcp:443"]}
+        b, a, c, d = policy_clients(lab, ["bob", "alice", "carol", "carol"], grant)
+        a.wait_direct(b, "192.0.2.1")
+        assert not b.host.ping(a.ip)
+        for src, dst, user in [(a, b, "bob"), (b, a, "alice")]:
+            assert len(src.status()["Peer"]) == 1
+            who = json.loads(src.cli("whois", "--json", dst.ip))
+            assert who["UserProfile"]["LoginName"] == user
+            assert who["Node"]["Name"] == f"{dst.name}.tailnet.internal."
+        assert not c.status().get("Peer") and not d.status().get("Peer")
+        with service(a), service(b) as listener, a.host.bind(a.ip) as sock:
+            sock.settimeout(5)
+            sock.connect((b.ip, 443))
+            with listener.accept()[0] as conn:
+                conn.sendall(b"x")
+                assert sock.recv(1) == b"x"
+            blocked(a, b, 80)
+            blocked(b, a, 443)
+
+
+def test_nextmini_policy_allows_udp_range_but_not_tcp():
+    with Lab() as lab:
+        grant = {"src": ["alice"], "dst": ["bob"], "ip": ["udp:80-81"]}
+        a, b = policy_clients(lab, ["alice", "bob"], grant)
+        a.wait_direct(b, "192.0.2.2")
+        # Distinct listeners keep the two UDP flows distinct after redirection.
+        with (
+            service(b, "udp") as low,
+            service(b, "udp", ("81",)) as high,
+            a.host.bind(a.ip, socket.SOCK_DGRAM) as src,
+        ):
+            src.settimeout(5)
+            for port, dst in [(80, low), (81, high)]:
+                src.sendto(b"ok", (b.ip, port))
+                assert dst.recvfrom(8) == (b"ok", src.getsockname())
+                dst.sendto(b"reply", src.getsockname())
+                assert src.recvfrom(8) == (b"reply", (b.ip, port))
+            src.sendto(b"no", (b.ip, 443))
+            low.settimeout(1)
+            with pytest.raises(TimeoutError):
+                low.recv(8)
+        with service(b):
+            blocked(a, b, 80)
+
+
+@pytest.mark.parametrize("policy", [False, True], ids=["no-file", "self"])
+def test_nextmini_policy_same_user_access(policy):
+    with Lab() as lab:
+        grant = {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}
+        a, b, c = policy_clients(lab, ["alice", "alice", "bob"], grant if policy else None)
+        a.wait_direct(b, "192.0.2.2")
+        b.wait_direct(a, "192.0.2.1")
+        assert not c.status().get("Peer")
+        with service(b) as listener, a.host.bind(a.ip) as sock:
+            sock.settimeout(5)
+            sock.connect((b.ip, 80))
+            listener.accept()[0].close()
+
+
+def test_nextmini_policy_restart_replaces_the_filter_for_new_connections():
+    with Lab() as lab:
+        grant = {"src": ["alice"], "dst": ["bob"], "ip": ["tcp:443"]}
+        a, b = policy_clients(lab, ["alice", "bob"], grant)
+        a.wait_direct(b, "192.0.2.2")
+        with service(b) as listener, a.host.bind(a.ip) as old:
+            old.settimeout(5)
+            old.connect((b.ip, 443))
+            with listener.accept()[0] as conn:
+                a.net.control.stop()
+                grant["ip"] = ["tcp:80"]
+                (lab.path / "policy.json").write_text(json.dumps({"grants": [grant]}))
+                a.net.control.start(a.net.relay)
+                # A successful connection to the new port proves the new map arrived.
+                with a.host.bind(a.ip) as fresh:
+                    fresh.settimeout(15)
+                    fresh.connect((b.ip, 80))
+                    listener.accept()[0].close()
+                blocked(a, b, 443)
+                old.sendall(b"x")
+                conn.settimeout(5)
+                assert conn.recv(1) == b"x"
+
+
+class Operator(Nextmini):
+    tailnet_settings = 'login = "operator"'
+
+
+def login_id(net, up, previous=None):
+    pattern = re.escape(net.endpoint.url) + r"/login/([0-9a-f]{32,})\s"
+    return up.wait_for(
+        lambda: next((i for i in re.findall(pattern, up.log.read_text()) if i != previous), None),
+        "login link from tailscale up",
+    )
+
+
+def login_page(net, login):
+    endpoint = net.endpoint
+    context = ssl.create_default_context(cafile=endpoint.cert)
+    with context.wrap_socket(endpoint.host.bind(), server_hostname=endpoint.ip) as sock:
+        sock.settimeout(5)
+        sock.connect((endpoint.ip, endpoint.port))
+        sock.sendall(f"GET /login/{login} HTTP/1.1\r\nHost: {endpoint.ip}\r\n\r\n".encode())
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            return response.status, response.read().decode().replace(login, "[redacted]")
+
+
+@pytest.mark.parametrize(
+    "event", ["approve", "expired", "restart", "postgres", "other-machine", "lost-reply", "removed"]
+)
+def test_nextmini_login_link_joins_only_after_approval(event):
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Operator)
+        peer = net.client(host(net, 1), "node1")
+        peer.wait_ready()
+        client = tailscale.Client(net, host(net, 2), "node2", key=None, locked=False)
+        up = client.up()
+        login = login_id(net, up)
+        status, page = login_page(net, login)
+        assert status == 200 and "node2" in page
+        assert "controller tailnet-approve [redacted] --user NAME" in page
+        if event == "expired":
+            net.control.query("UPDATE tailnet_logins SET expires_at = now()")
+            assert login_page(net, login) == login_page(net, "0" * 64) == (404, "")
+            with pytest.raises(RuntimeError, match="unknown or expired"):
+                net.control.approve(login, net.user)
+            login = login_id(net, up, login)
+        elif event == "restart":
+            net.control.stop()
+            net.control.start(net.relay)
+        elif event == "postgres":
+            net.control.db.stop()
+            net.control.db.start()
+            lab.callback(net.control.stop)
+        elif event == "other-machine":
+            other = tailscale.Client(net, host(net, 3), "node3", key=None, locked=False)
+            other_up = other.up()
+            login_id(net, other_up)
+        elif event == "lost-reply":
+            block = ["INPUT", "-p", "tcp", "--sport", str(net.endpoint.port), "-j", "DROP"]
+            client.host.run("iptables", "-I", *block)
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
+        assert "node2" in net.control.approve(login, net.user)
+        if event == "lost-reply":
+            until(lambda: net.control.query("SELECT count(*) FROM tailnet_nodes") == "2", "commit")
+            assert not client.status().get("TailscaleIPs")
+            client.host.run("ss", "-K", "dst", net.endpoint.ip, "dport", "=", f":{net.endpoint.port}")
+            client.host.run("iptables", "-D", *block)
+        assert up.process.wait(timeout=15) == 0, up.logs()
+        client.wait_ready()
+        peer.wait_direct(client, "192.0.2.2")
+        if event == "removed":
+            net.control.nodes("--remove", client.name)
+            until(lambda: not peer.peer(client), "online removal", timeout=5)
+            up = client.up("--force-reauth")
+            login = login_id(net, up, login)
+            assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "1"
+            assert "node2" in net.control.approve(login, net.user)
+            assert up.process.wait(timeout=15) == 0, up.logs()
+            client.wait_ready()
+            peer.wait_direct(client, "192.0.2.2")
+        if event == "other-machine":
+            assert other_up.running() and not other.status().get("TailscaleIPs")
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "2"
+        assert login_page(net, login) == (404, "")
+        with pytest.raises(RuntimeError, match="unknown or expired"):
+            net.control.approve(login, net.user)
+        if login in net.control.server.log.read_text():
+            pytest.fail("controller logged a login ID")
+
+
+def test_nextmini_login_link_is_off_by_default():
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
+        client = tailscale.Client(net, host(net, 1), "node1", key=None, locked=False)
+        up = client.up()
+        assert up.process.wait(timeout=10) != 0
+        assert "This server needs an auth key" in up.logs() and "/login/" not in up.logs()
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "0"
+
+
+class Expiring(Operator):
+    tailnet_settings = Operator.tailnet_settings + "\nnode_key_days = 90"
+
+
+def expiring_pair(lab, link=False):
+    net = tailscale.Tailnet(lab, lab.segment("lan"), server=Expiring)
+    peer = net.client(host(net, 1), "node1")
+    key = None if link else net.control.join_key(net.user)
+    client = tailscale.Client(net, host(net, 2), "node2", key=key, locked=False)
+    if link:
+        net.control.approve(login_id(net, client.up()), net.user)
+    peer.wait_ready()
+    client.wait_ready()
+    peer.wait_direct(client, "192.0.2.2")
+    return net, peer, client
+
+
+def move_key_deadline(client, seconds):
+    # Days are too long for a test. Move the stored deadline and let the controller reload it.
+    client.net.control.query(
+        f"UPDATE tailnet_nodes SET key_expires_at = now() + interval '{seconds} seconds' "
+        f"WHERE name = '{client.name}'; SELECT pg_notify('tailnet_removed', '')"
+    )
+
+
+def key_expiry(client):
+    return client.status()["Self"].get("KeyExpiry")
+
+
+def test_nextmini_expired_key_needs_a_fresh_join_key_of_the_same_user():
+    with Lab() as lab:
+        net, peer, client = expiring_pair(lab)
+        fresh = "SELECT bool_and(key_expires_at BETWEEN now() + '89 days' AND now() + '90 days') FROM tailnet_nodes"
+        assert net.control.query(fresh) == "t"
+        limit = peer.peer(client)["KeyExpiry"]
+        move_key_deadline(client, 5)
+        until(lambda: key_expiry(client) == peer.peer(client)["KeyExpiry"] < limit, "new deadline", timeout=4)
+        until(lambda: not peer.peer(client), "expired peer removal", timeout=5)
+        assert not peer.host.ping(client.ip)
+        client.daemon.wait_for(lambda: client.status()["BackendState"] == "NeedsLogin", "login request")
+        assert not client.host.ping(peer.ip)
+
+        up = client.up(f"--auth-key=file:{net.control.join_key('bob')}")
+        assert up.process.wait(timeout=10) != 0
+        assert net.control.used_key_error in up.logs()
+        assert net.control.query("SELECT count(*) FROM tailnet_auth_keys WHERE used_at IS NULL") == "1"
+        assert not peer.peer(client)
+
+        address = client.ip
+        up = client.up(f"--auth-key=file:{net.control.join_key(net.user)}")
+        assert up.process.wait(timeout=15) == 0, up.logs()
+        client.wait_ready()
+        assert client.ip == address
+        assert net.control.query(fresh) == "t"
+        peer.wait_direct(client, "192.0.2.2")
+
+
+def test_nextmini_key_that_expired_during_an_outage_needs_approval_for_the_same_user():
+    with Lab() as lab:
+        net, peer, client = expiring_pair(lab, link=True)
+        address = client.ip
+        # A restarted client reads its own last deadline from disk, so let it hear of the new one.
+        limit = key_expiry(client)
+        move_key_deadline(client, 5)
+        until(lambda: key_expiry(client) < limit, "new deadline", timeout=4)
+        net.control.stop()
+        client.stop()
+        passed = "SELECT bool_or(key_expires_at < now()) FROM tailnet_nodes"
+        until(lambda: net.control.query(passed) == "t", "deadline")
+        net.control.start(net.relay)
+        until(lambda: not peer.peer(client), "expired peer removal")
+
+        client.start()
+        up = client.up()
+        login = login_id(net, up)
+        net.control.approve(login, "bob")
+        login = login_id(net, up, login)
+        assert not peer.peer(client)
+        net.control.approve(login, net.user)
+        assert up.process.wait(timeout=15) == 0, up.logs()
+        client.wait_ready()
+        assert client.ip == address
+        assert net.control.query("SELECT count(*) FROM tailnet_nodes") == "2"
+        peer.wait_direct(client, "192.0.2.2")
+
+
+def test_nextmini_no_expiry_keeps_or_restores_a_machine():
+    with Lab() as lab:
+        net, peer, client = expiring_pair(lab)
+
+        def unlimited():
+            node = peer.peer(client)
+            return node and "KeyExpiry" not in node and not key_expiry(client)
+
+        net.control.nodes("--no-expiry", client.name)
+        until(unlimited, "no deadline", timeout=5)
+        assert key_expiry(peer)
+        # The command also gives an expired machine its access back.
+        move_key_deadline(client, 1)
+        until(lambda: not peer.peer(client), "expired peer removal", timeout=5)
+        address = client.ip
+        net.control.nodes("--no-expiry", client.name)
+        client.wait_ready()
+        assert client.ip == address
+        until(unlimited, "no deadline")
+        peer.wait_direct(client, "192.0.2.2")
+
+
 def test_nextmini_keeps_the_same_row_until_logout():
     with Lab() as lab:
         net = tailscale.Tailnet(lab, lab.segment("lan"), server=Nextmini)
@@ -416,6 +752,9 @@ def test_nextmini_keeps_the_same_row_until_logout():
         client.wait_ready()
         assert net.control.query(identity) == "1|node1|testbed"
         assert net.control.query("SELECT used_at IS NOT NULL FROM tailnet_auth_keys") == "t"
+        # Without node_key_days a key has no limit.
+        assert net.control.query("SELECT key_expires_at IS NULL FROM tailnet_nodes") == "t"
+        assert not key_expiry(client)
 
         client.restart()
         assert net.control.query(identity) == "1|node1|testbed"
