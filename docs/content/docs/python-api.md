@@ -30,7 +30,18 @@ dp = nm.Dataplane("/abs/path/to/node-config.toml")
 print(dp.node_id)
 ```
 
-Keep the object alive while sending, receiving, or coordinating sessions. Each object is one node. The constructor always turns the TUN interface off, so other programs on the machine cannot use this node's virtual address. Start other Python processes with the `spawn` method, or fork before the first `Dataplane`, because Nextmini's threads do not survive a fork.
+Each object is one node. The constructor always turns the TUN interface off, so other programs on the machine cannot use this node's virtual address.
+
+### Stop a node
+
+A node runs as long as its `Dataplane` object. When the last reference goes, for example with `del dp`, the node stops in the background and closes its ports, its links and its controller connection. A call that is running in another thread also holds a reference. Receivers and awaited calls do not.
+
+- Receivers that Python still holds and awaited calls that are still running raise `RuntimeError`. Transfers through the node end on the other nodes too, without success. TCP neighbors see the closed connections at once. Over QUIC, a stopped node looks like one whose process has died. The sending side of a transfer notices within about 10 seconds and the receiving side within about 30.
+- A new `Dataplane` in the same process first waits until earlier nodes have stopped, so it can use the same ports. This wait takes at most 5 seconds for each node.
+
+### Processes and forks
+
+Start other Python processes with the `spawn` method, or fork before the first `Dataplane`, because Nextmini's threads do not survive a fork. In a process forked later, the constructor and every call on a `Dataplane` or `PacketReceiver` raise `RuntimeError`. The parent's node goes on, also when the child drops its copies of the objects. The child does inherit the parent's open sockets, so the ports of a node stay in use until such a child has ended too.
 
 ### Run a worker in each Linux network namespace
 
@@ -87,7 +98,7 @@ dp.send_to_node(dst_node_id=2, frozen=payload, src_port=40000, dst_port=50000)
 
 A `PayloadDelivery` has `payload` (bytes), `frozen_payload` (a `PacketView`), `flow_id`, `src_ip`, `dst_ip`, `src_port` and `dst_port`. The fields `message_id`, `total_len` and `fragment_count` are always `None` today.
 
-`recv(timeout_ms=None)` waits for a packet and returns `None` on timeout. Use `recv_async()` to await a packet. Blocking calls release the Python GIL so other threads can run.
+`recv(timeout_ms=None)` waits for a packet and returns `None` on timeout. Use `recv_async()` to await a packet. Both raise `RuntimeError` once the node has stopped, or after a later call has registered the same flow again. Blocking calls release the Python GIL so other threads can run.
 
 ## Multicast control
 
