@@ -504,8 +504,9 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         let mut sender = SchedulerHandle::new_for_test(tx, false);
         let queue = Arc::new(WrrQueue::new(8));
-        // Both thresholds round down to four. Every packet after the fourth must drop.
-        let red = Red::new(8, CapacityUnit::Packets, 0.5, 0.55, 1.0);
+        // With the average equal to the queue length, every packet after the fourth must drop.
+        let mut red = Red::new(8, CapacityUnit::Packets, 0.5, 0.5, 1.0);
+        red.weight_factor = 0;
         let mut reader = SchedulerReader::new(
             queue.clone(),
             Box::new(red),

@@ -38,7 +38,7 @@ Use the TOML spelling for `scheduler_drop_strategy` and the CLI spelling for `--
 | TOML | CLI | Description |
 |------|-----|-------------|
 | `TailDrop` | `tail-drop` | Drop the incoming packet when the queue is full (default). With backpressure off, FIFO has [extra places for small flows](/docs/design/dataplane#packet-runs-and-queue-limits). |
-| `Red` | `red` | Random Early Detection can drop packets before the queue fills. |
+| `Red` | `red` | [Random Early Detection](/docs/design/dataplane#packet-runs-and-queue-limits) drops packets before a lasting queue fills. |
 
 ## Feature
 
