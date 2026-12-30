@@ -206,7 +206,7 @@ def compose_file(
             "cap_add": ["NET_ADMIN"],
             "volumes": mounts,
             "environment": {
-                "RUST_LOG": "warn,nextmini::node::session=info",
+                "RUST_LOG": "warn,nextmini::node::transfer=info,nextmini::node::python::transfer=info",
                 "TOKIO_WORKER_THREADS": "3",
             },
             "command": [
