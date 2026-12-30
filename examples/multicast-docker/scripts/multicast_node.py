@@ -326,7 +326,7 @@ def generate_tensor_if_needed(args: argparse.Namespace) -> None:
     write_tensor_metadata(args, args.tensor_path, size)
 
 
-def run_source(args: argparse.Namespace) -> None:
+def run_source(args: argparse.Namespace) -> nm.Dataplane:
     receiver_ids = parse_receiver_ids(args.receiver_ids)
     if not receiver_ids:
         raise SystemExit("Source role requires --receiver-ids=<id1,id2,...>.")
@@ -441,9 +441,10 @@ def run_source(args: argparse.Namespace) -> None:
         f"Transfer completed in {elapsed:.3f} seconds. Throughput: {format_throughput(total_bytes, elapsed)}",
         args.quiet,
     )
+    return dataplane
 
 
-def run_receiver(args: argparse.Namespace) -> None:
+def run_receiver(args: argparse.Namespace) -> nm.Dataplane:
     if args.node_id is None:
         raise SystemExit("Receiver role requires --node-id.")
 
@@ -513,6 +514,7 @@ def run_receiver(args: argparse.Namespace) -> None:
         log(f"Wrote payload to {sink_path}.", args.quiet)
     if not ok:
         raise RuntimeError(f"Transfer {sid} stopped after {len(payload_bytes)} bytes")
+    return dataplane
 
 
 def main() -> int:
@@ -525,11 +527,12 @@ def main() -> int:
         args.artifact_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        # Keep the node running below. It may still forward data to other receivers.
         if args.role == "source":
             generate_tensor_if_needed(args)
-            run_source(args)
+            dataplane = run_source(args)
         elif args.role == "receiver":
-            run_receiver(args)
+            dataplane = run_receiver(args)
         else:
             dataplane = nm.Dataplane(str(args.config))
             local_node_id = dataplane.node_id
