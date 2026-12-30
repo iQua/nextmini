@@ -21,6 +21,7 @@ pub(crate) struct Home {
 
 /// Ends a socket's thread together with the runtime that started it. That runtime
 /// waits for the thread, so the node's ports are free once its shutdown returns.
+/// Start threads only from the node's runtime, because another socket's can end early.
 struct Owner(Option<(mpsc::Sender<()>, JoinHandle<()>)>);
 
 impl Drop for Owner {
