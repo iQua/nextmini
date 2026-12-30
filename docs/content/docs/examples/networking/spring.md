@@ -268,8 +268,8 @@ The paper reports means and sample standard deviations over five transfers per s
   author = {Xindan Zhang and Baochun Li},
   title = {{Spring: Fountain-Coded Multicast as a Service}},
   booktitle = {Proceedings of the 34th IEEE International Conference on Network Protocols (ICNP)},
-  month = {October},
-  location = {Tempe, Arizona, USA},
+  month = oct,
+  address = {Tempe, Arizona, USA},
   year = {2026}
 }
 ```
