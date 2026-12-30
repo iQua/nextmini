@@ -184,10 +184,16 @@ async fn a_quic_writer_waits_for_here_after_four_mib() {
 #[tokio::test(start_paused = true)]
 async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
     let open = opening(600 * 1024, 1024);
-    for depth in [1, 4, 16, 256] {
-        let input = format!("queue_records = {depth}");
+    // Without a value, 64 records of this size may wait.
+    for (input, depth) in [
+        ("queue_records = 1", 1),
+        ("queue_records = 4", 4),
+        ("queue_records = 16", 16),
+        ("queue_records = 256", 256),
+        ("", 64),
+    ] {
         let opts = Options::new(&crate::node::config::LocalConfig {
-            lossless_runtime_config: toml::from_str(&input).unwrap(),
+            lossless_runtime_config: toml::from_str(input).unwrap(),
             ..Default::default()
         });
         let (link, (mut read, mut write)) = pipe(256);
@@ -214,6 +220,29 @@ async fn a_full_pipe_stops_the_source_at_the_configured_depth() {
         }
         Answer::Done(2).write(&mut write).await.unwrap();
         assert_eq!(sender.await.unwrap().unwrap(), outcome(&[2], &[]));
+    }
+}
+
+#[test]
+fn the_default_queue_depth_follows_the_record_size_of_plain_transfers() {
+    let opts = Options::default();
+    for (size, depth) in [(1024, 64), (8500, 61), (64 << 10, 8), (4 << 20, 4)] {
+        let open = opening(1 << 30, size);
+        assert_eq!(opts.depth(open), depth, "{size}");
+        assert_eq!(
+            opts.depth(Opening {
+                symbols: 32,
+                ..open
+            }),
+            4
+        );
+        assert_eq!(opts.depth(Opening { trees: 2, ..open }), 4);
+        let set = Options {
+            queue_records: Some(9),
+            ..opts
+        };
+        assert_eq!(set.depth(open), 9);
+        assert_eq!(set.depth(Opening { trees: 2, ..open }), 9);
     }
 }
 

@@ -18,7 +18,7 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 | Field | Default | Description |
 |-------|---------|-------------|
 | `default_block_size` | `8500` | Block size in bytes for controller-managed transfers. |
-| `queue_records` | `4` | Records queued per outgoing transfer stream at a source or relay. Set an integer from 1 through 256. A full queue makes the producer wait. Without a rate limit or pacing, one write can take the whole queue, so the producer runs ahead by at most twice this number plus one. On virtual machines, a value of 16 can make plain TCP transfers faster. A higher value costs memory and extra FEC symbols. |
+| `queue_records` | Omitted | Records queued per outgoing transfer stream at a source or relay. Without a value, coded and Cloudcast transfers queue 4 records, and plain ones as many as fit into 512 KiB, but at least 4 and at most 64. An integer from 1 through 256 applies to every transfer. A full queue makes the producer wait. Without a rate limit or pacing, one write can take the whole queue, so the producer runs ahead by at most twice this number plus one. A higher value costs memory and extra FEC symbols. |
 | `session_mode` | `"plain"` | Cloudcast (`"cloudcast"`) stripes plain blocks across trees. With `"plain"` or `"fec"`, the `fec_enabled` flag selects the wire mode. |
 | `data_bucket` | Omitted | Optional pacing table with `rate` in bytes per second and `bucket_size` in bytes. |
 | `ready_grace_ms` | `15000` | Maximum time in milliseconds to wait for configured receivers to send `Ready`. |
