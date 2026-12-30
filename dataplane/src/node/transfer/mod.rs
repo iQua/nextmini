@@ -1,7 +1,10 @@
 //! A transfer owns its streams for the lifetime of one path.
 
 pub(crate) mod actor;
+pub(crate) mod fec;
 mod link;
+#[cfg(any(feature = "python-extension", test))]
+pub(crate) mod source;
 #[cfg(any(feature = "python-extension", test))]
 pub(crate) mod striped;
 mod tree;

@@ -13,7 +13,7 @@ A packet never jumps directly into forwarding logic. It is first accepted by a `
 
 Max mode applies to IPv4 packets that the node creates for a remote destination. The connector handles those packets. Packets arriving over a shared link stay on shared links at every relay, even in max mode. Local packets stay with the processors. [Lossless transfer streams](#lossless-transfer-streams) bypass them.
 
-In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. The legacy packet path for a configured FEC or Cloudcast tree uses lane `tree_id + 1` when that lane exists. Ordinary flows use the remaining lanes. Lossless frames on the main link hash the session label across those same lanes. A reader learns the endpoint addresses only after the path lookup. In concurrent mode, workers share one bounded packet queue. These lane assignments have no effect on transfer streams.
+In sequential mode, a flow hash selects a bounded processor queue. Each queue has one worker. In concurrent mode, workers share one bounded packet queue. Transfer streams bypass these queues.
 
 ### Link hello
 
@@ -63,9 +63,7 @@ The 28-byte header uses the Geneve format (RFC 8926) with one critical path opti
 
 Kind `0x0800` carries an IPv4 packet of 20 through 65,535 bytes. The source takes the endpoints from the selected path. The link determines the transport scope at the receiver. A link writer counts and drops packets that have no header.
 
-The legacy packet path for kind `0x88B5` carries one encoded lossless frame of 1 through 65,479 bytes. The label is its 64-bit session ID. The payload begins with the session header. Schedulers and byte counters count the encoded frame, 56 bytes fewer than with the old IPv4 and TCP wrapper. Control frames such as `Manifest` and `SourceDone` use this same kind on the main link.
-
-Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first payload byte. Control records and unsupported kinds allow 1 through 65,535 payload bytes. The reader counts and skips unsupported forms and kinds. A wrong header constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
+Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first payload byte. Control records and unsupported kinds allow 1 through 65,535 payload bytes. The reader counts and skips unsupported forms and kinds. This includes kind `0x88B5`, which older versions used for lossless packets. A wrong header constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
 
 ### Flow openings
 
@@ -141,7 +139,7 @@ A rate-limited writer takes up to 32 packets per turn. An unlimited writer takes
 
 ### Local delivery and max mode
 
-Each TUN queue has separate Tokio tasks for reading and writing packets. The processor delivers local lossless frames only to the session runtime. Without a runtime it counts and drops them. It sends IPv4 traffic for `local_address` to the TUN writer. Other local IPv4 traffic can go to the Python interface or user-space TCP.
+Each TUN queue has separate Tokio tasks for reading and writing packets. The processor sends IPv4 traffic for `local_address` to the TUN writer. Other local IPv4 traffic can go to the Python interface or user-space TCP.
 
 Each TUN reader reports a TCP flow to the statistics task when it first sees data. It reports the flow again on the first data packet at least one second after the previous report. The reader keeps 32 entries. Two flows that hash to the same entry can cause extra reports. The reader reports outgoing FINs and resets immediately. When the TUN writer delivers a peer reset, it also reports the end of the local sending flow. A peer FIN leaves that direction open. After a reset from the peer, the statistics task ignores queued data for the finished flow. A new SYN lets the same ports be reused immediately. Pure ACKs do not start a flow.
 
@@ -159,7 +157,7 @@ An ordinary path uses its database `route_id`, from 1 to 8,388,607. The controll
 
 The controller computes a group path as `8388608 + group_id * 256 + tree_id`. Group IDs run from 1 to 32,767 and tree IDs from 0 to 255. A tree keeps its number when its edges change. Nodes use the supplied number and tree ID directly.
 
-For unicast, the source selects among routes for the two endpoints using rendezvous hashing. It caches the path number. IPv4 packets carry a 64-bit hash of the flow ID as their label. Lossless frames carry the session ID. Pinning a flow at its source fixes the path carried on every packet link until the route table changes. At a unicast branch the label modulo the number of next hops selects one of them. A path to multiple destinations sends a copy to every next hop.
+For unicast, the source selects among routes for the two endpoints using rendezvous hashing. It caches the path number. IPv4 packets carry a 64-bit hash of the flow ID as their label. A transfer's opening carries the transfer number. Pinning a flow at its source fixes the path carried on every packet link until the route table changes. At a unicast branch the label modulo the number of next hops selects one of them. A path to multiple destinations sends a copy to every next hop.
 
 For groups, the directory maps the destination address to a group ID. The source looks up the group and requested tree. With no tree specified it uses the lowest installed tree.
 

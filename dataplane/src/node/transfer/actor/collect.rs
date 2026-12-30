@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 use tokio::time::timeout;
 
 use super::*;
-use crate::node::session::fec::{BlockParams, Decoder};
+use crate::node::transfer::fec::{BlockParams, Decoder};
 use crate::node::transfer::wire::MAX_MISSING;
 
 pub(in crate::node::transfer) enum Input {

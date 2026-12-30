@@ -242,7 +242,7 @@ Copy `case.json` and the corresponding `nodeN.toml` to each node's trial directo
 payload=()
 if [[ "$N" == 1 ]]; then payload=(-v "$INPUT:/input.bin:ro"); fi
 docker run -d --rm --name spring-example-peer --network host \
-  -e RUST_LOG=warn,nextmini::node::session=info \
+  -e RUST_LOG=warn,nextmini::node::transfer=info,nextmini::node::python::transfer=info \
   -v "$PWD:/spring:ro" -v "$TRIAL:/trial:ro" "${payload[@]}" \
   spring-example-node:local python -u /spring/node.py "/trial/node$N.toml" /trial/case.json
 docker logs -f spring-example-peer

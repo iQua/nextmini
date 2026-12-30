@@ -1,11 +1,12 @@
 //! Python and integration transfers share the same registration and completion path.
 use std::io;
+use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use nextmini_messages::{MAX_WIRE_ID, Protocol};
+use nextmini_messages::{MAX_WIRE_ID, Protocol, TokenBucketSpec};
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
@@ -14,10 +15,27 @@ use crate::node::config::LocalConfig;
 use crate::node::connector::ConnectorMessage;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
-use crate::node::session::runtime::SenderRequest;
-use crate::node::session::sender::{BlockSource, synthetic_payload_byte};
-use crate::node::session::{fec_policy, runtime};
+use crate::node::transfer::fec::MAX_RAPTORQ_SOURCE_SYMBOLS;
+use crate::node::transfer::source::{BlockSource, synthetic_payload_byte};
 use crate::node::transfer::{self, Options};
+
+mod trees;
+
+/// One object for the named receivers, over the trees in the node's settings.
+#[derive(Clone, Debug)]
+pub struct SenderRequest {
+    /// The number that the receivers registered.
+    pub session_id: u64,
+    pub block_size: usize,
+    /// The path is selected by these two addresses.
+    pub src_ip: Ipv4Addr,
+    pub dst_ip: Ipv4Addr,
+    pub pacing: Option<TokenBucketSpec>,
+    pub receiver_ids: Vec<usize>,
+    pub total_bytes: u64,
+    /// Without bytes, the receivers get a pattern that they can check.
+    pub source_buffer: Bytes,
+}
 
 pub fn check_transport(cfg: &LocalConfig) -> Result<(), String> {
     if cfg.protocol == Protocol::Udp {
@@ -86,8 +104,8 @@ pub async fn send(
     check_transport(p.config())?;
     let cfg = &p.config().lossless_runtime_config;
     let id = rand::random();
-    let flow = Packet::lossless_flow_id(req.route.src_ip, req.route.dst_ip, id);
-    let key = req.session.session_id;
+    let flow = Packet::lossless_flow_id(req.src_ip, req.dst_ip, id);
+    let key = req.session_id;
     if req.receiver_ids.is_empty()
         || req.receiver_ids.len() > transfer::MAX_RECEIVERS
         || req.receiver_ids.iter().any(|&n| n > MAX_WIRE_ID)
@@ -97,19 +115,19 @@ pub async fn send(
     let cloud = cfg.session_mode.is_cloudcast();
     let coded = cfg.fec_enabled && !cloud;
     let size = if coded || cloud {
-        req.session.block_size
+        req.block_size
     } else {
-        transfer::plain_size(req.session.block_size, req.pacing.as_ref())
+        transfer::plain_size(req.block_size, req.pacing.as_ref())
     };
     let mut ids = if coded || cloud {
-        fec_policy::derive_sender_tree_ids(cfg).map_err(|e| e.to_string())?
+        trees::derive_sender_tree_ids(cfg)?
     } else {
         vec![0]
     };
     let mut stripes = Vec::new();
     if cloud {
-        stripes = runtime::derive_cloudcast_stripe_tree_ids(cfg, &ids);
-        ids = runtime::cloudcast_used_tree_ids(&stripes);
+        stripes = trees::derive_cloudcast_stripe_tree_ids(cfg, &ids);
+        ids = trees::cloudcast_used_tree_ids(&stripes);
     }
     let mut routes = Vec::new();
     for &tree in &ids {
@@ -119,7 +137,7 @@ pub async fn send(
         if coded {
             open.symbols = match cfg.fec_default_symbols_per_block {
                 1 => u16::MAX,
-                k @ 2..=nextmini_messages::lossless_session::MAX_RAPTORQ_SOURCE_SYMBOLS => k as u16,
+                k @ 2..=MAX_RAPTORQ_SOURCE_SYMBOLS => k as u16,
                 _ => return Err("invalid RaptorQ symbol count".into()),
             };
         }
