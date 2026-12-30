@@ -3,20 +3,25 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures_util::stream::poll_fn;
 use s2n_quic::provider::limits::Limits;
-use s2n_quic::stream::{BidirectionalStream, SendStream};
+use s2n_quic::stream::{BidirectionalStream, ReceiveStream, SendStream};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
-use tokio::sync::watch;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
+use tokio_util::io::StreamReader;
 
 use super::Options;
 use crate::node::network::{flow_stream, quic::StartResult, tcp_max};
 
 pub(crate) const STREAMS: u64 = 512;
 pub(crate) const WINDOW: u32 = 5 << 20;
+// Received chunks of at most 64 KiB that wait for the reader of a QUIC stream.
+const CHUNKS: usize = 8;
 pub(crate) type Socket = (Box<dyn AsyncRead + Unpin + Send>, Writer);
 type Dial = watch::Receiver<Option<flow_stream::FlowLink>>;
 
@@ -40,13 +45,13 @@ pub(crate) enum Link {
     Quic(Dial),
 }
 
-pub(super) async fn connect(link: Link, opts: Options) -> io::Result<Socket> {
+pub(super) async fn connect(link: Link, opts: Options) -> io::Result<(Socket, Option<Handle>)> {
     match link {
         Link::Tcp(addr) => {
             let stream = timeout(opts.handshake, TcpStream::connect(addr)).await??;
             stream.set_nodelay(true)?;
             arm(&stream)?;
-            Ok(tcp(stream))
+            Ok((tcp(stream), None))
         }
         Link::Quic(mut dial) => {
             timeout(flow_stream::OPEN_TIMEOUT, async {
@@ -56,7 +61,11 @@ pub(super) async fn connect(link: Link, opts: Options) -> io::Result<Socket> {
                     .map_err(io::Error::other)?
                     .clone()
                     .unwrap();
-                Ok(quic(link.stream().await?, Some(dial)))
+                let runtime = link.runtime();
+                Ok((
+                    quic(link.stream().await?, Some(dial), &runtime),
+                    Some(runtime),
+                ))
             })
             .await?
         }
@@ -73,9 +82,33 @@ pub(crate) fn tcp(stream: TcpStream) -> Socket {
     (Box::new(read), Writer::Tcp(Some(write)))
 }
 
-pub(crate) fn quic(stream: BidirectionalStream, dial: Option<Dial>) -> Socket {
+pub(crate) fn quic(stream: BidirectionalStream, dial: Option<Dial>, runtime: &Handle) -> Socket {
     let (read, write) = stream.split();
-    (Box::new(read), Writer::Quic { write, _dial: dial })
+    (
+        Box::new(pump(read, runtime)),
+        Writer::Quic { write, _dial: dial },
+    )
+}
+
+/// The connection's thread only passes on the chunks it has received. A reader
+/// elsewhere would compete with it for the connection's lock, and a whole
+/// receiver on this thread would slow the connection down.
+fn pump(mut stream: ReceiveStream, runtime: &Handle) -> impl AsyncRead + Unpin + Send + use<> {
+    let (chunks, mut queue) = mpsc::channel(CHUNKS);
+    runtime.spawn(async move {
+        loop {
+            let chunk = tokio::select! {
+                _ = chunks.closed() => return,
+                chunk = stream.receive() => chunk.map_err(io::Error::from).transpose(),
+            };
+            let Some(chunk) = chunk else { return };
+            let failed = chunk.is_err();
+            if chunks.send(chunk).await.is_err() || failed {
+                return;
+            }
+        }
+    });
+    StreamReader::new(poll_fn(move |cx| queue.poll_recv(cx)))
 }
 
 pub(crate) enum Writer {

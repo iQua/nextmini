@@ -65,9 +65,12 @@ pub(crate) async fn dial(
     next: Vec<(Peer, Link)>,
     opts: Options,
 ) -> io::Result<Vec<(Peer, link::Socket)>> {
-    let dials = next.into_iter().map(|(peer, link)| async move {
+    let dials = next.into_iter().map(|(mut peer, link)| async move {
         match link::connect(link, opts).await {
-            Ok(pair) => return Some((peer, pair)),
+            Ok((pair, runtime)) => {
+                peer.runtime = runtime;
+                return Some((peer, pair));
+            }
             Err(error) => tracing::warn!(peer = peer.id, %error, "Failed to open transfer hop"),
         }
         None

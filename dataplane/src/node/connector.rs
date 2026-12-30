@@ -6,6 +6,7 @@ use ahash::AHashMap;
 use tokio::io::copy_bidirectional;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
@@ -48,7 +49,8 @@ pub enum ConnectorMessage {
     GroupRoutes(usize, NodeId, Vec<GroupRoutingTableEntry>),
     ConnectTcpMaxClient(Box<TcpMaxClient>),
     InboundMaxRequest(FlowId, Option<(Header, u8)>, TcpStream),
-    InboundTransfer(Opening, NetworkStream),
+    // With the runtime that the connection lives on.
+    InboundTransfer(Opening, NetworkStream, Handle),
     ExpectTransfer(u64, u64),
     TransferActor(oneshot::Sender<Actor>),
     RouteTransfer(
@@ -82,7 +84,7 @@ pub struct Connector {
     /// the routing table
     routing_table: RoutingTable,
     transfers: Actor,
-    waiting: VecDeque<(Instant, Opening, NetworkStream)>,
+    waiting: VecDeque<(Instant, Opening, NetworkStream, Handle)>,
 
     /// Max and split TCP use the max port. Transfers use the link port.
     node_addresses: AHashMap<NodeId, String>,
@@ -181,9 +183,9 @@ impl Connector {
         );
         self.dispatch(msg, None);
         if routes_changed {
-            for (deadline, open, stream) in std::mem::take(&mut self.waiting) {
+            for (deadline, open, stream, runtime) in std::mem::take(&mut self.waiting) {
                 if Instant::now() < deadline {
-                    self.dispatch(InboundTransfer(open, stream), Some(deadline));
+                    self.dispatch(InboundTransfer(open, stream, runtime), Some(deadline));
                 }
             }
         }
@@ -232,14 +234,14 @@ impl Connector {
                     }
                 });
             }
-            ConnectorMessage::InboundTransfer(open, stream) => {
+            ConnectorMessage::InboundTransfer(open, stream, runtime) => {
                 let id = self.routing_table.local_id;
                 let Ok(mut hops) = open.follow(&self.routing_table) else {
                     // The controller can install this route after the opening.
                     if self.waiting.len() < 1024 {
                         let until =
                             deadline.unwrap_or_else(|| Instant::now() + self.options.silence);
-                        self.waiting.push_back((until, open, stream));
+                        self.waiting.push_back((until, open, stream, runtime));
                     }
                     return;
                 };
@@ -256,7 +258,7 @@ impl Connector {
                 tokio::spawn(async move {
                     let pair = match stream {
                         NetworkStream::Tcp(stream) => transfer::tcp(stream),
-                        NetworkStream::Quic(stream) => transfer::quic(stream, None),
+                        NetworkStream::Quic(stream) => transfer::quic(stream, None, &runtime),
                         _ => return,
                     };
                     let next = transfer::dial(next, opts);
@@ -337,6 +339,7 @@ impl Connector {
                 };
                 let peer = Peer {
                     id: id as u32,
+                    runtime: None,
                     pacing: None,
                     rate: self.limits.get(&id).map(|limit| limit.grants.clone()),
                     metrics: self.metrics.clone(),
@@ -869,7 +872,11 @@ mod tests {
                 ));
                 let (incoming, stream) = stream.await.unwrap();
                 assert_eq!(incoming, open);
-                dst.handle_message(ConnectorMessage::InboundTransfer(incoming, stream));
+                dst.handle_message(ConnectorMessage::InboundTransfer(
+                    incoming,
+                    stream,
+                    Handle::current(),
+                ));
                 if quic {
                     dst.handle_message(group_routes(vec![2]));
                     dst.handle_message(directory());
@@ -918,6 +925,7 @@ mod tests {
         dst.handle_message(ConnectorMessage::InboundTransfer(
             open,
             NetworkStream::Tcp(stream),
+            Handle::current(),
         ));
         let task = tokio::spawn(async move { dst.run().await });
         assert!(

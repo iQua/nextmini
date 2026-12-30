@@ -133,7 +133,11 @@ impl IncomingLinks {
         mut stream: s2n_quic::stream::BidirectionalStream,
     ) -> io::Result<Handoff> {
         let open = Opening::read(&mut stream, HANDSHAKE_TIMEOUT).await?;
-        let msg = ConnectorMessage::InboundTransfer(open, NetworkStream::Quic(stream));
+        let msg = ConnectorMessage::InboundTransfer(
+            open,
+            NetworkStream::Quic(stream),
+            tokio::runtime::Handle::current(),
+        );
         handoff(&self.processors, msg).await
     }
 
@@ -152,7 +156,8 @@ impl IncomingLinks {
             if let NetworkStream::Tcp(tcp) = &stream {
                 transfer::arm(tcp)?;
             }
-            let msg = ConnectorMessage::InboundTransfer(open, stream);
+            let msg =
+                ConnectorMessage::InboundTransfer(open, stream, tokio::runtime::Handle::current());
             return handoff(&self.processors, msg).await;
         }
         // Even an incompatible dialer should learn our version before the link closes.

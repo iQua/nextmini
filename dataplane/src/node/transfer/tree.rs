@@ -3,6 +3,7 @@ use std::io::{self, ErrorKind};
 
 use nextmini_messages::TokenBucketSpec;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant, timeout};
 use tokio_util::task::AbortOnDropHandle;
@@ -42,6 +43,8 @@ impl Limiter {
 #[derive(Clone, Default)]
 pub(crate) struct Peer {
     pub id: u32,
+    // Where the connection lives. A stream on another thread wakes it for every write.
+    pub runtime: Option<Handle>,
     pub rate: Option<Grants>,
     pub pacing: Option<TokenBucketSpec>,
     pub metrics: Option<(usize, ControllerReporterHandle)>,
@@ -73,7 +76,8 @@ impl Hop {
         let (here, mut progress) = watch::channel(0u64);
         let peer = target.id;
         let failed = events.clone();
-        tokio::spawn(async move {
+        let runtime = target.runtime.clone().unwrap_or_else(Handle::current);
+        runtime.spawn(async move {
             let mut sent = 0;
             let mut reported = 0;
             let mut last = Instant::now();
@@ -177,7 +181,7 @@ impl Hop {
             }
             flush(sent);
         });
-        let reader = tokio::spawn(async move {
+        let reader = runtime.spawn(async move {
             while let Ok(Ok(answer)) = timeout(opts.silence, Answer::read(&mut read, open)).await {
                 if let Answer::Here(node, bytes) = answer {
                     if node != peer

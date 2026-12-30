@@ -26,7 +26,7 @@ async fn attach(actor: Actor, mut open: Opening, path: u32, quic: bool) -> Socke
         ..Default::default()
     };
     let (dial, accept) = hop(1, 2, quic).await;
-    let mut socket = link::connect(dial, opts).await.unwrap();
+    let mut socket = link::connect(dial, opts).await.unwrap().0;
     open.write(&mut socket.1, SECOND).await.unwrap();
     let (got, pair) = incoming(accept).await;
     tokio::spawn(actor.receive(got, pair, opts));
@@ -104,7 +104,7 @@ async fn a_receiver_done_before_the_list_is_never_reported_lost() {
         let (first, a) = hop(1, 2, quic).await;
         let (second, b) = hop(2, 3, quic).await;
         let (third, leaf) = hop(3, 4, quic).await;
-        let mut up = link::connect(first, opts).await.unwrap();
+        let mut up = link::connect(first, opts).await.unwrap().0;
         open.write(&mut up.1, SECOND).await.unwrap();
         for (node, socket, next) in [(2, a, to(3, second)), (3, b, to(4, third))] {
             tokio::spawn(async move {

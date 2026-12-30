@@ -106,7 +106,7 @@ async fn hop(from: usize, to: usize, quic: bool) -> (Link, JoinHandle<link::Sock
     let accept = tokio::spawn(async move {
         let mut conn = server.accept().await.unwrap();
         let stream = conn.accept_bidirectional_stream().await.unwrap().unwrap();
-        link::quic(stream, None)
+        link::quic(stream, None, &tokio::runtime::Handle::current())
     });
     (Link::Quic(dial), accept)
 }
@@ -1162,7 +1162,9 @@ async fn two_streams(quic: bool) -> (Link, mpsc::Receiver<link::Socket>, JoinHan
         let mut conn = server.accept().await.unwrap();
         for _ in 0..2 {
             let stream = conn.accept_bidirectional_stream().await.unwrap().unwrap();
-            tx.send(link::quic(stream, None)).await.unwrap();
+            tx.send(link::quic(stream, None, &tokio::runtime::Handle::current()))
+                .await
+                .unwrap();
         }
     });
     (Link::Quic(dial), rx, task)
