@@ -32,7 +32,7 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 
 A node does not start if this table contains `fec_enabled` or `peer_report_timeout_ms`.
 
-- Replace `fec_enabled = true` with `session_mode = "fec"`. If the file already sets `session_mode = "cloudcast"`, keep that and remove `fec_enabled`.
+- Replace `fec_enabled = true` with `session_mode = "fec"`, also if the file sets `session_mode = "plain"`. If it sets `"cloudcast"`, keep that and just remove `fec_enabled`.
 - Remove `fec_enabled = false`. If the file also sets `session_mode = "fec"`, change that to `"plain"` to keep sending plain blocks.
 - Remove `peer_report_timeout_ms`. It had no effect.
 
