@@ -358,16 +358,18 @@ impl Upstream {
         }
         // Large stripes still occupy one queue entry. Acknowledge each
         // window inside the record so its writer can send the rest.
-        let Some((block, symbol, mut bytes)) = self
+        let Some((block, symbol, len)) = self
             .alive(tree.serve(Record::head(read, open)))
             .await?
             .transpose()?
         else {
             return Ok(None);
         };
-        for chunk in bytes.chunks_mut(limit as usize) {
+        let mut bytes = Vec::with_capacity(len);
+        while bytes.len() < len {
+            let n = (len - bytes.len()).min(limit as usize);
             if self
-                .alive(tree.serve(tokio::io::AsyncReadExt::read_exact(read, chunk)))
+                .alive(tree.serve(Record::body(read, &mut bytes, n)))
                 .await?
                 .transpose()?
                 .is_none()
@@ -375,7 +377,7 @@ impl Upstream {
                 return Ok(None);
             }
             if block != u32::MAX {
-                self.received(chunk.len())?;
+                self.received(n)?;
             }
         }
         Record::finish(block, symbol, bytes).map(Some)

@@ -181,15 +181,16 @@ impl Record {
     }
 
     pub async fn read(r: &mut (impl AsyncRead + Unpin), open: Opening) -> io::Result<Self> {
-        let (block, symbol, mut bytes) = Self::head(r, open).await?;
-        r.read_exact(&mut bytes).await?;
+        let (block, symbol, len) = Self::head(r, open).await?;
+        let mut bytes = Vec::with_capacity(len);
+        Self::body(r, &mut bytes, len).await?;
         Self::finish(block, symbol, bytes)
     }
 
     pub async fn head(
         r: &mut (impl AsyncRead + Unpin),
         open: Opening,
-    ) -> io::Result<(u32, u32, Vec<u8>)> {
+    ) -> io::Result<(u32, u32, usize)> {
         let mut prefix = [0; 12];
         r.read_exact(&mut prefix).await?;
         let mut fields = &prefix[..];
@@ -210,7 +211,22 @@ impl Record {
         if !valid {
             return Err(InvalidData.into());
         }
-        Ok((block, symbol, vec![0; len as usize]))
+        Ok((block, symbol, len as usize))
+    }
+
+    // Fill spare capacity directly, without consuming the next header or credit window.
+    pub async fn body(
+        r: &mut (impl AsyncRead + Unpin),
+        bytes: &mut Vec<u8>,
+        len: usize,
+    ) -> io::Result<()> {
+        let mut body = r.take(len as u64);
+        while body.limit() > 0 {
+            if body.read_buf(bytes).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(())
     }
 
     pub fn finish(block: u32, symbol: u32, bytes: Vec<u8>) -> io::Result<Self> {
