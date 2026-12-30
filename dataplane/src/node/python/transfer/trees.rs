@@ -174,4 +174,27 @@ mod tests {
             assert!(error.contains(reason), "{error}");
         }
     }
+    #[test]
+    fn cloudcast_stripes_follow_the_weights_unless_a_table_is_given() {
+        let mut config = LosslessConfig {
+            fec_default_tree_weights: vec![3.0, 1.0],
+            ..Default::default()
+        };
+        // Zero means one stripe per tree. With two stripes the lighter tree gets none.
+        for (stripes, expected) in [(0, vec![3, 3]), (4, vec![3, 3, 3, 7])] {
+            config.cloudcast_stripes = stripes;
+            assert_eq!(derive_cloudcast_stripe_tree_ids(&config, &[3, 7]), expected);
+        }
+        // One weight for two trees counts as equal weights.
+        config.fec_default_tree_weights.pop();
+        assert_eq!(
+            derive_cloudcast_stripe_tree_ids(&config, &[3, 7]),
+            [3, 3, 7, 7]
+        );
+
+        config.cloudcast_stripe_tree_ids = vec![7, 9, 3, 7];
+        let table = derive_cloudcast_stripe_tree_ids(&config, &[3, 7]);
+        assert_eq!(table, [7, 3, 7]);
+        assert_eq!(cloudcast_used_tree_ids(&table), [3, 7]);
+    }
 }
