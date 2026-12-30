@@ -277,8 +277,8 @@ pub struct LocalConfig {
     #[arg(long)]
     pub tun_interface_name: String,
 
-    /// The MTU of the tun interface. A larger value reduces CPU load when trasmit large files, but increases
-    /// cost of retransmission. The maximum value is 6400.
+    /// The MTU of the tun interface, from 68 to 65535. A larger value reduces CPU load when transmitting
+    /// large files, but increases the cost of retransmission.
     #[default(1400)]
     #[arg(long)]
     pub mtu: i32,
@@ -470,7 +470,17 @@ impl LocalConfig {
             config.normalize_controller_addr();
             config.controller_url()?;
         }
+        config.check_mtu()?;
         Ok(config)
+    }
+
+    /// The TUN device takes a `u16`, so another value would silently become a different MTU.
+    fn check_mtu(&self) -> Result<(), String> {
+        // The smallest and largest IPv4 packet sizes.
+        if (68..=i32::from(u16::MAX)).contains(&self.mtu) {
+            return Ok(());
+        }
+        Err(format!("mtu = {} is outside 68 to 65535", self.mtu))
     }
 
     #[cfg(feature = "python-extension")]
@@ -561,6 +571,7 @@ impl LocalConfig {
             args.controller_addr_override,
         ];
         config = config.merge(&mut args.args);
+        config.check_mtu()?;
         let program = if args.program.is_empty() {
             None
         } else {
@@ -1189,6 +1200,24 @@ mod tests {
         assert_eq!(config.n_nodes, 3);
         assert_eq!(config.controller_addr, "ws://localhost");
         assert!(Args::try_parse_from(["nextmini", "localhost", "program"]).is_err());
+    }
+
+    #[test]
+    fn refuses_an_mtu_outside_what_ipv4_allows() {
+        use super::*;
+
+        for mtu in [-1, 0, 67, 65_536] {
+            let error = LocalConfig::parse_file(&format!("mtu = {mtu}")).unwrap_err();
+            assert!(error.contains("mtu"), "{error}");
+        }
+        for mtu in [68, 65_535] {
+            let config = LocalConfig::parse_file(&format!("mtu = {mtu}")).unwrap();
+            assert_eq!(config.mtu, mtu);
+        }
+        // The flag replaces the file's value after the file has been read.
+        let args = Args::try_parse_from(["nextmini", "--mtu", "66936", "localhost"]).unwrap();
+        let error = LocalConfig::from_args(args).unwrap_err();
+        assert!(error.contains("mtu"), "{error}");
     }
 
     #[test]

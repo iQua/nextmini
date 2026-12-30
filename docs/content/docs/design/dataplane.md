@@ -135,6 +135,8 @@ With `channel_backpressure` enabled, each packet waits for a place in the proces
 
 The scheduler separates runs before applying the drop policy and FIFO or weighted round-robin scheduling. When `channel_backpressure` is off, a FIFO queue using `TailDrop` keeps 256 extra places for short bursts. Once the queue reaches `queue_capacity`, only flows with fewer than eight packets still queued can use those places. All flows share the reserve, so the default queue holds at most 1,256 packets. Packets leave in arrival order.
 
+`Red` follows Random Early Detection. Each arrival moves an average of the queue length 1/512 of the way to the current length, in packets. Below 70% of `queue_capacity` the average drops nothing. From there the drop probability rises linearly to 80% at an average of 90%, and above that every arrival is dropped. A short burst can therefore fill the queue. A packet that finds the queue empty is kept, because the average only moves on arrivals and does not decay while the queue is idle. Drops are not spaced by counting packets, as the original algorithm does. With weighted round-robin, the length is that of the arriving flow's queue and all flows share one average.
+
 A rate-limited writer takes up to 32 packets per turn. An unlimited writer takes up to 256. Packets in flight no longer count toward the queue limits.
 
 ### Local delivery and max mode
