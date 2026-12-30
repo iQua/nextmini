@@ -147,7 +147,7 @@ impl Options {
     /// deep queue for that, while each extra one on a stalled tree costs a repair.
     fn depth(self, open: Opening) -> usize {
         self.queue_records.unwrap_or(if open.striped() {
-            4
+            ((128 << 10) / open.record_size() as usize).clamp(4, 64)
         } else {
             (QUEUE_BYTES / open.record_size() as usize).clamp(2, 64)
         })
