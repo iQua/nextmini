@@ -311,7 +311,8 @@ impl Tree {
             && (self.started
                 || !requested(node)
                 || self.ready.contains_key(&node)
-                || self.ready.len() == MAX_RECEIVERS
+                || self.done.contains(&node)
+                || self.ready.len() + self.done.len() >= MAX_RECEIVERS
                 || self
                     .parent
                     .as_ref()
@@ -322,7 +323,9 @@ impl Tree {
         // With several trees, a receiver can end a round or the whole transfer
         // before this tree gets its first record.
         let valid = self.started || self.several;
-        if !valid {
+        if !self.started
+            && (!self.several || matches!(answer, Some(Answer::Ready(_) | Answer::Lost(_))))
+        {
             hop.admission_answers += 1;
             if hop.admission_answers > MAX_RECEIVERS {
                 answer = None;

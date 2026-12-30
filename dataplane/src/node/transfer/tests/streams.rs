@@ -1470,39 +1470,71 @@ async fn a_claimed_or_excess_ready_does_not_close_a_sibling() {
 
 #[tokio::test(start_paused = true)]
 async fn too_many_answers_before_admission_only_disconnect_their_own_hop() {
-    let open = group_opening();
-    let (one, (mut read1, mut write1)) = pipe(128);
-    let (two, (mut read2, mut write2)) = pipe(128);
-    let (parent, mut answers) = mpsc::channel(2 * transfer::MAX_RECEIVERS + 16);
-    let mut tree = transfer::Tree::new(
-        open,
-        vec![(peer(2), one), (peer(3), two)],
-        Options::default(),
-        Some(parent),
-    );
-    Opening::read(&mut read1, SECOND).await.unwrap();
-    Opening::read(&mut read2, SECOND).await.unwrap();
-    Answer::Ready(3).write(&mut write2).await.unwrap();
-    tree.answer(|_| true).await.unwrap();
-    for i in 0..=transfer::MAX_RECEIVERS {
-        let event = if i % 2 == 0 {
-            Answer::Ready(2)
-        } else {
-            Answer::Lost(2)
-        };
-        event.write(&mut write1).await.unwrap();
+    for trees in [1, 2] {
+        let mut open = group_opening();
+        open.trees = trees;
+        let (one, (mut read1, mut write1)) = pipe(128);
+        let (two, (mut read2, mut write2)) = pipe(128);
+        let (parent, mut answers) = mpsc::channel(2 * transfer::MAX_RECEIVERS + 16);
+        let mut tree = transfer::Tree::new(
+            open,
+            vec![(peer(2), one), (peer(3), two)],
+            Options::default(),
+            Some(parent),
+        );
+        Opening::read(&mut read1, SECOND).await.unwrap();
+        Opening::read(&mut read2, SECOND).await.unwrap();
+        Answer::Ready(3).write(&mut write2).await.unwrap();
         tree.answer(|_| true).await.unwrap();
+        for i in 0..=transfer::MAX_RECEIVERS {
+            let event = if i % 2 == 0 {
+                Answer::Ready(2)
+            } else {
+                Answer::Lost(2)
+            };
+            event.write(&mut write1).await.unwrap();
+            tree.answer(|_| true).await.unwrap();
+        }
+        assert_eq!(
+            timeout(SECOND, read1.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        Answer::Ready(5).write(&mut write2).await.unwrap();
+        while !tree.ready.contains_key(&5) {
+            timeout(SECOND, tree.answer(|_| true))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(tree.ready.keys().copied().collect::<Vec<_>>(), [3, 5]);
+        assert_eq!(answers.recv().await, Some(Answer::Ready(3)));
+        tree.start(open);
+        assert!(Record::read(&mut read2, open).await.unwrap().includes(3));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn made_up_receivers_before_the_list_never_exceed_the_limit() {
+    let mut open = group_opening();
+    open.trees = 2;
+    let (one, (_read1, mut write1)) = pipe(1024);
+    let (two, (_read2, mut write2)) = pipe(1024);
+    let next = vec![(peer(2), one), (peer(3), two)];
+    let mut tree = transfer::Tree::new(open, next, Options::default(), None);
+    for id in (4..704).chain([4]) {
+        for (write, id) in [(&mut write1, id), (&mut write2, id + 1000)] {
+            for answer in [Answer::Ready(id), Answer::Done(id)] {
+                answer.write(write).await.unwrap();
+                tree.answer(|_| true).await.unwrap();
+            }
+        }
     }
     assert_eq!(
-        timeout(SECOND, read1.read_u8())
-            .await
-            .unwrap()
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::UnexpectedEof
+        (tree.ready.len(), tree.done.len()),
+        (0, transfer::MAX_RECEIVERS)
     );
-    assert_eq!(tree.ready.keys().copied().collect::<Vec<_>>(), [3]);
-    assert_eq!(answers.recv().await, Some(Answer::Ready(3)));
-    tree.start(open);
-    assert!(Record::read(&mut read2, open).await.unwrap().includes(3));
 }

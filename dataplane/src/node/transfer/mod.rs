@@ -15,6 +15,7 @@ use bytes::Bytes;
 use futures_util::future::join_all;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout, timeout_at};
 
 use crate::node::FlowId;
@@ -223,9 +224,11 @@ async fn distribute(
 struct Upstream {
     node: u32,
     bytes: u64,
-    quarter: u64,
+    limit: u64,
     ticks: Interval,
     answers: mpsc::Sender<Answer>,
+    // True once a final answer has been sent.
+    writer: JoinHandle<bool>,
 }
 
 fn report(tx: &mpsc::Sender<Answer>, answer: Answer) -> io::Result<()> {
@@ -241,7 +244,7 @@ impl Upstream {
         opts: Options,
     ) -> Self {
         let (answers, mut rx) = mpsc::channel::<Answer>(2 * MAX_RECEIVERS + 16);
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             let mut done = false;
             while let Some(answer) = rx.recv().await {
                 done |= matches!(answer, Answer::Done(_));
@@ -250,25 +253,40 @@ impl Upstream {
                     w.flush().await
                 };
                 if !matches!(timeout(opts.silence, write).await, Ok(Ok(()))) {
-                    return;
+                    return false;
                 }
             }
             if done {
                 let _ = timeout(opts.silence, w.shutdown()).await;
             }
+            done
         });
         let mut ticks = interval_at(Instant::now() + opts.here, opts.here);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Self {
             node,
             bytes: 0,
-            quarter: if opts.quic {
-                open.flight() / 4
-            } else {
-                u64::MAX
-            },
+            limit: if opts.quic { open.flight() } else { u64::MAX },
             ticks,
             answers,
+            writer,
+        }
+    }
+
+    /// Repairs can still arrive. TCP discards an answer in flight when a socket
+    /// closes on unread data. Let the writer send its last answers, and read on
+    /// until the parent has them and ends the stream. Without a Done, stop at once.
+    async fn end(mut self, read: impl AsyncRead + Unpin, silence: Duration) {
+        drop(self.answers);
+        let mut read = tokio::io::AsyncReadExt::take(read, self.limit);
+        let mut sink = tokio::io::sink();
+        let rest = timeout(silence, tokio::io::copy(&mut read, &mut sink));
+        tokio::pin!(rest);
+        tokio::select! {
+            _ = &mut rest => {}
+            sent = &mut self.writer => if let Ok(true) = sent {
+                let _ = rest.await;
+            }
         }
     }
 
@@ -277,9 +295,9 @@ impl Upstream {
     }
 
     fn received(&mut self, size: usize) -> io::Result<()> {
-        let before = self.bytes;
+        let (before, quarter) = (self.bytes, self.limit / 4);
         self.bytes += size as u64;
-        if self.bytes / self.quarter != before / self.quarter {
+        if self.bytes / quarter != before / quarter {
             self.here()?;
         }
         Ok(())
@@ -291,11 +309,7 @@ impl Upstream {
         read: &mut (impl AsyncRead + Unpin),
         open: Opening,
     ) -> io::Result<Option<Record>> {
-        let limit = if self.quarter == u64::MAX {
-            u64::MAX
-        } else {
-            open.flight()
-        };
+        let limit = self.limit;
         if u64::from(open.record_size()) <= limit {
             let record = self
                 .alive(tree.serve(Record::read(read, open)))
@@ -383,7 +397,13 @@ where
     } else {
         (None, first.await?)
     };
-    let Some(first) = first else { return Ok(()) };
+    let Some(first) = first else {
+        if open.striped() {
+            drop((answers, tree));
+            up.end(read, options.silence).await;
+        }
+        return Ok(());
+    };
     if open.roster() {
         if first.block != u32::MAX || first.bytes.is_empty() {
             return Err(ErrorKind::InvalidData.into());
@@ -395,7 +415,6 @@ where
         if !first.includes(node) {
             joined = None;
         }
-        let admitted = joined.is_some();
         let mut record = first;
         loop {
             if let Some(inbox) = &joined
@@ -418,16 +437,8 @@ where
             }
             record = next;
         }
-        // Without a final answer to wait for, a stranger must not hold the socket.
-        if !admitted && tree.done.is_empty() {
-            return Ok(());
-        }
-        // Repairs can still arrive. TCP discards an answer in flight when a
-        // socket closes on unread data. Let the writer send its last answers
-        // and end, and read on until the parent has them and ends the stream.
-        drop((up, answers, tree));
-        let mut sink = tokio::io::sink();
-        let _ = timeout(options.silence, tokio::io::copy(&mut read, &mut sink)).await;
+        drop((answers, tree));
+        up.end(read, options.silence).await;
         return Ok(());
     }
     let mut data = (!open.group()).then_some(first);

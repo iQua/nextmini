@@ -329,7 +329,7 @@ async fn each_tree_has_its_own_share_of_quic_credit() {
             ..Default::default()
         },
     );
-    assert_eq!(up.quarter, (4 << 20) / 37 / 4);
+    assert_eq!(up.limit, (4 << 20) / 37);
 }
 
 #[tokio::test]
