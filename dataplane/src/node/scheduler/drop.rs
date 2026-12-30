@@ -58,8 +58,10 @@ impl PacketDrop for TailDrop {
 /// Lengths are in packets or bytes, as `capacity` is.
 ///
 /// Two parts of the paper are left out. Drops are not spread out by counting the packets since
-/// the last one. The average does not decay while the queue is idle, so that only arrivals
-/// bring it down, and a packet that finds the queue empty is never dropped early.
+/// the last one. The average does not decay while the queue is idle.
+///
+/// A queue that is itself below the lower threshold never drops early. The average can be high
+/// for another reason: it is old, or it comes from a busy flow that shares the dropper.
 pub struct Red {
     capacity: usize, // 0 for unlimited
     capacity_unit: CapacityUnit,
@@ -123,7 +125,7 @@ impl PacketDrop for Red {
         if queued + arriving > self.capacity {
             return true;
         }
-        if queued == 0 {
+        if (queued as f64) < self.min_threshold * self.capacity as f64 {
             return false;
         }
         let probability = self.early_drop_probability();
@@ -159,6 +161,27 @@ mod tests {
 
         assert!(dropper.should_drop(200, 100, 1));
         assert!(!dropper.should_drop(100, 100, 1));
+    }
+
+    #[test]
+    fn red_keeps_packets_of_a_short_queue_while_the_average_is_high() {
+        // Weighted round-robin passes the lengths of all its queues to one dropper.
+        let mut dropper = Red::new(100, CapacityUnit::Packets, 0.7, 0.9, 0.8);
+        for _ in 0..4000 {
+            dropper.should_drop(128, 0, 95);
+        }
+        assert!(dropper.should_drop(128, 0, 95));
+
+        for queue_length in 0..70 {
+            assert!(
+                !dropper.should_drop(128, 0, queue_length),
+                "dropped at {queue_length}"
+            );
+        }
+        assert!(
+            dropper.average > 70.0,
+            "the average of the busy queue lasts"
+        );
     }
 
     #[test]

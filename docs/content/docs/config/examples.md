@@ -18,7 +18,10 @@ host = "postgres"
 
 ## Minimal Dataplane Configuration
 
+Give every node its own number.
+
 ```toml
+node_id = 1
 controller_addr = "ws://192.168.1.1:3000"
 private_network_interface = "eth0"
 ```
