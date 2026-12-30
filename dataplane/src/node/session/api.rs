@@ -237,7 +237,7 @@ pub(super) enum LosslessRuntimeMessage {
         session: SessionId,
         frame: InboundFrame,
     },
-    /// Register a completed receiver replay before its inbox is torn down.
+    /// Register the replay before publishing receiver completion.
     ReceiverCompleted {
         session_id: SessionId,
         replay: CompletedReceiverReplay,

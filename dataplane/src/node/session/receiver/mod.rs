@@ -144,6 +144,10 @@ impl SessionReceiver {
 
         if self.reported_complete() {
             self.shared.log_payload_phase_throughput();
+            // The runtime may be blocked delivering a late frame to either full
+            // inbox. Release it before waiting for its replay acknowledgment.
+            data_rx.close();
+            control_rx.close();
             self.register_completed_replay(runtime_sender).await;
         }
 
