@@ -13,17 +13,15 @@ pub(crate) const MAX_RAPTORQ_SYMBOL_ID: u32 = (1 << 24) - 1;
 pub struct BlockParams {
     pub source_symbols: usize,
     pub symbol_size: usize,
-    pub seed: u64,
 }
 
 impl BlockParams {
     /// Build a reusable encoder/decoder parameter bundle for one logical block.
     #[must_use]
-    pub const fn new(source_symbols: usize, symbol_size: usize, seed: u64) -> Self {
+    pub const fn new(source_symbols: usize, symbol_size: usize) -> Self {
         Self {
             source_symbols,
             symbol_size,
-            seed,
         }
     }
 
@@ -183,7 +181,7 @@ mod tests {
 
     #[test]
     fn out_of_range_repair_symbol_is_rejected_before_encoding() {
-        let encoder = Encoder::from_block(BlockParams::new(4, 1, 0), b"abcd").unwrap();
+        let encoder = Encoder::from_block(BlockParams::new(4, 1), b"abcd").unwrap();
         assert!(encoder.coded_symbol((1 << 24) - 1).is_some());
         assert!(encoder.coded_symbol(1 << 24).is_none());
         assert!(encoder.coded_symbol(u32::MAX).is_none());
@@ -201,7 +199,7 @@ mod tests {
             })
             .collect();
 
-        let params = BlockParams::new(k, symbol_size, 0);
+        let params = BlockParams::new(k, symbol_size);
         let decoder = Decoder::from_block(params);
 
         let symbols: Vec<ReceivedSymbol> = source_data
@@ -232,7 +230,7 @@ mod tests {
             })
             .collect();
 
-        let params = BlockParams::new(k, symbol_size, 0);
+        let params = BlockParams::new(k, symbol_size);
         let flat: Vec<u8> = source_data
             .iter()
             .flat_map(|symbol| symbol.iter().copied())
@@ -275,7 +273,7 @@ mod tests {
             })
             .collect();
 
-        let params = BlockParams::new(k, symbol_size, 0);
+        let params = BlockParams::new(k, symbol_size);
         let flat: Vec<u8> = source_data
             .iter()
             .flat_map(|symbol| symbol.iter().copied())
