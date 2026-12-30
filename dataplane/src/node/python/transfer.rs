@@ -239,9 +239,28 @@ impl Capture {
                 self.data.try_reserve_exact(size).map_err(|error| {
                     io::Error::other(format!("could not reserve {total} bytes: {error}"))
                 })?;
+                #[cfg(target_os = "linux")]
+                self.reserve_huge();
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reserve_huge(&mut self) {
+        use nix::sys::mman::{MmapAdvise, madvise};
+        const PAGE: usize = 2 << 20;
+        let spare = self.data.spare_capacity_mut();
+        let skip = spare.as_ptr().align_offset(PAGE);
+        let len = spare.len().saturating_sub(skip) / PAGE * PAGE;
+        if len > 0 {
+            let start = std::ptr::NonNull::from(&mut spare[skip]).cast();
+            // SAFETY: the advised pages lie wholly inside this allocation.
+            // The hint changes neither contents nor permissions.
+            if let Err(error) = unsafe { madvise(start, len, MmapAdvise::MADV_HUGEPAGE) } {
+                tracing::debug!(%error, len, "Could not advise huge pages for the receive buffer");
+            }
+        }
     }
 }
 

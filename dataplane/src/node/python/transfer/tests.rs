@@ -107,3 +107,17 @@ async fn stopping_the_node_ends_an_unbounded_wait_even_with_unmatched_flows() {
         assert!(receiver.result().unwrap().buffer.unwrap().is_empty());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_large_reservation_returns_only_the_bytes_received() {
+    let (mut sink, mut output) = capture(None);
+    sink.reserve(8 << 20).unwrap();
+    let start = sink.data.as_ptr();
+    sink.reserve(8 << 20).unwrap();
+    assert_eq!(sink.data.as_ptr(), start);
+    assert!(sink.data.is_empty());
+    sink.write_all(b"prefix").await.unwrap();
+    drop(sink);
+    assert_eq!(output.recv().await.unwrap().0.as_ref(), b"prefix");
+}
