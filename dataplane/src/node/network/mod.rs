@@ -14,12 +14,12 @@
 
 pub(crate) mod flow_stream;
 pub(crate) mod framing;
+pub mod hello;
 pub mod interface;
 mod listener;
 #[cfg(target_os = "linux")]
 mod own_io;
 pub mod quic;
-pub mod scope;
 pub(crate) mod socks5;
 pub mod tcp;
 pub mod tcp_max;

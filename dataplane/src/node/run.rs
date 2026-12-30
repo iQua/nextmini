@@ -4,7 +4,6 @@ use tokio::sync::mpsc;
 use crate::node::FlowId;
 use crate::node::header::Header;
 use crate::node::network::framing::read_payload_len;
-use crate::node::network::scope::TransportScope;
 use crate::node::packet::{Envelope, Packet};
 
 // Reduce channel traffic for long runs while bounding the packets a full channel can hold.
@@ -47,10 +46,10 @@ impl Run {
         })
     }
 
-    pub(crate) fn framed(header: Header, scope: TransportScope, data: Bytes, count: usize) -> Self {
+    pub(crate) fn framed(header: Header, data: Bytes, count: usize) -> Self {
         let mut first = data.as_ref();
         let len = read_payload_len(&mut first);
-        let (flow_id, envelope) = Packet::link_metadata(header, scope, &first[..len]);
+        let (flow_id, envelope) = Packet::link_metadata(header, &first[..len]);
         let packets = Packets::Framed { data, count };
         Self {
             flow_id,

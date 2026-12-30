@@ -30,7 +30,6 @@ use crate::node::header::Header;
 use crate::node::home::{self, Changes, Homes};
 use crate::node::local::interface::LocalInterfaceHandle;
 use crate::node::network::framing::Drops;
-use crate::node::network::scope::{ScopedNode, TransportScope};
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::packet::{Envelope, Packet};
 #[cfg(feature = "python-extension")]
@@ -101,7 +100,7 @@ pub enum ProcessorMessage {
         routes: Vec<GroupRoutingTableEntry>,
     },
     AddNode {
-        scoped_node: ScopedNode,
+        node_id: NodeId,
         scheduler: SchedulerHandle,
         /// Present only with backpressure. Otherwise nothing waits for a full scheduler.
         dispatcher: Option<FanoutDispatcher>,
@@ -202,20 +201,18 @@ impl ProcessorHandle {
     pub fn add_node(
         &self,
         node_id: NodeId,
-        scope: TransportScope,
         scheduler: SchedulerHandle,
     ) -> Result<(), SendError<ProcessorMessage>> {
-        let scoped_node = ScopedNode::new(node_id, scope);
         let config = self.config();
         let dispatcher = config.channel_backpressure.then(|| {
             FanoutDispatcher::new(
-                scoped_node,
+                node_id,
                 scheduler.clone(),
                 config.effective_fanout_pending_capacity(),
             )
         });
         let _ = self.broadcast_sender().send(ProcessorMessage::AddNode {
-            scoped_node,
+            node_id,
             scheduler,
             dispatcher,
         })?;
@@ -370,8 +367,8 @@ impl ProcessorHandle {
         }
     }
 
-    /// Each existing scope gets its own bucket. A new or replacement scheduler
-    /// needs a fresh rate update and does not share other scopes' budgets.
+    /// The link and the transfers to a neighbor have separate buckets. A new or
+    /// replacement scheduler needs a fresh rate update.
     pub async fn limit_rate(&self, node_id: NodeId, spec: TokenBucketSpec) {
         let _ = self
             .connector_message_sender()
@@ -1024,11 +1021,11 @@ impl PacketReceiver {
     }
 }
 
-/// Process-wide admission lane shared by every processor worker for one scoped node.
+/// Process-wide admission lane shared by every processor worker for one neighbor.
 ///
 /// The single drain task is the cross-worker merge point: Sequential lane affinity preserves
 /// per-path FIFO, while Concurrent mode keeps its pre-existing reorder window. Pending memory is
-/// bounded by `scoped_nodes × (fanout_pending_capacity + 1)` packets before scheduler buffering.
+/// bounded by `neighbors × (fanout_pending_capacity + 1)` packets before scheduler buffering.
 #[derive(Clone, Debug)]
 pub struct FanoutDispatcher {
     sender: mpsc::Sender<Packet>,
@@ -1038,7 +1035,7 @@ pub struct FanoutDispatcher {
 
 #[derive(Debug)]
 struct FanoutDispatcherStats {
-    scoped_node: ScopedNode,
+    node_id: NodeId,
     admitted_packets: AtomicU64,
     stall_entries: AtomicU64,
     pending_high_water: AtomicUsize,
@@ -1046,9 +1043,9 @@ struct FanoutDispatcherStats {
 }
 
 impl FanoutDispatcherStats {
-    fn new(scoped_node: ScopedNode) -> Self {
+    fn new(node_id: NodeId) -> Self {
         Self {
-            scoped_node,
+            node_id,
             admitted_packets: AtomicU64::new(0),
             stall_entries: AtomicU64::new(0),
             pending_high_water: AtomicUsize::new(0),
@@ -1081,22 +1078,21 @@ impl FanoutDispatcherStats {
 
     fn log(&self) {
         debug!(
-            remote_node_id = self.scoped_node.remote_node_id,
-            scope = ?self.scoped_node.scope,
+            remote_node_id = self.node_id,
             admitted_packets = self.admitted_packets.load(Ordering::Relaxed),
             stall_entries = self.stall_entries.load(Ordering::Relaxed),
             pending_high_water = self.pending_high_water.load(Ordering::Relaxed),
-            cumulative_blocked_ms = self.cumulative_blocked_nanos.load(Ordering::Relaxed)
-                / 1_000_000,
-            "Child-scoped fan-out dispatcher statistics"
+            cumulative_blocked_ms =
+                self.cumulative_blocked_nanos.load(Ordering::Relaxed) / 1_000_000,
+            "Fan-out dispatcher statistics"
         );
     }
 }
 
 impl FanoutDispatcher {
-    fn new(scoped_node: ScopedNode, mut scheduler: SchedulerHandle, capacity: usize) -> Self {
+    fn new(node_id: NodeId, mut scheduler: SchedulerHandle, capacity: usize) -> Self {
         let (sender, mut receiver) = mpsc::channel(capacity);
-        let stats = Arc::new(FanoutDispatcherStats::new(scoped_node));
+        let stats = Arc::new(FanoutDispatcherStats::new(node_id));
         let drain_task = tokio::spawn(async move {
             while let Some(packet) = receiver.recv().await {
                 // Closed schedulers retain the pre-existing SchedulerHandle log-and-drop behavior.
@@ -1175,11 +1171,11 @@ struct Processor {
     // optional flow stats reporter for route telemetry
     flowstats_reporter: Option<FlowStatsReporterHandle>,
 
-    // schedulers keyed by remote node and transport scope
-    schedulers: AHashMap<ScopedNode, SchedulerHandle>,
+    // the scheduler of each neighbor's link
+    schedulers: AHashMap<NodeId, SchedulerHandle>,
 
-    // child-scoped pending lanes keyed by the same remote node and transport scope
-    fanout_dispatchers: AHashMap<ScopedNode, FanoutDispatcher>,
+    // the pending lane in front of each scheduler
+    fanout_dispatchers: AHashMap<NodeId, FanoutDispatcher>,
 
     // optional in-process Python delivery path
     #[cfg(feature = "python-extension")]
@@ -1276,10 +1272,7 @@ impl Processor {
     }
 
     fn send_link_probe_packets(&self, node_id: NodeId, packets: Vec<Packet>) {
-        if let Some(scheduler) = self
-            .schedulers
-            .get(&ScopedNode::new(node_id, TransportScope::Default))
-        {
+        if let Some(scheduler) = self.schedulers.get(&node_id) {
             scheduler.send_link_probe_packets(packets);
         }
     }
@@ -1301,19 +1294,19 @@ impl Processor {
                     .install_group_routes(group_id, src_node_id, routes);
             }
             ProcessorMessage::AddNode {
-                scoped_node,
+                node_id,
                 scheduler,
                 dispatcher,
             } => {
                 if let Some(dispatcher) = dispatcher
-                    && let Some(replaced) = self.fanout_dispatchers.insert(scoped_node, dispatcher)
+                    && let Some(replaced) = self.fanout_dispatchers.insert(node_id, dispatcher)
                 {
-                    // Reconnects re-register the scoped node. Abort the old drain task so packets
+                    // Reconnects register the node again. Abort the old drain task so packets
                     // queued for the dead scheduler are discarded instead of leaking into the new
                     // connection, matching pre-dispatcher replacement semantics.
                     replaced.abort();
                 }
-                self.schedulers.insert(scoped_node, scheduler);
+                self.schedulers.insert(node_id, scheduler);
             }
             ProcessorMessage::ConnectLocalInterface(local_interface) => {
                 self.local_interface = Some(local_interface);
@@ -1325,10 +1318,8 @@ impl Processor {
                 self.user_space_senders.remove(&flow_id);
             }
             ProcessorMessage::RateLimit(node_id, spec) => {
-                for (scoped_node, scheduler) in self.schedulers.iter() {
-                    if scoped_node.remote_node_id == node_id {
-                        scheduler.limit_rate(spec.clone());
-                    }
+                if let Some(scheduler) = self.schedulers.get(&node_id) {
+                    scheduler.limit_rate(spec);
                 }
             }
             ProcessorMessage::ConnectServerHandle(user_space_server) => {
@@ -1388,10 +1379,9 @@ impl Processor {
         if self.config.ip_to_node_id(flow_id.dst_ip()) == local {
             return Some(HopBuffer::from(&[local][..]));
         }
-        let tree = envelope.scope.tree_id();
         match self
             .routing_table
-            .choose_path(*flow_id, tree, self.flowstats_reporter.as_ref())
+            .choose_path(*flow_id, None, self.flowstats_reporter.as_ref())
         {
             Ok((header, hops)) => {
                 envelope.header = Some(header);
@@ -1429,10 +1419,7 @@ impl Processor {
                     }
                     return local_interface.write_run(run);
                 }
-            } else if let Some(scheduler) = self
-                .schedulers
-                .get_mut(&ScopedNode::new(next_hop_id, run.envelope.scope))
-            {
+            } else if let Some(scheduler) = self.schedulers.get_mut(&next_hop_id) {
                 return scheduler.send_run(run);
             }
         }
@@ -1523,21 +1510,17 @@ impl Processor {
                     );
                 }
             }
+        } else if let Some(dispatcher) = self.fanout_dispatchers.get(&next_hop_id) {
+            dispatcher.send(packet).await;
+        } else if let Some(scheduler) = self.schedulers.get_mut(&next_hop_id) {
+            scheduler.send(packet).await;
         } else {
-            let scope = packet.envelope.scope;
-            let key = ScopedNode::new(next_hop_id, scope);
-            if let Some(dispatcher) = self.fanout_dispatchers.get(&key) {
-                dispatcher.send(packet).await;
-            } else if let Some(scheduler) = self.schedulers.get_mut(&key) {
-                scheduler.send(packet).await;
-            } else {
-                self.drops.add(
-                    1,
-                    "no scheduler for scoped transport",
-                    packet.envelope.header,
-                    Some(packet.flow_id),
-                );
-            }
+            self.drops.add(
+                1,
+                "no link to the next hop",
+                packet.envelope.header,
+                Some(packet.flow_id),
+            );
         }
     }
 }
@@ -1566,16 +1549,8 @@ mod tests {
         Packet::build_ipv4_tcp_packet(Ipv4Addr::new(10, 0, 0, 9), 4000, dst_ip, 5000, b"x")
     }
 
-    fn make_tree_packet(dst_ip: Ipv4Addr, tree_id: u16, sequence: u8) -> Packet {
-        let mut packet = Packet::build_ipv4_tcp_packet(
-            Ipv4Addr::new(10, 0, 0, 1),
-            4000,
-            dst_ip,
-            5000,
-            &[sequence],
-        );
-        packet.envelope.scope = TransportScope::Tree(tree_id);
-        packet
+    fn make_numbered_packet(dst_ip: Ipv4Addr, sequence: u8) -> Packet {
+        Packet::build_ipv4_tcp_packet(Ipv4Addr::new(10, 0, 0, 1), 4000, dst_ip, 5000, &[sequence])
     }
 
     fn packet_sequence(packet: &Packet) -> u8 {
@@ -1819,15 +1794,14 @@ mod tests {
         let mut lane = multicast_processor(config, group, 3, vec![4]).await;
         let (out, mut link) = mpsc::channel(1);
         let mut scheduler = SchedulerHandle::new_for_test(out, true);
-        scheduler.send(make_tree_packet(group, 3, 0)).await;
-        lane.schedulers
-            .insert(ScopedNode::new(4, TransportScope::Tree(3)), scheduler);
+        scheduler.send(make_numbered_packet(group, 0)).await;
+        lane.schedulers.insert(4, scheduler);
         let (tx, rx) = mpsc::channel(1);
         lane.packet_receiver = PacketReceiver::Sequential(rx);
         let (_control, rx) = broadcast::channel(1);
         lane.broadcast_receiver = rx;
-        tx.try_send(ProcessorPacket::ProcessPacket(make_tree_packet(
-            group, 3, 1,
+        tx.try_send(ProcessorPacket::ProcessPacket(make_numbered_packet(
+            group, 1,
         )))
         .unwrap();
 
@@ -1844,51 +1818,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runs_use_their_tree_on_every_next_hop() {
-        use SchedulerReaderMessage::{InboundPacket, InboundRun};
-        use TransportScope::{Default, Tree};
-
-        let group_ip = [10, 0, 0, 200].into();
-        for hops in [vec![3], vec![3, 4]] {
-            let mut config = base_config(OperatingMode::Normal);
-            config.channel_backpressure = false;
-            let mut processor = multicast_processor(config, group_ip, 3, hops.clone()).await;
-            let mut links = Vec::new();
-            for (node, scope) in [(3, Default), (3, Tree(3)), (4, Tree(3))] {
-                let (tx, rx) = mpsc::channel(4);
-                let key = ScopedNode::new(node, scope);
-                processor
-                    .schedulers
-                    .insert(key, SchedulerHandle::new_for_test(tx, false));
-                links.push((node, scope, rx));
-            }
-
-            let packets = (0..2).map(|n| make_tree_packet(group_ip, 3, n)).collect();
-            let run = Run::split(packets).next().unwrap();
-            processor.process_run(run).await;
-            for (node, scope, mut rx) in links {
-                let mut ids = Vec::new();
-                while let Ok(message) = rx.try_recv() {
-                    match message {
-                        InboundPacket(p) => ids.push(packet_sequence(&p)),
-                        InboundRun(Some(run)) => {
-                            ids.extend(run.into_packets().map(|p| packet_sequence(&p)))
-                        }
-                        InboundRun(None) => {}
-                    }
-                }
-                let expected: &[u8] = if scope == Tree(3) && hops.contains(&node) {
-                    &[0, 1]
-                } else {
-                    &[]
-                };
-                assert_eq!(ids, expected, "hops {hops:?}, node {node}, scope {scope:?}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn child_scoped_fanout_isolates_blocked_first_child_and_preserves_fifo() {
+    async fn fanout_isolates_blocked_first_child_and_preserves_fifo() {
         const TREE_ID: u16 = 3;
         const BLOCKED_CHILD: NodeId = 3;
         const HEALTHY_CHILD: NodeId = 4;
@@ -1913,12 +1843,11 @@ mod tests {
         let (blocked_sender, mut blocked_receiver) = mpsc::channel(1);
         processor
             .handle_message({
-                let scoped_node = ScopedNode::new(BLOCKED_CHILD, TransportScope::Tree(TREE_ID));
                 let scheduler = SchedulerHandle::new_for_test(blocked_sender, true);
                 ProcessorMessage::AddNode {
-                    scoped_node,
+                    node_id: BLOCKED_CHILD,
                     dispatcher: Some(FanoutDispatcher::new(
-                        scoped_node,
+                        BLOCKED_CHILD,
                         scheduler.clone(),
                         FANOUT_PENDING_CAPACITY,
                     )),
@@ -1930,12 +1859,11 @@ mod tests {
         let (healthy_sender, mut healthy_receiver) = mpsc::channel(1);
         processor
             .handle_message({
-                let scoped_node = ScopedNode::new(HEALTHY_CHILD, TransportScope::Tree(TREE_ID));
                 let scheduler = SchedulerHandle::new_for_test(healthy_sender, true);
                 ProcessorMessage::AddNode {
-                    scoped_node,
+                    node_id: HEALTHY_CHILD,
                     dispatcher: Some(FanoutDispatcher::new(
-                        scoped_node,
+                        HEALTHY_CHILD,
                         scheduler.clone(),
                         FANOUT_PENDING_CAPACITY,
                     )),
@@ -1947,7 +1875,7 @@ mod tests {
         let forward_task = tokio::spawn(async move {
             for sequence in 0..PACKET_COUNT as u8 {
                 processor
-                    .process_packet(make_tree_packet(group_ip, TREE_ID, sequence))
+                    .process_packet(make_numbered_packet(group_ip, sequence))
                     .await;
             }
         });
@@ -1977,7 +1905,7 @@ mod tests {
         );
         timeout(COMPLETION_BOUND, forward_task)
             .await
-            .expect("child-scoped fan-out should finish admission within the bound")
+            .expect("fan-out should finish admission within the bound")
             .expect("fan-out task panicked");
 
         let blocked_sequences = timeout(COMPLETION_BOUND, async {
@@ -1995,28 +1923,26 @@ mod tests {
     #[tokio::test]
     async fn fanout_capacity_exhaustion_parks_producer_without_dropping() {
         const SENTINEL: u8 = u8::MAX;
-        const TREE_ID: u16 = 7;
         const COMPLETION_BOUND: Duration = Duration::from_secs(1);
 
         let dst_ip = Ipv4Addr::new(10, 0, 0, 3);
-        let scoped_node = ScopedNode::new(3, TransportScope::Tree(TREE_ID));
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(1);
         scheduler_sender
-            .try_send(SchedulerReaderMessage::InboundPacket(make_tree_packet(
-                dst_ip, TREE_ID, SENTINEL,
+            .try_send(SchedulerReaderMessage::InboundPacket(make_numbered_packet(
+                dst_ip, SENTINEL,
             )))
             .expect("failed to prefill scheduler channel");
         let scheduler = SchedulerHandle::new_for_test(scheduler_sender, true);
-        let dispatcher = FanoutDispatcher::new(scoped_node, scheduler, 1);
+        let dispatcher = FanoutDispatcher::new(3, scheduler, 1);
 
-        dispatcher.send(make_tree_packet(dst_ip, TREE_ID, 0)).await;
+        dispatcher.send(make_numbered_packet(dst_ip, 0)).await;
         wait_for_dispatcher_capacity(&dispatcher, 1).await;
-        dispatcher.send(make_tree_packet(dst_ip, TREE_ID, 1)).await;
+        dispatcher.send(make_numbered_packet(dst_ip, 1)).await;
 
         let parked_dispatcher = dispatcher.clone();
         let parked_send = tokio::spawn(async move {
             parked_dispatcher
-                .send(make_tree_packet(dst_ip, TREE_ID, 2))
+                .send(make_numbered_packet(dst_ip, 2))
                 .await;
         });
         timeout(COMPLETION_BOUND, async {
@@ -2073,7 +1999,6 @@ mod tests {
         ProcessorHandle::Sequential(handle)
             .add_node(
                 next_hop,
-                TransportScope::Default,
                 SchedulerHandle::new_for_test(scheduler_sender, false),
             )
             .unwrap();
@@ -2139,7 +2064,7 @@ mod tests {
             mpsc::channel(1).0,
         ));
         let packets: Vec<_> = (0..3)
-            .map(|n| make_tree_packet([10, 0, 0, 200].into(), 0, n))
+            .map(|n| make_numbered_packet([10, 0, 0, 200].into(), n))
             .collect();
         let chosen = packets[0].flow_id.hash(2);
         let mut sending = std::pin::pin!(handle.process_packets(packets));
@@ -2173,9 +2098,7 @@ mod tests {
         handle.update_routing_table(vec![route]).await;
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(8);
         let scheduler = SchedulerHandle::new_for_test(scheduler_sender, false);
-        handle
-            .add_node(next_hop, TransportScope::Default, scheduler)
-            .unwrap();
+        handle.add_node(next_hop, scheduler).unwrap();
         handle.sync_workers().await;
 
         let packet = |port, payload: &[u8]| {
@@ -2207,7 +2130,6 @@ mod tests {
     #[tokio::test]
     async fn fanout_pending_capacity_is_independent_of_scheduler_channel_capacity() {
         const SENTINEL: u8 = u8::MAX;
-        const TREE_ID: u16 = 7;
         const FANOUT_PENDING_CAPACITY: usize = 3;
 
         let config = LocalConfig {
@@ -2216,25 +2138,21 @@ mod tests {
             ..Default::default()
         };
         let dst_ip = Ipv4Addr::new(10, 0, 0, 3);
-        let scoped_node = ScopedNode::new(3, TransportScope::Tree(TREE_ID));
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(config.channel_capacity);
         scheduler_sender
-            .try_send(SchedulerReaderMessage::InboundPacket(make_tree_packet(
-                dst_ip, TREE_ID, SENTINEL,
+            .try_send(SchedulerReaderMessage::InboundPacket(make_numbered_packet(
+                dst_ip, SENTINEL,
             )))
             .expect("failed to prefill scheduler channel");
         let scheduler = SchedulerHandle::new_for_test(scheduler_sender, true);
-        let dispatcher = FanoutDispatcher::new(
-            scoped_node,
-            scheduler,
-            config.effective_fanout_pending_capacity(),
-        );
+        let dispatcher =
+            FanoutDispatcher::new(3, scheduler, config.effective_fanout_pending_capacity());
 
-        dispatcher.send(make_tree_packet(dst_ip, TREE_ID, 0)).await;
+        dispatcher.send(make_numbered_packet(dst_ip, 0)).await;
         wait_for_dispatcher_capacity(&dispatcher, FANOUT_PENDING_CAPACITY).await;
         for sequence in 1..=FANOUT_PENDING_CAPACITY as u8 {
             dispatcher
-                .send(make_tree_packet(dst_ip, TREE_ID, sequence))
+                .send(make_numbered_packet(dst_ip, sequence))
                 .await;
         }
 
@@ -2270,11 +2188,10 @@ mod tests {
             sync_ack_sender,
             config,
         );
-        let scoped_node = ScopedNode::new(3, TransportScope::Tree(7));
 
         let (old_scheduler_sender, _old_scheduler_receiver) = mpsc::channel(1);
         let old_scheduler = SchedulerHandle::new_for_test(old_scheduler_sender, true);
-        let old_dispatcher = FanoutDispatcher::new(scoped_node, old_scheduler.clone(), 1);
+        let old_dispatcher = FanoutDispatcher::new(3, old_scheduler.clone(), 1);
         let shared_dispatcher = old_dispatcher.clone();
         assert!(
             old_dispatcher
@@ -2285,7 +2202,7 @@ mod tests {
         assert!(Arc::ptr_eq(&old_dispatcher.stats, &shared_dispatcher.stats));
         processor
             .handle_message(ProcessorMessage::AddNode {
-                scoped_node,
+                node_id: 3,
                 scheduler: old_scheduler,
                 dispatcher: Some(shared_dispatcher),
             })
@@ -2295,8 +2212,8 @@ mod tests {
         let new_scheduler = SchedulerHandle::new_for_test(new_scheduler_sender, true);
         processor
             .handle_message(ProcessorMessage::AddNode {
-                scoped_node,
-                dispatcher: Some(FanoutDispatcher::new(scoped_node, new_scheduler.clone(), 1)),
+                node_id: 3,
+                dispatcher: Some(FanoutDispatcher::new(3, new_scheduler.clone(), 1)),
                 scheduler: new_scheduler,
             })
             .await;
@@ -2537,10 +2454,9 @@ mod tests {
 
     fn link(worker: &mut Processor, node: NodeId) -> mpsc::Receiver<SchedulerReaderMessage> {
         let (tx, rx) = mpsc::channel(16);
-        worker.schedulers.insert(
-            ScopedNode::new(node, TransportScope::Default),
-            SchedulerHandle::new_for_test(tx, false),
-        );
+        worker
+            .schedulers
+            .insert(node, SchedulerHandle::new_for_test(tx, false));
         rx
     }
 
@@ -2635,9 +2551,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut runs = Vec::new();
-            RunFinder::new(TransportScope::Default)
-                .add(input.into(), &mut runs)
-                .unwrap();
+            RunFinder::default().add(input.into(), &mut runs).unwrap();
             assert_eq!(runs.len(), 1);
             let loose = Run::split(packets).next().unwrap();
             for run in [loose, runs.pop().unwrap()] {
@@ -2820,9 +2734,7 @@ mod tests {
             .await
             .unwrap();
         let mut runs = Vec::new();
-        RunFinder::new(TransportScope::Default)
-            .add(bytes.into(), &mut runs)
-            .unwrap();
+        RunFinder::default().add(bytes.into(), &mut runs).unwrap();
         assert_eq!(runs.len(), 1);
         last.process_run(runs.pop().unwrap()).await;
         for _ in 0..2 {
@@ -2913,33 +2825,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_group_packet_follows_its_chosen_tree_on_the_main_link() {
+    async fn group_packets_and_runs_follow_the_tree_in_their_header() {
         let group = [239, 1, 2, 3].into();
-        let mut relay =
-            multicast_processor(base_config(OperatingMode::Normal), group, 3, vec![4]).await;
-        let tree = |route_id, tree_id, node| GroupRoutingTableEntry {
+        let mut config = base_config(OperatingMode::Normal);
+        config.channel_backpressure = false;
+        let mut relay = multicast_processor(config, group, 3, vec![4]).await;
+        let tree = |route_id, tree_id, next_hops| GroupRoutingTableEntry {
             route_id,
             tree_id,
             src_node_id: 1,
             group_id: 7,
-            next_hops: vec![node],
+            next_hops,
         };
         relay.routing_table.install_group_routes(
             7,
             1,
-            vec![tree(9_000_002, 1, 5), tree(9_000_001, 3, 4)],
+            vec![tree(9_000_002, 1, vec![5]), tree(9_000_001, 3, vec![4, 6])],
         );
-        let mut chosen = link(&mut relay, 4);
-        let lowest = link(&mut relay, 5);
-        let mut packet = Packet::build_ipv4_tcp_packet([192, 168, 0, 1].into(), 1, group, 2, b"x");
-        packet.envelope.header = Some(Header {
-            path: 9_000_001,
-            destination: 7,
-            ..TEST_HEADER
-        });
-        relay.process_packet(packet).await;
-        assert!(lowest.is_empty());
-        assert_eq!(take(&mut chosen).envelope.scope, TransportScope::Default);
+        let mut links = [4, 5, 6].map(|node| link(&mut relay, node));
+        for (path, expected) in [(9_000_001, [3, 0, 3]), (9_000_002, [0, 3, 0])] {
+            let mut packet =
+                Packet::build_ipv4_tcp_packet([192, 168, 0, 1].into(), 1, group, 2, b"x");
+            packet.envelope.header = Some(Header {
+                path,
+                destination: 7,
+                ..TEST_HEADER
+            });
+            relay.process_packet(packet.clone()).await;
+            let run = Run::split(vec![packet; 2]).next().unwrap();
+            relay.process_run(run).await;
+            let received = links.each_mut().map(|link| {
+                let mut count = 0;
+                while let Ok(message) = link.try_recv() {
+                    count += match message {
+                        SchedulerReaderMessage::InboundPacket(_) => 1,
+                        SchedulerReaderMessage::InboundRun(run) => run.map_or(0, |r| r.count()),
+                    };
+                }
+                count
+            });
+            assert_eq!(received, expected, "path {path}");
+        }
     }
 
     #[tokio::test]
@@ -2967,7 +2893,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut chunk = bytes::Bytes::from(bytes);
-            let mut finder = RunFinder::new(TransportScope::Default);
+            let mut finder = RunFinder::default();
             let mut runs = Vec::new();
             if start == 0 {
                 finder

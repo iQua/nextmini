@@ -251,11 +251,11 @@ pub struct LocalConfig {
     #[arg(long)]
     pub channel_capacity: usize,
 
-    /// Per-child pending packet capacity in child-scoped fan-out mode. It has an effect only with
+    /// Pending packet capacity in front of each link in fan-out mode. It has an effect only with
     /// `channel_backpressure`, as nothing waits for a full scheduler otherwise.
     /// When omitted, this inherits `channel_capacity`.
     ///
-    /// This capacity applies once per scoped node. Increasing it adds buffering on top of the
+    /// This capacity applies once per neighbor. Increasing it adds buffering on top of the
     /// scheduler channel and queue, and delays the `WouldBlock` feedback that drives sender
     /// tree-switching. Experiments should set it explicitly when that tradeoff matters.
     #[default(None)]
@@ -494,7 +494,7 @@ impl LocalConfig {
         Ok(config)
     }
 
-    /// Returns the normalized per-scoped-node fan-out pending capacity.
+    /// Returns the normalized per-neighbor fan-out pending capacity.
     pub fn effective_fanout_pending_capacity(&self) -> usize {
         self.fanout_pending_capacity
             .unwrap_or(self.channel_capacity)
@@ -852,7 +852,7 @@ pub struct LosslessConfig {
     /// Tree IDs used for FEC symbol striping.
     pub fec_default_tree_ids: Vec<u16>,
 
-    /// Optional tree weights used by tree-scoped Cloudcast striping.
+    /// Optional tree weights used by Cloudcast striping.
     pub fec_default_tree_weights: Vec<f64>,
 
     /// Number of Cloudcast stripes/partitions used to quantize tree weights.

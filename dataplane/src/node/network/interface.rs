@@ -15,8 +15,8 @@ use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::CONTROL;
 use crate::node::home;
 use crate::node::network::framing::Drops;
+use crate::node::network::hello;
 use crate::node::network::quic::{QuicClient, QuicReader, QuicWriter};
-use crate::node::network::scope::TransportScope;
 use crate::node::network::tcp::{TcpClient, TcpReader, TcpWriter};
 use crate::node::network::udp::{UdpClient, UdpReader, UdpStream, UdpWriter};
 use crate::node::packet::Packet;
@@ -72,7 +72,6 @@ impl NetworkInterfaceHandle {
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
         peer: LinkPeer,
-        scope: TransportScope,
     ) -> Self {
         // unlike a typical actor that uses a channel for sending messages to the network interface actor,
         // we directly return the protocol's writer (such as TcpWriter or QuicWriter) to the caller,
@@ -85,7 +84,7 @@ impl NetworkInterfaceHandle {
             LinkPeer::Accepted(id) => (id, None),
             LinkPeer::Dialed(id) => (id, Some(id)),
         };
-        let (writer, reader) = network_interface.init(stream, expected, scope);
+        let (writer, reader) = network_interface.init(stream, expected);
 
         Self {
             local_id,
@@ -103,7 +102,6 @@ impl NetworkInterfaceHandle {
         config: LocalConfig,
         peer: NodeId,
         addr: String,
-        scope: TransportScope,
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
     ) -> std::io::Result<SchedulerHandle> {
@@ -111,16 +109,13 @@ impl NetworkInterfaceHandle {
         home::on_socket(homes.as_ref(), move |socket| async move {
             let Some(socket) = socket else {
                 let link =
-                    Self::new_as_client(config.clone(), peer, addr, scope, processors, reporter)
-                        .await?;
+                    Self::new_as_client(config.clone(), peer, addr, processors, reporter).await?;
                 return Ok(SchedulerHandle::new(config, link));
             };
             let client = QuicClient {
                 config: config.clone(),
             };
-            let stream = client
-                .connect_on(peer, &addr, scope, Some(socket.clone()))
-                .await?;
+            let stream = client.connect_on(peer, &addr, Some(socket.clone())).await?;
             let stream = NetworkStream::Quic(stream);
             let homes = processors.homes().cloned().unwrap();
             let link = Self::new(
@@ -129,7 +124,6 @@ impl NetworkInterfaceHandle {
                 processors,
                 reporter,
                 LinkPeer::Dialed(peer),
-                scope,
             )
             .await;
             let scheduler = SchedulerHandle::new(config, link);
@@ -144,7 +138,6 @@ impl NetworkInterfaceHandle {
         config: LocalConfig,
         remote_node_id: NodeId,
         remote_addr: String,
-        scope: TransportScope,
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
     ) -> Result<Self, Error> {
@@ -154,7 +147,7 @@ impl NetworkInterfaceHandle {
             NetworkInterface::new(config, processors).with_reporter(reporter.clone());
 
         let (writer, reader) = network_interface
-            .init_as_client(remote_node_id, remote_addr, scope)
+            .init_as_client(remote_node_id, remote_addr)
             .await?;
 
         Ok(Self {
@@ -247,29 +240,21 @@ impl NetworkInterface {
         &mut self,
         remote_node_id: NodeId,
         remote_addr: String,
-        scope: TransportScope,
     ) -> Result<(ProtocolWriter, JoinHandle<()>), Error> {
         let config = self.config.clone();
         let (peer, addr) = (remote_node_id, remote_addr.as_str());
         let stream = match config.protocol {
-            Protocol::Tcp => {
-                NetworkStream::Tcp(TcpClient { config }.connect(peer, addr, scope).await)
-            }
-            Protocol::Quic => {
-                NetworkStream::Quic(QuicClient { config }.connect(peer, addr, scope).await?)
-            }
-            Protocol::Udp => {
-                NetworkStream::Udp(UdpClient { config }.connect(peer, addr, scope).await)
-            }
+            Protocol::Tcp => NetworkStream::Tcp(TcpClient { config }.connect(peer, addr).await),
+            Protocol::Quic => NetworkStream::Quic(QuicClient { config }.connect(peer, addr).await?),
+            Protocol::Udp => NetworkStream::Udp(UdpClient { config }.connect(peer, addr).await),
         };
-        Ok(self.init(stream, Some(peer), scope))
+        Ok(self.init(stream, Some(peer)))
     }
 
     pub fn init(
         &self,
         stream: NetworkStream,
         expected: Option<NodeId>,
-        scope: TransportScope,
     ) -> (ProtocolWriter, JoinHandle<()>) {
         match stream {
             NetworkStream::Tcp(stream) => {
@@ -279,11 +264,11 @@ impl NetworkInterface {
                 let reporter = self.reporter.clone();
                 let task = tokio::spawn(async move {
                     if let Some(peer) = expected
-                        && scope.read_answer(&mut reader, peer).await.is_err()
+                        && hello::read_answer(&mut reader, peer).await.is_err()
                     {
                         return;
                     }
-                    TcpReader::new(reader, processors, local, reporter, scope)
+                    TcpReader::new(reader, processors, local, reporter)
                         .run()
                         .await;
                 });
@@ -294,17 +279,16 @@ impl NetworkInterface {
                 let processors = self.processors.clone();
                 let task = tokio::spawn(async move {
                     if let Some(peer) = expected
-                        && scope.read_answer(&mut reader, peer).await.is_err()
+                        && hello::read_answer(&mut reader, peer).await.is_err()
                     {
                         return;
                     }
-                    QuicReader::new(reader, processors, scope).run().await;
+                    QuicReader::new(reader, processors).run().await;
                 });
                 (ProtocolWriter::Quic(QuicWriter::new(writer)), task)
             }
             NetworkStream::Udp(udp_stream) => {
-                let mut udp_reader =
-                    UdpReader::new(udp_stream.receiver, self.processors.clone(), scope);
+                let mut udp_reader = UdpReader::new(udp_stream.receiver, self.processors.clone());
                 let udp_writer = UdpWriter::new(udp_stream.socket, udp_stream.remote_addr);
 
                 let task = tokio::spawn(async move {
