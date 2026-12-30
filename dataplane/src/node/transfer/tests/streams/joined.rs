@@ -308,7 +308,7 @@ async fn disjoint_surviving_trees_repair_each_others_gaps() {
         let opts = Options {
             quic,
             ready: SECOND,
-            queue_records: 1,
+            queue_records: Some(1),
             ..Default::default()
         };
         let mut open = group_opening();
@@ -438,7 +438,7 @@ async fn each_extra_queue_slot_on_a_stalled_tree_costs_one_more_repair() {
 async fn repairs_behind_stalled_writer(quic: bool, depth: usize) {
     let opts = Options {
         quic,
-        queue_records: depth,
+        queue_records: Some(depth),
         ..Default::default()
     };
     let mut open = coded();
@@ -507,7 +507,7 @@ async fn losing_a_cloudcast_stripe_releases_the_failed_receivers_other_branches(
 async fn cloudcast_loss(quic: bool) {
     let opts = Options {
         quic,
-        queue_records: 1,
+        queue_records: Some(1),
         ..Default::default()
     };
     let mut open = group_opening();

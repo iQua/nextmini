@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 async fn exercise(trees: &[Vec<(u32, u32)>], names: &[u32], dead: &[u32], early: bool, quic: bool) {
     let opts = Options {
         quic,
-        queue_records: 1,
+        queue_records: Some(1),
         ready: SECOND,
         ..Default::default()
     };

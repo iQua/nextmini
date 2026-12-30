@@ -619,7 +619,7 @@ async fn pace(
 
 async fn two_relays(rate: u32, fast_start: bool, stuck: bool) {
     let opts = Options {
-        queue_records: 1,
+        queue_records: Some(1),
         ..Default::default()
     };
     let open = opening(u64::from(BLOCK) * 16 + 17, BLOCK);
@@ -757,7 +757,7 @@ async fn a_late_ready_cannot_cut_off_a_receiver_on_the_same_hop() {
 #[tokio::test]
 async fn two_tcp_relays_keep_a_slow_sink_and_drop_only_the_hung_one() {
     let opts = Options {
-        queue_records: 1,
+        queue_records: Some(1),
         here: Duration::from_millis(50),
         silence: Duration::from_millis(750),
         ..Default::default()
@@ -1176,7 +1176,7 @@ async fn a_stuck_receiver_leaves_an_independent_transfer_running_on_the_same_lin
         timeout(12 * SECOND, async {
             let opts = Options {
                 quic,
-                queue_records: 1,
+                queue_records: Some(1),
                 ..Default::default()
             };
             let (dial, mut sockets, accept) = two_streams(quic).await;
@@ -1417,7 +1417,7 @@ async fn cancelling_a_receiving_relay_releases_its_sink_while_a_child_is_blocked
             let open = group_opening();
             let opts = Options {
                 quic,
-                queue_records: 1,
+                queue_records: Some(1),
                 ..Default::default()
             };
             let (first, incoming_link) = hop(1, 2, quic).await;

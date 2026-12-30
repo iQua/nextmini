@@ -71,7 +71,8 @@ impl Hop {
         opts: Options,
         events: mpsc::Sender<Event>,
     ) -> Self {
-        let (records, mut queue) = mpsc::channel::<Record>(opts.queue_records);
+        let queued = opts.depth(open);
+        let (records, mut queue) = mpsc::channel::<Record>(queued);
         let (close, end) = oneshot::channel();
         let (here, mut progress) = watch::channel(0u64);
         let peer = target.id;
@@ -106,7 +107,7 @@ impl Hop {
                 let mut pacing = target.pacing.map(TokenBucket::new);
                 // Never combine grants or save up records for a later burst.
                 let depth = if pacing.is_none() && target.rate.is_none() {
-                    opts.queue_records
+                    queued
                 } else {
                     1
                 };

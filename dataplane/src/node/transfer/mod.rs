@@ -95,10 +95,12 @@ pub(crate) async fn send(
     .await
 }
 
+const QUEUE_BYTES: usize = 512 << 10;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
     pub quic: bool,
-    pub queue_records: usize,
+    pub queue_records: Option<usize>,
     pub handshake: Duration,
     pub here: Duration,
     pub silence: Duration,
@@ -109,7 +111,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             quic: false,
-            queue_records: 4,
+            queue_records: None,
             handshake: Duration::from_secs(5),
             here: Duration::from_secs(1),
             silence: Duration::from_secs(10),
@@ -128,9 +130,19 @@ impl Options {
         }
     }
 
+    /// A hop passes its queue to the socket in one write. Small records need a
+    /// deep queue for that, while each extra one on a stalled tree costs a repair.
+    fn depth(self, open: Opening) -> usize {
+        self.queue_records.unwrap_or(if open.striped() {
+            4
+        } else {
+            (QUEUE_BYTES / open.record_size() as usize).clamp(4, 64)
+        })
+    }
+
     fn check(self, open: Opening) -> io::Result<()> {
         open.check()?;
-        if !(1..=256).contains(&self.queue_records)
+        if !(1..=256).contains(&self.depth(open))
             || self.here.is_zero()
             || self.here >= self.silence
         {
