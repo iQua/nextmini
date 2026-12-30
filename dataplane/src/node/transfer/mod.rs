@@ -69,7 +69,7 @@ pub(crate) async fn dial(
     let dials = next.into_iter().map(|(mut peer, link)| async move {
         match link::connect(link, opts).await {
             Ok((pair, runtime)) => {
-                peer.runtime = runtime;
+                peer.runtime = runtime.or(peer.runtime);
                 return Some((peer, pair));
             }
             Err(error) => tracing::warn!(peer = peer.id, %error, "Failed to open transfer hop"),

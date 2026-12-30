@@ -47,7 +47,7 @@ impl Limiter {
 #[derive(Clone, Default)]
 pub(crate) struct Peer {
     pub id: u32,
-    // Where the connection lives. A stream on another thread wakes it for every write.
+    // QUIC connection runtime or a relay's TCP writer runtime.
     pub runtime: Option<Handle>,
     pub rate: Option<Grants>,
     pub pacing: Option<TokenBucketSpec>,
@@ -185,7 +185,13 @@ impl Hop {
             }
             flush(sent);
         });
-        let reader = runtime.spawn(async move {
+        // Only the TCP writer moves. The socket stays on its original driver.
+        let reader_runtime = if opts.quic {
+            runtime
+        } else {
+            Handle::current()
+        };
+        let reader = reader_runtime.spawn(async move {
             while let Ok(Ok(answer)) = timeout(opts.silence, Answer::read(&mut read, open)).await {
                 if let Answer::Here(node, bytes) = answer {
                     if node != peer

@@ -97,6 +97,8 @@ A group or coded stream starts with a record numbered `0xffffffff`, symbol 0. It
 
 The listener releases its handshake slot before a relay dials. The connector follows the selected path. It holds up to 1,024 openings without routes for at most 10 seconds and retries them when routing or group updates arrive. Route changes leave running transfers on their existing streams. Each end of a stream has one reader and one writer task. The source or relay feeds a bounded queue of [`queue_records`](/docs/config/lossless) per next hop. It continues handling answers while waiting for room.
 
+The first TCP transfer that needs forwarding starts two writer threads at that node. The connector assigns outgoing relay hops to them in turn. Socket registration, readers and source writers stay on the ordinary workers. Both writer threads stop with the node.
+
 A QUIC writer limits outstanding payload to 4 MiB divided by the tree count, or less if the record headers need more room in its 5 MiB stream window. A record larger than this share is sent in parts. QUIC announces credit in batches. For 512 active streams the listener allows 576 bidirectional streams. A finished stream can still hold unread data, so the connection window allows another eighth on top of those 576 windows, or 648 × 5 MiB = 3,240 MiB.
 
 QUIC negotiates credit before the listener can read the form. The link listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. The send buffer per stream is 3,750,000 bytes on an ordinary client, 4 MiB on the link listener and 5 MiB on a transfer client. Split TCP uses a separate listener.

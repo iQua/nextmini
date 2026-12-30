@@ -22,6 +22,7 @@ use crate::node::config::{LocalConfig, QuicIdentity};
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::Header;
+use crate::node::home::Home;
 use crate::node::network::flow_stream::{self, DENIED, FAILED, FlowLink, REFUSED, UNREACHABLE};
 use crate::node::network::framing::Drops;
 use crate::node::network::interface::NetworkStream;
@@ -84,6 +85,7 @@ pub struct Connector {
     /// the routing table
     routing_table: RoutingTable,
     transfers: Actor,
+    relay_writers: Option<[Home; 2]>,
     waiting: VecDeque<(Instant, Opening, NetworkStream, Handle)>,
 
     /// Max and split TCP use the max port. Transfers use the link port.
@@ -127,6 +129,7 @@ impl Connector {
             options: Options::new(&config),
             waiting: VecDeque::new(),
             transfers: Actor::new(config.node_id as u32),
+            relay_writers: None,
             routing_table: RoutingTable::new(config),
             node_addresses: AHashMap::new(),
             link_addresses: AHashMap::new(),
@@ -253,8 +256,19 @@ impl Connector {
                 }
                 let actor = self.transfers.clone();
                 hops.retain(|hop| *hop != id);
-                let next = self.transfer_hops(hops);
+                let mut next = self.transfer_hops(hops);
                 let opts = self.options;
+                if !opts.quic {
+                    for (peer, _) in &mut next {
+                        match self.relay_writer() {
+                            Ok(writer) => peer.runtime = Some(writer),
+                            Err(error) => {
+                                warn!(node_id = id, transfer = open.header.label, %error, "Failed to start TCP relay writers");
+                                return;
+                            }
+                        }
+                    }
+                }
                 tokio::spawn(async move {
                     let pair = match stream {
                         NetworkStream::Tcp(stream) => transfer::tcp(stream),
@@ -286,6 +300,18 @@ impl Connector {
                 self.metrics = Some((self.routing_table.local_id, metrics));
             }
         }
+    }
+
+    // Keep the runtimes alive only as long as this node. Hops get handles,
+    // so neither a stalled writer nor a stream in the dial queue owns a thread.
+    fn relay_writer(&mut self) -> std::io::Result<Handle> {
+        let start = || Home::start_until("tcp-relay", std::future::pending());
+        let writers = match &mut self.relay_writers {
+            Some(writers) => writers,
+            None => self.relay_writers.insert([start()?, start()?]),
+        };
+        writers.swap(0, 1);
+        Ok(writers[0].runtime.clone())
     }
 
     fn route_transfer(
