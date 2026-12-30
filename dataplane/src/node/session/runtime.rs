@@ -856,60 +856,13 @@ mod tests {
     use tokio::time::timeout;
 
     use nextmini_messages::lossless_session::{self, NeedReport};
-    use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
 
     use super::*;
     use crate::node::config::LocalConfig;
-    use crate::node::packet::Packet;
     use crate::node::session::test_link::{self, Feedback};
 
     const SOURCE_NODE_ID: usize = 61;
     const RECEIVER_NODE_ID: usize = 62;
-
-    #[tokio::test]
-    async fn lossless_source_and_relay_preserve_the_frame_for_the_receiver() {
-        use crate::node::header::{Header, TEST_HEADER};
-        use crate::node::network::scope::TransportScope;
-
-        let mut processors = ProcessorHandle::new(LocalConfig {
-            node_id: 2,
-            num_packet_processors: 1,
-            channel_backpressure: false,
-            ..Default::default()
-        });
-        processors
-            .update_routing_table(vec![RoutingTableEntry {
-                route_id: 1,
-                src_node_id: 1,
-                dst_node_id: 2,
-                next_hops: vec![2],
-                forward_mode: RouteForwardingMode::Unicast,
-            }])
-            .await;
-        let (message_sender, mut inbox) = mpsc::channel(2);
-        processors.connect_lossless_handle(LosslessRuntimeHandle { message_sender });
-        processors.sync_workers().await;
-        let header = Header {
-            kind: 0x88b5,
-            ..TEST_HEADER
-        };
-        let bytes = Bytes::from(lossless_session::encode_block_data(header.label, 1, b"raw"));
-        let packet = Packet::from_link(header, TransportScope::Default, bytes.clone());
-        processors
-            .process_packets(vec![packet.clone(), packet])
-            .await;
-        for _ in 0..2 {
-            let Some(LosslessRuntimeMessage::Deliver { session, frame }) =
-                timeout(Duration::from_secs(1), inbox.recv()).await.unwrap()
-            else {
-                panic!("expected a lossless frame");
-            };
-            assert_eq!(session, header.label);
-            assert_eq!(frame.peer_id, Some(1));
-            assert_eq!(frame.bytes, bytes);
-            assert_eq!(frame.bytes.as_ptr(), bytes.as_ptr());
-        }
-    }
 
     #[tokio::test(start_paused = true)]
     async fn late_data_cannot_block_receiver_completion_or_replay() {

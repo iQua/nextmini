@@ -18,8 +18,8 @@ use tokio::time::{Duration, Instant, timeout};
 use tracing::{debug, error, info, warn};
 
 use nextmini_messages::{
-    GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, INVALID, OperatingMode,
-    RoutingTableEntry, TokenBucketSpec,
+    GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, OperatingMode, RoutingTableEntry,
+    TokenBucketSpec,
 };
 
 use crate::node::config::{Feature, LocalConfig};
@@ -40,7 +40,6 @@ use crate::node::python::interface::PythonInterfaceHandle;
 use crate::node::route::{HopBuffer, RoutingTable};
 use crate::node::run::Run;
 use crate::node::scheduler::sched::SchedulerHandle;
-use crate::node::session::api::{InboundFrame as LosslessInboundFrame, LosslessRuntimeHandle};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 // Keep tree-aware ingress hashing deterministic and aligned with FlowIdExt::hash.
@@ -144,7 +143,6 @@ pub enum ProcessorMessage {
     SetFlowStatsReporter(Box<FlowStatsReporterHandle>),
     #[cfg(feature = "python-extension")]
     ConnectPythonInterface(PythonInterfaceHandle),
-    ConnectLosslessHandle(LosslessRuntimeHandle),
     Sync(u64),
 }
 
@@ -294,18 +292,6 @@ impl ProcessorHandle {
         {
             error!(
                 "Error sending the ConnectPythonInterface message to the processors: {}",
-                e
-            );
-        };
-    }
-
-    pub fn connect_lossless_handle(&self, handle: LosslessRuntimeHandle) {
-        if let Err(e) = self
-            .broadcast_sender()
-            .send(ProcessorMessage::ConnectLosslessHandle(handle))
-        {
-            error!(
-                "Error sending the ConnectLosslessHandle message to the processors: {}",
                 e
             );
         };
@@ -1293,7 +1279,6 @@ struct Processor {
     // optional in-process Python delivery path
     #[cfg(feature = "python-extension")]
     python_interface: Option<PythonInterfaceHandle>,
-    lossless_handle: Option<LosslessRuntimeHandle>,
     sync_ack_sender: mpsc::UnboundedSender<u64>,
 }
 
@@ -1318,7 +1303,6 @@ impl Processor {
             config,
             #[cfg(feature = "python-extension")]
             python_interface: None,
-            lossless_handle: None,
             sync_ack_sender,
         }
     }
@@ -1466,9 +1450,6 @@ impl Processor {
             ProcessorMessage::ConnectPythonInterface(interface) => {
                 self.python_interface = Some(interface);
             }
-            ProcessorMessage::ConnectLosslessHandle(handle) => {
-                self.lossless_handle = Some(handle);
-            }
             ProcessorMessage::Sync(nonce) => {
                 let _ = self.sync_ack_sender.send(nonce);
             }
@@ -1597,27 +1578,6 @@ impl Processor {
     async fn send_packet(&mut self, packet: Packet, next_hop_id: NodeId) {
         let mut packet = packet;
         if next_hop_id == self.routing_table.local_id {
-            if let Some(session_id) = packet.lossless_session_id() {
-                let Some(handle) = &self.lossless_handle else {
-                    self.drops.add(
-                        1,
-                        "no session runtime",
-                        packet.envelope.header,
-                        Some(packet.flow_id),
-                    );
-                    return;
-                };
-                let source = packet.envelope.header.map_or_else(
-                    || self.config.ip_to_node_id(packet.flow_id.src_ip()),
-                    |header| header.source as NodeId,
-                );
-                let frame = LosslessInboundFrame {
-                    bytes: packet.into_bytes(),
-                    peer_id: (source != INVALID).then_some(source),
-                };
-                handle.deliver(session_id, frame).await;
-                return;
-            }
             if let Some(header) = packet.envelope.header {
                 packet.check_delivery_flow();
                 if !self.routing_table.matches_inner(header, packet.flow_id) {
@@ -3339,36 +3299,6 @@ mod tests {
             assert_eq!(output.bytes(), frame);
         }
         assert_eq!(stalled.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn lossless_without_runtime_skips_tun_and_user_space_even_for_local_runs() {
-        let (tun, output) = LocalInterfaceHandle::test_writer();
-        let mut last = worker(2, vec![path(1, &[2])]);
-        last.local_interface = Some(tun);
-        for dst in [[10, 0, 0, 2], [192, 168, 0, 2]] {
-            let packet = make_fec_packet(dst.into(), 0);
-            let user = sink(&mut last, packet.flow_id);
-            last.process_packet(packet.clone()).await;
-            last.process_run(Run::split(vec![packet.clone(), packet]).next().unwrap())
-                .await;
-            assert!(output.is_empty());
-            assert!(user.is_empty());
-        }
-        assert_eq!(last.drops.count, 6);
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "python-extension")]
-    async fn lossless_without_runtime_skips_registered_python_receivers() {
-        let mut last = worker(2, vec![]);
-        let packet = make_fec_packet([192, 168, 0, 2].into(), 0);
-        let python = PythonInterfaceHandle::new(1, false);
-        let receiver = python.register_receiver(packet.flow_id).await;
-        last.python_interface = Some(python);
-        last.process_packet(packet).await;
-        assert!(receiver.is_empty());
-        assert_eq!(last.drops.count, 1);
     }
 
     #[tokio::test]

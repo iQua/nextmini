@@ -1,7 +1,6 @@
 /// The conductor actor is a 'mastermind' who is reponsible for overseeing the entire operation of
 /// the dataplane node, including the controller interface actor, the processors actor, and the local
-/// interface actor. Optionally, from the Python interface, it also manages the controller interface actor
-/// and the lossless session manager actor.
+/// interface actor. Optionally, from the Python interface, it also manages the controller interface actor.
 use tracing::info;
 
 use nextmini_messages::Protocol;
@@ -21,8 +20,6 @@ use crate::node::network::udp::UdpServer;
 use crate::node::processor::ProcessorHandle;
 #[cfg(feature = "python-extension")]
 use crate::node::python::interface::PythonInterfaceHandle;
-#[cfg(feature = "python-extension")]
-use crate::node::session::api::LosslessRuntimeHandle;
 
 pub struct Conductor {
     config: LocalConfig,
@@ -40,10 +37,6 @@ pub struct Conductor {
     /// the controller interface for sending messages upstream to the controller
     #[cfg(feature = "python-extension")]
     controller: ControllerInterfaceHandle,
-
-    /// the lossless session runtime
-    #[cfg(feature = "python-extension")]
-    lossless_runtime: LosslessRuntimeHandle,
 }
 
 impl Drop for Conductor {
@@ -79,11 +72,9 @@ impl Conductor {
 
     pub async fn new(config: LocalConfig) -> Result<Self, String> {
         // connects the processors with its downstream local interface writers to send packets out
-        let (controller_interface, lossless_runtime, reporter, flowstats_reporter) =
+        let (controller_interface, reporter, flowstats_reporter) =
             ControllerInterfaceHandle::new(config.clone()).await?;
 
-        #[cfg(not(feature = "python-extension"))]
-        let _ = lossless_runtime;
         let config = controller_interface.config.clone();
         let processors = controller_interface.processors.clone();
 
@@ -113,8 +104,6 @@ impl Conductor {
             flowstats: flowstats_reporter,
             #[cfg(feature = "python-extension")]
             controller: controller_interface,
-            #[cfg(feature = "python-extension")]
-            lossless_runtime,
         })
     }
 
@@ -266,13 +255,5 @@ impl Conductor {
     pub fn controller_handle(&self) -> ControllerInterfaceHandle {
         // consumed by `nextmini_py` to attach the Python interface and send messages upstream to the controller
         self.controller.clone()
-    }
-
-    /// Returns a clone of the lossless runtime handle for language bindings.
-    #[cfg(feature = "python-extension")]
-    #[allow(dead_code)]
-    pub fn lossless_runtime_handle(&self) -> LosslessRuntimeHandle {
-        // used by the optional `nextmini_py` extension to manage lossless sessions
-        self.lossless_runtime.clone()
     }
 }
