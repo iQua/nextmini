@@ -3,9 +3,10 @@ mod buffer;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::mem::ManuallyDrop;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,8 +15,9 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError};
 use pyo3::prelude::PyModuleMethods;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
-use pyo3_async_runtimes::tokio::future_into_py;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
+use tokio::runtime::Runtime;
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing_subscriber::EnvFilter;
 
 use nextmini::node::conductor::Conductor;
@@ -34,7 +36,10 @@ use nextmini_messages::DataplaneToController;
 
 pub use crate::buffer::{PacketBuilder, PacketView};
 
-static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+/// The process that made the first call. A forked child has none of its threads.
+static PROCESS: OnceLock<u32> = OnceLock::new();
+/// Each stopping node holds a receiver until its ports are free.
+static STOPPING: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
 static TRACING: OnceLock<()> = OnceLock::new();
 
 type Order = (u64, oneshot::Sender<Vec<Transfer>>);
@@ -139,26 +144,100 @@ impl SessionRegistry {
     }
 }
 
-fn rt() -> &'static tokio::runtime::Runtime {
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
+fn forked() -> bool {
+    let pid = std::process::id();
+    *PROCESS.get_or_init(|| pid) != pid
+}
+
+fn check_process() -> PyResult<()> {
+    if forked() {
+        return Err(PyRuntimeError::new_err(
+            "Nextmini's threads do not survive a fork: start this process with the spawn method, or fork before the first Dataplane",
+        ));
+    }
+    Ok(())
+}
+
+fn stopped() -> PyErr {
+    PyRuntimeError::new_err("the node has stopped because its Dataplane is gone")
+}
+
+/// State that needs the threads of this process. All calls reach it through `get`.
+struct Local<T>(ManuallyDrop<T>);
+
+impl<T> Local<T> {
+    fn new(value: T) -> Self {
+        Self(ManuallyDrop::new(value))
+    }
+
+    fn get(&self) -> PyResult<&T> {
+        check_process()?;
+        Ok(&self.0)
+    }
+}
+
+impl<T> Drop for Local<T> {
+    fn drop(&mut self) {
+        // A forked child shares the sockets and the epoll set of its parent, so closing
+        // anything here could silence the parent. An interpreter that is shutting down
+        // can't take the errors of waiting calls, and the exit closes everything anyway.
+        // SAFETY: Py_IsFinalizing has no preconditions, and the value is dropped only here.
+        unsafe {
+            if !forked() && pyo3::ffi::Py_IsFinalizing() == 0 {
+                ManuallyDrop::drop(&mut self.0);
+            }
+        }
+    }
+}
+
+/// Every task of one node. Dropping it stops them without holding up the interpreter.
+struct NodeRuntime(Option<Runtime>);
+
+impl NodeRuntime {
+    fn start() -> PyResult<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("nextmini-py")
-            .build()
-            .expect("unable to create tokio runtime for nextmini_py")
-    })
+            .build()?;
+        Ok(Self(Some(runtime)))
+    }
+}
+
+impl std::ops::Deref for NodeRuntime {
+    type Target = Runtime;
+
+    fn deref(&self) -> &Runtime {
+        self.0.as_ref().expect("only drop takes the runtime")
+    }
+}
+
+impl Drop for NodeRuntime {
+    fn drop(&mut self) {
+        let runtime = self.0.take();
+        let ports = STOPPING.subscribe();
+        // A blocking file operation can outlast its node, but not hold up the next one for long.
+        let stop = move || {
+            if let Some(runtime) = runtime {
+                runtime.shutdown_timeout(Duration::from_secs(5));
+            }
+            drop(ports);
+        };
+        let _ = std::thread::Builder::new()
+            .name("nextmini-stop".into())
+            .spawn(stop);
+    }
 }
 
 /// Keep the same future alive across signal checks so a pending send or a timeout
 /// is never restarted. Dropping it on KeyboardInterrupt cancels the wait.
-fn block_on<F: Future + Send>(py: Python<'_>, future: F) -> PyResult<F::Output>
+fn block_on<F: Future + Send>(py: Python<'_>, runtime: &Runtime, future: F) -> PyResult<F::Output>
 where
     F::Output: Send,
 {
     let mut future = std::pin::pin!(future);
     loop {
         let result = py.detach(|| {
-            rt().block_on(async {
+            runtime.block_on(async {
                 tokio::time::timeout(Duration::from_millis(50), future.as_mut()).await
             })
         });
@@ -171,9 +250,10 @@ where
 
 fn file_io<T: Send + 'static>(
     py: Python<'_>,
+    runtime: &Runtime,
     op: impl FnOnce() -> PyResult<T> + Send + 'static,
 ) -> PyResult<T> {
-    block_on(py, rt().spawn_blocking(op))?
+    block_on(py, runtime, runtime.spawn_blocking(op))?
         .map_err(|err| PyRuntimeError::new_err(format!("file operation failed: {err}")))?
 }
 
@@ -191,37 +271,45 @@ fn init_tracing_subscriber() {
 static PY_MESSAGE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[pyclass]
-struct PacketReceiver {
-    inner: Arc<Mutex<mpsc::Receiver<PythonDelivery>>>,
+struct PacketReceiver(Local<Arc<Mutex<mpsc::Receiver<PythonDelivery>>>>);
+
+impl PacketReceiver {
+    fn new(receiver: mpsc::Receiver<PythonDelivery>) -> Self {
+        Self(Local::new(Arc::new(Mutex::new(receiver))))
+    }
+
+    fn closed() -> PyErr {
+        PyRuntimeError::new_err(
+            "this receiver is closed: its node has stopped, or its flow was registered again",
+        )
+    }
 }
 
 #[pymethods]
 impl PacketReceiver {
     #[pyo3(signature = (timeout_ms=None))]
     fn recv(&self, timeout_ms: Option<u64>, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let maybe_delivery = block_on(py, async {
-            let receive = async { self.inner.lock().await.recv().await };
+        let inner = self.0.get()?;
+        // The receiver can outlive its node, so it waits on the runtime of the process.
+        let delivery = block_on(py, get_runtime(), async {
+            let receive = async { inner.lock().await.recv().await };
             match timeout_ms {
                 Some(ms) => tokio::time::timeout(Duration::from_millis(ms), receive)
                     .await
-                    .unwrap_or_default(),
-                None => receive.await,
+                    .ok(),
+                None => Some(receive.await),
             }
         })?;
-        maybe_delivery
-            .map(|delivery| delivery_to_pyobject(py, delivery))
+        delivery
+            .map(|delivery| delivery_to_pyobject(py, delivery.ok_or_else(Self::closed)?))
             .transpose()
     }
 
     fn recv_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let inner = self.0.get()?.clone();
         future_into_py(py, async move {
-            let delivery = inner.lock().await.recv().await;
-            Python::attach(|py| {
-                delivery
-                    .map(|delivery| delivery_to_pyobject(py, delivery))
-                    .transpose()
-            })
+            let delivery = inner.lock().await.recv().await.ok_or_else(Self::closed)?;
+            Python::attach(|py| delivery_to_pyobject(py, delivery))
         })
     }
 }
@@ -316,18 +404,52 @@ impl From<RustPayloadDelivery> for PyPayloadDelivery {
 }
 
 #[pyclass]
-struct Dataplane {
+struct Dataplane(Local<Node>);
+
+struct Node {
+    // Dropped first: calls in progress must see the node go before its tasks fail one by one.
+    alive: watch::Sender<()>,
+    runtime: NodeRuntime,
     cfg: LocalConfig,
     py_if: PythonInterfaceHandle,
     processor: ProcessorHandle,
     controller: ControllerInterfaceHandle,
-    _conductor_task: tokio::task::JoinHandle<()>,
     #[cfg(feature = "python-extension")]
     session_registry: SessionRegistry,
     event_stash: EventStash,
 }
 
-impl Dataplane {
+impl Node {
+    fn block_on<F: Future + Send>(&self, py: Python<'_>, future: F) -> PyResult<F::Output>
+    where
+        F::Output: Send,
+    {
+        block_on(py, &self.runtime, future)
+    }
+
+    /// Run `work` on the node for an awaiting caller, who can outlive the node or cancel.
+    fn spawn<T, F>(&self, work: F) -> impl Future<Output = PyResult<T>> + use<T, F>
+    where
+        T: Send + 'static,
+        F: Future<Output = PyResult<T>> + Send + 'static,
+    {
+        let mut alive = self.alive.subscribe();
+        let (mut reply, result) = oneshot::channel();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                result = work => { let _ = reply.send(result); }
+                _ = reply.closed() => {}
+            }
+        });
+        async move {
+            tokio::select! {
+                biased;
+                _ = alive.changed() => Err(stopped()),
+                result = result => result.unwrap_or_else(|_| Err(stopped())),
+            }
+        }
+    }
+
     #[cfg(feature = "python-extension")]
     fn start_receiver(
         &self,
@@ -390,7 +512,7 @@ impl Dataplane {
                 total_bytes,
                 source_buffer: source,
             };
-            block_on(py, async {
+            self.block_on(py, async {
                 let (start, earlier) = oneshot::channel();
                 let sender = transfer::send(&self.processor, request, Some(earlier))
                     .await
@@ -443,7 +565,8 @@ impl Dataplane {
         buffer: PacketView,
         block_size: usize,
     ) -> PyResult<u64> {
-        self.send_source(
+        let node = self.0.get()?;
+        node.send_source(
             py,
             group_id,
             dest_ip,
@@ -467,17 +590,19 @@ impl Dataplane {
         path: std::path::PathBuf,
         block_size: usize,
     ) -> PyResult<u64> {
-        let source = file_io(py, move || map_file_bytes(&path))?;
-        self.send_source(py, group_id, dest_ip, receiver_ids, source, block_size)
+        let node = self.0.get()?;
+        let source = file_io(py, &node.runtime, move || map_file_bytes(&path))?;
+        node.send_source(py, group_id, dest_ip, receiver_ids, source, block_size)
     }
 
     #[pyo3(signature = (group_id, source_node_id))]
     fn receive_data(&self, py: Python<'_>, group_id: u64, source_node_id: usize) -> PyResult<u64> {
+        let node = self.0.get()?;
         #[allow(unused_variables)]
         let sid = multicast_session_id(group_id, source_node_id);
         #[cfg(feature = "python-extension")]
         {
-            block_on(py, self.start_receiver(sid, None))?
+            node.block_on(py, node.start_receiver(sid, None))?
         }
         #[cfg(not(feature = "python-extension"))]
         Ok(sid)
@@ -491,12 +616,13 @@ impl Dataplane {
         source_node_id: usize,
         output_path: &str,
     ) -> PyResult<u64> {
+        let node = self.0.get()?;
         let sid = multicast_session_id(group_id, source_node_id);
         #[cfg(feature = "python-extension")]
         {
-            transfer::check_transport(&self.cfg).map_err(PyRuntimeError::new_err)?;
+            transfer::check_transport(&node.cfg).map_err(PyRuntimeError::new_err)?;
             let output_path = output_path.to_owned();
-            let file = file_io(py, move || {
+            let file = file_io(py, &node.runtime, move || {
                 let path = std::path::Path::new(&output_path);
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
@@ -518,7 +644,7 @@ impl Dataplane {
                         ))
                     })
             })?;
-            block_on(py, self.start_receiver(sid, Some(file)))?
+            node.block_on(py, node.start_receiver(sid, Some(file)))?
         }
 
         #[cfg(not(feature = "python-extension"))]
@@ -535,11 +661,12 @@ impl Dataplane {
         group_id: u64,
         source_node_id: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let node = self.0.get()?;
         let sid = multicast_session_id(group_id, source_node_id);
 
         #[cfg(feature = "python-extension")]
         {
-            future_into_py(py, self.start_receiver(sid, None))
+            future_into_py(py, node.spawn(node.start_receiver(sid, None)))
         }
 
         #[cfg(not(feature = "python-extension"))]
@@ -561,7 +688,8 @@ impl Dataplane {
         session_id: u64,
         timeout_ms: Option<u64>,
     ) -> PyResult<bool> {
-        block_on(py, self.session_registry.wait(session_id, timeout_ms))?
+        let node = self.0.get()?;
+        node.block_on(py, node.session_registry.wait(session_id, timeout_ms))?
     }
 
     #[pyo3(signature = (session_id, timeout_ms=None))]
@@ -571,15 +699,19 @@ impl Dataplane {
         session_id: u64,
         timeout_ms: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let sessions = self.session_registry.clone();
+        let node = self.0.get()?;
+        let sessions = node.session_registry.clone();
         future_into_py(
             py,
-            async move { sessions.wait(session_id, timeout_ms).await },
+            node.spawn(async move { sessions.wait(session_id, timeout_ms).await }),
         )
     }
 
     fn lossless_receivers(&self, py: Python<'_>, session_id: u64) -> PyResult<Vec<usize>> {
-        Ok(block_on(py, self.session_registry.result(session_id, false))??.receivers)
+        let node = self.0.get()?;
+        Ok(node
+            .block_on(py, node.session_registry.result(session_id, false))??
+            .receivers)
     }
 
     #[cfg(feature = "python-extension")]
@@ -590,7 +722,8 @@ impl Dataplane {
         session_id: u64,
         consume: bool,
     ) -> PyResult<PacketView> {
-        block_on(py, self.session_registry.result(session_id, consume))??
+        let node = self.0.get()?;
+        node.block_on(py, node.session_registry.result(session_id, consume))??
             .buffer
             .map(PacketView::from_bytes)
             .ok_or_else(|| PyKeyError::new_err(session_id))
@@ -598,7 +731,11 @@ impl Dataplane {
 
     #[new]
     fn new(py: Python<'_>, config_path: &str) -> PyResult<Self> {
-        block_on(py, async {
+        check_process()?;
+        let runtime = NodeRuntime::start()?;
+        let parts = block_on(py, &runtime, async {
+            // A dropped node gives up its ports in the background, and this one may need them.
+            STOPPING.closed().await;
             let toml_str = tokio::fs::read_to_string(config_path)
                 .await
                 .map_err(|e| PyRuntimeError::new_err(format!("failed to read config: {e}")))?;
@@ -620,24 +757,20 @@ impl Dataplane {
             processor.connect_python_interface(py_if.clone());
             controller.attach_python_interface(py_if.clone()).await;
 
-            let conductor_task = rt().spawn(async move {
-                conductor.run().await;
-            });
-
-            #[cfg(feature = "python-extension")]
-            let session_registry = SessionRegistry::new();
-
-            Ok(Self {
-                cfg,
-                py_if,
-                processor,
-                controller,
-                _conductor_task: conductor_task,
-                #[cfg(feature = "python-extension")]
-                session_registry,
-                event_stash: EventStash::default(),
-            })
-        })?
+            tokio::spawn(async move { conductor.run().await });
+            PyResult::Ok((cfg, py_if, processor, controller, SessionRegistry::new()))
+        })??;
+        let (cfg, py_if, processor, controller, session_registry) = parts;
+        Ok(Self(Local::new(Node {
+            alive: watch::channel(()).0,
+            runtime,
+            cfg,
+            py_if,
+            processor,
+            controller,
+            session_registry,
+            event_stash: EventStash::default(),
+        })))
     }
 
     #[pyo3(signature = (src_node_id, src_port=None, dst_port=None))]
@@ -648,19 +781,15 @@ impl Dataplane {
         src_port: Option<u16>,
         dst_port: Option<u16>,
     ) -> PyResult<Py<PacketReceiver>> {
+        let node = self.0.get()?;
         let src_ip =
-            (src_node_id as NodeId).ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask);
-        let dst_ip = self.cfg.user_space_address;
-        let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-        let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
+            (src_node_id as NodeId).ip_addr(node.cfg.user_space_base_addr, node.cfg.local_netmask);
+        let dst_ip = node.cfg.user_space_address;
+        let sp = src_port.unwrap_or(node.cfg.user_space_client_port);
+        let dp = dst_port.unwrap_or(node.cfg.user_space_server_port);
         let flow_id = Packet::flow_id_from_parts(src_ip, sp, dst_ip, dp);
-        let rx = block_on(py, self.py_if.register_receiver(flow_id))?;
-        Py::new(
-            py,
-            PacketReceiver {
-                inner: Arc::new(Mutex::new(rx)),
-            },
-        )
+        let rx = node.block_on(py, node.py_if.register_receiver(flow_id))?;
+        Py::new(py, PacketReceiver::new(rx))
     }
 
     #[pyo3(signature = (src_node_id, group_ip, src_port=None, dst_port=None))]
@@ -672,19 +801,15 @@ impl Dataplane {
         src_port: Option<u16>,
         dst_port: Option<u16>,
     ) -> PyResult<Py<PacketReceiver>> {
+        let node = self.0.get()?;
         let src_ip =
-            (src_node_id as NodeId).ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask);
+            (src_node_id as NodeId).ip_addr(node.cfg.user_space_base_addr, node.cfg.local_netmask);
         let dst_ip = parse_ipv4(group_ip)?;
-        let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-        let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
+        let sp = src_port.unwrap_or(node.cfg.user_space_client_port);
+        let dp = dst_port.unwrap_or(node.cfg.user_space_server_port);
         let flow_id = Packet::flow_id_from_parts(src_ip, sp, dst_ip, dp);
-        let rx = block_on(py, self.py_if.register_receiver(flow_id))?;
-        Py::new(
-            py,
-            PacketReceiver {
-                inner: Arc::new(Mutex::new(rx)),
-            },
-        )
+        let rx = node.block_on(py, node.py_if.register_receiver(flow_id))?;
+        Py::new(py, PacketReceiver::new(rx))
     }
 
     /// Send one IPv4/TCP payload of at most 65,495 bytes.
@@ -697,44 +822,48 @@ impl Dataplane {
         src_port: Option<u16>,
         dst_port: Option<u16>,
     ) -> PyResult<u64> {
-        let body = frozen.inner.clone();
-
-        let src_ip = self.cfg.user_space_address;
+        let node = self.0.get()?;
+        let src_ip = node.cfg.user_space_address;
         let dst_ip =
-            (dst_node_id as NodeId).ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask);
-        let sp = src_port.unwrap_or(self.cfg.user_space_client_port);
-        let dp = dst_port.unwrap_or(self.cfg.user_space_server_port);
-        Self::transmit_python_payload(py, &self.processor, src_ip, dst_ip, sp, dp, body)
+            (dst_node_id as NodeId).ip_addr(node.cfg.user_space_base_addr, node.cfg.local_netmask);
+        let sp = src_port.unwrap_or(node.cfg.user_space_client_port);
+        let dp = dst_port.unwrap_or(node.cfg.user_space_server_port);
+        let packet = unicast_packet(src_ip, sp, dst_ip, dp, &frozen.inner)?;
+        node.block_on(py, node.processor.process_packet(packet))?;
+        Ok(next_py_message_id())
     }
 
     #[pyo3(signature = (label))]
     fn create_group(&self, py: Python<'_>, label: String) -> PyResult<()> {
-        block_on(
+        let node = self.0.get()?;
+        node.block_on(
             py,
-            self.controller
+            node.controller
                 .send(DataplaneToController::CreateGroup { label }),
         )
     }
 
     #[pyo3(signature = (group_id))]
     fn join_group(&self, py: Python<'_>, group_id: usize) -> PyResult<()> {
-        block_on(
+        let node = self.0.get()?;
+        node.block_on(
             py,
-            self.controller
+            node.controller
                 .send(DataplaneToController::JoinGroup { group_id }),
         )
     }
 
     #[pyo3(signature = (group_id))]
     fn leave_group(&self, py: Python<'_>, group_id: usize) -> PyResult<()> {
-        block_on(py, async {
-            self.controller
+        let node = self.0.get()?;
+        node.block_on(py, async {
+            node.controller
                 .send(DataplaneToController::LeaveGroup { group_id })
                 .await;
-            self.py_if
+            node.py_if
                 .publish_event(PythonEvent::LocalMemberLeft {
                     group_id,
-                    node_id: self.cfg.node_id,
+                    node_id: node.cfg.node_id,
                 })
                 .await;
         })
@@ -751,9 +880,10 @@ impl Dataplane {
         group_id: usize,
         edges: Vec<(u32, u32)>,
     ) -> PyResult<()> {
-        block_on(
+        let node = self.0.get()?;
+        node.block_on(
             py,
-            self.controller
+            node.controller
                 .send(DataplaneToController::SetGroupRoutes { group_id, edges }),
         )
     }
@@ -769,6 +899,7 @@ impl Dataplane {
         group_id: usize,
         trees: Vec<(usize, Vec<(u32, u32)>)>,
     ) -> PyResult<()> {
+        let node = self.0.get()?;
         let trees = trees
             .into_iter()
             .map(|(tree_id, edges)| nextmini_messages::GroupRouteTree {
@@ -778,9 +909,9 @@ impl Dataplane {
             })
             .collect();
 
-        block_on(
+        node.block_on(
             py,
-            self.controller
+            node.controller
                 .send(DataplaneToController::SetGroupRoutesMulti { group_id, trees }),
         )
     }
@@ -791,8 +922,9 @@ impl Dataplane {
         py: Python<'_>,
         timeout_ms: Option<u64>,
     ) -> PyResult<Option<(usize, String, usize)>> {
+        let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
-        let matched = self.wait_for_event_matching(py, timeout, |event| {
+        let matched = node.wait_for_event_matching(py, timeout, |event| {
             matches!(event, PythonEvent::GroupCreated { .. })
         })?;
 
@@ -813,9 +945,10 @@ impl Dataplane {
         group_id: usize,
         timeout_ms: Option<u64>,
     ) -> PyResult<bool> {
+        let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
-        let local_node = self.cfg.node_id;
-        let matched = self.wait_for_event_matching(py, timeout, |event| {
+        let local_node = node.cfg.node_id;
+        let matched = node.wait_for_event_matching(py, timeout, |event| {
             matches!(
                 event,
                 PythonEvent::LocalMemberJoined {
@@ -837,8 +970,9 @@ impl Dataplane {
         min_routes: usize,
         timeout_ms: Option<u64>,
     ) -> PyResult<bool> {
+        let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
-        let matched = self.wait_for_event_matching(py, timeout, |event| {
+        let matched = node.wait_for_event_matching(py, timeout, |event| {
             matches!(
                 event,
                 PythonEvent::GroupRoutesInstalled {
@@ -856,8 +990,9 @@ impl Dataplane {
     /// Returns True if topology is ready, False if timeout occurred.
     #[pyo3(signature = (timeout_ms=None))]
     fn wait_for_topology_ready(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<bool> {
+        let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
-        let matched = self.wait_for_event_matching(py, timeout, |event| {
+        let matched = node.wait_for_event_matching(py, timeout, |event| {
             matches!(event, PythonEvent::TopologyReady)
         })?;
 
@@ -866,70 +1001,70 @@ impl Dataplane {
 
     /// Returns the local node ID.
     #[getter]
-    fn node_id(&self) -> usize {
-        self.cfg.node_id
+    fn node_id(&self) -> PyResult<usize> {
+        let node = self.0.get()?;
+        Ok(node.cfg.node_id)
     }
 
     /// Returns a dictionary with all network configuration for this node.
     /// Useful for throughput testing to get underlay addresses.
     fn get_network_info(&self) -> PyResult<std::collections::HashMap<String, String>> {
+        let node = self.0.get()?;
         let mut info = std::collections::HashMap::new();
-        info.insert("node_id".to_string(), self.cfg.node_id.to_string());
+        info.insert("node_id".to_string(), node.cfg.node_id.to_string());
         info.insert(
             "private_network_addr".to_string(),
-            self.cfg.private_network_addr.clone(),
+            node.cfg.private_network_addr.clone(),
         );
         info.insert(
             "public_network_addr".to_string(),
-            self.cfg.public_network_addr.clone(),
+            node.cfg.public_network_addr.clone(),
         );
         info.insert(
             "private_network_port".to_string(),
-            self.cfg.private_network_port.clone(),
+            node.cfg.private_network_port.clone(),
         );
         info.insert(
             "public_network_port".to_string(),
-            self.cfg.public_network_port.clone(),
+            node.cfg.public_network_port.clone(),
         );
         info.insert(
             "private_network_interface".to_string(),
-            self.cfg.private_network_interface.clone(),
+            node.cfg.private_network_interface.clone(),
         );
         info.insert(
             "controller_addr".to_string(),
-            self.cfg.controller_addr.clone(),
+            node.cfg.controller_addr.clone(),
         );
         info.insert(
             "user_space_address".to_string(),
-            self.cfg.user_space_address.to_string(),
+            node.cfg.user_space_address.to_string(),
         );
         Ok(info)
     }
 }
 
-impl Dataplane {
-    fn transmit_python_payload(
-        py: Python<'_>,
-        processor: &ProcessorHandle,
-        src_ip: Ipv4Addr,
-        dst_ip: Ipv4Addr,
-        src_port: u16,
-        dst_port: u16,
-        body: Bytes,
-    ) -> PyResult<u64> {
-        // The unicast wrapper uses minimal IPv4 and TCP headers, without session options.
-        const MAX_PAYLOAD: usize = u16::MAX as usize - 20 - 20;
-        if body.len() > MAX_PAYLOAD {
-            return Err(PyRuntimeError::new_err(format!(
-                "payload of {} bytes exceeds the {MAX_PAYLOAD}-byte IPv4/TCP limit",
-                body.len()
-            )));
-        }
-        let packet = Packet::build_ipv4_tcp_packet(src_ip, src_port, dst_ip, dst_port, &body);
-        block_on(py, processor.process_packet(packet))?;
-        Ok(next_py_message_id())
+/// The unicast wrapper uses minimal IPv4 and TCP headers, without session options.
+fn unicast_packet(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    body: &[u8],
+) -> PyResult<Packet> {
+    const MAX_PAYLOAD: usize = u16::MAX as usize - 20 - 20;
+    if body.len() > MAX_PAYLOAD {
+        return Err(PyRuntimeError::new_err(format!(
+            "payload of {} bytes exceeds the {MAX_PAYLOAD}-byte IPv4/TCP limit",
+            body.len()
+        )));
     }
+    Ok(Packet::build_ipv4_tcp_packet(
+        src_ip, src_port, dst_ip, dst_port, body,
+    ))
+}
 
+impl Node {
     fn wait_for_event_matching<F>(
         &self,
         py: Python<'_>,
@@ -939,7 +1074,7 @@ impl Dataplane {
     where
         F: FnMut(&PythonEvent) -> bool + Send,
     {
-        block_on(py, async {
+        self.block_on(py, async {
             let wait = self.event_stash.next_matching(&self.py_if, matcher);
             match timeout {
                 Some(duration) => tokio::time::timeout(duration, wait)
@@ -1203,27 +1338,11 @@ mod tests {
 
     #[test]
     fn python_payload_rejects_an_oversize_ipv4_packet_before_submission() {
-        let processors = {
-            let _guard = rt().enter();
-            ProcessorHandle::new(LocalConfig {
-                num_packet_processors: 1,
-                ..Default::default()
-            })
+        let build = |size| {
+            let ip = Ipv4Addr::LOCALHOST;
+            unicast_packet(ip, 0, ip, 0, &vec![0; size])
         };
-        Python::attach(|py| {
-            let send = |size| {
-                Dataplane::transmit_python_payload(
-                    py,
-                    &processors,
-                    Ipv4Addr::LOCALHOST,
-                    Ipv4Addr::LOCALHOST,
-                    0,
-                    0,
-                    Bytes::from(vec![0; size]),
-                )
-            };
-            assert!(send(65_495).is_ok());
-            assert!(send(65_496).is_err());
-        });
+        assert!(build(65_495).is_ok());
+        assert!(build(65_496).is_err());
     }
 }

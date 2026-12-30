@@ -1,5 +1,6 @@
 //! A node's newest established QUIC socket hosts its lanes. None ends the node.
 use std::io;
+use std::thread::JoinHandle;
 
 use nextmini_messages::Protocol;
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -16,6 +17,20 @@ pub(crate) struct Home {
     pub(super) runtime: Handle,
     // A runtime handle alone does not keep its thread alive.
     pub(super) alive: Option<mpsc::Sender<()>>,
+}
+
+/// Ends a socket's thread together with the runtime that started it. That runtime
+/// waits for the thread, so the node's ports are free once its shutdown returns.
+/// Start threads only from the node's runtime, because another socket's can end early.
+struct Owner(Option<(mpsc::Sender<()>, JoinHandle<()>)>);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.0.take() {
+            drop(stop);
+            let _ = thread.join();
+        }
+    }
 }
 
 pub(super) fn channel(config: &LocalConfig) -> Option<Homes> {
@@ -50,13 +65,15 @@ impl Home {
         let (alive, mut done) = mpsc::channel(1);
         // Start the thread first. A spawn failure must not drop a runtime inside Tokio.
         let (start, ready) = oneshot::channel::<Runtime>();
-        std::thread::Builder::new()
+        let (stop, mut stopped) = mpsc::channel(1);
+        let thread = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 if let Ok(runtime) = ready.blocking_recv() {
                     runtime.block_on(async {
                         tokio::select! {
                             _ = done.recv() => {}
+                            _ = stopped.recv() => {}
                             _ = shutdown => {}
                         }
                     });
@@ -68,6 +85,14 @@ impl Home {
             rt.shutdown_background();
             io::Error::other("Thread exited before startup")
         })?;
+        let mut owner = Owner(Some((stop, thread)));
+        tokio::spawn(async move {
+            if let Some((stop, _)) = &owner.0 {
+                stop.closed().await;
+            }
+            // The thread has ended by itself. Don't wait for it here.
+            drop(owner.0.take());
+        });
         Ok(Self {
             runtime: handle,
             alive: Some(alive),
@@ -112,6 +137,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_runtime_ends_its_socket_threads_and_frees_their_ports() {
+        let node = Runtime::new().unwrap();
+        let (addr, home) = node.block_on(async {
+            let home = Home::flow().unwrap();
+            let bind = async { tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap() };
+            let socket = home.runtime.spawn(bind).await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            // Like a flow on a dialled link, the task keeps its own thread alive.
+            home.clone().spawn(async move {
+                let _socket = socket;
+                std::future::pending().await
+            });
+            (addr, home)
+        });
+        node.shutdown_timeout(std::time::Duration::from_secs(5));
+        std::net::UdpSocket::bind(addr).unwrap();
+        drop(home);
+    }
 
     #[tokio::test]
     async fn linux_quic_moves_workers_without_a_reorder_buffer_in_both_deployments() {
