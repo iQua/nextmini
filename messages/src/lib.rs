@@ -8,7 +8,6 @@ use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 
 mod ip_ser;
-pub mod lossless_session;
 
 /// Report a TOML error without printing a source line, which can contain credentials.
 pub fn config_diagnostic(

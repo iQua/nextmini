@@ -89,7 +89,7 @@ The tests need neither Docker nor a commercial solver. The plot command reads th
 | --- | --- | --- |
 | Sections I and II, Figure 1, Table I | This guide, `node.py`, `wan.py` | The architecture and comparison with prior work have no measurement series. |
 | Sections III and IV A–B | `cflow_steiner_decompose.py`, `plan.py`, `network.json`, `test_planner.py` | The bound, tree packing, realization check and export. |
-| Sections IV C–D, Figure 2 | `node.py`, `test_node.py`, repository path `dataplane/src/node/session/` | The handshake, symbol scheduling, feedback and decoding diagram. |
+| Sections IV C–D, Figure 2 | `node.py`, `test_node.py`, repository path `dataplane/src/node/transfer/` | The handshake, symbol scheduling, feedback and decoding diagram. |
 | Section V A–B, Figure 3 | `study.py`, `data/overlays.json`, `data/fig3-planner.csv` | Median solve time, tree count and rate for each size and forwarding policy. |
 | Section V C, Figure 4 | `data/local.json`, `data/fig4-buffers.csv` | Pruning, buffer size, throughput and extra symbols. |
 | Sections V D–E, Figure 5 | `data/local.json`, `data/fig5-local.csv`, `links.py` | Relay scaling in panel a and the two-tree slowdown in panel b. |
@@ -242,7 +242,7 @@ Copy `case.json` and the corresponding `nodeN.toml` to each node's trial directo
 payload=()
 if [[ "$N" == 1 ]]; then payload=(-v "$INPUT:/input.bin:ro"); fi
 docker run -d --rm --name spring-example-peer --network host \
-  -e RUST_LOG=warn,nextmini::node::session=info \
+  -e RUST_LOG=warn,nextmini::node::transfer=info,nextmini::node::python::transfer=info \
   -v "$PWD:/spring:ro" -v "$TRIAL:/trial:ro" "${payload[@]}" \
   spring-example-node:local python -u /spring/node.py "/trial/node$N.toml" /trial/case.json
 docker logs -f spring-example-peer

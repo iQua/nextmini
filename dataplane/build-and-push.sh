@@ -46,7 +46,7 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     echo "  docker run -d --privileged --cap-add=NET_ADMIN -p 8080:8080 \\"
     echo "    -v \$(pwd)/config.toml:/var/nextmini/config.toml \\"
     echo "    ${DOCKERHUB_USERNAME}/${IMAGE_NAME}:${TAG} \\"
-    echo "    ./nextmini --config-path config.toml ws://<controller-ip>:3000"
+    echo "    ./nextmini --config-path config.toml --node-id <id> ws://<controller-ip>:3000"
     echo ""
     echo "See the docs app pages under /docs/examples for detailed Docker deployment guidance."
 else

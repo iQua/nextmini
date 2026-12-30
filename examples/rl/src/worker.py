@@ -307,7 +307,7 @@ class Worker:
                     print(f"Worker {self.rank}: expected READY_FOR_ROLLOUT_DATA, got {ready_msg}", flush=True)
                     continue
 
-                # 3) Send data reliably via LosslessRuntime using trainer user-space IP
+                # 3) Send data reliably over a lossless transfer using trainer user-space IP
                 if not self.trainer_user_ip:
                     print(f"Worker {self.rank}: trainer_user_ip not set, cannot send lossless rollout.", flush=True)
                     continue

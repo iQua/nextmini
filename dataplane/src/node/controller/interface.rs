@@ -24,7 +24,6 @@ use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 #[cfg(feature = "python-extension")]
 use crate::node::python::interface::{PythonEvent, PythonInterfaceHandle};
-use crate::node::session::api::LosslessRuntimeHandle;
 
 #[path = "connection.rs"]
 mod connection;
@@ -44,15 +43,7 @@ pub struct ControllerInterfaceHandle {
 impl ControllerInterfaceHandle {
     pub async fn new(
         config: LocalConfig,
-    ) -> Result<
-        (
-            Self,
-            LosslessRuntimeHandle,
-            ControllerReporterHandle,
-            FlowStatsReporterHandle,
-        ),
-        String,
-    > {
+    ) -> Result<(Self, ControllerReporterHandle, FlowStatsReporterHandle), String> {
         // creates an unbounded channel, the 'northbridge', for sending messages to the controller
         let (northbridge_sender, northbridge_receiver) = mpsc::unbounded_channel();
 
@@ -85,25 +76,14 @@ impl ControllerInterfaceHandle {
             TcpMaxClient::new(config.clone(), processors.clone(), reporter.clone());
         processors.connect_tcp_max_client(tcp_max_client).await;
 
-        // creates the lossless runtime handle with the correct processors
-        let lossless_runtime =
-            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        processors.connect_lossless_handle(lossless_runtime.clone());
-
         let receiver = ControllerToDataplaneReceiver::new(
             controller_interface.clone(),
             reporter.clone(),
             flowstats_reporter.clone(),
-            lossless_runtime.clone(),
         );
         tokio::spawn(receiver.run(events));
 
-        Ok((
-            controller_interface,
-            lossless_runtime,
-            reporter,
-            flowstats_reporter,
-        ))
+        Ok((controller_interface, reporter, flowstats_reporter))
     }
 
     /// Sends a message to the controller.
@@ -137,7 +117,6 @@ struct ControllerToDataplaneReceiver {
     #[cfg(feature = "python-extension")]
     python_interface: watch::Receiver<Option<PythonInterfaceHandle>>,
 
-    lossless_runtime: LosslessRuntimeHandle,
     lossless_unicast: LosslessUnicastFlowManager,
     topology_ready: bool,
     lossless_topology_ready: bool,
@@ -168,7 +147,6 @@ impl ControllerToDataplaneReceiver {
         controller: ControllerInterfaceHandle,
         reporter: ControllerReporterHandle,
         flowstats: FlowStatsReporterHandle,
-        lossless_runtime: LosslessRuntimeHandle,
     ) -> Self {
         let config = controller.config.clone();
         let processors = controller.processors.clone();
@@ -185,7 +163,6 @@ impl ControllerToDataplaneReceiver {
             processors,
             reporter,
             user_space_client,
-            lossless_runtime,
             lossless_unicast,
             topology_ready: false,
             lossless_topology_ready: false,
@@ -419,7 +396,7 @@ impl ControllerToDataplaneReceiver {
                     self.ensure_tree_scope_connections(&routes).await;
                     return;
                 }
-                self.deactivate_lossless_topology().await;
+                self.deactivate_lossless_topology();
                 info!(
                     "Installing multicast routes for group {} from src {} on node {} ({} entries).",
                     group_id,
@@ -818,19 +795,13 @@ impl ControllerToDataplaneReceiver {
 
         self.lossless_topology_ready = true;
         info!(
-            "Lossless topology ready on node {}; enabling runtime and flows.",
+            "Lossless topology ready on node {}; enabling flows.",
             self.config.node_id
         );
-        info!(
-            node_id = self.config.node_id,
-            pending_lossless_flows = self.pending_lossless_flows.len(),
-            "Publishing topology-ready to lossless runtime"
-        );
-        self.lossless_runtime.set_topology_ready(true).await;
         self.flush_pending_lossless_flows().await;
     }
 
-    async fn deactivate_lossless_topology(&mut self) {
+    fn deactivate_lossless_topology(&mut self) {
         if !self.lossless_topology_ready {
             return;
         }
@@ -838,9 +809,8 @@ impl ControllerToDataplaneReceiver {
         self.lossless_topology_ready = false;
         info!(
             node_id = self.config.node_id,
-            "Lossless topology changed; closing runtime admission until worker route sync completes"
+            "Lossless topology changed; deferring new flows until worker route sync completes"
         );
-        self.lossless_runtime.set_topology_ready(false).await;
     }
 
     #[cfg(feature = "python-extension")]
@@ -889,24 +859,19 @@ impl ControllerInterfaceHandle {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use bytes::Bytes;
     use nextmini_messages::GroupDirectoryEntry;
-    use nextmini_messages::lossless_session::{self, LosslessSessionControl};
     use tokio::net::TcpListener;
     use tokio::time::{sleep, timeout};
 
     use super::*;
     use crate::node::network::scope::TransportScope;
     use crate::node::packet::Packet;
-    use crate::node::scheduler::sched::{SchedulerHandle, SchedulerReaderMessage};
-    use crate::node::session::runtime::{SenderRequest, SessionConfig, TransportRoute};
+    use crate::node::scheduler::sched::SchedulerHandle;
 
     fn test_receiver(
         config: LocalConfig,
         processors: ProcessorHandle,
-        lossless_runtime: LosslessRuntimeHandle,
     ) -> ControllerToDataplaneReceiver {
-        processors.connect_lossless_handle(lossless_runtime.clone());
         let controller = ControllerInterfaceHandle {
             config: config.clone(),
             processors,
@@ -916,7 +881,7 @@ mod tests {
         };
         let reporter = ControllerReporterHandle::new(controller.clone(), 3600);
         let flowstats = FlowStatsReporterHandle::new(controller.clone(), config);
-        ControllerToDataplaneReceiver::new(controller, reporter, flowstats, lossless_runtime)
+        ControllerToDataplaneReceiver::new(controller, reporter, flowstats)
     }
 
     fn state() -> ControllerToDataplaneReceiver {
@@ -927,9 +892,7 @@ mod tests {
             ..Default::default()
         };
         let processors = ProcessorHandle::new(config.clone());
-        let runtime =
-            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        test_receiver(config, processors, runtime)
+        test_receiver(config, processors)
     }
 
     #[tokio::test]
@@ -1337,9 +1300,7 @@ mod tests {
 
         let config = LocalConfig::default();
         let processors = ProcessorHandle::new(config.clone());
-        let runtime =
-            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        let mut receiver = test_receiver(config, processors, runtime);
+        let mut receiver = test_receiver(config, processors);
         let controller = receiver.controller.clone();
         let first = PythonInterfaceHandle::new(1, false);
         let second = PythonInterfaceHandle::new(1, false);
@@ -1365,14 +1326,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn startup_holds_sender_until_group_route_workers_ack() {
+    async fn a_group_route_update_waits_for_every_worker_and_defers_flows_until_routes_are_quiet() {
+        use nextmini_messages::{FlowLen, FlowSpec};
         const SOURCE_NODE_ID: usize = 1;
         const RECEIVER_NODE_ID: usize = 2;
         const GROUP_ID: usize = 1;
-        const SESSION_ID: u64 = 0xA11C_E401;
 
         let group_ip = Ipv4Addr::new(239, 1, 1, 1);
-        let mut config = LocalConfig {
+        let config = LocalConfig {
             node_id: SOURCE_NODE_ID,
             num_packet_processors: 3,
             channel_capacity: 8,
@@ -1381,37 +1342,19 @@ mod tests {
             channel_backpressure: true,
             ..Default::default()
         };
-        config.lossless_runtime_config.fec_enabled = false;
-        config.lossless_runtime_config.ready_grace_ms = 1_000;
-
         let processors = ProcessorHandle::new(config.clone());
-        let lossless_runtime =
-            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        let mut receiver =
-            test_receiver(config.clone(), processors.clone(), lossless_runtime.clone());
+        let mut receiver = test_receiver(config.clone(), processors.clone());
 
-        let (default_scheduler_sender, mut default_scheduler_receiver) = mpsc::channel(8);
+        let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(1);
         processors
             .add_node(
                 RECEIVER_NODE_ID,
                 TransportScope::Default,
-                SchedulerHandle::new_for_test(default_scheduler_sender, true),
+                SchedulerHandle::new_for_test(scheduler_sender, true),
             )
-            .expect("install default test scheduler");
-        let (tree_scheduler_sender, mut tree_scheduler_receiver) = mpsc::channel(1);
-        processors
-            .add_node(
-                RECEIVER_NODE_ID,
-                TransportScope::Tree(0),
-                SchedulerHandle::new_for_test(tree_scheduler_sender, true),
-            )
-            .expect("install tree test scheduler");
+            .expect("install test scheduler");
         processors.sync_workers().await;
 
-        let directory = vec![GroupDirectoryEntry {
-            group_id: GROUP_ID,
-            group_ip,
-        }];
         let routes = vec![GroupRoutingTableEntry {
             route_id: 9_000_002,
             tree_id: 0,
@@ -1419,10 +1362,23 @@ mod tests {
             src_node_id: SOURCE_NODE_ID,
             group_id: GROUP_ID,
         }];
+        let update = |routes| ControllerToDataplane::InstallGroupRoutes {
+            group_id: GROUP_ID,
+            src_node_id: SOURCE_NODE_ID,
+            routes,
+        };
 
         let base_route_nonce = processors.sync_snapshot_for_test().0;
         receiver
-            .process_control_msg(ControllerToDataplane::InstallRoutes { routes: Vec::new() })
+            .process_control_msg(ControllerToDataplane::InstallRoutes {
+                routes: vec![RoutingTableEntry {
+                    route_id: 1,
+                    next_hops: vec![RECEIVER_NODE_ID],
+                    src_node_id: SOURCE_NODE_ID,
+                    dst_node_id: RECEIVER_NODE_ID,
+                    forward_mode: nextmini_messages::RouteForwardingMode::Unicast,
+                }],
+            })
             .await;
         let (installed_nonce, installed_ack_count, worker_count) =
             processors.sync_snapshot_for_test();
@@ -1434,56 +1390,38 @@ mod tests {
             installed_ack_count, worker_count,
             "base routes were marked installed before every worker acknowledged them"
         );
-        receiver
-            .process_control_msg(ControllerToDataplane::InstallGroupDirectory {
-                groups: Vec::new(),
-            })
-            .await;
-        receiver
-            .process_control_msg(ControllerToDataplane::TopologyReady)
-            .await;
-        receiver
-            .process_control_msg(ControllerToDataplane::InstallGroupDirectory { groups: directory })
-            .await;
-        receiver
-            .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
-                group_id: GROUP_ID,
-                src_node_id: SOURCE_NODE_ID,
-                routes: routes.clone(),
-            })
-            .await;
-
-        let initial_ready_event =
-            timeout(Duration::from_secs(2), receiver.local_event_receiver.recv())
-                .await
-                .expect("initial route quiet-period event")
-                .unwrap();
-        receiver.handle_local_event(initial_ready_event).await;
+        for message in [
+            ControllerToDataplane::InstallGroupDirectory {
+                groups: vec![GroupDirectoryEntry {
+                    group_id: GROUP_ID,
+                    group_ip,
+                }],
+            },
+            ControllerToDataplane::TopologyReady,
+            update(routes.clone()),
+        ] {
+            receiver.process_control_msg(message).await;
+        }
+        let quiet = LOSSLESS_GROUP_ROUTE_QUIET_PERIOD + Duration::from_secs(1);
+        let event = timeout(quiet, receiver.local_event_receiver.recv())
+            .await
+            .expect("initial route quiet-period event")
+            .unwrap();
+        receiver.handle_local_event(event).await;
         assert!(receiver.lossless_topology_ready);
 
-        let parked_packet = Packet::lossless(
-            config.user_space_address,
-            group_ip,
-            SESSION_ID,
-            Some(0),
-            b"park".to_vec(),
-        );
+        // The fourth packet finds the scheduler, its drain task and the pending slot full.
+        let parked = Packet::build_ipv4_tcp_packet(config.user_space_address, 1, group_ip, 2, b"p");
         for _ in 0..4 {
-            processors.process_packet(parked_packet.clone()).await;
+            processors.process_packet(parked.clone()).await;
         }
 
         let baseline_nonce = processors.sync_snapshot_for_test().0;
+        let message = update(routes);
         let update_task = tokio::spawn(async move {
-            receiver
-                .process_control_msg(ControllerToDataplane::InstallGroupRoutes {
-                    group_id: GROUP_ID,
-                    src_node_id: SOURCE_NODE_ID,
-                    routes,
-                })
-                .await;
+            receiver.process_control_msg(message).await;
             receiver
         });
-
         timeout(Duration::from_secs(2), async {
             loop {
                 let (nonce, ack_count, worker_count) = processors.sync_snapshot_for_test();
@@ -1495,41 +1433,16 @@ mod tests {
         })
         .await
         .expect("route update should reach a real N-1/N worker barrier");
-
-        let mut session = lossless_runtime
-            .start_sender(SenderRequest {
-                session: SessionConfig {
-                    session_id: SESSION_ID,
-                    block_size: 16,
-                },
-                route: TransportRoute {
-                    src_ip: config.user_space_address,
-                    dst_ip: group_ip,
-                },
-                pacing: None,
-                receiver_ids: vec![RECEIVER_NODE_ID],
-                total_bytes: 16,
-                source_buffer: Bytes::from_static(b"abcdefghijklmnop"),
-                ready_grace_ms: 1_000,
-                peer_report_timeout_ms: 1_000,
-            })
-            .await
-            .expect("start sender behind route barrier");
-
+        sleep(Duration::from_millis(100)).await;
         assert!(
-            timeout(
-                Duration::from_millis(100),
-                default_scheduler_receiver.recv()
-            )
-            .await
-            .is_err(),
-            "sender emitted before the last processor worker acknowledged the route barrier"
+            !update_task.is_finished(),
+            "the update passed the barrier without its last worker"
         );
 
-        timeout(Duration::from_secs(1), tree_scheduler_receiver.recv())
+        timeout(Duration::from_secs(1), scheduler_receiver.recv())
             .await
-            .expect("free the blocked tree scheduler")
-            .expect("blocked tree scheduler should still be open");
+            .expect("free the blocked scheduler")
+            .expect("blocked scheduler should still be open");
         let mut receiver = timeout(Duration::from_secs(2), update_task)
             .await
             .expect("route update should finish after the parked worker resumes")
@@ -1540,48 +1453,43 @@ mod tests {
             "route update returned before the last ACK"
         );
 
-        for _ in 0..3 {
-            timeout(Duration::from_secs(1), tree_scheduler_receiver.recv())
-                .await
-                .expect("drain parked tree packet")
-                .expect("tree scheduler should remain open");
-        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        receiver.set_node_address(RECEIVER_NODE_ID, address).await;
+        receiver
+            .process_control_msg(ControllerToDataplane::AddFlows {
+                flows: vec![Flow {
+                    controller_id: Some(1),
+                    src_node_id: SOURCE_NODE_ID,
+                    dst_node_id: RECEIVER_NODE_ID,
+                    route_id: None,
+                    flow_spec: FlowSpec {
+                        flow_len: FlowLen::Bytes(16),
+                        flow_rate: None,
+                        flow_weight: None,
+                        transport: FlowTransport::LosslessUnicast,
+                    },
+                }],
+            })
+            .await;
+        assert_eq!(receiver.pending_lossless_flows.len(), 1);
         assert!(
-            timeout(
-                Duration::from_millis(100),
-                default_scheduler_receiver.recv()
-            )
-            .await
-            .is_err(),
-            "sender emitted before the post-barrier quiet period completed"
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the transfer started before the quiet period completed"
         );
 
-        let ready_event = timeout(
-            LOSSLESS_GROUP_ROUTE_QUIET_PERIOD + Duration::from_secs(1),
-            receiver.local_event_receiver.recv(),
-        )
-        .await
-        .expect("route quiet-period event should fire")
-        .expect("local event channel should remain open");
-        receiver.handle_local_event(ready_event).await;
-
-        let manifest = timeout(Duration::from_secs(1), default_scheduler_receiver.recv())
+        let event = timeout(quiet, receiver.local_event_receiver.recv())
             .await
-            .expect("sender should emit after the complete route barrier")
-            .expect("default scheduler should remain open");
-        let SchedulerReaderMessage::InboundPacket(manifest) = manifest else {
-            panic!("expected a single packet");
-        };
-        assert!(matches!(
-            lossless_session::decode_control(manifest.bytes()),
-            Some((_, LosslessSessionControl::Manifest { .. }))
-        ));
-
-        session.abort();
-        assert!(matches!(
-            timeout(Duration::from_secs(1), session.wait()).await,
-            Ok(crate::node::session::api::SessionOutcome::Aborted)
-        ));
+            .expect("route quiet-period event should fire")
+            .expect("local event channel should remain open");
+        receiver.handle_local_event(event).await;
+        assert!(receiver.pending_lossless_flows.is_empty());
+        timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("the transfer should start after the quiet period")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1598,11 +1506,7 @@ mod tests {
                 ..Default::default()
             };
             let processors = ProcessorHandle::new(config.clone());
-            let runtime = LosslessRuntimeHandle::new(
-                processors.clone(),
-                config.lossless_runtime_config.clone(),
-            );
-            let mut receiver = test_receiver(config.clone(), processors.clone(), runtime);
+            let mut receiver = test_receiver(config.clone(), processors.clone());
             let client = TcpMaxClient::new(config, processors.clone(), receiver.reporter.clone());
             processors.connect_tcp_max_client(client).await;
             let address = if connects {
@@ -1669,9 +1573,7 @@ mod tests {
             ..Default::default()
         };
         let processors = ProcessorHandle::new(config.clone());
-        let runtime =
-            LosslessRuntimeHandle::new(processors.clone(), config.lossless_runtime_config.clone());
-        let mut receiver = test_receiver(config, processors, runtime);
+        let mut receiver = test_receiver(config, processors);
         let directory = |count: u8| ControllerToDataplane::InstallGroupDirectory {
             groups: (1..=count)
                 .map(|id| GroupDirectoryEntry {

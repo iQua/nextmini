@@ -28,8 +28,6 @@ use nextmini::node::python::interface::{
     PayloadDelivery as RustPayloadDelivery, PythonDelivery, PythonEvent, PythonInterfaceHandle,
 };
 use nextmini::node::python::transfer::{self, Receipt, Transfer};
-#[cfg(feature = "python-extension")]
-use nextmini::node::session;
 use nextmini::node::{NodeId, NodeIdExt};
 #[cfg(feature = "python-extension")]
 use nextmini_messages::DataplaneToController;
@@ -379,31 +377,22 @@ impl Dataplane {
         let sid = multicast_session_id(group_id, self.cfg.node_id);
         #[cfg(feature = "python-extension")]
         {
-            let runtime_config = &self.cfg.lossless_runtime_config;
-            let session_cfg = session::runtime::SessionConfig {
+            let request = transfer::SenderRequest {
                 session_id: sid,
                 block_size,
-            };
-            let route = session::runtime::TransportRoute {
                 src_ip: self
                     .cfg
                     .node_id
                     .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
                 dst_ip: dest_ip_addr,
-            };
-            let cfg = session::runtime::SenderRequest {
-                session: session_cfg,
-                route,
-                pacing: runtime_config.data_bucket.clone(),
+                pacing: self.cfg.lossless_runtime_config.data_bucket.clone(),
                 receiver_ids,
                 total_bytes,
                 source_buffer: source,
-                ready_grace_ms: runtime_config.ready_grace_ms,
-                peer_report_timeout_ms: runtime_config.peer_report_timeout_ms,
             };
             block_on(py, async {
                 let (start, earlier) = oneshot::channel();
-                let sender = transfer::send(&self.processor, cfg, Some(earlier))
+                let sender = transfer::send(&self.processor, request, Some(earlier))
                     .await
                     .map_err(PyRuntimeError::new_err)?;
                 self.session_registry
@@ -556,7 +545,7 @@ impl Dataplane {
         #[cfg(not(feature = "python-extension"))]
         future_into_py(py, async move {
             tracing::info!(
-                "receive_data_async: lossless runtime not available, returning immediate sid"
+                "receive_data_async: lossless transfers not available, returning immediate sid"
             );
             Ok(sid)
         })

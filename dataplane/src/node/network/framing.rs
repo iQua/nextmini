@@ -6,9 +6,9 @@ use tokio::io::Result;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::warn;
 
-use crate::node::header::{CONTROL, Header, IPV4, LOSSLESS, PROBE};
+use crate::node::header::{CONTROL, Header, IPV4, PROBE};
 use crate::node::network::scope::TransportScope;
-use crate::node::packet::{MAX_FRAMED_PACKET_SIZE, MAX_LOSSLESS_FRAME_SIZE, Packet, PacketBuf};
+use crate::node::packet::{MAX_FRAMED_PACKET_SIZE, Packet, PacketBuf};
 use crate::node::run::Run;
 
 const FRAME_LEN_BYTES: usize = std::mem::size_of::<u32>();
@@ -57,12 +57,9 @@ impl Drops {
     }
 }
 
+/// Transfers have streams of their own, so a link carries only IPv4.
 fn valid_data_size(kind: u16, size: usize) -> bool {
-    match kind {
-        IPV4 => (20..=MAX_FRAMED_PACKET_SIZE).contains(&size),
-        LOSSLESS => (1..=MAX_LOSSLESS_FRAME_SIZE).contains(&size),
-        _ => false,
-    }
+    kind == IPV4 && (20..=MAX_FRAMED_PACKET_SIZE).contains(&size)
 }
 
 /// RunFinder already checked the record. Leave the cursor at its payload.
@@ -89,7 +86,7 @@ impl RecordReader {
             (Header::LEN + 1..=Header::LEN + MAX_FRAMED_PACKET_SIZE).contains(&len)
         } else {
             match self.last.ok_or(ErrorKind::InvalidData)?.kind {
-                kind @ (IPV4 | LOSSLESS) => valid_data_size(kind, len),
+                IPV4 => valid_data_size(IPV4, len),
                 _ => (1..=MAX_FRAMED_PACKET_SIZE).contains(&len),
             }
         };
@@ -411,29 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn lossless_runs_use_the_link_scope_and_check_each_frame_size() {
-        let mut header = WIRE;
-        header[2..4].copy_from_slice(&0x88b5u16.to_be_bytes());
-        let mut stream = record(header, &[1]);
-        stream.extend(continuation(&[2; 9]));
-        stream.extend(continuation(&vec![2; 65_479]));
-        stream.extend(record(header, &vec![2; 65_480]));
-        stream.extend(continuation(&[2; 2]));
-        let mut finder = RunFinder::new(TransportScope::Tree(7));
-        let mut runs = Vec::new();
-        finder.add(stream.into(), &mut runs).unwrap();
-        assert_eq!(finder.reader.drops.count, 1);
-        assert_eq!(runs.iter().map(Run::count).collect::<Vec<_>>(), [3, 1]);
-        for packet in runs.into_iter().flat_map(Run::into_packets) {
-            assert_eq!(packet.lossless_fec_tree_id(), Some(7));
-            assert_eq!(
-                packet.lossless_session_id(),
-                Some(Header::parse(&header).unwrap().label)
-            );
-        }
-    }
-
-    #[test]
     fn packets_of_one_path_form_one_run_wherever_the_chunks_end() {
         let ip = |port, size| {
             let (src, dst) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
@@ -447,17 +421,14 @@ mod tests {
             ip(1, 9000),
             ip(2, 5),
             ip(1, 7),
-            vec![8; 8],
-            vec![9; 9],
-            vec![9; 9],
+            ip(3, 8),
+            ip(3, 9),
+            ip(3, 9),
         ];
         let mut stream = Vec::new();
         let mut previous = None;
         for (packet, label) in packets.iter().zip([1, 1, 1, 2, 1, 3, 3, 4]) {
             let mut header = WIRE;
-            if label >= 3 {
-                header[2..4].copy_from_slice(&LOSSLESS.to_be_bytes());
-            }
             header[27] = label;
             if previous == Some(header) {
                 stream.extend(continuation(packet));
@@ -715,35 +686,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lossless_frames_reuse_the_session_header_on_each_tree() {
-        use nextmini_messages::lossless_session::encode_block_data;
-
-        let header = Header {
-            kind: LOSSLESS,
-            ..Header::parse(&WIRE).unwrap()
-        };
-        for scope in [
-            TransportScope::Default,
-            TransportScope::Tree(0),
-            TransportScope::Tree(255),
-        ] {
-            let packets = [0, 1, 2].map(|i| {
-                let frame = encode_block_data(header.label, i, &[i as u8; 5]);
-                Packet::from_link(header, scope, frame.into())
-            });
-            let mut bytes = Vec::new();
-            write_records(&mut bytes, &packets, &mut None)
-                .await
-                .unwrap();
-            assert_eq!(bytes.len(), Header::LEN + 3 * (4 + packets[0].packet_size));
-            check_readers(bytes.chunks(31).collect(), &packets, 0).await;
-        }
-    }
-
-    #[tokio::test]
     async fn skipped_headers_replace_the_previous_header_for_both_readers() {
         let (packets, _) = link_stream(27);
-        for kind in [0x86dd, CONTROL] {
+        for kind in [0x86dd, 0x88b5, CONTROL] {
             let mut header = WIRE;
             header[2..4].copy_from_slice(&kind.to_be_bytes());
             let stream = [
@@ -762,15 +707,11 @@ mod tests {
 
     #[tokio::test]
     async fn both_readers_reject_invalid_continuations_before_reading_the_body() {
-        let mut lossless = WIRE;
-        lossless[2..4].copy_from_slice(&LOSSLESS.to_be_bytes());
         for (first, length) in [
             (None, 20u32),
             (Some(WIRE), 0),
             (Some(WIRE), 19),
             (Some(WIRE), 65_536),
-            (Some(lossless), 0),
-            (Some(lossless), 65_480),
         ] {
             let mut stream = first.map(|h| record(h, &[0; 20])).unwrap_or_default();
             stream.extend((0x8000_0000 | length).to_be_bytes());
@@ -805,7 +746,7 @@ mod tests {
         let mut stream = record(WIRE, a.bytes());
         stream.extend(continuation(b.bytes()));
         stream.extend(record(WIRE, a.bytes()));
-        for kind in [0x86ddu16, 0x7a11, 0x7a12, 0x88b6, 0xffff] {
+        for kind in [0x86ddu16, 0x7a11, 0x7a12, 0x88b5, 0x88b6, 0xffff] {
             let mut header = WIRE;
             header[2..4].copy_from_slice(&kind.to_be_bytes());
             stream.extend(record(header, &[1]));
@@ -921,6 +862,7 @@ mod tests {
         let mut stream = Vec::new();
         for (kind, form) in [
             (0x86ddu16, 0),
+            (0x88b5, 0),
             (0x88b6, 1),
             (0x88b6, 2),
             (0x88b6, 3),
@@ -943,7 +885,7 @@ mod tests {
         let mut reader = RecordReader::default();
         let scope = TransportScope::Tree(17);
         let packet = read_record(&mut input, scope, &mut reader).await.unwrap();
-        assert_eq!(reader.drops.count, 5);
+        assert_eq!(reader.drops.count, 6);
         assert_eq!(packet.bytes(), ip.bytes());
         assert_eq!(packet.envelope.scope, scope);
         assert_eq!(packet.envelope.header.unwrap().to_bytes(), WIRE);

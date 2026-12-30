@@ -12,7 +12,6 @@ use crate::node::connector::ConnectorMessage;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
-use crate::node::session::api::SessionId;
 use crate::node::transfer::{self, Options};
 use crate::node::{FlowId, NodeIdExt};
 
@@ -105,7 +104,7 @@ impl LosslessUnicastFlowManager {
 }
 
 /// The receiver key is stable. Each new send chooses a fresh transfer number.
-fn session_id_for_flow(flow: &Flow) -> SessionId {
+fn session_id_for_flow(flow: &Flow) -> u64 {
     let mut hasher = DefaultHasher::new();
     flow.controller_id.hash(&mut hasher);
     flow.src_node_id.hash(&mut hasher);
@@ -115,8 +114,7 @@ fn session_id_for_flow(flow: &Flow) -> SessionId {
     raw | 0x8000_0000_0000_0000
 }
 
-/// Converts user-visible flow specs into the exact number of bytes the runtime
-/// should push across the wire.
+/// Converts user-visible flow specs into the exact number of bytes to send.
 fn flow_bytes(flow: &Flow) -> Option<u64> {
     match flow.flow_spec.flow_len {
         FlowLen::Bytes(bytes) => Some(bytes as u64),
@@ -152,7 +150,7 @@ fn bucket_from_flow_rate(
     }
 }
 
-fn flow_id_for_unicast(cfg: &LocalConfig, flow: &Flow, session_id: SessionId) -> FlowId {
+fn flow_id_for_unicast(cfg: &LocalConfig, flow: &Flow, session_id: u64) -> FlowId {
     let src_ip = flow
         .src_node_id
         .ip_addr(cfg.user_space_base_addr, cfg.local_netmask);

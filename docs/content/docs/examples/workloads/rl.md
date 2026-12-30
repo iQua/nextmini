@@ -36,10 +36,10 @@ Check trainer logs for these milestones:
 
 Check worker logs for handshake and multicast receive completion.
 
-The trainer runs from the repository root, so the model lands in `output/` there. The files belong to root because the container writes them. From the repository root, check that the model exists:
+The trainer saves the model under `output/` in its working directory, which Compose mounts from `examples/rl/output`. The files belong to root because the container writes them. From the repository root, check that the model exists:
 
 ```bash
-ls -lah output/qwen-gsm8k-rl
+ls -lah examples/rl/output/qwen-gsm8k-rl
 ```
 
 You can run evaluation without the Nextmini runtime once a model is saved:
@@ -49,7 +49,7 @@ cd examples/rl
 uv venv --python 3.13
 source .venv/bin/activate
 uv pip install -r requirements.txt
-uv run evaluate_trained_only.py --model_path ../../output/qwen-gsm8k-rl --samples 50
+uv run evaluate_trained_only.py --model_path output/qwen-gsm8k-rl --samples 50
 ```
 
 ## Cleanup
@@ -62,5 +62,5 @@ docker compose down --volumes
 For a clean rerun without the previous model, remove it from the repository root. Use `sudo` if the files belong to root.
 
 ```bash
-rm -rf output/qwen-gsm8k-rl
+rm -rf examples/rl/output/qwen-gsm8k-rl
 ```

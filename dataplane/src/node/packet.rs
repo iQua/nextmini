@@ -4,14 +4,12 @@ use std::ops::Deref;
 use byteorder::{BigEndian, ByteOrder};
 use bytes::{Bytes, BytesMut};
 
-use crate::node::header::{Header, LOSSLESS};
+use crate::node::header::Header;
 use crate::node::network::scope::TransportScope;
 use crate::node::{FlowId, flow};
 
 /// Maximum serialized IPv4 packet size supported by the packet envelope.
 pub(crate) const MAX_FRAMED_PACKET_SIZE: usize = u16::MAX as usize;
-/// Maximum encoded session frame, including its session header.
-pub(crate) const MAX_LOSSLESS_FRAME_SIZE: usize = 65_479;
 
 #[derive(Clone, Debug, Default)]
 pub struct PacketBuf(BytesMut);
@@ -67,7 +65,6 @@ impl Deref for PacketBuf {
 pub(crate) struct Envelope {
     pub header: Option<Header>,
     pub scope: TransportScope,
-    pub lossless: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -104,7 +101,6 @@ impl Packet {
             envelope: Envelope {
                 header: None,
                 scope: TransportScope::Default,
-                lossless: false,
             },
             packet_size: actual_size,
             buffer: PacketData::Buffer(buffer),
@@ -115,25 +111,6 @@ impl Packet {
         (u128::from(u32::from(src)) << 96)
             | (u128::from(u32::from(dst)) << 64)
             | u128::from(session)
-    }
-
-    pub(crate) fn lossless(
-        src: Ipv4Addr,
-        dst: Ipv4Addr,
-        session: u64,
-        tree: Option<u16>,
-        frame: Vec<u8>,
-    ) -> Self {
-        let envelope = Envelope {
-            header: None,
-            scope: tree.into(),
-            lossless: true,
-        };
-        Self::of_flow(
-            Self::lossless_flow_id(src, dst, session),
-            envelope,
-            frame.into(),
-        )
     }
 
     pub(crate) fn from_link(header: Header, scope: TransportScope, bytes: Bytes) -> Self {
@@ -149,15 +126,8 @@ impl Packet {
         let envelope = Envelope {
             header: Some(header),
             scope,
-            lossless: header.kind == LOSSLESS,
         };
-        // The path lookup supplies both addresses. Until then only the label is known.
-        let flow_id = if envelope.lossless {
-            u128::from(header.label)
-        } else {
-            Self::get_flow_id_from_buf(bytes)
-        };
-        (flow_id, envelope)
+        (Self::get_flow_id_from_buf(bytes), envelope)
     }
 
     /// Wraps the bytes of a packet whose flow is known.
@@ -189,8 +159,7 @@ impl Packet {
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn is_udp_data(&self) -> bool {
         let buf = self.bytes();
-        if self.envelope.lossless
-            || buf.len() <= Self::IP_HLEN + 8
+        if buf.len() <= Self::IP_HLEN + 8
             || buf[0] != 0x45
             || buf[9] != 17
             || Self::is_fragment(buf)
@@ -206,12 +175,7 @@ impl Packet {
     /// Only complete datagrams participate in TCP reordering and flow reporting.
     fn tcp_offset(&self) -> Option<usize> {
         let buf = self.bytes();
-        if self.envelope.lossless
-            || buf.len() < Self::IP_HLEN
-            || buf[0] >> 4 != 4
-            || buf[9] != 6
-            || Self::is_fragment(buf)
-        {
+        if buf.len() < Self::IP_HLEN || buf[0] >> 4 != 4 || buf[9] != 6 || Self::is_fragment(buf) {
             return None;
         }
         let offset = usize::from(buf[0] & 0x0F) * 4;
@@ -262,14 +226,7 @@ impl Packet {
         Some(&self.bytes()[self.tcp_payload_range()?])
     }
 
-    pub fn lossless_fec_tree_id(&self) -> Option<u16> {
-        self.envelope.scope.tree_id()
-    }
-
-    pub fn lossless_session_id(&self) -> Option<u64> {
-        self.envelope.lossless.then_some(self.flow_id as u64)
-    }
-
+    #[cfg(any(feature = "python-extension", test))]
     pub fn into_bytes(self) -> Bytes {
         let packet_size = self.packet_size;
         let bytes = match self.buffer {
@@ -477,19 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn fragments_do_not_get_a_lossless_path_from_payload_bytes() {
-        let mut bytes = legacy_option_packet();
-        let expected = Packet::flow_id_from_parts([10, 0, 0, 1].into(), 0, [10, 0, 0, 2].into(), 0);
-        for fragment in [0x2000_u16, 1] {
-            bytes[6..8].copy_from_slice(&fragment.to_be_bytes());
-            let packet = Packet::from_vec(bytes.clone());
-            assert_eq!(packet.flow_id, expected);
-            assert!(!packet.envelope.lossless);
-            assert_eq!(packet.envelope.scope, TransportScope::Default);
-        }
-    }
-
-    #[test]
     fn tcp_payload_range_selects_the_payload_of_a_vector() {
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
@@ -542,25 +486,19 @@ mod tests {
         assert_eq!(packet.into_bytes(), bytes);
     }
 
-    #[rustfmt::skip]
-    fn legacy_option_packet() -> Vec<u8> {
-        vec![
+    #[test]
+    fn tcp_payload_starts_after_the_tcp_options() {
+        #[rustfmt::skip]
+        let packet = Packet::from_vec(vec![
             // IPv4: version/IHL, TOS, total length 58, id, flags, TTL 64, TCP, checksum, addrs.
             0x45, 0, 0, 58, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
             // TCP: ports, seq, ack, data offset 9 words, PSH|ACK, window, checksum, urgent.
             0x0f, 0xa0, 0x13, 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0x90, 0x18, 0, 0, 0, 0, 0, 0,
-            // Lossless option: kind, length, has-tree flag, pad, session id, tree id, pad.
+            // An unknown option: kind, length, value.
             30, 16, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 0, 0,
             // Payload.
             0xAA, 0xBB,
-        ]
-    }
-
-    #[test]
-    fn an_ipv4_option_cannot_select_a_lossless_session_or_tree() {
-        let packet = Packet::from_vec(legacy_option_packet());
-        assert_eq!(packet.lossless_session_id(), None);
-        assert_eq!(packet.lossless_fec_tree_id(), None);
+        ]);
         assert_eq!(packet.tcp_payload(), Some(&[0xaa, 0xbb][..]));
     }
 
@@ -681,36 +619,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_lossless_frame_has_no_tcp_payload_even_if_its_bytes_look_like_ip() {
-        let bytes = legacy_option_packet();
-        let packet = Packet::lossless(
-            [10, 0, 0, 1].into(),
-            [10, 0, 0, 2].into(),
-            17,
-            Some(4),
-            bytes.clone(),
-        );
-        assert_eq!(packet.bytes(), bytes);
-        assert_eq!(packet.tcp_payload(), None);
-        assert!(!packet.is_tcp_data());
-        assert_eq!(packet.lossless_session_id(), Some(17));
-        assert_eq!(packet.lossless_fec_tree_id(), Some(4));
-    }
-
-    #[test]
-    fn ordinary_tcp_has_no_session_or_tree() {
-        let packet = Packet::build_ipv4_tcp_packet(
-            Ipv4Addr::new(10, 0, 0, 1),
-            4000,
-            Ipv4Addr::new(10, 0, 0, 2),
-            5000,
-            b"data",
-        );
-
-        assert_eq!(packet.lossless_session_id(), None);
-        assert_eq!(packet.lossless_fec_tree_id(), None);
-    }
     #[test]
     fn cloning_preserves_an_assigned_flow_id() {
         let mut packet = Packet::from_vec(vec![0; 40]);

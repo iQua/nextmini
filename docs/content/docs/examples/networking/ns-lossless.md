@@ -30,7 +30,7 @@ If `--case` is omitted, `run.sh` defaults to `plain-1r`. A named case or one-off
 
 At the end of each successful run, the verifier prints a receiver throughput summary in Gbit/s with receiver min/avg/max goodput across the receiver set.
 
-Receiver throughput starts when each receiver completes its first logical block and stops when that receiver completes the full object. This excludes manifest/READY setup time and makes the printed `avg_gbps` line the cleanest receiver-side throughput summary for multi-receiver runs.
+Receiver throughput starts when each receiver completes its first logical block and stops when that receiver completes the full object. This excludes the time to set up the transfer and makes the printed `avg_gbps` line the cleanest receiver-side throughput summary for multi-receiver runs.
 
 The script escalates to `sudo` itself for the namespace setup. Running it without `sudo` avoids root `PATH` issues with user-local Rust installs in `~/.cargo/bin`.
 The generated dataplane config also enables host bridge `FORWARD` rules automatically so namespace

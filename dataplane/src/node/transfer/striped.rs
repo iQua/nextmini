@@ -12,13 +12,10 @@ use futures_util::future::join_all;
 use nextmini_messages::TokenBucketSpec;
 use tokio::time::{Instant, Sleep, sleep};
 
+use super::fec::{BlockParams, Encoder};
+use super::source::{BlockPlan, BlockSource};
 use super::{Answer, Link, Opening, Options, Outcome, Peer, Record, Tree, dial};
 use crate::node::scheduler::token_bucket::TokenBucket;
-use crate::node::session::{
-    fec::{BlockParams, Encoder},
-    plan::BlockPlan,
-    sender::BlockSource,
-};
 
 struct Path {
     tree: Tree,

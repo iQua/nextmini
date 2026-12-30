@@ -1280,14 +1280,15 @@ async fn link_writer_counts_and_discards_unrouted_packets() {
 }
 
 #[tokio::test]
-async fn largest_lossless_frame_crosses_tcp_and_quic_links() {
+async fn an_old_lossless_packet_is_dropped_and_the_largest_ip_packet_after_it_arrives() {
+    use crate::node::header::{Header, TEST_HEADER};
     use crate::node::processor::ProcessorPacket;
 
     for protocol in [Protocol::Tcp, Protocol::Quic, Protocol::Udp] {
         let size = if matches!(protocol, Protocol::Udp) {
             9_000
         } else {
-            65_479
+            65_535
         };
         let (mut a, _) = Node::bind(1, protocol.clone()).await;
         let (mut b, server) = Node::bind(2, protocol).await;
@@ -1309,24 +1310,26 @@ async fn largest_lossless_frame_crosses_tcp_and_quic_links() {
             .await;
         b.processors.sync_workers().await;
 
-        let frame =
-            nextmini_messages::lossless_session::encode_block_data(321, 0, &vec![42; size - 28]);
-        let packet = Packet::lossless(b.address(), a.address(), 321, None, frame);
-        assert_eq!(packet.packet_size, size);
+        let packet =
+            Packet::build_ipv4_tcp_packet(b.address(), 1, a.address(), 2, &vec![42; size - 40]);
+        // Its bytes are those of the good packet, so only the kind can tell them apart.
+        let mut old = packet.clone();
+        old.envelope.header = Some(Header {
+            kind: 0x88b5,
+            path: 41,
+            hops: MAX_HOPS,
+            source: 2,
+            destination: 1,
+            ..TEST_HEADER
+        });
+        b.processors.process_packet(old).await;
         b.processors.process_packet(packet.clone()).await;
         let Some(ProcessorPacket::ProcessPacket(got)) =
             timeout(WAIT, packets.recv()).await.unwrap()
         else {
-            panic!("missing frame")
+            panic!("missing packet")
         };
-        assert_eq!(got.packet_size, size);
-        let h = got.envelope.header.unwrap();
-        assert_eq!(h.label, 321);
-        assert_eq!(
-            (h.kind, h.path, h.hops, h.source, h.destination),
-            (0x88b5, 41, MAX_HOPS, 2, 1)
-        );
-        assert_eq!(got.envelope.scope, TransportScope::Default);
+        assert_eq!(got.envelope.header.unwrap().kind, 0x0800);
         assert_eq!(got.bytes(), packet.bytes());
     }
 }

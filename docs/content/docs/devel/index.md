@@ -111,7 +111,7 @@ To apply a different set of routes or flows, use a new database or stop the cont
 In a separate terminal, use a [dataplane configuration](/docs/config/dataplane) with the controller address and network interfaces for your environment. Run TUN and namespace workloads inside a privileged Linux container.
 
 ```bash
-cargo run --locked -p nextmini -- --config-path dataplane/config.toml 127.0.0.1:3000
+cargo run --locked -p nextmini -- --config-path dataplane/config.toml --node-id 1 127.0.0.1:3000
 ```
 
 See [Testing multicast](/docs/devel/multicast) for an end-to-end Docker scenario.

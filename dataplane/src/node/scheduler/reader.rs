@@ -190,7 +190,7 @@ impl SchedulerReader {
             }
         }
 
-        let can_batch = packet.envelope.lossless || packet.is_tcp_data();
+        let can_batch = packet.is_tcp_data();
 
         if self.queue.enqueue(packet).is_err() {
             self.packets_dropped += 1;
@@ -213,7 +213,7 @@ impl SchedulerReader {
                 self.last_drop_log = now;
             }
         } else if !can_batch || queue_len != 1 {
-            // Only a second TCP data packet or lossless frame may wait for a batch.
+            // Only a second TCP data packet may wait for a batch.
             self.queues_not_empty.notify_one();
         }
     }
@@ -504,8 +504,9 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         let mut sender = SchedulerHandle::new_for_test(tx, false);
         let queue = Arc::new(WrrQueue::new(8));
-        // Both thresholds round down to four. Every packet after the fourth must drop.
-        let red = Red::new(8, CapacityUnit::Packets, 0.5, 0.55, 1.0);
+        // With the average equal to the queue length, every packet after the fourth must drop.
+        let mut red = Red::new(8, CapacityUnit::Packets, 0.5, 0.5, 1.0);
+        red.weight_factor = 0;
         let mut reader = SchedulerReader::new(
             queue.clone(),
             Box::new(red),
@@ -622,29 +623,6 @@ mod tests {
 
         assert_eq!(queue.enqueued_flows(), vec![3]);
         notify.notified().await;
-    }
-
-    #[tokio::test]
-    async fn lossless_frames_below_threshold_do_not_wake_the_writer() {
-        use crate::node::header::{Header, TEST_HEADER};
-        use crate::node::network::scope::TransportScope;
-        let queue = Arc::new(MockQueue::new());
-        queue.set_queue_len(1);
-        let notify = Arc::new(Notify::new());
-        let (dropper, _) = RecordingDrop::new(false);
-        let mut reader = build_reader(queue.clone(), Box::new(dropper), notify.clone());
-        let packet = Packet::from_link(
-            Header {
-                kind: 0x88b5,
-                ..TEST_HEADER
-            },
-            TransportScope::Default,
-            vec![0; 32].into(),
-        );
-        let id = packet.flow_id;
-        reader.enqueue(packet).await;
-        assert_eq!(queue.enqueued_flows(), [id]);
-        assert!(timeout(Duration::ZERO, notify.notified()).await.is_err());
     }
 
     #[tokio::test]

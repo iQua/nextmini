@@ -57,6 +57,7 @@ pub enum LosslessRuntimeSessionMode {
 }
 
 impl LosslessRuntimeSessionMode {
+    #[cfg(feature = "python-extension")]
     pub const fn is_cloudcast(self) -> bool {
         matches!(self, Self::Cloudcast)
     }
@@ -276,8 +277,8 @@ pub struct LocalConfig {
     #[arg(long)]
     pub tun_interface_name: String,
 
-    /// The MTU of the tun interface. A larger value reduces CPU load when trasmit large files, but increases
-    /// cost of retransmission. The maximum value is 6400.
+    /// The MTU of the tun interface, from 68 to 65535. A larger value reduces CPU load when transmitting
+    /// large files, but increases the cost of retransmission.
     #[default(1400)]
     #[arg(long)]
     pub mtu: i32,
@@ -437,7 +438,7 @@ pub struct LocalConfig {
     #[arg(skip)]
     pub handshake_timeout_ms: u64,
 
-    /// The default configuration for the lossless runtime.
+    /// Settings of the lossless transfers that this node sends.
     #[default(Default::default())]
     #[arg(skip)]
     pub lossless_runtime_config: LosslessConfig,
@@ -469,7 +470,17 @@ impl LocalConfig {
             config.normalize_controller_addr();
             config.controller_url()?;
         }
+        config.check_mtu()?;
         Ok(config)
+    }
+
+    /// The TUN device takes a `u16`, so another value would silently become a different MTU.
+    fn check_mtu(&self) -> Result<(), String> {
+        // The smallest and largest IPv4 packet sizes.
+        if (68..=i32::from(u16::MAX)).contains(&self.mtu) {
+            return Ok(());
+        }
+        Err(format!("mtu = {} is outside 68 to 65535", self.mtu))
     }
 
     #[cfg(feature = "python-extension")]
@@ -560,6 +571,7 @@ impl LocalConfig {
             args.controller_addr_override,
         ];
         config = config.merge(&mut args.args);
+        config.check_mtu()?;
         let program = if args.program.is_empty() {
             None
         } else {
@@ -733,11 +745,6 @@ impl LocalConfig {
             self.num_packet_processors =
                 std::thread::available_parallelism().map_or(1, usize::from);
         }
-
-        let lossless_control_capacity = self.channel_capacity.max(1024);
-        self.lossless_runtime_config.runtime_message_capacity = lossless_control_capacity;
-        self.lossless_runtime_config.session_control_inbox_capacity = lossless_control_capacity;
-        self.lossless_runtime_config.session_inbox_capacity = self.channel_capacity.max(1);
     }
 
     /// Applies the controller's start-up reply. Any other message is an error, because a node
@@ -812,7 +819,7 @@ impl LocalConfig {
     }
 }
 
-/// Lossless session configuration knobs (consumed when the lossless subsystem is enabled).
+/// Settings of the lossless transfers that this node sends.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LosslessConfig {
@@ -824,22 +831,22 @@ pub struct LosslessConfig {
     #[serde(deserialize_with = "queue_records")]
     pub queue_records: Option<usize>,
 
-    /// Local lossless runtime mode. `cloudcast` uses plain block payloads striped across tree scopes.
+    /// `cloudcast` stripes plain blocks across trees. Otherwise `fec_enabled` selects the coding.
     pub session_mode: LosslessRuntimeSessionMode,
 
     /// Optional token-bucket for data pacing (bytes/sec, bucket size bytes).
     pub data_bucket: Option<TokenBucketSpec>,
 
-    /// Grace period (ms) to wait for receiver READY during session start.
+    /// Time (ms) to wait at the start until every receiver is ready.
     pub ready_grace_ms: u64,
 
-    /// Maximum time to wait for post-`SourceDone` receiver feedback before aborting.
+    /// No effect. It is accepted so that existing configuration files still load.
     pub peer_report_timeout_ms: u64,
 
-    /// Global kill-switch for FEC sessions. When false, all FEC session requests are rejected.
+    /// Whether to send RaptorQ symbols. Without it, transfers send plain blocks.
     pub fec_enabled: bool,
 
-    /// Default `symbols_per_block` used when runtime derives sender manifests internally.
+    /// Number of source symbols in each coded block.
     pub fec_default_symbols_per_block: u32,
 
     /// Tree IDs used for FEC symbol striping.
@@ -853,21 +860,6 @@ pub struct LosslessConfig {
 
     /// Explicit Cloudcast stripe-to-tree table. Entry `i` is the tree used by stripe `i`.
     pub cloudcast_stripe_tree_ids: Vec<u16>,
-
-    /// Capacity of the runtime actor mailbox that forwards inbound lossless
-    /// frames and lifecycle commands to the background session runtime.
-    #[serde(skip)]
-    pub runtime_message_capacity: usize,
-
-    /// Capacity of each per-session control inbox between the runtime actor and
-    /// the spawned sender/receiver task.
-    #[serde(skip)]
-    pub session_control_inbox_capacity: usize,
-
-    /// Capacity of each per-session data inbox between the runtime actor and
-    /// the spawned receiver task.
-    #[serde(skip)]
-    pub session_inbox_capacity: usize,
 }
 
 fn queue_records<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
@@ -894,9 +886,6 @@ impl Default for LosslessConfig {
             fec_default_tree_weights: Vec::new(),
             cloudcast_stripes: 0,
             cloudcast_stripe_tree_ids: Vec::new(),
-            runtime_message_capacity: 1024,
-            session_control_inbox_capacity: 1024,
-            session_inbox_capacity: 1024,
         }
     }
 }
@@ -1211,6 +1200,24 @@ mod tests {
         assert_eq!(config.n_nodes, 3);
         assert_eq!(config.controller_addr, "ws://localhost");
         assert!(Args::try_parse_from(["nextmini", "localhost", "program"]).is_err());
+    }
+
+    #[test]
+    fn refuses_an_mtu_outside_what_ipv4_allows() {
+        use super::*;
+
+        for mtu in [-1, 0, 67, 65_536] {
+            let error = LocalConfig::parse_file(&format!("mtu = {mtu}")).unwrap_err();
+            assert!(error.contains("mtu"), "{error}");
+        }
+        for mtu in [68, 65_535] {
+            let config = LocalConfig::parse_file(&format!("mtu = {mtu}")).unwrap();
+            assert_eq!(config.mtu, mtu);
+        }
+        // The flag replaces the file's value after the file has been read.
+        let args = Args::try_parse_from(["nextmini", "--mtu", "66936", "localhost"]).unwrap();
+        let error = LocalConfig::from_args(args).unwrap_err();
+        assert!(error.contains("mtu"), "{error}");
     }
 
     #[test]

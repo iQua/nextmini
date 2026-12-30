@@ -326,6 +326,12 @@ impl Registry {
                 "Dataplane node {} reports its local topology is ready.",
                 key.id
             );
+            // Without an expected count, the signal below never goes out.
+            if self.expected.is_none() && self.ready_logged.len() == 1 {
+                warn!(
+                    "No topology is configured, so no node receives topology-ready and configured flows never start. Set [topology] type, edges or topology.n_nodes."
+                );
+            }
         }
         let initial = !self.topology_ready;
         if initial && Some(self.active.values().filter(|peer| peer.ready).count()) != self.expected
@@ -437,6 +443,27 @@ mod tests {
             assert!(log.find(connected) < log.find(&local));
             assert!(log.find(&local) < log.find(ready));
         }
+    }
+
+    #[test]
+    fn a_missing_topology_is_named_once_when_the_first_node_reports_ready() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let mut registry = Registry::new(&Config::default());
+        for id in [1, 2] {
+            let session = registry.register(node(id)).unwrap();
+            registry.ready(&session.key).unwrap();
+        }
+        assert!(!registry.topology_ready);
+        drop(guard);
+
+        let log = std::io::read_to_string(reader).unwrap();
+        assert_eq!(log.matches("No topology is configured").count(), 1, "{log}");
+        assert!(log.contains("topology.n_nodes"), "{log}");
     }
 
     #[tokio::test]

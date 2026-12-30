@@ -22,7 +22,7 @@ Set these options in the dataplane's `[lossless_runtime_config]` table. Fields t
 | `session_mode` | `"plain"` | Cloudcast (`"cloudcast"`) stripes plain blocks across trees. With `"plain"` or `"fec"`, the `fec_enabled` flag selects the wire mode. |
 | `data_bucket` | Omitted | Optional pacing table with `rate` in bytes per second and `bucket_size` in bytes. |
 | `ready_grace_ms` | `15000` | Maximum time in milliseconds to wait for configured receivers to send `Ready`. |
-| `peer_report_timeout_ms` | `15000` | Legacy packet setting. Transfer streams ignore it. |
+| `peer_report_timeout_ms` | `15000` | No effect. It is accepted so that existing configuration files still load. |
 | `fec_enabled` | `false` | Enable RaptorQ on the sender. Receivers learn the coding parameters from the opening. |
 | `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block, from 1 to 56,403. |
 | `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs from 0 to 255 in ascending order. |

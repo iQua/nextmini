@@ -50,7 +50,7 @@ Restart the nodes after changing the topology or other controller settings. A ru
 | `n_nodes` | `usize` | `1` | `--n-nodes` | Number of nodes this process starts. A value above 1 selects [namespace mode](#namespace-mode-configuration), which requires Linux. The controller sets the size of the experiment. |
 | `node_id_offset` | `usize` | `0` | `--node-id-offset` | Offset added to computed node IDs (for namespace mode). |
 
-The controller does not assign node numbers. A single node with `node_id = 0` subtracts `external_base_addr` from its private IPv4 address. With the defaults, `172.16.8.4` becomes node 1 and `172.16.8.5` becomes node 2. The Docker examples without a `node_id` rely on this. The address must be above the base and in the same subnet under `local_netmask`. This only happens if `private_network_addr` is unset and the node finds the address itself. In every other case it registers as node 0, sometimes without a warning, so set `node_id` yourself on any other network.
+The controller does not assign node numbers. A single node with `node_id = 0` subtracts `external_base_addr` from its private IPv4 address. With the defaults, `172.16.8.4` becomes node 1 and `172.16.8.5` becomes node 2. The Docker examples without a `node_id` rely on this. The address must be above the base and in the same subnet under `local_netmask`. This only happens if `private_network_addr` is unset and the node finds the address itself. In every other case the node is left without a number. The controller refuses node 0 and the dataplane exits with that reason, so set `node_id` yourself on any other network.
 
 ## Network Interface Configuration
 
@@ -64,7 +64,7 @@ The controller does not assign node numbers. A single node with `node_id = 0` su
 | `public_network_addr` | `String` | `""` | `--public-network-addr` | Explicit IPv4 address for public network interface (auto-detected when empty). |
 | `public_network_port` | `String` | `"8080"` | `--public-network-port` | Port for public network communication. |
 | `tun_interface_name` | `String` | `"utun"` | `--tun-interface-name` | Name of the TUN interface. |
-| `mtu` | `i32` | `1400` | `--mtu` | TUN MTU in bytes. Use a positive value supported by the interface. The dataplane casts it to `u16` without a range check. |
+| `mtu` | `i32` | `1400` | `--mtu` | TUN MTU in bytes, from 68 to 65535. The dataplane refuses other values when it reads the configuration. UDP links, and the TUN reader on macOS, carry at most 9000 bytes. |
 | `enable_local_interface` | `bool` | `true` | `--enable-local-interface false` | Enable the kernel TUN interface. Disable it when using the Python API. |
 
 For node ID inference before the controller handshake, the file also accepts `external_base_addr` (default `172.16.8.3`) and `local_netmask` (default `255.255.255.0`). The controller supplies both values at startup. The spelling `external_base_address` is invalid.

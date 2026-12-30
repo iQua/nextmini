@@ -45,7 +45,7 @@ def parse_args() -> argparse.Namespace:
         "--peer-report-timeout-ms",
         type=int,
         default=15_000,
-        help="Legacy packet feedback timeout. Transfer streams ignore this setting.",
+        help="No effect. Accepted for existing commands.",
     )
     parser.add_argument(
         "--controller-addr",

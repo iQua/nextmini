@@ -358,7 +358,10 @@ mod tests {
             };
             let mut queue = Queue::new(&config);
             assert!(queue.red.is_some());
-            queue.red = Some(Red::new(10, CapacityUnit::Packets, 0.7, 0.9, 1.0));
+            // The average follows the queue length, so the tenth packet is dropped early.
+            let mut red = Red::new(10, CapacityUnit::Packets, 0.9, 0.9, 1.0);
+            red.weight_factor = 0;
+            queue.red = Some(red);
             for _ in 0..9 {
                 assert!(queue.push(packet(1)));
             }

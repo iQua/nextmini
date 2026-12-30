@@ -1,22 +1,12 @@
-//! Thin, wire-agnostic adapter between session logic and `raptorq` primitives.
-//!
-//! The lossless session subsystem can use this module without taking a direct
-//! dependency on frame layout or transport metadata.
+//! Thin adapter between the transfers and `raptorq`.
 
-use raptorq::{
-    EncodingPacket, ObjectTransmissionInformation, PayloadId, SourceBlockDecoder,
-    SourceBlockEncoder,
-};
+#[cfg(any(feature = "python-extension", test))]
+use raptorq::SourceBlockEncoder;
+use raptorq::{EncodingPacket, ObjectTransmissionInformation, PayloadId, SourceBlockDecoder};
 
-const FEC_BLOCK_SEED_SESSION_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
-const FEC_BLOCK_SEED_BLOCK_MULTIPLIER: u64 = 0xBF58_476D_1CE4_E5B9;
-
-/// Deterministically derives the FEC block seed shared by sender and receiver.
-#[must_use]
-pub const fn block_seed(session_id: u64, block_id: u64) -> u64 {
-    session_id.wrapping_mul(FEC_BLOCK_SEED_SESSION_MULTIPLIER)
-        ^ block_id.wrapping_mul(FEC_BLOCK_SEED_BLOCK_MULTIPLIER)
-}
+/// RFC 6330 limits a RaptorQ source block to K'_max source symbols and its ESI to 24 bits.
+pub(crate) const MAX_RAPTORQ_SOURCE_SYMBOLS: u32 = 56_403;
+pub(crate) const MAX_RAPTORQ_SYMBOL_ID: u32 = (1 << 24) - 1;
 
 /// Shared block-level parameters for encoder/decoder construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +60,7 @@ pub struct ReceivedSymbol {
     payload: Vec<u8>,
 }
 
+#[cfg(any(feature = "python-extension", test))]
 /// Thin encoder wrapper around `raptorq::SourceBlockEncoder`.
 #[derive(Debug)]
 pub struct Encoder {
@@ -77,6 +68,7 @@ pub struct Encoder {
     k: usize,
 }
 
+#[cfg(any(feature = "python-extension", test))]
 impl Encoder {
     /// Constructs an encoder from one padded block image.
     #[must_use]
@@ -96,7 +88,7 @@ impl Encoder {
     /// Generates a deterministic RaptorQ repair symbol payload for the provided ESI.
     #[must_use]
     pub fn coded_symbol(&self, esi: u32) -> Option<Vec<u8>> {
-        if esi > nextmini_messages::lossless_session::MAX_RAPTORQ_SYMBOL_ID {
+        if esi > MAX_RAPTORQ_SYMBOL_ID {
             return None;
         }
         let repair_index = self.repair_index(esi)?;
@@ -138,6 +130,7 @@ impl Decoder {
     }
 
     /// Builds a source symbol in decoder input format.
+    #[cfg(test)]
     #[must_use]
     pub fn source_symbol(&self, esi: u32, payload: Vec<u8>) -> ReceivedSymbol {
         assert!((esi as usize) < self.k, "source ESI must be less than K");
@@ -187,11 +180,6 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn block_seed_is_stable_for_known_input() {
-        assert_eq!(block_seed(0xA55A, 17), 0xD429_E47F_291A_692B);
-    }
 
     #[test]
     fn out_of_range_repair_symbol_is_rejected_before_encoding() {

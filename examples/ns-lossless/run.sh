@@ -60,7 +60,7 @@ Options:
   --payload-size N           Custom run payload size bytes (default: 262144).
   --synthetic-payload        Use deterministic in-dataplane payload generation and skip large artifact files.
   --receive-timeout-ms N     Session completion timeout in ms (default: 120000).
-  --peer-report-timeout-ms N Legacy packet feedback timeout in ms. Streams ignore it.
+  --peer-report-timeout-ms N No effect. Accepted for existing commands.
   --packet-processors N      Packet processors (default: 1). One suffices for any tree count.
   --channel-capacity N       Dataplane channel capacity (default: 2048).
   --queue-capacity N         Packet queue capacity (default: 2048). Streams use queue_records.

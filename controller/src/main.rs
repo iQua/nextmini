@@ -247,6 +247,11 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
     let Some(node_id) = node_id else {
         return refuse(socket, deadline, unreadable.into()).await;
     };
+    if node_id == 0 {
+        // A node that was given no number and could not derive one from its address sends 0.
+        let reason = "node IDs start at 1, set node_id on this node".into();
+        return refuse(socket, deadline, reason).await;
+    }
     if node_id > MAX_WIRE_ID {
         let reason = format!("node ID {node_id} exceeds {MAX_WIRE_ID}");
         return refuse(socket, deadline, reason).await;
@@ -1120,6 +1125,21 @@ mod tests {
                 _ = database.accept() => panic!("invalid key reached database"),
                 reply = node.next() => assert!(matches!(reply, Some(Ok(Message::Close(Some(frame)))) if frame.reason.contains("P-256"))),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_node_zero_before_saving() {
+        let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(database.local_addr().unwrap().port());
+        let context = context(PgPoolOptions::new().connect_lazy_with(options));
+        let mut node = join(&context, 0, "127.0.0.1:1").await;
+        tokio::select! {
+            _ = database.accept() => panic!("node 0 reached the database"),
+            reply = node.next() => assert!(matches!(reply, Some(Ok(Message::Close(Some(frame))))
+                if frame.code == CloseCode::Policy && frame.reason.contains("set node_id"))),
         }
     }
 
