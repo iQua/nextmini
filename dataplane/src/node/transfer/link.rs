@@ -3,9 +3,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures_util::stream::poll_fn;
+use bytes::Bytes;
+use futures_util::{FutureExt, StreamExt, stream};
 use s2n_quic::provider::limits::Limits;
 use s2n_quic::stream::{BidirectionalStream, ReceiveStream, SendStream};
+use smallvec::SmallVec;
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -15,13 +17,11 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tokio_util::io::StreamReader;
 
-use super::Options;
+use super::{Options, PLAIN_BLOCK};
 use crate::node::network::{flow_stream, quic::StartResult, tcp_max};
 
 pub(crate) const STREAMS: u64 = 512;
 pub(crate) const WINDOW: u32 = 5 << 20;
-// Received chunks of at most 64 KiB that wait for the reader of a QUIC stream.
-const CHUNKS: usize = 8;
 pub(crate) type Socket = (Box<dyn AsyncRead + Unpin + Send>, Writer);
 type Dial = watch::Receiver<Option<flow_stream::FlowLink>>;
 
@@ -94,21 +94,46 @@ pub(crate) fn quic(stream: BidirectionalStream, dial: Option<Dial>, runtime: &Ha
 /// elsewhere would compete with it for the connection's lock, and a whole
 /// receiver on this thread would slow the connection down.
 fn pump(mut stream: ReceiveStream, runtime: &Handle) -> impl AsyncRead + Unpin + Send + use<> {
-    let (chunks, mut queue) = mpsc::channel(CHUNKS);
+    let (chunks, mut queue) = mpsc::channel(2);
     runtime.spawn(async move {
-        loop {
-            let chunk = tokio::select! {
-                _ = chunks.closed() => return,
-                chunk = stream.receive() => chunk.map_err(io::Error::from).transpose(),
+        let mut tail = None;
+        while let Ok(slot) = chunks.reserve().await {
+            let mut batch = SmallVec::<io::Result<Bytes>, 4>::new();
+            let mut room = PLAIN_BLOCK;
+            let mut next = match tail.take() {
+                Some(bytes) => Some(Ok(bytes)),
+                None => tokio::select! {
+                    _ = chunks.closed() => return,
+                    next = stream.next() => next,
+                },
             };
-            let Some(chunk) = chunk else { return };
-            let failed = chunk.is_err();
-            if chunks.send(chunk).await.is_err() || failed {
-                return;
+            loop {
+                let Some(Ok(mut bytes)) = next else {
+                    // Deliver the stream error after any data already collected.
+                    if let Some(Err(error)) = next {
+                        batch.push(Err(error.into()));
+                    }
+                    slot.send(batch);
+                    return;
+                };
+                if bytes.len() > room {
+                    tail = Some(bytes.split_off(room));
+                }
+                room -= bytes.len();
+                batch.push(Ok(bytes));
+                // Bound tiny fragments as well as payload. Never wait to fill a batch.
+                if room == 0 || batch.len() == 64 {
+                    break;
+                }
+                let Some(ready) = stream.next().now_or_never() else {
+                    break;
+                };
+                next = ready;
             }
+            slot.send(batch);
         }
     });
-    StreamReader::new(poll_fn(move |cx| queue.poll_recv(cx)))
+    StreamReader::new(stream::poll_fn(move |cx| queue.poll_recv(cx)).flat_map(stream::iter))
 }
 
 pub(crate) enum Writer {
