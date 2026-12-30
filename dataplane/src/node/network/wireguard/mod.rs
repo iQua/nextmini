@@ -268,6 +268,7 @@ impl Peers {
                 peer.session = reply.sender_idx.get();
                 peer.unconfirmed_answers = peer.unconfirmed_answers.saturating_add(1);
                 peer.confirmed &= peer.unconfirmed_answers <= MAX_UNCONFIRMED;
+                peer.retry = None; // The peer is back, and tick must run the library's clock.
                 self.indices.insert(peer.session, (id, false));
             }
             TunnResult::WriteToTunnel(_) | TunnResult::WriteToNetwork(WgKind::Data(_)) => {

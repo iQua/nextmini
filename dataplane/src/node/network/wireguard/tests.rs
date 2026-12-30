@@ -513,6 +513,29 @@ fn recorded_requests_stay_refused_after_lost_answers_or_an_expiry() {
     }
 }
 
+#[test]
+fn only_a_fresh_request_ends_the_pause_after_an_expiry() {
+    let (mut a, mut b) = connected();
+    let recorded = request(&mut a);
+    confirmation(&mut a, &mut b, recorded.clone());
+    request(&mut b);
+    MockClock::advance(Duration::from_secs(90));
+    assert!(tick(&mut b).is_empty());
+    b.start_turn();
+    assert!(b.receive(addr(1), None, recorded).is_none());
+    assert!(b.peers[&1].retry.is_some());
+    let first = request(&mut a);
+    let late = confirmation(&mut a, &mut b, first);
+    assert!(tick(&mut b).is_empty());
+    let second = request(&mut a);
+    let confirm = confirmation(&mut a, &mut b, second.clone());
+    b.receive(addr(1), None, confirm).unwrap();
+    b.receive(addr(1), None, late).unwrap();
+    // The library's clock ran in between, so late data cannot bring back the first session.
+    let data = b.seal(1, Packet::default()).unwrap();
+    assert_eq!(data[4..8], second[4..8]);
+}
+
 /// (a) The other side can open data at once. It must have stored the session at some time, and
 /// may refuse only if it has lost all its sessions at once since, or this one after 180 seconds
 /// or to eight newer ones, which fill the library's ring.
