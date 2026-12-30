@@ -1,20 +1,23 @@
 //! The registry orders joins and peer announcements. Only the connection task owns its socket.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use anyhow::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use nextmini_messages::{ControllerToDataplane, TokenBucketSpec};
+use nextmini_messages::{ControllerToDataplane, TokenBucketSpec, TunnelPeer};
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::addr::shares_private_network;
 use crate::config::{Config, LinkRate};
 use crate::models::Node;
+use crate::tailnet::keys::NodeKey;
 
 const NODE_QUEUE_CAPACITY: usize = 1024;
 
@@ -35,9 +38,12 @@ pub struct Session {
     pub topology_ready: bool,
 }
 
+/// The session, or the reason to give the node for refusing it.
+type Joined = Result<Session, String>;
+
 struct Join {
     node: Node,
-    reply: oneshot::Sender<Result<Option<Session>>>,
+    reply: oneshot::Sender<Result<Joined>>,
 }
 
 enum Command {
@@ -51,6 +57,15 @@ enum Command {
 
 pub fn encode(message: &ControllerToDataplane) -> Result<Message> {
     Ok(Message::binary(rmp_serde::to_vec(message)?))
+}
+
+pub fn parse_node_key(text: &str) -> Option<NodeKey> {
+    let key: NodeKey = text.parse().ok()?;
+    // A key of low order gives the same shared secret, all zeroes, with every other key.
+    let shared = StaticSecret::from([1; 32]).diffie_hellman(&PublicKey::from(key.0));
+    // X25519 ignores the top bit, so a set one would be a second spelling of the same key.
+    let canonical = key.0[31] < 0x80 && key.to_string() == text;
+    (canonical && shared.was_contributory()).then_some(key)
 }
 
 pub fn link_rate(link: &LinkRate) -> ControllerToDataplane {
@@ -71,7 +86,7 @@ impl Nodes {
         Self(tx)
     }
 
-    pub async fn join(&self, node: Node) -> Result<Option<Session>> {
+    pub async fn join(&self, node: Node) -> Result<Joined> {
         let (reply, joined) = oneshot::channel();
         self.0.send(Command::Join(Join { node, reply })).await?;
         joined.await?
@@ -122,6 +137,9 @@ impl Peer {
 struct Registry {
     active: BTreeMap<usize, Peer>,
     neighbors: HashSet<(usize, usize)>,
+    /// The first address of the virtual and of the user-space network.
+    bases: [Ipv4Addr; 2],
+    net_mask: Ipv4Addr,
     all_peers: bool,
     expected: Option<usize>,
     first_registration: Option<Instant>,
@@ -142,6 +160,8 @@ impl Registry {
         Self {
             active: BTreeMap::new(),
             neighbors,
+            bases: [config.base_addr, config.user_space_base_addr],
+            net_mask: config.net_mask,
             all_peers: config.max_server_port != 0,
             expected: config.topology.n_nodes,
             first_registration: None,
@@ -155,7 +175,7 @@ impl Registry {
     async fn run(mut self, pool: Arc<PgPool>, mut commands: mpsc::Receiver<Command>) {
         // Reserve each ID before writing its address. A slow database write must not
         // delay unrelated deliveries, leaves or duplicate-ID refusals.
-        let mut pending = HashSet::new();
+        let mut pending = HashMap::new();
         let mut saves = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -165,21 +185,20 @@ impl Registry {
                         continue;
                     }
                     let result: Result<()> = result;
-                    let joined = result.and_then(|()| self.register(node).map(Some));
-                    if let Err(Ok(Some(session))) = reply.send(joined) {
+                    let joined = result.and_then(|()| self.register(node).map(Ok));
+                    if let Err(Ok(Ok(session))) = reply.send(joined) {
                         self.leave(&session.key);
                     }
                 }
                 command = commands.recv() => match command {
                     None => return,
                     Some(Command::Join(join)) => {
-                        let id = join.node.id;
-                        if self.active.contains_key(&(id as usize)) || pending.contains(&id) {
-                            let _ = join.reply.send(Ok(None));
+                        if let Some(reason) = self.conflict(&join.node, &pending) {
+                            let _ = join.reply.send(Ok(Err(reason)));
                         } else if pending.len() >= self.expected.unwrap_or_default().max(1024) {
                             let _ = join.reply.send(Err(anyhow::anyhow!("Too many pending registrations")));
                         } else {
-                            pending.insert(id);
+                            pending.insert(join.node.id, join.node.node_key);
                             saves.push(save_address(&pool, join));
                         }
                     }
@@ -199,6 +218,53 @@ impl Registry {
         }
     }
 
+    fn conflict(&self, node: &Node, pending: &HashMap<i32, Option<NodeKey>>) -> Option<String> {
+        let id = node.id;
+        if self.active.contains_key(&(id as usize)) || pending.contains_key(&id) {
+            return Some(format!("node ID {id} is already in use"));
+        }
+        // An older node sends no key and gets no tunnel.
+        let key = node.node_key?;
+        let Some(allowed) = self.allowed_ips(id) else {
+            return Some(format!(
+                "node ID {id} does not fit the controller's net_mask"
+            ));
+        };
+        let active = self.active.values().map(|peer| &peer.node);
+        let active = active.map(|node| (node.id, node.node_key));
+        for (other, other_key) in active.chain(pending.iter().map(|(&id, &key)| (id, key))) {
+            if other_key == Some(key) {
+                return Some(format!("node {id} sent the node_key of node {other}"));
+            }
+            let other_ips = self.allowed_ips(other);
+            if other_ips.is_some_and(|ips| allowed.iter().any(|ip| ips.contains(ip))) {
+                return Some(format!(
+                    "nodes {id} and {other} get the same address, check user_space_base_addr"
+                ));
+            }
+        }
+        None
+    }
+
+    /// The virtual and the user-space address of a node.
+    fn allowed_ips(&self, id: i32) -> Option<[Ipv4Addr; 2]> {
+        let [virtual_addr, user_space_addr] = self.bases.map(|base| {
+            let ip = base.to_bits().checked_add(id as u32)?;
+            ((ip ^ base.to_bits()) & self.net_mask.to_bits() == 0).then(|| Ipv4Addr::from(ip))
+        });
+        Some([virtual_addr?, user_space_addr?])
+    }
+
+    fn tunnel(&self, node: &Node) -> Option<TunnelPeer> {
+        let node_key = node.node_key?.to_string();
+        let [virtual_addr, user_space_addr] = self.allowed_ips(node.id)?;
+        Some(TunnelPeer {
+            node_key,
+            virtual_addr,
+            user_space_addr,
+        })
+    }
+
     fn register(&mut self, node: Node) -> Result<Session> {
         let id = node.id as usize;
         let (sender, queue) = mpsc::channel(NODE_QUEUE_CAPACITY);
@@ -208,6 +274,7 @@ impl Registry {
         };
         let mut peers = Vec::new();
         let mut evicted = Vec::new();
+        let tunnel = self.tunnel(&node);
         // Only the later join dials. The other end learns its address in the same turn.
         for (&peer_id, peer) in &self.active {
             let neighbor = self.neighbors.contains(&(id.min(peer_id), id.max(peer_id)));
@@ -228,20 +295,24 @@ impl Registry {
             if !peer.send(encode(&ControllerToDataplane::AddNodeAddress {
                 remote_node_id: id,
                 remote_addr: address(&node),
+                tunnel: tunnel.clone().filter(|_| peer.node.node_key.is_some()),
             })?) {
                 evicted.push(peer_id);
                 continue;
             }
             let remote_addr = address(&peer.node);
+            let tunnel = self.tunnel(&peer.node).filter(|_| tunnel.is_some());
             peers.push(if neighbor {
                 ControllerToDataplane::AddNode {
                     remote_node_id: peer_id,
                     remote_addr,
+                    tunnel,
                 }
             } else {
                 ControllerToDataplane::AddNodeAddress {
                     remote_node_id: peer_id,
                     remote_addr,
+                    tunnel,
                 }
             });
         }
@@ -394,6 +465,107 @@ mod tests {
             private_network_name: None,
             private_network_addr: format!("192.0.2.{id}:1"),
             public_network_addr: format!("192.0.2.{id}:2"),
+            node_key: None,
+        }
+    }
+
+    fn keyed(id: i32, secret: u8) -> Node {
+        let key = PublicKey::from(&StaticSecret::from([secret; 32]));
+        Node {
+            node_key: Some(NodeKey(key.to_bytes())),
+            ..node(id)
+        }
+    }
+
+    fn registry() -> Registry {
+        let mut config = Config {
+            max_server_port: 0,
+            ..Config::default()
+        };
+        config.topology.edges = vec![(1, 2), (2, 3)];
+        Registry::new(&config)
+    }
+
+    fn tunnel(node: &Node) -> TunnelPeer {
+        TunnelPeer {
+            node_key: node.node_key.unwrap().to_string(),
+            virtual_addr: [10, 0, 0, node.id as u8].into(),
+            user_space_addr: [192, 168, 0, node.id as u8].into(),
+        }
+    }
+
+    fn address(node: Node, tunnel: Option<TunnelPeer>) -> ControllerToDataplane {
+        ControllerToDataplane::AddNodeAddress {
+            remote_node_id: node.id as usize,
+            remote_addr: node.public_network_addr,
+            tunnel,
+        }
+    }
+
+    fn queued(session: &mut Session) -> ControllerToDataplane {
+        rmp_serde::from_slice(&session.queue.try_recv().unwrap().into_data()).unwrap()
+    }
+
+    #[test]
+    fn neighbors_learn_keys_and_addresses_once_both_are_connected_and_the_later_one_dials() {
+        let mut nodes = registry();
+        let mut first = nodes.register(keyed(1, 1)).unwrap();
+        assert!(first.peers.is_empty() && first.queue.try_recv().is_err());
+        let second = nodes.register(keyed(2, 2)).unwrap();
+        assert!(
+            matches!(&second.peers[..], [ControllerToDataplane::AddNode { remote_node_id: 1, tunnel: Some(peer), .. }]
+            if *peer == tunnel(&keyed(1, 1)))
+        );
+        let known = |node: Node| address(node.clone(), Some(tunnel(&node)));
+        assert_eq!(queued(&mut first), known(keyed(2, 2)));
+
+        // Node 3 must not hear of its only neighbor while that is away.
+        nodes.leave(&second.key);
+        let mut third = nodes.register(keyed(3, 3)).unwrap();
+        assert!(third.peers.is_empty());
+
+        // A restart brings a new key at the same address. A reconnect repeats the key.
+        let mut moved = keyed(2, 4);
+        moved.public_network_addr = "198.51.100.2:2".into();
+        for node in [keyed(2, 4), keyed(2, 4), moved] {
+            let second = nodes.register(node.clone()).unwrap();
+            assert_eq!(queued(&mut first), known(node.clone()));
+            assert_eq!(queued(&mut third), known(node));
+            nodes.leave(&second.key);
+        }
+    }
+
+    #[test]
+    fn an_older_node_gets_and_causes_no_tunnel_fields() {
+        let mut nodes = registry();
+        let mut first = nodes.register(keyed(1, 1)).unwrap();
+        let mut old = nodes.register(node(2)).unwrap();
+        let third = nodes.register(keyed(3, 3)).unwrap();
+        assert_eq!(queued(&mut first), address(node(2), None));
+        assert_eq!(queued(&mut old), address(node(3), None));
+        for session in [old, third] {
+            assert!(matches!(
+                session.peers[..],
+                [ControllerToDataplane::AddNode { tunnel: None, .. }]
+            ));
+        }
+    }
+
+    #[test]
+    fn a_key_or_address_of_another_connected_node_is_refused_until_that_node_leaves() {
+        let mut nodes = registry();
+        let refusal = |nodes: &Registry, node| nodes.conflict(&node, &HashMap::new());
+        let first = nodes.register(keyed(1, 1)).unwrap();
+        assert!(refusal(&nodes, keyed(2, 1)).unwrap().contains("node_key"));
+        assert_eq!(refusal(&nodes, keyed(2, 2)), None);
+        nodes.leave(&first.key);
+        assert_eq!(refusal(&nodes, keyed(2, 1)), None);
+
+        // The virtual address of node 129 is the user-space address of node 1.
+        nodes.bases = [[10, 0, 0, 0].into(), [10, 0, 0, 128].into()];
+        nodes.register(keyed(1, 1)).unwrap();
+        for (id, reason) in [(129, "same address"), (65_536, "net_mask")] {
+            assert!(refusal(&nodes, keyed(id, 2)).unwrap().contains(reason));
         }
     }
 

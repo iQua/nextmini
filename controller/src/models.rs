@@ -1,12 +1,16 @@
 /// Defines database models.
 use sqlx::FromRow;
 
-#[derive(FromRow, Debug)]
+use crate::tailnet::keys::NodeKey;
+
+#[derive(Clone, Debug)]
 pub struct Node {
     pub id: i32,
     pub private_network_name: Option<String>,
     pub private_network_addr: String,
     pub public_network_addr: String,
+    /// Never saved: a node makes a new key at every start. Older nodes send none.
+    pub node_key: Option<NodeKey>,
 }
 
 #[derive(Clone, Debug)]

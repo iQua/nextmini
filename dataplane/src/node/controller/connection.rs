@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode
 use tokio_tungstenite::{WebSocketStream, client_async};
 use tokio_util::either::Either;
 use tracing::{info, warn};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::node::config::{LocalConfig, QuicIdentity};
 use crate::node::controller::tls;
@@ -30,14 +31,31 @@ pub(super) enum Event {
     Message(ControllerToDataplane),
 }
 
+/// Made once per start of the node, so that a reconnect registers with the same keys.
+#[derive(Default)]
+struct PublicKeys {
+    tls: Vec<u8>,
+    node: String,
+}
+
+/// No link uses the secret yet, so it ends here. It comes straight from the kernel: namespace
+/// children are forked and could otherwise repeat the random state of their parent.
+fn node_key() -> String {
+    let public = PublicKey::from(&StaticSecret::random());
+    format!("nodekey:{}", hex::encode(public))
+}
+
 pub(super) async fn start(
     mut config: LocalConfig,
     outgoing: mpsc::UnboundedReceiver<DataplaneToController>,
 ) -> Result<(LocalConfig, mpsc::UnboundedReceiver<Event>), String> {
     // The controller selects the link protocol in its reply.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
-    let tls_key = key.public_key_raw().to_vec();
-    let (socket, frame) = connect(&config, &tls_key, None).await?;
+    let keys = PublicKeys {
+        tls: key.public_key_raw().to_vec(),
+        node: node_key(),
+    };
+    let (socket, frame) = connect(&config, &keys, None).await?;
     let (original, chain) = startup_reply(&frame)?;
     validate_subnet(&original)?;
     config.update(Ok(frame))?;
@@ -54,7 +72,7 @@ pub(super) async fn start(
     let connection = Connection {
         config: config.clone(),
         original,
-        tls_key,
+        keys,
         outgoing,
         state,
         outbox: Outbox::default(),
@@ -176,7 +194,7 @@ async fn open(config: &LocalConfig) -> Result<Socket, String> {
         })
 }
 
-async fn attempt(config: &LocalConfig, tls_key: &[u8]) -> Result<(Socket, Message), String> {
+async fn attempt(config: &LocalConfig, keys: &PublicKeys) -> Result<(Socket, Message), String> {
     let connect_timeout = Duration::from_millis(config.controller_connect_timeout_ms.max(1));
     let mut socket = timeout(connect_timeout, open(config))
         .await
@@ -192,8 +210,9 @@ async fn attempt(config: &LocalConfig, tls_key: &[u8]) -> Result<(Socket, Messag
             config.public_network_addr, config.public_network_port
         ),
         node_id: Some(config.node_id),
-        tls_key: tls_key.to_vec(),
+        tls_key: keys.tls.clone(),
         invite: config.invite.as_ref().map(|invite| invite.proof.clone()),
+        node_key: Some(keys.node.clone()),
     };
     let bytes = rmp_serde::to_vec(&startup).map_err(|e| e.to_string())?;
     let reply = timeout(FRAME_TIMEOUT, async {
@@ -213,13 +232,13 @@ fn jitter() -> Duration {
 
 async fn connect(
     config: &LocalConfig,
-    tls_key: &[u8],
+    keys: &PublicKeys,
     original: Option<&ControllerToDataplane>,
 ) -> Result<(Socket, Message), String> {
     let node_id = config.node_id;
     let mut previous_reason = None;
     loop {
-        let reason = match attempt(config, tls_key).await {
+        let reason = match attempt(config, keys).await {
             Ok((_, Message::Close(Some(frame)))) => {
                 if original.is_none() && frame.code == CloseCode::Policy {
                     return Err(frame.reason.to_string());
@@ -255,7 +274,7 @@ async fn connect(
 struct Connection {
     config: LocalConfig,
     original: ControllerToDataplane,
-    tls_key: Vec<u8>,
+    keys: PublicKeys,
     outgoing: mpsc::UnboundedReceiver<DataplaneToController>,
     state: mpsc::UnboundedSender<Event>,
     outbox: Outbox,
@@ -274,7 +293,7 @@ impl Connection {
             self.outbox.sent = 0;
             let reconnect = async {
                 sleep(jitter()).await;
-                connect(&self.config, &self.tls_key, Some(&self.original)).await
+                connect(&self.config, &self.keys, Some(&self.original)).await
             };
             tokio::pin!(reconnect);
             loop {
@@ -467,7 +486,7 @@ mod session_tests {
         let mut node = Connection {
             config: LocalConfig::default(),
             original: ControllerToDataplane::TopologyReady,
-            tls_key: vec![],
+            keys: PublicKeys::default(),
             outgoing,
             state,
             outbox: Outbox::default(),
@@ -582,8 +601,9 @@ mod invite_tests {
             ws.close(None).await.unwrap();
             true
         };
+        let keys = PublicKeys::default();
         let (result, sent) = timeout(Duration::from_secs(5), async {
-            tokio::join!(attempt(&config, &[4; 65]), server)
+            tokio::join!(attempt(&config, &keys), server)
         })
         .await
         .unwrap();
@@ -607,7 +627,8 @@ mod invite_tests {
             invite: Some(Invite::try_from(format!("nminvite-{part}-{part}")).unwrap()),
             ..LocalConfig::default()
         };
-        let (result, server) = tokio::join!(attempt(&config, &[4; 65]), async {
+        let keys = PublicKeys::default();
+        let (result, server) = tokio::join!(attempt(&config, &keys), async {
             tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await
         });
         assert!(server.is_err());

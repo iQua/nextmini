@@ -44,7 +44,7 @@ resolver = "3"
 rg -n -A 60 'pub enum DataplaneToController' messages/src/lib.rs
 ```
 
-The first message from a node is `StartUp`. It names the node, gives its addresses and carries its public key and, if the controller requires one, the proof made from its invite.
+The first message from a node is `StartUp`. It names the node, gives its addresses and carries its public TLS key, the proof made from its invite if the controller requires one, and its public `node_key`. The node makes the `node_key` pair in memory at every start and repeats the public key when it reconnects. No link protocol uses these keys yet, so the node discards the secret at once.
 
 ```rust
 StartUp {
@@ -54,6 +54,7 @@ StartUp {
     node_id: Option<usize>,
     tls_key: Vec<u8>,
     invite: Option<InviteProof>,
+    node_key: Option<String>,
 },
 ```
 
@@ -103,7 +104,7 @@ rg -n -A 65 'pub enum ControllerToDataplane' messages/src/lib.rs
 | Messages | Purpose |
 | --- | --- |
 | `StartUp` | The reply to the node's `StartUp`, with its number, the address bases, the link protocol, the scheduler, the node's own settings, the max port and the QUIC certificates. |
-| `AddNode`, `AddNodeAddress` | A neighbor to dial, or the address of a node that need not be dialed now. |
+| `AddNode`, `AddNodeAddress` | A neighbor to dial, or the address of a node that need not be dialed now. Both carry the other node's `node_key`, virtual address and user-space address if both nodes sent a key. |
 | `InstallRoutes`, `SetLinkRate`, `AddFlows` | The routing table, link rates and flows for this node. |
 | `TopologyReady` | Every expected node has reported ready. |
 | `GroupCreated`, `InstallGroupDirectory`, `InstallGroupRoutes` | The reply to a new group, the addresses of all groups and the trees of one group. |
@@ -146,7 +147,9 @@ The first binary frame must be a `StartUp` with a node ID and a P-256 public key
 invite proof. The controller checks the proof before the node ID or the database. In
 `controller/src/nodes.rs`, the registry reserves that ID while PostgreSQL
 saves the address. A second registration for the same ID receives a policy
-close with the reason. Other nodes can still join, leave and receive updates.
+close with the reason. So does a node whose `node_key` is malformed, of low order or
+in use by another node, or whose addresses overlap those of another node.
+Other nodes can still join, leave and receive updates.
 
 The registry keeps a bounded queue per node. A failed `try_send` removes
 that session so the node can reconnect and get fresh state. A late disconnect
@@ -172,6 +175,9 @@ fn leave(&mut self, key: &Key) {
 The registry returns the peers already connected and queues the new address
 for those peers in the same turn. For a pair of neighbors the later join
 receives `AddNode` and dials. The earlier join receives `AddNodeAddress`.
+A node that restarted is announced with a new `node_key`, which replaces the
+old one even if the address stayed the same. After a mere reconnect the key is
+the same.
 When the max port is enabled, other peers also learn each other's addresses.
 
 For QUIC, the controller signs the node certificate after registration. The connection task sends `StartUp` before any other message. It calls

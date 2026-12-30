@@ -231,6 +231,7 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         public_network_addr,
         tls_key,
         invite,
+        node_key,
     }) = request
     else {
         return refuse(socket, deadline, unreadable.into()).await;
@@ -260,15 +261,23 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         let reason = "Expected an uncompressed P-256 public key".into();
         return refuse(socket, deadline, reason).await;
     };
+    let node_key = match node_key.as_deref().map(nodes::parse_node_key) {
+        Some(None) => {
+            let reason = "Expected node_key as a usable X25519 key in lowercase hex".into();
+            return refuse(socket, deadline, reason).await;
+        }
+        key => key.flatten(),
+    };
     let node = Node {
         id: i32::try_from(node_id)?,
         private_network_name: normalize_private_network_name(&private_network_name),
         private_network_addr,
         public_network_addr,
+        node_key,
     };
-    let Some(mut session) = timeout_at(deadline, context.nodes.join(node)).await?? else {
-        let reason = format!("node ID {node_id} is already in use");
-        return refuse(socket, deadline, reason).await;
+    let mut session = match timeout_at(deadline, context.nodes.join(node)).await?? {
+        Ok(session) => session,
+        Err(reason) => return refuse(socket, deadline, reason).await,
     };
 
     // Nodes wait for our StartUp before sending reports, so no report is buffered
@@ -1065,6 +1074,7 @@ mod tests {
                 public_network_addr: String::new(),
                 tls_key: key.public_key_raw().to_vec(),
                 invite: invite.clone(),
+                node_key: None,
             };
             if let Some(secret) = invite {
                 assert!(!format!("{request:?}").contains(&secret.0));
@@ -1089,7 +1099,8 @@ mod tests {
         address: &str,
     ) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        register(context, node_id, address, key.public_key_raw().to_vec()).await
+        let key = key.public_key_raw().to_vec();
+        register(context, node_id, address, key, None).await
     }
 
     async fn register(
@@ -1097,6 +1108,7 @@ mod tests {
         node_id: usize,
         address: &str,
         key: Vec<u8>,
+        node_key: Option<String>,
     ) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
         let mut node = open(context).await;
         let request = DataplaneToController::StartUp {
@@ -1106,6 +1118,7 @@ mod tests {
             node_id: Some(node_id),
             tls_key: key,
             invite: None,
+            node_key,
         };
         let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
         node.send(request).await.unwrap();
@@ -1113,17 +1126,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_an_invalid_tls_key_before_saving_the_node() {
+    async fn refuses_an_invalid_key_before_saving_the_node() {
         let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
             .port(database.local_addr().unwrap().port());
         let context = context(PgPoolOptions::new().connect_lazy_with(options));
-        for bytes in [vec![4; 64], vec![4; 66], vec![0; 65]] {
-            let mut node = register(&context, 1, "", bytes).await;
+        let tls = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let tls = tls.public_key_raw().to_vec();
+        let tls_keys = [vec![4; 64], vec![4; 66], vec![0; 65]].map(|key| (key, None, "P-256"));
+        let node_keys = [
+            "4b".repeat(31),
+            "4B".repeat(32),
+            "ab".repeat(32), // The top bit is set.
+            "00".repeat(32), // This one and the next have a low order.
+            format!("01{}", "00".repeat(31)),
+        ]
+        .map(|digits| (tls.clone(), Some(format!("nodekey:{digits}")), "node_key"));
+        for (tls_key, node_key, reason) in tls_keys.into_iter().chain(node_keys) {
+            let mut node = register(&context, 1, "", tls_key, node_key.clone()).await;
             tokio::select! {
-                _ = database.accept() => panic!("invalid key reached database"),
-                reply = node.next() => assert!(matches!(reply, Some(Ok(Message::Close(Some(frame)))) if frame.reason.contains("P-256"))),
+                _ = database.accept() => panic!("invalid key reached database: {node_key:?}"),
+                reply = node.next() => assert!(matches!(reply, Some(Ok(Message::Close(Some(frame)))) if frame.reason.contains(reason))),
             }
         }
     }
@@ -1207,24 +1231,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_node_with_the_same_id_is_turned_away_with_the_reason() {
-        // Even the address write in flight reserves the ID. Other nodes must
+    async fn a_second_node_with_the_same_id_or_key_is_turned_away_with_the_reason() {
+        // Even the address write in flight reserves the ID and key. Other nodes must
         // not see this connection until that write succeeds.
         let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
             .port(database.local_addr().unwrap().port());
         let context = context(PgPoolOptions::new().connect_lazy_with(options));
-        let _first = join(&context, 3, "127.0.0.1:1").await;
+        let tls = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let tls = tls.public_key_raw().to_vec();
+        let key = Some(format!("nodekey:{}", "4b".repeat(32)));
+        let _first = register(&context, 3, "127.0.0.1:1", tls.clone(), key.clone()).await;
         let (_pending, _) = database.accept().await.unwrap();
-        let mut second = join(&context, 3, "127.0.0.1:2").await;
-        let reply = tokio::time::timeout(Duration::from_secs(5), second.next())
-            .await
-            .expect("the second node waits forever");
-        let Some(Ok(Message::Close(Some(refusal)))) = reply else {
-            panic!("{reply:?}");
-        };
-        assert_eq!(refusal.reason.as_str(), "node ID 3 is already in use");
+        for (id, reason) in [
+            (3, "node ID 3 is already in use"),
+            (4, "node 4 sent the node_key of node 3"),
+        ] {
+            let mut second = register(&context, id, "127.0.0.1:2", tls.clone(), key.clone()).await;
+            let reply = tokio::time::timeout(Duration::from_secs(5), second.next())
+                .await
+                .expect("the second node waits forever");
+            let Some(Ok(Message::Close(Some(refusal)))) = reply else {
+                panic!("{reply:?}");
+            };
+            assert_eq!(refusal.reason.as_str(), reason);
+        }
     }
 
     #[cfg(feature = "postgres-tests")]
@@ -1405,6 +1437,7 @@ mod tests {
                 if let Ok(ControllerToDataplane::AddNodeAddress {
                     remote_node_id,
                     remote_addr,
+                    ..
                 }) = rmp_serde::from_slice(&message.into_data())
                 {
                     return (remote_node_id, remote_addr);
@@ -1509,6 +1542,7 @@ mod tests {
                 vec![AddNode {
                     remote_node_id: 2,
                     remote_addr: "192.0.2.2:2".into(),
+                    tunnel: None,
                 }],
                 true,
             )

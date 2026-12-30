@@ -25,17 +25,23 @@ fn config(listener: &TcpListener) -> LocalConfig {
 }
 
 async fn accept(listener: &TcpListener) -> Socket {
+    accept_keyed(listener).await.0
+}
+
+/// Also returns the `node_key` that the node registers with.
+async fn accept_keyed(listener: &TcpListener) -> (Socket, String) {
     timeout(Duration::from_secs(5), async {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(tcp).await.unwrap();
-        assert!(matches!(
-            receive(&mut socket).await,
-            Up::StartUp {
-                node_id: Some(1),
-                ..
-            }
-        ));
-        socket
+        let Up::StartUp {
+            node_id: Some(1),
+            node_key: Some(key),
+            ..
+        } = receive(&mut socket).await
+        else {
+            panic!("expected StartUp of node 1 with a node_key");
+        };
+        (socket, key)
     })
     .await
     .expect("node did not register")
@@ -107,6 +113,7 @@ async fn an_unparseable_quic_address_leaves_the_controller_connection_alive() {
         Down::AddNode {
             remote_node_id: 2,
             remote_addr: "bad address".into(),
+            tunnel: None,
         },
     )
     .await;
@@ -145,6 +152,43 @@ async fn reconnect_ignores_reissued_certificates_but_requires_the_same_signer() 
     let mut next = accept(&listener).await;
     send(&mut next, issue(&signer)).await;
     install(&mut next).await;
+}
+
+#[tokio::test]
+async fn a_node_keeps_its_key_across_reconnects_and_makes_a_new_one_at_the_next_start() {
+    let mut starts = Vec::new();
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (node, (socket, key)) =
+            tokio::join!(ControllerInterfaceHandle::new(config(&listener)), async {
+                let (mut socket, key) = accept_keyed(&listener).await;
+                reply(&mut socket, 0).await;
+                (socket, key)
+            });
+        let _node = node.unwrap();
+        drop(socket);
+        let (mut next, again) = accept_keyed(&listener).await;
+        assert_eq!(again, key);
+        // A neighbor's key does not disturb a link that has no use for it.
+        reply(&mut next, 0).await;
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let add = Down::AddNode {
+            remote_node_id: 2,
+            remote_addr: peer.local_addr().unwrap().to_string(),
+            tunnel: Some(nextmini_messages::TunnelPeer {
+                node_key: key.clone(),
+                virtual_addr: Ipv4Addr::new(10, 0, 0, 2),
+                user_space_addr: Ipv4Addr::new(10, 1, 0, 2),
+            }),
+        };
+        send(&mut next, add).await;
+        let _link = expect_dial(&peer, TransportScope::Default).await;
+        starts.push(key);
+    }
+    assert_ne!(starts[0], starts[1]);
+    let hex = starts[0].strip_prefix("nodekey:").unwrap();
+    assert_eq!(hex::decode(hex).unwrap().len(), 32);
+    assert_eq!(hex, hex.to_lowercase());
 }
 
 async fn start() -> (TcpListener, Socket, ControllerInterfaceHandle) {
@@ -310,6 +354,7 @@ async fn a_peer_known_when_topology_was_ready_is_not_dialed_after_reconnecting()
         Down::AddNodeAddress {
             remote_node_id: 2,
             remote_addr: addr.clone(),
+            tunnel: None,
         },
     )
     .await;
@@ -322,6 +367,7 @@ async fn a_peer_known_when_topology_was_ready_is_not_dialed_after_reconnecting()
         Down::AddNode {
             remote_node_id: 2,
             remote_addr: addr,
+            tunnel: None,
         },
     )
     .await;
@@ -567,6 +613,7 @@ async fn a_peer_address_learned_before_readiness_still_needs_a_dial_after_reconn
         Down::AddNodeAddress {
             remote_node_id: 2,
             remote_addr: remote_addr.clone(),
+            tunnel: None,
         },
     )
     .await;
@@ -581,6 +628,7 @@ async fn a_peer_address_learned_before_readiness_still_needs_a_dial_after_reconn
         Down::AddNode {
             remote_node_id: 2,
             remote_addr,
+            tunnel: None,
         },
     )
     .await;
@@ -596,6 +644,7 @@ async fn a_peer_at_a_new_address_after_reconnect_gets_default_and_tree_links() {
     let add = |peer: &TcpListener| Down::AddNode {
         remote_node_id: 2,
         remote_addr: peer.local_addr().unwrap().to_string(),
+        tunnel: None,
     };
     send(&mut socket, add(&before)).await;
     send(&mut socket, tree_to_peer()).await;
@@ -624,6 +673,7 @@ async fn an_equal_group_snapshot_dials_a_tree_link_when_the_address_arrived_late
         Down::AddNodeAddress {
             remote_node_id: 2,
             remote_addr: peer.local_addr().unwrap().to_string(),
+            tunnel: None,
         },
     )
     .await;
