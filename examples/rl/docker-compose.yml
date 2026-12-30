@@ -64,7 +64,7 @@ services:
         condition: service_started
     volumes:
       - ../../:/workspace:cached
-      - ./output:/workspace/examples/rl/output
+      - ./output:/workspace/output
     working_dir: /workspace
     environment:
       RUST_LOG: "${RUST_LOG:-info}"
