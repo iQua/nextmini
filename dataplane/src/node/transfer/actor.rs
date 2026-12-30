@@ -11,10 +11,25 @@ use super::{Answer, Opening, Record, Upstream, report};
 
 const MAX_PENDING: usize = 1024;
 
+trait Sink: Send {
+    fn prepare(&mut self, total: u64) -> io::Result<()>;
+    fn writer(&mut self) -> &mut (dyn AsyncWrite + Unpin + Send);
+}
+
+impl<W: AsyncWrite + Unpin + Send> Sink for (W, fn(&mut W, u64) -> io::Result<()>) {
+    fn prepare(&mut self, total: u64) -> io::Result<()> {
+        (self.1)(&mut self.0, total)
+    }
+
+    fn writer(&mut self) -> &mut (dyn AsyncWrite + Unpin + Send) {
+        &mut self.0
+    }
+}
+
 pub(super) struct Registration {
     // Python learns the length from the opening. A synthetic flow knows it in advance.
     total: u64,
-    sink: Box<dyn AsyncWrite + Unpin + Send>,
+    sink: Box<dyn Sink>,
     end: oneshot::Sender<io::Result<u64>>,
 }
 
@@ -125,13 +140,23 @@ impl Actor {
         total: u64,
         sink: impl AsyncWrite + Unpin + Send + 'static,
     ) -> io::Result<oneshot::Receiver<io::Result<u64>>> {
+        self.register_with(key, total, sink, |_, _| Ok(())).await
+    }
+
+    pub async fn register_with<W: AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        key: u64,
+        total: u64,
+        sink: W,
+        prepare: fn(&mut W, u64) -> io::Result<()>,
+    ) -> io::Result<oneshot::Receiver<io::Result<u64>>> {
         let (end, outcome) = oneshot::channel();
         self.requests
             .send(Request::Register(
                 key,
                 Registration {
                     total,
-                    sink: Box::new(sink),
+                    sink: Box::new((sink, prepare)),
                     end,
                 },
             ))
@@ -194,7 +219,7 @@ impl Actor {
         tokio::pin!(first);
         let (local, result) = tokio::select! {
             matched = &mut offered => {
-                let Ok(local) = matched else {
+                let Some(local) = matched.ok().and_then(|reg| reg.prepare(open.total)) else {
                     if relay { return Ok((None, first.await?)); }
                     return Err(ErrorKind::ConnectionRefused.into());
                 };
@@ -246,6 +271,15 @@ pub(super) async fn run_or_cancel<T>(
 }
 
 impl Registration {
+    // Only a matched receiver reserves memory, once for all its trees, before Ready.
+    fn prepare(mut self, total: u64) -> Option<Self> {
+        if let Err(error) = self.sink.prepare(total) {
+            let _ = self.end.send(Err(error));
+            return None;
+        }
+        Some(self)
+    }
+
     pub(super) async fn write(
         &mut self,
         up: &mut Upstream,
@@ -254,7 +288,7 @@ impl Registration {
         relay: bool,
         silence: std::time::Duration,
     ) -> io::Result<()> {
-        let sink = &mut self.sink;
+        let sink = self.sink.writer();
         let consume = async {
             let mut rest = record.bytes.as_ref();
             while !rest.is_empty() {

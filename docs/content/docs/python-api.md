@@ -207,7 +207,7 @@ Register with `receive_data(group_id, source_node_id)` or `await receive_data_as
 
 On the sender, `lossless_wait` and `lossless_wait_async` return `True` only when every named receiver confirms delivery. After the wait, `lossless_receivers(session_id)` lists the confirmed node IDs in ascending order, even if the wait returned `False`. After `ready_grace_ms` (15 seconds by default), the sender continues with the receivers that are ready. If none are ready, it fails. A late registration waits for the next matching transfer.
 
-On a receiver, the wait returns `True` when the local transfer completes. A local allocation or write error raises `RuntimeError`. Either endpoint returns `False` for an abort, an unknown ID or an expired `timeout_ms`. There is no timeout by default. A timeout cancels the transfer. A file may contain partial data.
+An in-memory receiver reserves address space for the full object when the opening matches its registration. It fills the buffer as blocks arrive. On a receiver, the wait returns `True` when the local transfer completes. A failed reservation or write raises `RuntimeError`. Either endpoint returns `False` for an abort, an unknown ID or an expired `timeout_ms`. There is no timeout by default. A timeout cancels the transfer. A file may contain partial data.
 
 Once a receive ends, `get_data_buffer` returns the available bytes even after failure. It raises `RuntimeError` while running and consumes the buffer unless you pass `consume=False`. Consuming a buffer removes its ID. The registry keeps every result until you wait for it. After a wait it keeps unconsumed buffers and the 1,024 most recent results without a buffer.
 

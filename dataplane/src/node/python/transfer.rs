@@ -194,7 +194,7 @@ pub async fn receive(
             data: Vec::new(),
             offset: 0,
         };
-        actor.register(key, 0, sink).await
+        actor.register_with(key, 0, sink, Capture::reserve).await
     };
     let mut end = end.map_err(|e| e.to_string())?;
     let sweep = actor.sweep();
@@ -229,6 +229,22 @@ struct Capture {
     tx: mpsc::Sender<(Bytes, Duration)>,
 }
 
+impl Capture {
+    fn reserve(&mut self, total: u64) -> io::Result<()> {
+        if self.expected.is_none() {
+            let size = usize::try_from(total).map_err(io::Error::other)?;
+            // A missed admission can return this empty sink for a different opening.
+            if self.data.capacity() != size {
+                self.data = Vec::new();
+                self.data.try_reserve_exact(size).map_err(|error| {
+                    io::Error::other(format!("could not reserve {total} bytes: {error}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         let elapsed = self.start.map_or(Duration::ZERO, |t| t.elapsed());
@@ -254,7 +270,6 @@ impl AsyncWrite for Capture {
                 return Poll::Ready(Err(io::Error::other("synthetic payload mismatch")));
             }
         } else {
-            self.data.try_reserve(buf.len()).map_err(io::Error::other)?;
             self.data.extend_from_slice(buf);
         }
         self.offset += buf.len() as u64;

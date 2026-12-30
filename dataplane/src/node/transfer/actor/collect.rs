@@ -77,7 +77,10 @@ pub(super) async fn run(
         tokio::select! {
             biased;
             result = &mut offered => match result {
-                Ok(reg) => break reg,
+                Ok(reg) => {
+                    let Some(reg) = reg.prepare(open.total) else { return };
+                    break reg;
+                }
                 Err(_) => return,
             },
             input = rx.recv() => match input {
@@ -98,6 +101,7 @@ pub(super) async fn run(
     let mut round = 0;
     let mut missing = Vec::new();
     let work = async {
+        let sink = reg.sink.writer();
         for (path, _) in &paths {
             if let Some(tx) = path.upgrade() {
                 let _ = report(&tx, Answer::Ready(node));
@@ -151,7 +155,7 @@ pub(super) async fn run(
                 blocks.remove(&next);
                 let mut rest = bytes.as_ref();
                 while !rest.is_empty() {
-                    let n = timeout(silence, reg.sink.write(rest)).await??;
+                    let n = timeout(silence, sink.write(rest)).await??;
                     if n == 0 {
                         return Err(ErrorKind::WriteZero.into());
                     }
@@ -160,7 +164,7 @@ pub(super) async fn run(
                 next += 1;
             }
             if next == open.blocks() {
-                return timeout(silence, reg.sink.flush()).await?;
+                return timeout(silence, sink.flush()).await?;
             }
         }
         Err(ErrorKind::UnexpectedEof.into())
