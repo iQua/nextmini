@@ -221,6 +221,7 @@ impl ControllerToDataplaneReceiver {
             ControllerToDataplane::AddNode {
                 remote_node_id,
                 remote_addr,
+                ..
             } => {
                 self.set_node_address(remote_node_id, remote_addr.clone())
                     .await;
@@ -231,6 +232,7 @@ impl ControllerToDataplaneReceiver {
             ControllerToDataplane::AddNodeAddress {
                 remote_node_id,
                 remote_addr,
+                ..
             } => self.set_node_address(remote_node_id, remote_addr).await,
 
             ControllerToDataplane::SetLinkRate { node_id, spec } => {
@@ -1131,6 +1133,7 @@ mod tests {
             .process_control_msg(ControllerToDataplane::AddNodeAddress {
                 remote_node_id: 2,
                 remote_addr: peer.local_addr().unwrap().to_string(),
+                tunnel: None,
             })
             .await;
         receiver.process_control_msg(group_update(2)).await;
@@ -1165,6 +1168,7 @@ mod tests {
         let address = |peer: &TcpListener| ControllerToDataplane::AddNodeAddress {
             remote_node_id: 2,
             remote_addr: peer.local_addr().unwrap().to_string(),
+            tunnel: None,
         };
         receiver.process_control_msg(address(&before)).await;
         receiver.process_control_msg(group_update(2)).await;
@@ -1260,11 +1264,13 @@ mod tests {
         let add = |listener: &TcpListener| ControllerToDataplane::AddNode {
             remote_node_id: 2,
             remote_addr: listener.local_addr().unwrap().to_string(),
+            tunnel: None,
         };
         receiver
             .process_control_msg(ControllerToDataplane::AddNodeAddress {
                 remote_node_id: 2,
                 remote_addr: first.local_addr().unwrap().to_string(),
+                tunnel: None,
             })
             .await;
         receiver.process_control_msg(add(&first)).await;
@@ -1513,11 +1519,13 @@ mod tests {
                 ControllerToDataplane::AddNode {
                     remote_node_id: 2,
                     remote_addr: link_addr.clone(),
+                    tunnel: None,
                 }
             } else {
                 ControllerToDataplane::AddNodeAddress {
                     remote_node_id: 2,
                     remote_addr: link_addr.clone(),
+                    tunnel: None,
                 }
             };
             let route = nextmini_messages::RoutingTableEntry {

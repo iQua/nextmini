@@ -117,6 +117,20 @@ impl fmt::Debug for InviteProof {
     }
 }
 
+/// What a WireGuard link needs to know about the node at its other end. A different key for a
+/// known node ID means that the node restarted: it replaces the neighbor, even at the same address.
+/// The same key again only refreshes the address.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelPeer {
+    /// `nodekey:` and 64 lowercase hex digits.
+    pub node_key: String,
+    /// This and `user_space_addr` are the only source addresses to accept from the node.
+    #[serde(with = "ip_ser")]
+    pub virtual_addr: Ipv4Addr,
+    #[serde(with = "ip_ser")]
+    pub user_space_addr: Ipv4Addr,
+}
+
 /// Types of messages used to communicate from the dataplane to the controller.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type")]
@@ -128,6 +142,10 @@ pub enum DataplaneToController {
         node_id: Option<usize>,
         tls_key: Vec<u8>,
         invite: Option<InviteProof>,
+        /// The public X25519 key of this start of the node. Messages are encoded as arrays, so
+        /// an optional field must be the last one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_key: Option<String>,
     },
     Metrics {
         metrics: Vec<Metric>,
@@ -494,11 +512,17 @@ pub enum ControllerToDataplane {
     AddNode {
         remote_node_id: usize,
         remote_addr: String,
+        /// Only for a receiver that sent its own `node_key`. Older nodes refuse the extra field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tunnel: Option<TunnelPeer>,
     },
     /// The address that `AddNode` would carry, for a node that this one need not connect to now.
     AddNodeAddress {
         remote_node_id: usize,
         remote_addr: String,
+        /// Only for a receiver that sent its own `node_key`. Older nodes refuse the extra field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tunnel: Option<TunnelPeer>,
     },
     InstallRoutes {
         routes: Vec<RoutingTableEntry>,
@@ -551,7 +575,42 @@ pub struct RoutingTableEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataplaneToController, Metric};
+    use super::{ControllerToDataplane, DataplaneToController, Metric, TunnelPeer};
+
+    #[test]
+    fn messages_without_keys_keep_their_old_bytes_and_only_new_nodes_accept_a_peer_key() {
+        use serde::{Deserialize, Serialize};
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        #[serde(tag = "type")]
+        enum Old {
+            AddNode {
+                remote_node_id: usize,
+                remote_addr: String,
+            },
+        }
+        let add = |tunnel| ControllerToDataplane::AddNode {
+            remote_node_id: 2,
+            remote_addr: "192.0.2.2:1".into(),
+            tunnel,
+        };
+        let old = rmp_serde::to_vec(&Old::AddNode {
+            remote_node_id: 2,
+            remote_addr: "192.0.2.2:1".into(),
+        })
+        .unwrap();
+        assert_eq!(rmp_serde::to_vec(&add(None)).unwrap(), old);
+        let decode = |bytes: &[u8]| rmp_serde::from_slice::<ControllerToDataplane>(bytes);
+        assert_eq!(decode(&old).unwrap(), add(None));
+
+        let keyed = add(Some(TunnelPeer {
+            node_key: format!("nodekey:{}", "ab".repeat(32)),
+            virtual_addr: [10, 0, 0, 2].into(),
+            user_space_addr: [192, 168, 0, 2].into(),
+        }));
+        let bytes = rmp_serde::to_vec(&keyed).unwrap();
+        assert_eq!(decode(&bytes).unwrap(), keyed);
+        assert!(rmp_serde::from_slice::<Old>(&bytes).is_err());
+    }
 
     #[test]
     fn metric_timestamp_stays_an_rfc3339_string_on_the_wire() {

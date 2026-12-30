@@ -58,6 +58,7 @@ async fn node_fails_to_start_when_the_startup_reply_is_not_the_first_message() {
         let first = ControllerToDataplane::AddNodeAddress {
             remote_node_id: 2,
             remote_addr: "127.0.0.1:1".into(),
+            tunnel: None,
         };
         let first = Message::binary(rmp_serde::to_vec(&first).unwrap());
         socket.send(first).await.unwrap();

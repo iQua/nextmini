@@ -10,6 +10,25 @@ pub(crate) async fn apply_schema(conn: &mut PgConnection) -> AnyResult<()> {
     Ok(())
 }
 
+/// Only TCP links carry probes. Failing the insert tells the requester at once, while a
+/// dropped probe looks like a slow one. `apply_schema` restores the normal trigger.
+pub(super) async fn refuse_probes(conn: &mut PgConnection) -> AnyResult<()> {
+    sqlx::query(
+        r#"
+CREATE OR REPLACE FUNCTION notify_probe_request_function()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'Probes work only on TCP links. Set protocol = "tcp" in the controller configuration.'
+        USING ERRCODE = 'feature_not_supported';
+END;
+$$ LANGUAGE plpgsql
+"#,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Called only on an explicit reset, within the startup transaction.
 pub(super) async fn reset_db(conn: &mut PgConnection) -> AnyResult<()> {
     warn!("Resetting controller database - dropping tables and reapplying schema...");
