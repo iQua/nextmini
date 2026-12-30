@@ -193,7 +193,7 @@ pub(crate) async fn source<R, W>(
 ) -> io::Result<Outcome>
 where
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: link::Output,
 {
     options.check(open)?;
     if receivers.is_empty() || receivers.len() > MAX_RECEIVERS {
@@ -409,7 +409,7 @@ pub(crate) async fn forward<R, W>(
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: link::Output,
 {
     options.check(open)?;
     // One read takes several records from a TCP socket. QUIC has its own

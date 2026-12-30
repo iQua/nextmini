@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use nextmini_messages::TokenBucketSpec;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{Answer, MAX_RECEIVERS, Opening, Options, Record, grant_size, report};
+use super::{
+    Answer, MAX_RECEIVERS, Opening, Options, PLAIN_BLOCK, Record, grant_size, link, report,
+};
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::scheduler::token_bucket::TokenBucket;
 
@@ -67,10 +69,7 @@ impl Hop {
     fn start(
         slot: usize,
         target: Peer,
-        (mut read, mut write): (
-            impl AsyncRead + Unpin + Send + 'static,
-            impl AsyncWrite + Unpin + Send + 'static,
-        ),
+        (mut read, mut write): (impl AsyncRead + Unpin + Send + 'static, impl link::Output),
         open: Opening,
         opts: Options,
         events: mpsc::Sender<Event>,
@@ -107,6 +106,7 @@ impl Hop {
                     write.flush().await?;
                 }
                 let limit = if opts.quic { open.flight() } else { u64::MAX };
+                let owned = !open.striped() && open.block_size as usize >= PLAIN_BLOCK;
                 let mut read = 0;
                 let mut pacing = target.pacing.map(TokenBucket::new);
                 // Never combine grants or save up records for a later burst.
@@ -154,8 +154,20 @@ impl Hop {
                             if offset == 0 {
                                 write.write_all(&batch[0].prefix()).await?;
                             }
-                            write.write_all(&batch[0].bytes[offset..offset + n]).await?;
+                            let part = offset..offset + n;
+                            if owned && let Some(stream) = write.quic_send() {
+                                stream.send(batch[0].bytes.slice(part)).await?;
+                            } else {
+                                write.write_all(&batch[0].bytes[part]).await?;
+                            }
                             write.flush().await?;
+                        } else if owned && let Some(stream) = write.quic_send() {
+                            // s2n retains each block until acknowledged. Only copy the prefix.
+                            for record in &mut batch {
+                                let prefix = bytes::Bytes::copy_from_slice(&record.prefix());
+                                let data = std::mem::take(&mut record.bytes);
+                                stream.send_vectored(&mut [prefix, data]).await?;
+                            }
                         } else {
                             Record::write_many(&batch, &mut write).await?;
                         }
@@ -243,7 +255,7 @@ impl Tree {
     ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
+        W: link::Output,
     {
         let (tx, events) = mpsc::channel(64);
         let hops = next

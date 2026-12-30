@@ -145,6 +145,21 @@ pub(crate) enum Writer {
     },
 }
 
+pub(crate) trait Output: AsyncWrite + Unpin + Send + 'static {
+    fn quic_send(&mut self) -> Option<&mut SendStream> {
+        None
+    }
+}
+
+impl Output for Writer {
+    fn quic_send(&mut self) -> Option<&mut SendStream> {
+        match self {
+            Self::Quic { write, .. } => Some(write),
+            Self::Tcp(_) => None,
+        }
+    }
+}
+
 impl Writer {
     fn output(&mut self) -> Pin<&mut (dyn AsyncWrite + Unpin)> {
         match self {

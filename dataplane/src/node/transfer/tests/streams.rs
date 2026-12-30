@@ -25,7 +25,7 @@ async fn source<R, W>(
 ) -> io::Result<Outcome>
 where
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: link::Output,
 {
     transfer::source(
         open,
@@ -67,6 +67,10 @@ use crate::node::config::{test_identity, test_signer};
 use crate::node::network::{flow_stream, quic};
 use crate::node::transfer::{self, Link, link};
 use tokio::task::JoinHandle;
+
+impl link::Output for DuplexStream {}
+impl link::Output for OwnedWriteHalf {}
+impl link::Output for tokio::io::BufWriter<DuplexStream> {}
 
 impl Actor {
     pub(crate) async fn receive(
@@ -347,7 +351,7 @@ fn to<T>(id: u32, link: T) -> Vec<(Peer, T)> {
 async fn exchange<R, W>(from: Actor, open: Opening, peer: Peer, (link, mut prev): ((R, W), (R, W)))
 where
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: link::Output,
 {
     let opts = Options::default();
     let end = from.register(open.key, open.total, sink()).await.unwrap();
@@ -429,6 +433,8 @@ async fn batches_ready_records_only_without_pacing_or_link_rate() {
     use std::task::{Context, Poll};
 
     struct Writes(mpsc::UnboundedSender<Vec<usize>>);
+
+    impl link::Output for Writes {}
 
     impl AsyncWrite for Writes {
         fn poll_write(
@@ -618,7 +624,7 @@ async fn forward<R, W>(
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: link::Output,
 {
     let open = Opening::read(&mut prev.0, opts.handshake).await?;
     let next = next
