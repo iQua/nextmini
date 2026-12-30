@@ -5,7 +5,6 @@ use byteorder::{BigEndian, ByteOrder};
 use bytes::{Bytes, BytesMut};
 
 use crate::node::header::Header;
-use crate::node::network::scope::TransportScope;
 use crate::node::{FlowId, flow};
 
 /// Maximum serialized IPv4 packet size supported by the packet envelope.
@@ -64,7 +63,6 @@ impl Deref for PacketBuf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Envelope {
     pub header: Option<Header>,
-    pub scope: TransportScope,
 }
 
 #[derive(Clone, Debug)]
@@ -98,10 +96,7 @@ impl Packet {
         let actual_size = buffer.len().min(packet_size);
         Self {
             flow_id: Self::get_flow_id_from_buf(&buffer),
-            envelope: Envelope {
-                header: None,
-                scope: TransportScope::Default,
-            },
+            envelope: Envelope { header: None },
             packet_size: actual_size,
             buffer: PacketData::Buffer(buffer),
         }
@@ -113,19 +108,14 @@ impl Packet {
             | u128::from(session)
     }
 
-    pub(crate) fn from_link(header: Header, scope: TransportScope, bytes: Bytes) -> Self {
-        let (flow_id, envelope) = Self::link_metadata(header, scope, &bytes);
+    pub(crate) fn from_link(header: Header, bytes: Bytes) -> Self {
+        let (flow_id, envelope) = Self::link_metadata(header, &bytes);
         Self::of_flow(flow_id, envelope, bytes)
     }
 
-    pub(crate) fn link_metadata(
-        header: Header,
-        scope: TransportScope,
-        bytes: &[u8],
-    ) -> (FlowId, Envelope) {
+    pub(crate) fn link_metadata(header: Header, bytes: &[u8]) -> (FlowId, Envelope) {
         let envelope = Envelope {
             header: Some(header),
-            scope,
         };
         (Self::get_flow_id_from_buf(bytes), envelope)
     }
@@ -624,7 +614,6 @@ mod tests {
         let mut packet = Packet::from_vec(vec![0; 40]);
         packet.flow_id = 123;
         packet.envelope.header = Some(crate::node::header::TEST_HEADER);
-        packet.envelope.scope = TransportScope::Tree(5);
         let copy = packet.clone();
         assert_eq!(copy.flow_id, 123);
         assert_eq!(copy.envelope, packet.envelope);

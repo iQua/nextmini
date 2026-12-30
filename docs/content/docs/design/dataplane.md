@@ -22,16 +22,17 @@ A shared TCP or QUIC packet link starts with eight bytes in each direction. A UD
 | Bytes | Value |
 | --- | --- |
 | 0 | `07` |
-| 1 | Version `02` |
-| 2–3 | Zero for the main link or the tree ID plus one |
-| 4 | Zero |
+| 1 | Version `03` |
+| 2–4 | Zero |
 | 5–7 | Sending node ID |
 
-The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version, node ID or tree closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. TCP and UDP trust the ID in the hello. Keep their ports on a trusted network.
+The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version or node ID closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. TCP and UDP trust the ID in the hello. Keep their ports on a trusted network.
 
-On ordinary and tree QUIC links, each end checks that the node ID in the hello matches the peer's certificate. The dialer also checks the ID of the intended neighbor during TLS. The separate QUIC connection for split TCP streams has no link hello. Its dialer checks the next hop and its listener checks membership in the same network.
+On QUIC links, each end checks that the node ID in the hello matches the peer's certificate. The dialer also checks the ID of the intended neighbor during TLS. The separate QUIC connection for split TCP streams has no link hello. Its dialer checks the next hop and its listener checks membership in the same network.
 
-Version 2 peers reject version 1 hellos. Upgrade both ends of each link together.
+Two neighbors have one link. Packets of all multicast trees share it with unicast packets.
+
+A node refuses hellos of other versions and logs `Run the same Nextmini release on both sides`. Older versions also opened a link for each multicast tree. Upgrade all nodes together.
 
 ### Link records
 
@@ -61,7 +62,7 @@ The 28-byte header uses the Geneve format (RFC 8926) with one critical path opti
 | 17–19 | Destination node or group |
 | 20–27 | Flow label |
 
-Kind `0x0800` carries an IPv4 packet of 20 through 65,535 bytes. The source takes the endpoints from the selected path. The link determines the transport scope at the receiver. A link writer counts and drops packets that have no header.
+Kind `0x0800` carries an IPv4 packet of 20 through 65,535 bytes. The source takes the endpoints from the selected path. A link writer counts and drops packets that have no header.
 
 Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first payload byte. Control records and unsupported kinds allow 1 through 65,535 payload bytes. The reader counts and skips unsupported forms and kinds. This includes kind `0x88B5`, which older versions used for lossless packets. A wrong header constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
 
@@ -131,7 +132,7 @@ Before writing a run to TUN, the node checks every packet's source and destinati
 
 A run reserves one channel slot per eight packets, rounded up. A run of nine packets takes two slots. The first message holds the whole run and the rest hold its other slots. A full channel can therefore hold up to eight times `channel_capacity`, or 8,000 packets by default. If the whole run does not fit, the sender queues individual packets in order until the channel fills and drops the rest. Each TUN writer or scheduler handle counts dropped packets and logs its running total at most once every 500 ms.
 
-With `channel_backpressure` enabled, each packet waits for a place in the processor and scheduler channels. Each remote hop also has a pending queue of `fanout_pending_capacity` packets per transport scope. Other hops can continue while that queue has space. Once it fills, the processor lane waits too. With backpressure off, the processor sends directly to the scheduler.
+With `channel_backpressure` enabled, each packet waits for a place in the processor and scheduler channels. Each remote hop also has a pending queue of `fanout_pending_capacity` packets. Other hops can continue while that queue has space. Once it fills, the processor lane waits too. With backpressure off, the processor sends directly to the scheduler.
 
 The scheduler separates runs before applying the drop policy and FIFO or weighted round-robin scheduling. When `channel_backpressure` is off, a FIFO queue using `TailDrop` keeps 256 extra places for short bursts. Once the queue reaches `queue_capacity`, only flows with fewer than eight packets still queued can use those places. All flows share the reserve, so the default queue holds at most 1,256 packets. Packets leave in arrival order.
 

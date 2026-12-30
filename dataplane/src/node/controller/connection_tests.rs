@@ -2,16 +2,17 @@ use std::net::Ipv4Addr;
 
 use futures_util::{SinkExt, StreamExt};
 use nextmini_messages::{
-    ControllerToDataplane as Down, DataplaneToController as Up, GroupRoutingTableEntry, NodeSpec,
-    OperatingMode, Protocol, SchedulingDiscipline,
+    ControllerToDataplane as Down, DataplaneToController as Up, NodeSpec, OperatingMode, Protocol,
+    SchedulingDiscipline,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, timeout};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, frame::coding::CloseCode};
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
-use super::{ControllerInterfaceHandle, LocalConfig, TransportScope};
+use super::{ControllerInterfaceHandle, LocalConfig};
 use crate::node::config::{test_identity, test_signer};
+use crate::node::network::hello;
 
 type Socket = WebSocketStream<TcpStream>;
 
@@ -182,7 +183,7 @@ async fn a_node_keeps_its_key_across_reconnects_and_makes_a_new_one_at_the_next_
             }),
         };
         send(&mut next, add).await;
-        let _link = expect_dial(&peer, TransportScope::Default).await;
+        let _link = expect_dial(&peer).await;
         starts.push(key);
     }
     assert_ne!(starts[0], starts[1]);
@@ -569,38 +570,18 @@ async fn reconnect_logs_once_each_time_the_failure_reason_changes() {
     assert!(log.contains(&format!("cannot parse StartUp: {reason}")));
 }
 
-async fn expect_dial(peer: &TcpListener, expected: TransportScope) -> TcpStream {
+async fn expect_dial(peer: &TcpListener) -> TcpStream {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     timeout(Duration::from_secs(2), async {
         let (mut stream, _) = peer.accept().await.unwrap();
-        let mut hello = [0; TransportScope::ENCODED_LEN];
+        let mut hello = [0; hello::LEN];
         stream.read_exact(&mut hello).await.unwrap();
-        assert_eq!(
-            TransportScope::decode_handshake(&hello),
-            Some((1, expected))
-        );
-        stream
-            .write_all(&expected.encode_handshake(2))
-            .await
-            .unwrap();
+        assert_eq!(hello::decode(&hello), Some(1));
+        stream.write_all(&hello::encode(2)).await.unwrap();
         stream
     })
     .await
-    .unwrap_or_else(|_| panic!("missing {expected:?} dial"))
-}
-
-fn tree_to_peer() -> Down {
-    Down::InstallGroupRoutes {
-        group_id: 1,
-        src_node_id: 1,
-        routes: vec![GroupRoutingTableEntry {
-            group_id: 1,
-            route_id: 9_000_001,
-            tree_id: 7,
-            src_node_id: 1,
-            next_hops: vec![2],
-        }],
-    }
+    .expect("missing dial")
 }
 
 #[tokio::test]
@@ -632,12 +613,12 @@ async fn a_peer_address_learned_before_readiness_still_needs_a_dial_after_reconn
         },
     )
     .await;
-    let _link = expect_dial(&peer, TransportScope::Default).await;
+    let _link = expect_dial(&peer).await;
     install(&mut next).await;
 }
 
 #[tokio::test]
-async fn a_peer_at_a_new_address_after_reconnect_gets_default_and_tree_links() {
+async fn a_peer_at_a_new_address_after_reconnect_gets_a_new_link() {
     let (listener, mut socket, _node) = start().await;
     let before = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let after = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -647,41 +628,13 @@ async fn a_peer_at_a_new_address_after_reconnect_gets_default_and_tree_links() {
         tunnel: None,
     };
     send(&mut socket, add(&before)).await;
-    send(&mut socket, tree_to_peer()).await;
-    let _first = expect_dial(&before, TransportScope::Default).await;
-    let _tree = expect_dial(&before, TransportScope::Tree(7)).await;
+    let _first = expect_dial(&before).await;
     install(&mut socket).await;
     socket.close(None).await.unwrap();
 
     let mut next = accept(&listener).await;
     reply(&mut next, 0).await;
     send(&mut next, add(&after)).await;
-    send(&mut next, tree_to_peer()).await;
-    let _replacement = expect_dial(&after, TransportScope::Default).await;
-    let _new_tree = expect_dial(&after, TransportScope::Tree(7)).await;
-    install(&mut next).await;
-}
-
-#[tokio::test]
-async fn an_equal_group_snapshot_dials_a_tree_link_when_the_address_arrived_late() {
-    let (listener, mut socket, _node) = start().await;
-    send(&mut socket, tree_to_peer()).await;
-    install(&mut socket).await;
-    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    send(
-        &mut socket,
-        Down::AddNodeAddress {
-            remote_node_id: 2,
-            remote_addr: peer.local_addr().unwrap().to_string(),
-            tunnel: None,
-        },
-    )
-    .await;
-    socket.close(None).await.unwrap();
-
-    let mut next = accept(&listener).await;
-    reply(&mut next, 0).await;
-    send(&mut next, tree_to_peer()).await;
-    let _tree = expect_dial(&peer, TransportScope::Tree(7)).await;
+    let _replacement = expect_dial(&after).await;
     install(&mut next).await;
 }

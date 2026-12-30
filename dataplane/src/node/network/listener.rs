@@ -10,8 +10,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 use tracing::{error, info, warn};
 
+use super::hello;
 use super::interface::{LinkPeer, NetworkInterfaceHandle, NetworkStream};
-use super::scope::TransportScope;
 use super::tcp_max::OPENING_VERSION;
 use crate::node::config::LocalConfig;
 use crate::node::connector::ConnectorMessage;
@@ -147,7 +147,7 @@ impl IncomingLinks {
         wrap: fn(S) -> NetworkStream,
         certified_node: Option<usize>,
     ) -> io::Result<Handoff> {
-        let mut buf = [0; TransportScope::ENCODED_LEN];
+        let mut buf = [0; hello::LEN];
         stream.read_exact(&mut buf).await?;
         if buf[0] == OPENING_VERSION {
             let mut input = buf.as_slice().chain(&mut stream);
@@ -161,13 +161,11 @@ impl IncomingLinks {
             return handoff(&self.processors, msg).await;
         }
         // Even an incompatible dialer should learn our version before the link closes.
-        let scope = TransportScope::hello_scope(&buf).unwrap_or(TransportScope::Default);
         stream
-            .write_all(&scope.encode_handshake(self.config.node_id))
+            .write_all(&hello::encode(self.config.node_id))
             .await?;
-        let (remote_node_id, scope) =
-            TransportScope::check_hello(&buf, certified_node.map(|id| (id, scope)))
-                .ok_or(io::ErrorKind::InvalidData)?;
+        let remote_node_id =
+            hello::check(&buf, certified_node).ok_or(io::ErrorKind::InvalidData)?;
 
         let interface = NetworkInterfaceHandle::new(
             self.config.clone(),
@@ -175,14 +173,13 @@ impl IncomingLinks {
             self.processors.clone(),
             self.reporter.clone(),
             LinkPeer::Accepted(remote_node_id),
-            scope,
         )
         .await;
         let scheduler = SchedulerHandle::new(self.config.clone(), interface);
         self.processors
-            .add_node(remote_node_id, scope, scheduler)
+            .add_node(remote_node_id, scheduler)
             .map_err(|_| io::Error::other(format!("failed to add node {remote_node_id}")))?;
-        info!(remote_node_id, ?scope, "Accepted incoming link");
+        info!(remote_node_id, "Accepted incoming link");
         Ok(None)
     }
 }

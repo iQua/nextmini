@@ -331,7 +331,7 @@ async fn a_late_opening_joins_the_current_round_after_a_missing_reply() {
 #[tokio::test]
 async fn a_singular_set_of_k_symbols_needs_one_more() {
     use crate::node::transfer::fec::{BlockParams, Decoder, Encoder};
-    let params = BlockParams::new(2, 4, 0);
+    let params = BlockParams::new(2, 4);
     let encoder = Encoder::from_block(params, b"abcdefgh").unwrap();
     let decoder = Decoder::from_block(params);
     let singular = (2..4096)

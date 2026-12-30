@@ -34,7 +34,7 @@ On Linux, QUIC can send up to 44 datagrams together using UDP segmentation offlo
 
 Each node generates a P-256 key at startup and keeps the private key in memory. The [controller](/docs/config/controller#protocol-settings) signs the public key after registration. A certificate has one name, such as `node-7`. Both ends of a QUIC connection trust only certificates issued by that controller. Nodes built separately can connect.
 
-The dialer checks the next hop's number. On ordinary and tree links, both peers also compare the number in the hello with the certificate. A split TCP listener checks membership only. A relay can read what it forwards. The certificate does not authenticate the original source of a packet or flow.
+The dialer checks the next hop's number. On packet links, both peers also compare the number in the hello with the certificate. A split TCP listener checks membership only. A relay can read what it forwards. The certificate does not authenticate the original source of a packet or flow.
 
 **Use [node invites](/docs/config/controller#node-invites) or keep the controller on a trusted network.** Without invites, registration uses plain WebSocket. Anyone who can reach it can claim a free number, and someone on the path can replace the signer in the reply. Set `require_invite = true` on the controller and `invite` on each node to protect that connection with TLS 1.3.
 

@@ -20,9 +20,9 @@ use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::Header;
 use crate::node::home::{self, Home};
 use crate::node::network::framing::{self, RunFinder};
+use crate::node::network::hello;
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::listener::{Handshakes, IncomingLinks, startup_failed};
-use crate::node::network::scope::TransportScope;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 
@@ -287,17 +287,14 @@ impl QuicClient {
         &self,
         remote_node_id: usize,
         remote_addr: &str,
-        scope: TransportScope,
     ) -> Result<BidirectionalStream> {
-        self.connect_on(remote_node_id, remote_addr, scope, None)
-            .await
+        self.connect_on(remote_node_id, remote_addr, None).await
     }
 
     pub(super) async fn connect_on(
         &self,
         remote_node_id: usize,
         remote_addr: &str,
-        scope: TransportScope,
         socket: Option<Home>,
     ) -> Result<BidirectionalStream> {
         let addr = remote_addr.parse().map_err(Error::other)?;
@@ -315,28 +312,21 @@ impl QuicClient {
                 Err(error) => return Err(error),
             }
         };
-        let stream = open_link(connection, scope, self.config.node_id).await?;
-        info!(
-            "Connected to node {} with QUIC {:?}.",
-            remote_node_id, scope
-        );
+        let stream = open_link(connection, self.config.node_id).await?;
+        info!("Connected to node {} with QUIC.", remote_node_id);
         Ok(stream)
     }
 }
 
 // A listener can refuse our certificate between connect and the first write.
-async fn open_link(
-    mut connection: Connection,
-    scope: TransportScope,
-    local: usize,
-) -> Result<BidirectionalStream> {
+async fn open_link(mut connection: Connection, local: usize) -> Result<BidirectionalStream> {
     connection.keep_alive(true).map_err(Error::other)?;
     let mut stream = connection
         .open_bidirectional_stream()
         .await
         .map_err(Error::other)?;
     stream
-        .send(Bytes::copy_from_slice(&scope.encode_handshake(local)))
+        .send(Bytes::copy_from_slice(&hello::encode(local)))
         .await
         .map_err(Error::other)?;
     Ok(stream)
@@ -346,7 +336,6 @@ async fn open_link(
 pub struct QuicReader<S = ReceiveStream> {
     stream: S,
     processors: ProcessorHandle,
-    scope: TransportScope,
 }
 
 impl<S, E> QuicReader<S>
@@ -354,16 +343,12 @@ where
     S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
     E: std::fmt::Display,
 {
-    pub fn new(stream: S, processors: ProcessorHandle, scope: TransportScope) -> Self {
-        Self {
-            stream,
-            processors,
-            scope,
-        }
+    pub fn new(stream: S, processors: ProcessorHandle) -> Self {
+        Self { stream, processors }
     }
 
     pub async fn run(mut self) {
-        let (mut finder, mut runs) = (RunFinder::new(self.scope), Vec::new());
+        let (mut finder, mut runs) = (RunFinder::default(), Vec::new());
         while let Some(chunk) = self.stream.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
@@ -544,9 +529,8 @@ mod tests {
                     if has_certificate { assert!(result.is_ok()); }
                     if let Ok(conn) = result {
                         tokio::time::sleep(Duration::from_millis(5)).await;
-                        let scope = TransportScope::Default;
-                        if let Ok(mut stream) = open_link(conn, scope, 7).await {
-                            assert!(scope.read_answer(&mut stream, 7).await.is_err());
+                        if let Ok(mut stream) = open_link(conn, 7).await {
+                            assert!(hello::read_answer(&mut stream, 7).await.is_err());
                         }
                     }
                 } => {},
@@ -581,7 +565,7 @@ mod tests {
 
     async fn assert_reader_stops_after(input: impl Stream<Item = Result<Bytes>> + Send) {
         let processors = ProcessorHandle::new(Default::default());
-        let reader = QuicReader::new(Box::pin(input), processors, TransportScope::Default);
+        let reader = QuicReader::new(Box::pin(input), processors);
         timeout(Duration::from_secs(1), reader.run())
             .await
             .expect("reader loop should stop");

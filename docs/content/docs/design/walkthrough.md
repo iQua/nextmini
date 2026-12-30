@@ -366,17 +366,16 @@ fn new_connection(&mut self) {
     // Once ready, the peer may have dialed us. An address learned *during* this
     // registration does not prove a link exists, even if it precedes AddNode.
     if self.topology_ready {
-        let known = self.neighbor_addrs.keys();
-        self.connected_scopes
-            .extend(known.map(|&id| (id, TransportScope::Default)));
+        self.connected.extend(self.neighbor_addrs.keys());
     }
     self.replayed_groups = self.group_routes.keys().copied().collect();
 }
 ```
 
 A repeated `AddNode` for the same address can reuse a link the node dialed
-or knew when its topology was ready. A changed address clears the remembered
-link scopes for that peer and invalidates the cached group routes.
+or knew when its topology was ready. After an address change, the next
+`AddNode` opens a new link and the node installs the next group routes even if
+they are unchanged.
 
 Identical routes leave running flows pinned to their paths. The node still
 counts the routes as installed and checks whether it can report ready.
@@ -394,10 +393,9 @@ ControllerToDataplane::InstallRoutes { routes } => {
 }
 ```
 
-An unchanged group route snapshot on reconnect keeps lossless admission
-open and still establishes missing tree links. Replayed state and readiness
-produce no extra Python events. Live group route updates still notify Python,
-even when the routes match.
+An unchanged group route snapshot on reconnect keeps lossless admission open.
+Replayed state and readiness produce no extra Python events. Live group route
+updates still notify Python, even when the routes match.
 
 The node remembers every controller flow ID it accepts, including flows
 waiting for readiness. Restart the nodes after `--reset-db` or a database
@@ -407,7 +405,7 @@ switch because IDs may repeat.
 
 Start in `dataplane/src/node/`. The files below trace a QUIC link in normal mode.
 
-The dialer sends the [eight-byte hello](/docs/design/dataplane#link-hello) from `network/scope.rs`. The listener in `network/listener.rs` answers before checking the version. The dialer's reader in `network/interface.rs` checks the answer while the writer can already send records.
+The dialer sends the [eight-byte hello](/docs/design/dataplane#link-hello) from `network/hello.rs`. The listener in `network/listener.rs` answers before checking the version. The dialer's reader in `network/interface.rs` checks the answer while the writer can already send records.
 
 On Linux, `home.rs` starts one thread per QUIC socket for both standalone and namespace nodes. Dialing 64 neighbors adds 64 threads. Each listener adds one thread shared by all links it accepts. The socket, reader, writer and scheduler run together. The controller and sessions stay on the ordinary Tokio workers. macOS, TCP, UDP and concurrent mode with `enforce_tcp_order` keep their existing workers.
 

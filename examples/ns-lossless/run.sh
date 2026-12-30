@@ -22,7 +22,6 @@ symbols_per_block=""
 payload_size=""
 synthetic_payload="false"
 receive_timeout_ms=""
-peer_report_timeout_ms=""
 packet_processors=""
 channel_capacity=""
 queue_capacity=""
@@ -60,7 +59,6 @@ Options:
   --payload-size N           Custom run payload size bytes (default: 262144).
   --synthetic-payload        Use deterministic in-dataplane payload generation and skip large artifact files.
   --receive-timeout-ms N     Session completion timeout in ms (default: 120000).
-  --peer-report-timeout-ms N No effect. Accepted for existing commands.
   --packet-processors N      Packet processors (default: 1). One suffices for any tree count.
   --channel-capacity N       Dataplane channel capacity (default: 2048).
   --queue-capacity N         Packet queue capacity (default: 2048). Streams use queue_records.
@@ -121,10 +119,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --receive-timeout-ms)
       receive_timeout_ms="${2:-}"
-      shift 2
-      ;;
-    --peer-report-timeout-ms)
-      peer_report_timeout_ms="${2:-}"
       shift 2
       ;;
     --packet-processors)
@@ -881,7 +875,6 @@ run_case() {
   local selected_packet_processors="$9"
   local selected_channel_capacity="${10}"
   local selected_queue_capacity="${11}"
-  local selected_peer_report_timeout_ms="${12:-15000}"
   local case_dir="${artifacts_root}/${name}"
 
   current_case_dir="$case_dir"
@@ -899,7 +892,6 @@ run_case() {
     --symbols-per-block "$symbols_per_block" \
     --payload-size "$payload_size" \
     --receive-timeout-ms "$receive_timeout_ms" \
-    --peer-report-timeout-ms "$selected_peer_report_timeout_ms" \
     --packet-processors "$selected_packet_processors" \
     --channel-capacity "$selected_channel_capacity" \
     --queue-capacity "$selected_queue_capacity"
@@ -1050,7 +1042,7 @@ validate_tc_options
 validate_solution_json
 
 if [[ -n "$case_name" ]]; then
-  if [[ -n "$mode" || -n "$receivers" || -n "$trees" || -n "$solution_json" || -n "$block_size" || -n "$symbols_per_block" || -n "$payload_size" || "$synthetic_payload" == "true" || -n "$receive_timeout_ms" || -n "$peer_report_timeout_ms" || -n "$packet_processors" || -n "$channel_capacity" || -n "$queue_capacity" || "${tc_profile:-none}" != "none" || -n "$tree_sweep_max" || -n "$receiver_sweep_max" || "$calibration_mode" == "true" ]]; then
+  if [[ -n "$mode" || -n "$receivers" || -n "$trees" || -n "$solution_json" || -n "$block_size" || -n "$symbols_per_block" || -n "$payload_size" || "$synthetic_payload" == "true" || -n "$receive_timeout_ms" || -n "$packet_processors" || -n "$channel_capacity" || -n "$queue_capacity" || "${tc_profile:-none}" != "none" || -n "$tree_sweep_max" || -n "$receiver_sweep_max" || "$calibration_mode" == "true" ]]; then
     echo "--case cannot be combined with custom run or sweep options." >&2
     exit 1
   fi
@@ -1086,8 +1078,6 @@ selected_block_size="${block_size:-8192}"
 selected_symbols_per_block="${symbols_per_block:-32}"
 selected_payload_size="${payload_size:-262144}"
 selected_receive_timeout_ms="${receive_timeout_ms:-120000}"
-selected_peer_report_timeout_ms="${peer_report_timeout_ms:-15000}"
-require_positive_int "--peer-report-timeout-ms" "$selected_peer_report_timeout_ms"
 selected_packet_processors="${packet_processors:-1}"
 selected_channel_capacity="${channel_capacity:-2048}"
 selected_queue_capacity="${queue_capacity:-2048}"
@@ -1123,7 +1113,7 @@ if [[ -n "$receiver_sweep_max" ]]; then
   ran_any="true"
 fi
 
-if [[ "$ran_any" == "false" && ( -n "$mode" || -n "$receivers" || -n "$trees" || -n "$solution_json" || -n "$block_size" || -n "$symbols_per_block" || -n "$payload_size" || "$synthetic_payload" == "true" || -n "$receive_timeout_ms" || -n "$peer_report_timeout_ms" || -n "$packet_processors" || -n "$channel_capacity" || -n "$queue_capacity" || "${tc_profile:-none}" != "none" || "$calibration_mode" == "true" ) ]]; then
+if [[ "$ran_any" == "false" && ( -n "$mode" || -n "$receivers" || -n "$trees" || -n "$solution_json" || -n "$block_size" || -n "$symbols_per_block" || -n "$payload_size" || "$synthetic_payload" == "true" || -n "$receive_timeout_ms" || -n "$packet_processors" || -n "$channel_capacity" || -n "$queue_capacity" || "${tc_profile:-none}" != "none" || "$calibration_mode" == "true" ) ]]; then
   if [[ -z "$receivers" || -z "$trees" ]]; then
     echo "Custom runs require both --receivers and --trees." >&2
     exit 1
@@ -1152,8 +1142,7 @@ if [[ "$ran_any" == "false" && ( -n "$mode" || -n "$receivers" || -n "$trees" ||
     "$selected_receive_timeout_ms" \
     "$selected_packet_processors" \
     "$selected_channel_capacity" \
-    "$selected_queue_capacity" \
-    "$selected_peer_report_timeout_ms"
+    "$selected_queue_capacity"
   ran_any="true"
 fi
 

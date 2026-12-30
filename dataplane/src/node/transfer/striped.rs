@@ -286,7 +286,7 @@ impl Sender {
                 r
             } else {
                 let (encoder, id) = encoders.entry(b).or_insert_with(|| {
-                    let params = BlockParams::new(k as usize, size, 0);
+                    let params = BlockParams::new(k as usize, size);
                     (Encoder::from_block(params, &payload(b)).unwrap(), k)
                 });
                 let bytes = encoder

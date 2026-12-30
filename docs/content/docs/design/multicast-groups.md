@@ -36,7 +36,7 @@ The controller stores multicast state in Postgres tables for durability and chan
 
 A database trigger on `group_members` publishes `sync_group_routes`. The controller reloads the stored DAGs, rebuilds per-node route vectors, and pushes updates to nodes participating in each DAG.
 
-On every registration, including an automatic reconnect, the controller sends the current group directory and routes for each group. This includes groups created since the controller started and empty routes that clear stale entries. Updates queued during registration follow the snapshot. Replaying an unchanged directory or group route snapshot leaves lossless admission open and produces no Python event. A missing tree link can still be opened once the next hop's address is known.
+On every registration, including an automatic reconnect, the controller sends the current group directory and routes for each group. This includes groups created since the controller started and empty routes that clear stale entries. Updates queued during registration follow the snapshot. Replaying an unchanged directory or group route snapshot leaves lossless admission open and produces no Python event.
 
 On a live connection, each group route update emits `GroupRoutesInstalled`, even if the routes are unchanged. A local member also receives `LocalMemberJoined`. This lets the Python waits complete when the same routes are set twice or a node leaves and rejoins a group.
 
