@@ -7,6 +7,7 @@ import nextmini_py
 
 dp = nextmini_py.Dataplane
 ports = {"src_port", "dst_port"}
+assert list(inspect.signature(dp.lossless_receivers).parameters) == ["self", "session_id"]
 for method in (
     dp.send_data,
     dp.send_data_from_file,

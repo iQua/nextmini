@@ -30,7 +30,7 @@ dp = nm.Dataplane("/abs/path/to/node-config.toml")
 print(dp.node_id)
 ```
 
-Keep the object alive while sending, receiving, or coordinating sessions. Each object is one node. The constructor always turns the TUN interface off, so other programs on the machine cannot use this node's virtual address.
+Keep the object alive while sending, receiving, or coordinating sessions. Each object is one node. The constructor always turns the TUN interface off, so other programs on the machine cannot use this node's virtual address. Start other Python processes with the `spawn` method, or fork before the first `Dataplane`, because Nextmini's threads do not survive a fork.
 
 ### Run a worker in each Linux network namespace
 
@@ -115,7 +115,7 @@ Use this pattern for source-side orchestration:
 3. optionally set group routes
 4. wait until routes are visible locally
 
-Receivers use `join_group(group_id)` to become members after the source has created the group, register a payload receiver with `register_receiver_for_group`, and optionally wait with `wait_for_local_membership(group_id, timeout_ms=None)`. A member stops receiving after `leave_group(group_id)`. Joining a group that does not exist yet fails with an error in the controller log, and the Python call does not raise. The programs must therefore exchange the group ID first, for example with `send_to_node` as `examples/lp/toy/toy_demo.py` does.
+Receivers use `join_group(group_id)` to become members after the source has created the group, register a payload receiver with `register_receiver_for_group`, and can confirm membership with `wait_for_local_membership(group_id, timeout_ms=None)`. A member stops receiving after `leave_group(group_id)`. Joining a group that does not exist yet fails with an error in the controller log, and the Python call does not raise. The programs must therefore exchange the group ID first, for example with `send_to_node` as `examples/lp/toy/toy_demo.py` does.
 
 The node that creates a group is its only source. The controller ignores route changes from any other node. To install several trees, call `set_group_routes_multi(group_id, [(tree_id, edges), ...])` and pass the number of trees as `min_routes` when waiting.
 
@@ -125,13 +125,13 @@ The node that creates a group is its only source. The controller ignores route c
 
 ## Lossless sessions
 
-Python lossless sessions use a session ID derived from the group ID and the source node ID. They use shared packet links in both normal and max mode, even with one receiver. The [dedicated streams](/docs/design/dataplane#lossless-transfer-streams) and `queue_records` setting apply only to controller-managed lossless flows.
+A transfer uses a [dedicated stream](/docs/design/dataplane#lossless-transfer-streams) per tree and hop. A relay can also receive the data. Plain transfers use one tree. FEC sends coded symbols across trees and Cloudcast stripes whole blocks. All three modes require TCP or QUIC.
 
 **Breaking change.** Remove `src_port` and `dst_port` from calls to `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`. Passing either keyword raises `TypeError`. The packet methods `send_to_node`, `register_receiver_from_node` and `register_receiver_for_group` still accept both ports.
 
-`send_data` and `send_data_from_file` return a session ID. Both take a positive `block_size` in bytes, defaulting to 8,500. In plain and Cloudcast modes the maximum is 65,451 bytes. In FEC mode each symbol can carry up to 65,443 bytes. See [block size limits](/docs/config/lossless#block-size-limits) for the FEC calculation.
+`send_data` and `send_data_from_file` return a new local ID on every call. Receivers get their own IDs. The group and source identify which transfers to match. Sends with the same key run in order. Both calls take a positive `block_size` in bytes, defaulting to 8,500. Plain transfers on one tree use at least 256 KiB per block on the wire unless paced. The maximum is 4 MiB for plain transfers and Cloudcast. See [block size limits](/docs/config/lossless#block-size-limits) for pacing and FEC.
 
-Both calls raise `RuntimeError` at startup if the requested block size exceeds the limit, even for a smaller buffer or file. The error includes the maximum block size in bytes.
+Both calls raise `RuntimeError` at startup if the requested block size exceeds the limit, even for a smaller buffer or file. A block over 4 MiB raises an error that includes the maximum in bytes.
 
 ```python
 import nextmini_py as nm
@@ -141,6 +141,9 @@ dp_src.wait_for_topology_ready(timeout_ms=30_000)
 dp_src.create_group("weights-sync")
 group_id, group_ip, src_node = dp_src.group_is_ready(timeout_ms=30_000)
 dp_src.set_group_routes(group_id, [(src_node, 2), (2, 3)])
+if not dp_src.wait_for_group_routes(group_id, src_node, timeout_ms=30_000):
+    raise TimeoutError("Group routes did not arrive")
+input(f"Group ID {group_id}. Press Enter when nodes 2 and 3 report ready. ")
 
 view = nm.PacketBuilder(size=4096)
 view.write(b"...serialized payload...")
@@ -154,9 +157,10 @@ send_sid = dp_src.send_data(
     block_size=8192,
 )
 print(dp_src.lossless_wait(send_sid, timeout_ms=60_000))
+print(dp_src.lossless_receivers(send_sid))
 ```
 
-To send a file without first copying it into Python memory, use `send_data_from_file`. It takes the same arguments as `send_data` with a file `path` in place of `buffer`, memory-maps the file read-only, and hands the mapping to the sender without copying. The file must not be modified or truncated while the session is running, and it must not be empty.
+To send a file next, have both receivers repeat the code starting at `recv_sid = dp_dst.receive_data(...)` below. Once both report ready, call `send_data_from_file` on the source. It takes a file `path` in place of `buffer` and maps the file read-only without copying it into Python. Use a nonempty file and leave it unchanged until the transfer ends.
 
 ```python
 send_sid = dp_src.send_data_from_file(
@@ -169,7 +173,7 @@ send_sid = dp_src.send_data_from_file(
 print(dp_src.lossless_wait(send_sid, timeout_ms=60_000))
 ```
 
-On the receiver, join after the source has created the group. This example assumes that the source is node 1 and that its group got the ID 1.
+Start the source on node 1 and run this receiver on both nodes 2 and 3 with their own node files. Enter the group ID printed by node 1. A receiver or relay waits up to 10 seconds for a missing route. A relay with a route already forwards immediately. If it also receives, wait for local membership before signaling readiness or the sender can report it missing.
 
 ```python
 import asyncio
@@ -177,12 +181,13 @@ import nextmini_py as nm
 
 dp_dst = nm.Dataplane("/abs/path/to/receiver-node.toml")
 dp_dst.wait_for_topology_ready(timeout_ms=30_000)
-dp_dst.join_group(group_id=1)
+group_id = int(input("Group ID from node 1? "))
+dp_dst.join_group(group_id)
+if not dp_dst.wait_for_local_membership(group_id, timeout_ms=30_000):
+    raise TimeoutError("Local membership did not arrive")
 
-recv_sid = dp_dst.receive_data(
-    group_id=1,
-    source_node_id=1,
-)
+recv_sid = dp_dst.receive_data(group_id, source_node_id=1)
+print("Ready", dp_dst.node_id)
 
 async def wait_for_session() -> None:
     ok = await dp_dst.lossless_wait_async(recv_sid, timeout_ms=60_000)
@@ -196,13 +201,15 @@ payload_bytes = bytes(payload.read())
 print(len(payload_bytes), payload_bytes)
 ```
 
-Register with `receive_data(group_id, source_node_id)` or `await receive_data_async(group_id, source_node_id)`. The sender supplies `total_bytes` and `block_size` in the first manifest. Neither receive method accepts `expected_bytes` or `block_size`. To write directly to a file, use `receive_data_to_file(group_id, source_node_id, output_path)`. It creates missing parent folders and empties an existing file.
+Register with `receive_data(group_id, source_node_id)` or `await receive_data_async(group_id, source_node_id)`. The receiver learns the length and block size from the sender. Neither receive method accepts `expected_bytes` or `block_size`. To write directly to a file, use `receive_data_to_file(group_id, source_node_id, output_path)`. It creates missing parent folders and empties an existing file.
 
 ### Waiting for a transfer
 
-`lossless_wait` and `lossless_wait_async` return `True` on completion and `False` if the session aborts or the ID is unavailable. On the sender, both return `False` if no receiver is ready within `ready_grace_ms` (15 seconds by default). Neither wait has a timeout by default. If you set `timeout_ms`, the wait aborts the transfer and returns `False` when that timeout expires, even while the sender is waiting for receivers.
+On the sender, `lossless_wait` and `lossless_wait_async` return `True` only when every named receiver confirms delivery. After the wait, `lossless_receivers(session_id)` lists the confirmed node IDs in ascending order, even if the wait returned `False`. After `ready_grace_ms` (15 seconds by default), the sender continues with the receivers that are ready. If none are ready, it fails. A late registration waits for the next matching transfer.
 
-On the receiver, both waits raise `RuntimeError` with the cause if the dataplane cannot allocate the receive buffer, size the output file or write a block. The sender does not receive this error. A file created by `receive_data_to_file` may contain partial data.
+An in-memory receiver reserves address space for the full object when the opening matches its registration. It fills the buffer as blocks arrive. On a receiver, the wait returns `True` when the local transfer completes. A failed reservation or write raises `RuntimeError`. Either endpoint returns `False` for an abort, an unknown ID or an expired `timeout_ms`. There is no timeout by default. A timeout cancels the transfer. A file may contain partial data.
+
+Once a receive ends, `get_data_buffer` returns the available bytes even after failure. It raises `RuntimeError` while running and consumes the buffer unless you pass `consume=False`. Consuming a buffer removes its ID. The registry keeps every result until you wait for it. After a wait it keeps unconsumed buffers and the 1,024 most recent results without a buffer.
 
 Ctrl-C during a synchronous `lossless_wait` raises `KeyboardInterrupt` and leaves the transfer running. Call `lossless_wait` again with the same session ID to resume waiting.
 

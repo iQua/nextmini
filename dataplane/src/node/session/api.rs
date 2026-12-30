@@ -123,12 +123,14 @@ impl SessionAbortHandle {
 #[derive(Debug)]
 pub struct LosslessSessionHandle {
     session_id: SessionId,
+    #[allow(dead_code, reason = "packet session API kept for integration tests")]
     state_receiver: watch::Receiver<SessionState>,
     // abort remains part of the public session API can be called
     #[allow(dead_code)]
     abort_handle: SessionAbortHandle,
 }
 
+#[allow(dead_code, reason = "packet session API kept for integration tests")]
 impl LosslessSessionHandle {
     pub(super) fn new(
         session_id: SessionId,
@@ -173,8 +175,11 @@ impl LosslessSessionHandle {
 /// Errors returned when starting a sender or receiver session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartError {
+    #[allow(dead_code, reason = "packet session API kept for integration tests")]
     RuntimeChannelClosed,
-    SessionAlreadyActive { session_id: SessionId },
+    SessionAlreadyActive {
+        session_id: SessionId,
+    },
     Preflight(PreflightError),
 }
 
@@ -220,11 +225,13 @@ pub(crate) enum CompletedReceiverReplay {
 /// Messages sent to the background lossless runtime task.
 pub(super) enum LosslessRuntimeMessage {
     /// Start a sender task for the provided session request.
+    #[allow(dead_code, reason = "packet session API kept for integration tests")]
     StartSender {
         cfg: SenderRequest,
         reply: oneshot::Sender<Result<LosslessSessionHandle, StartError>>,
     },
     /// Start a receiver task for the provided session request.
+    #[allow(dead_code, reason = "packet session API kept for integration tests")]
     StartReceiver {
         cfg: ReceiverRequest,
         reply: oneshot::Sender<Result<LosslessSessionHandle, StartError>>,

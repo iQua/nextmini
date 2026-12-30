@@ -324,6 +324,10 @@ impl Flows {
 }
 
 impl FlowLink {
+    pub(crate) fn runtime(&self) -> tokio::runtime::Handle {
+        self.home.runtime.clone()
+    }
+
     pub(crate) async fn stream(&mut self) -> io::Result<BidirectionalStream> {
         // A cancelled s2n opener keeps its place in the wake queue. Re-poll
         // this same handle if a timed-out flow took the only wakeup.

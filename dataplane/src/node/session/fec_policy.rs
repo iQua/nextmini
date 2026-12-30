@@ -100,7 +100,7 @@ pub(super) fn derive_sender_policy(
 }
 
 /// Resolve and validate the tree set used for FEC symbol striping.
-pub(super) fn derive_sender_tree_ids(
+pub(crate) fn derive_sender_tree_ids(
     runtime_config: &LosslessConfig,
 ) -> Result<Vec<u16>, PreflightError> {
     let requested_tree_ids = runtime_config.fec_default_tree_ids.clone();

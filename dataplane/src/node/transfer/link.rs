@@ -3,16 +3,21 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
+use futures_util::{FutureExt, StreamExt, stream};
 use s2n_quic::provider::limits::Limits;
-use s2n_quic::stream::{BidirectionalStream, SendStream};
+use s2n_quic::stream::{BidirectionalStream, ReceiveStream, SendStream};
+use smallvec::SmallVec;
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
-use tokio::sync::watch;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
+use tokio_util::io::StreamReader;
 
-use super::Options;
+use super::{Options, PLAIN_BLOCK};
 use crate::node::network::{flow_stream, quic::StartResult, tcp_max};
 
 pub(crate) const STREAMS: u64 = 512;
@@ -26,10 +31,11 @@ pub(crate) fn limits() -> StartResult<Limits> {
 }
 
 // Leave a tenth for batched stream credit, plus the 66-byte opening
-// and one unused byte. Count every 12-byte prefix even for tiny blocks.
+// and one unused byte. Allow for one roster and every record prefix.
 pub(super) fn flight(block: u32) -> u64 {
     let block = u64::from(block);
-    let records = (u64::from(WINDOW) * 9 / 10 - 67) / (block + 12);
+    let roster = 12 + 4 * super::MAX_RECEIVERS as u64;
+    let records = (u64::from(WINDOW) * 9 / 10 - 67 - roster) / (block + 12);
     (records * block).min(4 << 20)
 }
 
@@ -55,7 +61,7 @@ pub(super) async fn connect(link: Link, opts: Options) -> io::Result<Socket> {
                     .map_err(io::Error::other)?
                     .clone()
                     .unwrap();
-                Ok(quic(link.stream().await?, Some(dial)))
+                Ok(quic(link.stream().await?, Some(dial), link.runtime()))
             })
             .await?
         }
@@ -72,9 +78,62 @@ pub(crate) fn tcp(stream: TcpStream) -> Socket {
     (Box::new(read), Writer::Tcp(Some(write)))
 }
 
-pub(crate) fn quic(stream: BidirectionalStream, dial: Option<Dial>) -> Socket {
+pub(crate) fn quic(stream: BidirectionalStream, dial: Option<Dial>, runtime: Handle) -> Socket {
     let (read, write) = stream.split();
-    (Box::new(read), Writer::Quic { write, _dial: dial })
+    (
+        Box::new(pump(read, &runtime)),
+        Writer::Quic {
+            write,
+            runtime,
+            _dial: dial,
+        },
+    )
+}
+
+/// The connection's thread only passes on the chunks it has received. A reader
+/// elsewhere would compete with it for the connection's lock, and a whole
+/// receiver on this thread would slow the connection down.
+fn pump(mut stream: ReceiveStream, runtime: &Handle) -> impl AsyncRead + Unpin + Send + use<> {
+    let (chunks, mut queue) = mpsc::channel(2);
+    runtime.spawn(async move {
+        let mut tail = None;
+        while let Ok(slot) = chunks.reserve().await {
+            let mut batch = SmallVec::<io::Result<Bytes>, 4>::new();
+            let mut room = PLAIN_BLOCK;
+            let mut next = match tail.take() {
+                Some(bytes) => Some(Ok(bytes)),
+                None => tokio::select! {
+                    _ = chunks.closed() => return,
+                    next = stream.next() => next,
+                },
+            };
+            loop {
+                let Some(Ok(mut bytes)) = next else {
+                    // Deliver the stream error after any data already collected.
+                    if let Some(Err(error)) = next {
+                        batch.push(Err(error.into()));
+                    }
+                    slot.send(batch);
+                    return;
+                };
+                if bytes.len() > room {
+                    tail = Some(bytes.split_off(room));
+                }
+                room -= bytes.len();
+                batch.push(Ok(bytes));
+                // Bound tiny fragments as well as payload. Never wait to fill a batch.
+                if room == 0 || batch.len() == 64 {
+                    break;
+                }
+                let Some(ready) = stream.next().now_or_never() else {
+                    break;
+                };
+                next = ready;
+            }
+            slot.send(batch);
+        }
+    });
+    StreamReader::new(stream::poll_fn(move |cx| queue.poll_recv(cx)).flat_map(stream::iter))
 }
 
 pub(crate) enum Writer {
@@ -82,8 +141,36 @@ pub(crate) enum Writer {
     // Keep the dial alive across address updates until this stream ends.
     Quic {
         write: SendStream,
+        runtime: Handle,
         _dial: Option<Dial>,
     },
+}
+
+pub(crate) trait Output: AsyncWrite + Unpin + Send + 'static {
+    fn runtime(&self) -> Handle {
+        Handle::current()
+    }
+
+    fn quic_send(&mut self) -> Option<&mut SendStream> {
+        None
+    }
+}
+
+impl Output for Writer {
+    // Everything that touches a QUIC stream runs on its connection's thread.
+    fn runtime(&self) -> Handle {
+        match self {
+            Self::Quic { runtime, .. } => runtime.clone(),
+            Self::Tcp(_) => Handle::current(),
+        }
+    }
+
+    fn quic_send(&mut self) -> Option<&mut SendStream> {
+        match self {
+            Self::Quic { write, .. } => Some(write),
+            Self::Tcp(_) => None,
+        }
+    }
 }
 
 impl Writer {

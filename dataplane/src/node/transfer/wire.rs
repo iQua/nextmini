@@ -15,9 +15,9 @@ use crate::node::route::{HopBuffer, RoutingTable};
 
 const FORM: u8 = 4;
 const MAX_TOTAL: u64 = 1 << 40;
-const MAX_BLOCK: u32 = 4 << 20;
+pub(super) const MAX_BLOCK: u32 = 4 << 20;
 const END_ROUND: u32 = u32::MAX;
-const MAX_MISSING: u32 = 1 << 16;
+pub(super) const MAX_MISSING: u32 = 1 << 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Opening {
@@ -31,6 +31,18 @@ pub struct Opening {
 }
 
 impl Opening {
+    pub fn striped(self) -> bool {
+        self.symbols > 1 || self.trees > 1
+    }
+
+    pub fn roster(self) -> bool {
+        self.group() || self.striped()
+    }
+
+    pub fn group(self) -> bool {
+        self.header.path as usize >= nextmini_messages::FIRST_TREE_PATH
+    }
+
     /// Keep the path, hop budget and unique transfer number chosen at the source.
     pub fn plain(header: Header, id: FlowId, key: u64, total: u64, block_size: u32) -> Self {
         Self {
@@ -65,8 +77,26 @@ impl Opening {
         Ok(hops)
     }
 
+    // One denotes uncoded data. The otherwise out-of-range value keeps K=1
+    // FEC distinct from a plain transfer or a Cloudcast stripe.
+    pub fn k(self) -> u32 {
+        if self.symbols == u16::MAX {
+            1
+        } else {
+            self.symbols.into()
+        }
+    }
+
+    pub fn record_size(self) -> u32 {
+        self.block_size.div_ceil(self.k())
+    }
+
+    pub fn flight(self) -> u64 {
+        super::flight(self.record_size()).min((4 << 20) / u64::from(self.trees))
+    }
+
     pub fn check(self) -> io::Result<()> {
-        let symbols = u32::from(self.symbols);
+        let symbols = self.k();
         if self.header.kind != CONTROL
             || self.header.hops == 0
             || !(1..=MAX_WIRE_ID).contains(&(self.header.path as usize))
@@ -78,7 +108,7 @@ impl Opening {
             || self.total.div_ceil(u64::from(self.block_size)) > u64::from(END_ROUND)
             || !(1..=MAX_RAPTORQ_SOURCE_SYMBOLS).contains(&symbols)
             || symbols > self.block_size
-            || (symbols > 1 && self.block_size.div_ceil(symbols) > u16::MAX as u32)
+            || (self.symbols > 1 && self.record_size() > u16::MAX as u32)
             || !(1..=256).contains(&self.trees)
         {
             return Err(InvalidData.into());
@@ -145,26 +175,68 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub fn includes(&self, node: u32) -> bool {
+        let (ids, _) = self.bytes.as_chunks::<4>();
+        self.block == END_ROUND && ids.binary_search(&node.to_be_bytes()).is_ok()
+    }
+
     pub async fn read(r: &mut (impl AsyncRead + Unpin), open: Opening) -> io::Result<Self> {
+        let (block, symbol, len) = Self::head(r, open).await?;
+        let mut bytes = Vec::with_capacity(len);
+        Self::body(r, &mut bytes, len).await?;
+        Self::finish(block, symbol, bytes)
+    }
+
+    pub async fn head(
+        r: &mut (impl AsyncRead + Unpin),
+        open: Opening,
+    ) -> io::Result<(u32, u32, usize)> {
         let mut prefix = [0; 12];
         r.read_exact(&mut prefix).await?;
         let mut fields = &prefix[..];
         let (block, symbol, len) = (fields.get_u32(), fields.get_u32(), fields.get_u32());
         let valid = if block == END_ROUND {
-            open.symbols > 1 && len == 0
+            (open.symbols > 1 && len == 0)
+                || (open.roster()
+                    && symbol == 0
+                    && len.is_multiple_of(4)
+                    && (1..=super::MAX_RECEIVERS as u32).contains(&(len / 4)))
         } else if block >= open.blocks() {
             false
         } else if open.symbols == 1 {
             symbol == 0 && len as usize == open.block_len(block)
         } else {
-            symbol <= MAX_RAPTORQ_SYMBOL_ID
-                && len == open.block_size.div_ceil(u32::from(open.symbols))
+            symbol <= MAX_RAPTORQ_SYMBOL_ID && len == open.record_size()
         };
         if !valid {
             return Err(InvalidData.into());
         }
-        let mut bytes = vec![0; len as usize];
-        r.read_exact(&mut bytes).await?;
+        Ok((block, symbol, len as usize))
+    }
+
+    // Fill spare capacity directly, without consuming the next header or credit window.
+    pub async fn body(
+        r: &mut (impl AsyncRead + Unpin),
+        bytes: &mut Vec<u8>,
+        len: usize,
+    ) -> io::Result<()> {
+        let mut body = r.take(len as u64);
+        while body.limit() > 0 {
+            if body.read_buf(bytes).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(block: u32, symbol: u32, bytes: Vec<u8>) -> io::Result<Self> {
+        if block == END_ROUND {
+            let (ids, _) = bytes.as_chunks::<4>();
+            let max = (MAX_WIRE_ID as u32).to_be_bytes();
+            if !ids.is_sorted_by(|a, b| a < b) || ids.last().is_some_and(|id| *id > max) {
+                return Err(InvalidData.into());
+            }
+        }
         Ok(Self {
             block,
             symbol,
@@ -172,7 +244,7 @@ impl Record {
         })
     }
 
-    fn prefix(&self) -> [u8; 12] {
+    pub fn prefix(&self) -> [u8; 12] {
         let mut prefix = [0; 12];
         let mut dst = &mut prefix[..];
         dst.put_u32(self.block);
@@ -231,12 +303,14 @@ impl Answer {
                 if count > open.blocks().min(MAX_MISSING) {
                     return Err(InvalidData.into());
                 }
+                let mut body = vec![0; 8 * count as usize];
+                r.read_exact(&mut body).await?;
+                let mut fields = body.as_slice();
                 let mut pairs = Vec::with_capacity(count as usize);
                 for _ in 0..count {
-                    let block = r.read_u32().await?;
-                    let missing = r.read_u32().await?;
+                    let (block, missing) = (fields.get_u32(), fields.get_u32());
                     if block >= open.blocks()
-                        || !(1..=u32::from(open.symbols)).contains(&missing)
+                        || !(1..=open.k()).contains(&missing)
                         || pairs.last().is_some_and(|&(last, _)| last >= block)
                     {
                         return Err(InvalidData.into());
@@ -264,13 +338,15 @@ impl Answer {
         dst.put_u8(kind);
         dst.put_u32(*node);
         dst.put_u64(value);
-        w.write_all(&bytes).await?;
         if let Self::Missing(_, _, pairs) = self {
+            let mut report = Vec::with_capacity(bytes.len() + 8 * pairs.len());
+            report.extend_from_slice(&bytes);
             for &(block, count) in pairs {
-                w.write_u32(block).await?;
-                w.write_u32(count).await?;
+                report.put_u32(block);
+                report.put_u32(count);
             }
+            return w.write_all(&report).await;
         }
-        Ok(())
+        w.write_all(&bytes).await
     }
 }

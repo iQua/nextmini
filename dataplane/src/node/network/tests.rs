@@ -461,16 +461,20 @@ async fn tcp_transfers_open_fresh_hops_close_on_done_and_reset_on_failure() {
             .add_node_address(next, String::new(), addr.to_string())
             .await;
     }
-    timeout(WAIT, async {
+    let (mut rejected, deadline) = timeout(WAIT, async {
         let mut rejected = TcpStream::connect(via.addr).await.unwrap();
-        let (mut wrong, _) = route(&src.processors, id, Some(8), 12, 4).await.unwrap();
+        let (mut wrong, _) = route(&src.processors, id, Some(8), None, 12, 4, 4096)
+            .await
+            .unwrap();
         wrong.header.path += 1;
+        let deadline = tokio::time::Instant::now() + Options::default().silence;
         wrong.write(&mut rejected, WAIT).await.unwrap();
-        let error = rejected.read(&mut [0]).await.unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
 
+        // An unpublished path must not delay fresh hops on an installed path.
         for ok in [false, true] {
-            let (open, next) = route(&src.processors, id, Some(8), 13, 4).await.unwrap();
+            let (open, next) = route(&src.processors, id, Some(8), None, 13, 4, 4096)
+                .await
+                .unwrap();
             let task = tokio::spawn(send(open, next, Options::default()));
             let mut peer = end.accept().await.unwrap().0;
             let received = Opening::read(&mut peer, WAIT).await.unwrap();
@@ -499,14 +503,23 @@ async fn tcp_transfers_open_fresh_hops_close_on_done_and_reset_on_failure() {
             }
         }
         drop(end);
-        let (open, next) = route(&src.processors, id, None, 14, 4).await.unwrap();
+        let (open, next) = route(&src.processors, id, None, None, 14, 4, 4096)
+            .await
+            .unwrap();
         for links in [next, vec![]] {
             let result = send(open, links, Options::default()).await.unwrap();
             assert!(result.lost.contains(&3));
         }
+        (rejected, deadline)
     })
     .await
     .unwrap();
+    let error = tokio::time::timeout_at(deadline + WAIT, rejected.read(&mut [0]))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(tokio::time::Instant::now() >= deadline);
 }
 
 async fn opening_burst(protocol: Protocol) {

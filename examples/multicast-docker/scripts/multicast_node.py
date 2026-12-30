@@ -358,7 +358,7 @@ def run_source(args: argparse.Namespace) -> None:
         args.quiet,
     )
 
-    tree_ids = read_fec_tree_ids(args.config) if args.controller_config else [0]
+    tree_ids = read_fec_tree_ids(args.config)
 
     if args.controller_config:
         # When a controller topology is available, derive route trees from it for
@@ -374,24 +374,22 @@ def run_source(args: argparse.Namespace) -> None:
             if not tedges:
                 raise SystemExit(f"No shortest-path edges for tree_id={tid}; check topology.")
             trees.append((tid, tedges))
-        if len(trees) > 1:
-            log(f"Installing multicast trees={trees}", args.quiet)
-            dataplane.set_group_routes_multi(group_id, trees)
-        else:
-            edges = trees[0][1]
-            log(f"Installing multicast DAG edges={edges}", args.quiet)
-            dataplane.set_group_routes(group_id, edges)
     else:
-        # Single-tree or no controller config: use star topology.
         edges = build_star_edges(source_node_id, receiver_ids)
         if not edges:
             raise SystemExit("No multicast DAG edges computed; check receiver IDs.")
-        log(f"Installing multicast DAG edges={edges}", args.quiet)
-        dataplane.set_group_routes(group_id, edges)
+        trees = [(tid, edges) for tid in tree_ids]
+
+    log(f"Installing multicast trees={trees}", args.quiet)
+    if tree_ids == [0]:
+        dataplane.set_group_routes(group_id, trees[0][1])
+    else:
+        dataplane.set_group_routes_multi(group_id, trees)
 
     if not dataplane.wait_for_group_routes(
         group_id,
         source_node_id,
+        min_routes=len(tree_ids),
         timeout_ms=args.group_timeout * 1000,
     ):
         raise TimeoutError("Timed out waiting for multicast routes to install.")
@@ -435,6 +433,9 @@ def run_source(args: argparse.Namespace) -> None:
     send_end_time = time.perf_counter()
     elapsed = send_end_time - send_start_time
 
+    if not ok:
+        missing = sorted(set(receiver_ids).difference(dataplane.lossless_receivers(sid)))
+        raise RuntimeError(f"Transfer {sid} missing receivers {missing}")
     log(f"Send completion: {ok}.", args.quiet)
     log(
         f"Transfer completed in {elapsed:.3f} seconds. Throughput: {format_throughput(total_bytes, elapsed)}",
@@ -458,6 +459,8 @@ def run_receiver(args: argparse.Namespace) -> None:
     local_node_id = dataplane.node_id
     log(f"Joining multicast group id={group_id}...", args.quiet)
     dataplane.join_group(group_id)
+    if not dataplane.wait_for_local_membership(group_id, timeout_ms=args.group_timeout * 1000):
+        raise TimeoutError(f"Membership in group {group_id} did not arrive")
     log(
         f"Receiver transfer mode hint={args.fec}; runtime config controls FEC behavior.",
         args.quiet,
@@ -508,6 +511,8 @@ def run_receiver(args: argparse.Namespace) -> None:
         sink_path.parent.mkdir(parents=True, exist_ok=True)
         sink_path.write_bytes(payload_bytes)
         log(f"Wrote payload to {sink_path}.", args.quiet)
+    if not ok:
+        raise RuntimeError(f"Transfer {sid} stopped after {len(payload_bytes)} bytes")
 
 
 def main() -> int:

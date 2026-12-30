@@ -43,7 +43,7 @@ impl Home {
         Self::start_until("quic-flow", std::future::pending())
     }
 
-    fn start_until(
+    pub(super) fn start_until(
         name: &str,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<Self> {

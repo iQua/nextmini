@@ -108,8 +108,11 @@ def test_lossless_through_two_relays(net):
         # Wait for payload metrics on all three hops before interrupting a running flow.
         previous = int(query("SELECT max(id) FROM metrics"))
         query(f"{INSERT} VALUES (1, 4, 'bytes', {LONG}, {RATE})")
-        until(lambda: query("SELECT count(DISTINCT local_node_id) FROM metrics "
-                            f"WHERE id > {previous} AND bytes >= {2 * RATE}") == "3", "bytes through both relays")
+        until(lambda: query("SELECT count(DISTINCT local_node_id) FROM ("
+                            f"SELECT local_node_id FROM metrics WHERE id > {previous} "
+                            "GROUP BY local_node_id, flow_id "
+                            f"HAVING sum(bytes) >= {2 * RATE}) AS hops") == "3",
+              "bytes through both relays")
         assert count("start_time IS NOT NULL AND NOT is_finished") == 1
 
     sizes = [4 * RATE + i for i in range(1, 16)]

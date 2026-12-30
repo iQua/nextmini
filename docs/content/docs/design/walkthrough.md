@@ -307,7 +307,7 @@ processors.connect_local_interface(local_interface.clone());
 
 All link and flow listeners bind to `0.0.0.0`. The SOCKS5 proxy for split TCP binds to `127.0.0.1`. With TCP and UDP links, the conductor starts one listener if the public and private ports are equal and two otherwise. QUIC links follow the same rule. With them, the conductor also listens for [split TCP](/docs/design/dataplane#split-tcp) flow streams when the controller sent a max port. Port 0 turns the max port off. If a listener returns, the conductor shuts the local interface down.
 
-Python programs use the same `Conductor`. They fetch handles to the processors, the controller interface and the lossless runtime from it.
+Python programs use the same `Conductor`. They fetch handles to the processors and the controller interface from it.
 
 ### Step 7. Keep the dataplane running across disconnects
 
@@ -408,7 +408,7 @@ On Linux, `home.rs` starts one thread per QUIC socket for both standalone and na
 In `processor.rs`, a watch channel belongs to one node. The newest established link picks the thread for all its lanes. Losing that link leaves the lanes running there until the next link opens. Each lane moves between messages. In `local/socket.rs`, readers and writers follow the lanes and move independently to the node's one TUN thread at 64 packets in 1 ms. An actor returns to the lanes when it handles fewer than 64 packets in 100 ms. See [QUIC threads on Linux](/docs/design/dataplane#quic-threads-on-linux).
 
 1. **Read from the application.** In `local/interface.rs`, `LocalInterfaceHandle` starts a reader and a writer for each TUN queue. On Linux, `local/reader_tso.rs` can receive several packets in one read. Each reader [remembers recent TCP flow starts](/docs/design/dataplane#local-delivery-and-max-mode) across reads and reports every FIN or RST immediately.
-2. **Select a processor.** In `processor.rs`, `ProcessorHandle` sends consecutive packets on the same path to the same sequential lane. With backpressure off, `run.rs` lets them travel together in a run that reserves one channel slot per eight packets, rounded up. In [max mode](/docs/design/dataplane#max-mode), the connector receives individual IPv4 packets that this node sends to other nodes. Relayed packets and lossless frames stay on the processor lanes.
+2. **Select a processor.** In `processor.rs`, `ProcessorHandle` sends consecutive packets on the same path to the same sequential lane. With backpressure off, `run.rs` lets them travel together in a run that reserves one channel slot per eight packets, rounded up. In [max mode](/docs/design/dataplane#max-mode), the connector receives individual IPv4 packets that this node sends to other nodes. Relayed packets stay on the processor lanes. Lossless transfers bypass them.
 3. **Forward to the next hop.** The source selects a path in `route.rs` and writes its endpoints, label and a hop limit of 255 into the header. A path can have at most 255 hops. A relay checks the endpoints against that path number and subtracts one hop before forwarding. A run with one remote next hop can travel intact to its scheduler. For multicast with several next hops, the processor handles each packet separately and sends one copy to each hop.
 4. **Schedule the packets.** In `scheduler/reader.rs`, the reader takes a run apart before applying the drop policy and inserting packets into the FIFO or weighted round-robin queue. In `scheduler/writer.rs`, the writer sends at most 256 packets per turn, or 32 when a rate limit applies.
 5. **Cross the QUIC link.** In `network/quic.rs`, the writer starts each record with a four-byte length. It sends the [28-byte header](/docs/design/dataplane#link-records) before the first inner packet on the stream and again only when the header changes. Otherwise it sets the high bit of the length and omits the header. In `network/framing.rs`, `RunFinder` starts a run at each explicit header. Records without a header continue the run. A packet can span reads. A relay uses the path number from the header even if its own choice for that flow differs.
@@ -424,7 +424,7 @@ rg -n 'process_run|send_run|write_run|RunFinder|try_reserve_many' dataplane/src/
 
 - The Max mode connector (`connector.rs`) assigns packets and incoming connections to flows. Each flow has a task that owns its connections, so the connector never waits for a node that is down. A relay's task joins two connections. The rules for closing them are under [Max mode](/docs/design/dataplane#max-mode).
 - Each endpoint of a controller-installed TCP flow runs in its own Tokio task.
-- After topology readiness, the connector opens streams for controller-managed lossless flows. The session runtime handles Python transfers and file examples.
+- After topology readiness, the connector opens streams for controller-managed lossless flows and lossless transfers from Python or the integration harness.
 
 #### User-space TCP
 
@@ -473,43 +473,29 @@ virtual-time recovery tests in `tcp/tests/`.
 2. The receiver registers the key and byte count with `transfer/actor.rs`. The source uses a fresh transfer number and the connector's existing route table to open a [form 4 stream](/docs/design/dataplane#lossless-transfer-streams). It sends the same buffer of `0xaa` bytes repeatedly and trims the final record.
 3. In `transfer/tree.rs`, writers obtain byte grants from one task per rate-limited neighbor. The scheduler and flow weights have no effect. The sender reports a finish only after `Done`. A lost receiver leaves the database row unfinished.
 
-#### Packet sessions
+#### Python and integration transfers
 
-Start with `dataplane/src/node/session/runtime.rs`. The runtime owns the active sessions and delivers control and data to their respective inboxes. In both normal and max mode, lossless frames travel over the shared packet links.
-
-```rust
-pub struct TransportRoute {
-    pub src_ip: Ipv4Addr,
-    pub dst_ip: Ipv4Addr,
-}
-```
-
-1. For a Python transfer the source and receivers derive the same session ID from the source node and group.
-2. In `session/control.rs`, `FrameRoute` adds the session ID and an optional tree to the addresses. `build_block_packet` encodes the block directly into a frame. `build_control_packet` clears the tree so that control frames take the main link.
-3. In `route.rs`, the source chooses the path and sets the [link header](/docs/design/dataplane#link-records) kind to `0x88B5` and label to the session ID. A relay follows that path over the same link scope. Each processor uses the path endpoints and label to reconstruct the flow ID before scheduling.
-4. At a member, `Processor::send_packet` passes the frame bytes and source node ID to the runtime. The runtime checks the session ID in the frame against the label. If the runtime is absent the processor drops the frame. It never passes it to TUN, a Python packet receiver or user-space TCP.
-
-```bash
-rg -n 'choose_lossless_path|lossless_flow_id|deliver_frame|build_control_packet' dataplane/src/node
-```
+1. `python/transfer.rs` asks the connector for the selected paths. `transfer/striped.rs` schedules blocks or coded symbols on streams with room. A plain transfer uses one path.
+2. `transfer/mod.rs` forwards each record to the admitted branches. A relay can also receive locally.
+3. `transfer/actor.rs` matches an opening to a registration. For coded and multi-tree transfers, `transfer/actor/collect.rs` joins records from all paths and writes complete blocks in order.
 
 ### Step 10. Trace the Python bindings
 
-`Dataplane::new` disables TUN, starts the conductor and keeps handles to the controller, processors and lossless runtime. It registers a Python interface for ordinary packet delivery and controller events. Follow the [Python API](/docs/python-api) from `python-api/src/lib.rs`.
+`Dataplane::new` disables TUN, starts the conductor and keeps handles to the controller and processors. It registers a Python interface for ordinary packet delivery and controller events. Follow the [Python API](/docs/python-api) from `python-api/src/lib.rs`.
 
 ```bash
-rg -n 'struct (Dataplane|PyPayloadDelivery|PacketReceiver)|type .*Registry' python-api/src/lib.rs
+rg -n 'struct (Dataplane|PyPayloadDelivery|PacketReceiver|SessionRegistry)' python-api/src/lib.rs
 ```
 
 The main types are small.
 
-- `Dataplane` holds the node configuration, handles to the processors, controller interface and lossless runtime, and tables of open sessions and receive buffers. An event stash keeps controller events that arrived before anyone waited for them.
+- `Dataplane` holds the node configuration, handles to the processors and controller interface, and a channel to the registry of transfers and receive buffers. An event stash keeps controller events that arrived before anyone waited for them.
 - `PacketReceiver` wraps the receiving end of a channel. `recv` releases the GIL while it waits and checks for Ctrl+C every 50 ms.
 - `PyPayloadDelivery` appears in Python as `PayloadDelivery`. It has the payload, the flow ID and both addresses and ports. `message_id`, `total_len` and `fragment_count` are `None` for every packet today.
 
 All calls share one Tokio runtime with threads named `nextmini-py`. Without `RUST_LOG` the module logs at `debug`.
 
-`send_data` and `send_data_from_file` call `send_source`. The caller supplies the group ID, destination IP, receiver IDs and buffer or path. `receive_data`, `receive_data_async` and `receive_data_to_file` call `start_receiver`. Both ends use `multicast_session_id(group_id, source_node_id)`. None of the five session calls takes ports. These calls use the shared packet links in either operating mode.
+`send_data` and `send_data_from_file` call `send_source`. The caller supplies the group ID, destination IP, receiver IDs and buffer or path. `receive_data`, `receive_data_async` and `receive_data_to_file` call `start_receiver`. Both ends use `multicast_session_id(group_id, source_node_id)` to match a transfer. Each call returns a new local ID and takes no ports. All three transfer modes use dedicated streams in normal and max mode.
 
 ```python
 # On a receiver that has joined the group
@@ -519,7 +505,7 @@ rx_id = receiver.receive_data(group_id, source_node_id)
 tx_id = source.send_data(group_id, group_ip, receiver_ids, frozen, block_size=8500)
 ```
 
-Use `lossless_wait` or `lossless_wait_async` with the returned ID to check completion. For an in-memory receiver, `get_data_buffer` returns the completed data.
+Use `lossless_wait` or `lossless_wait_async` with the returned ID to check completion. The sender can then call `lossless_receivers` for the confirmed node IDs. On an in-memory receiver, `get_data_buffer` returns the data received up to completion or failure.
 
 The packet API still uses ports. `send_to_node` builds an IPv4 packet of kind `0x0800`. The two `register_receiver_*` methods build a flow ID from the source and destination addresses and ports. A `PayloadDelivery` returns the same ports.
 

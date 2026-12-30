@@ -925,7 +925,10 @@ mod tests {
             "speculative repair should stop once the partial window is exhausted"
         );
 
+        sender.on_need(&mut shared, 23, 1, NeedReport::Complete);
+        assert_eq!(sender.pending_feedback_peers(&shared), [23]);
         sender.on_need(&mut shared, 23, 0, NeedReport::Complete);
+        assert!(sender.pending_feedback_peers(&shared).is_empty());
 
         assert_eq!(
             sender.next_extra_symbol(),

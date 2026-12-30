@@ -985,21 +985,73 @@ mod tests {
             bucket_size: 500,
         };
         p.limit_rate(2, rate.clone()).await;
-        let (open, via_two) = route(p, id, Some(20), 7, 42).await.unwrap();
+        let (open, via_two) = route(p, id, Some(20), None, 7, 42, 4096).await.unwrap();
         p.limit_rate(2, rate).await;
-        let (_, again) = route(p, id, Some(20), 7, 42).await.unwrap();
+        let (_, again) = route(p, id, Some(20), None, 7, 42, 4096).await.unwrap();
         let first = via_two[0].0.rate.as_ref().unwrap();
         assert!(first.same_channel(again[0].0.rate.as_ref().unwrap()));
-        let (other, absent) = route(p, id, Some(30), 8, 42).await.unwrap();
+        let (other, absent) = route(p, id, Some(30), None, 8, 42, 4096).await.unwrap();
         assert_eq!(other.header.path, 30);
         assert!(absent.is_empty());
         p.update_routing_table(vec![path(3)]).await;
-        assert!(route(p, id, Some(20), 9, 42).await.is_err());
+        assert!(route(p, id, Some(20), None, 9, 42, 4096).await.is_err());
         assert_eq!(open.header.path, 20);
         assert_eq!(open.header.label, 99);
         assert!(
             matches!(&via_two[..], [(peer, crate::node::transfer::Link::Tcp(addr))] if peer.id == 2 && *addr == link)
         );
+    }
+
+    #[tokio::test]
+    async fn transfer_connector_uses_the_directory_and_lowest_installed_tree() {
+        use crate::node::transfer::route;
+        let mut node = state();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        node.set_node_address(2, listener.local_addr().unwrap().to_string())
+            .await;
+        let group_ip = "239.1.2.3".parse().unwrap();
+        let table = &node.processors;
+        table
+            .update_group_directory(vec![GroupDirectoryEntry {
+                group_id: 17,
+                group_ip,
+            }])
+            .await;
+        let entry = |tree_id: u16, next| GroupRoutingTableEntry {
+            route_id: nextmini_messages::FIRST_TREE_PATH + 17 * 256 + usize::from(tree_id),
+            tree_id,
+            next_hops: vec![next],
+            src_node_id: 1,
+            group_id: 17,
+        };
+        table
+            .update_group_routes(17, 1, vec![entry(5, 3), entry(2, 2)])
+            .await;
+        let id = Packet::lossless_flow_id([192, 168, 0, 1].into(), group_ip, 123);
+        let (open, next) = route(table, id, None, None, 42, 103, 4096).await.unwrap();
+        assert_eq!(open.header.path as usize, entry(2, 2).route_id);
+        assert_eq!(open.header.destination, 17);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].0.id, 2);
+        let (explicit, _) = route(table, id, None, Some(5), 42, 103, 4096)
+            .await
+            .unwrap();
+        assert_eq!(explicit.header.path as usize, entry(5, 3).route_id);
+        assert_eq!(explicit.header.label, open.header.label);
+        assert!(
+            route(table, id, None, Some(3), 42, 103, 4096)
+                .await
+                .is_err()
+        );
+        for size in [(4 << 20) + 1, usize::MAX] {
+            let error = route(table, id, None, None, 42, 103, size)
+                .await
+                .err()
+                .unwrap();
+            assert!(error.contains("4194304"), "{error}");
+        }
+        table.update_group_routes(17, 1, vec![]).await;
+        assert!(route(table, id, None, None, 42, 103, 4096).await.is_err());
     }
 
     #[tokio::test]

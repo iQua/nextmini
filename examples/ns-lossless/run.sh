@@ -60,10 +60,10 @@ Options:
   --payload-size N           Custom run payload size bytes (default: 262144).
   --synthetic-payload        Use deterministic in-dataplane payload generation and skip large artifact files.
   --receive-timeout-ms N     Session completion timeout in ms (default: 120000).
-  --peer-report-timeout-ms N Sender feedback timeout after SourceDone in ms (default: 15000).
-  --packet-processors N      Dataplane packet processor lanes (default: 1).
+  --peer-report-timeout-ms N Legacy packet feedback timeout in ms. Streams ignore it.
+  --packet-processors N      Packet processors (default: 1). One suffices for any tree count.
   --channel-capacity N       Dataplane channel capacity (default: 2048).
-  --queue-capacity N         Dataplane queue capacity (default: 2048).
+  --queue-capacity N         Packet queue capacity (default: 2048). Streams use queue_records.
   --tc-profile PROFILE       Namespace traffic-control profile: none | tree-skew | solution-edge-rates | solution-two-edge-rates (default: none).
   --tc-target TARGET         Tree node to shape for tree-skew: relay-a | relay-b (default: relay-b).
   --tc-slow-rate-mbit N      Rate limit for shaped tree veths in Mbit/s (default: 100).
@@ -607,6 +607,12 @@ find_node_namespace_pid() {
   return 1
 }
 
+# tc allows a burst of one packet by default. When an idle core runs the shaper's
+# timer late, that sending time is lost, so allow 5 ms of the rate on top.
+htb_rate() {
+  echo "htb rate ${1}kbit burst $(($1 * 5 / 8 + 1600)) ceil ${2}kbit cburst $(($2 * 5 / 8 + 1600))"
+}
+
 apply_tc_profile() {
   local case_dir="$1"
   local receivers="$2"
@@ -703,7 +709,7 @@ apply_tc_profile() {
           "${tc_prefix[@]}" qdisc del dev "$dev" root >/dev/null 2>&1 || true
           "${tc_prefix[@]}" qdisc replace dev "$dev" root handle 1: htb default ffff
           "${tc_prefix[@]}" class replace dev "$dev" parent 1: classid 1:1 \
-            htb rate "${budget_kbit}kbit" ceil "${budget_kbit}kbit"
+            $(htb_rate "$budget_kbit" "$budget_kbit")
           "${tc_prefix[@]}" class replace dev "$dev" parent 1: classid 1:ffff \
             htb rate 100000mbit ceil 100000mbit
 
@@ -714,7 +720,7 @@ apply_tc_profile() {
             local class_hex
             class_hex="$(printf '%x' "$class_id")"
             "${tc_prefix[@]}" class replace dev "$dev" parent 1:1 \
-              classid "1:${class_hex}" htb rate "${guaranteed_kbit}kbit" ceil "${ceil_kbit}kbit"
+              classid "1:${class_hex}" $(htb_rate "$guaranteed_kbit" "$ceil_kbit")
             "${tc_prefix[@]}" filter add dev "$dev" parent 1: protocol ip prio "$class_id" u32 \
               match ip src "${src_ip}/32" \
               match ip dst "${dst_ip}/32" \
@@ -765,7 +771,7 @@ apply_tc_profile() {
           [[ -z "$dev" ]] && continue
           local class_hex
           class_hex="$(printf '%x' "$class_id")"
-          tc class replace dev "$dev" parent 1: classid "1:${class_hex}" htb rate "${bw_kbit}kbit" ceil "${bw_kbit}kbit"
+          tc class replace dev "$dev" parent 1: classid "1:${class_hex}" $(htb_rate "$bw_kbit" "$bw_kbit")
           tc filter add dev "$dev" parent 1: protocol ip prio "$class_id" u32 \
             match ip src "${src_ip}/32" \
             match ip dst "${dst_ip}/32" \

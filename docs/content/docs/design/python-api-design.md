@@ -18,9 +18,9 @@ After that, `Conductor::run` is spawned in the same process. Startup handshake, 
 
 ## Where packets enter and exit
 
-`send_to_node` builds an IPv4 packet and waits for `ProcessorHandle::process_packet` to return. The lossless methods submit frames through the session runtime.
+`send_to_node` builds an IPv4 packet and waits for `ProcessorHandle::process_packet` to return. Lossless transfers use dedicated streams.
 
-For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and register a receiver slot in `PythonInterfaceHandle`. For local IPv4 packets, `python_interface.deliver` sends the payload to a matching listener as `PayloadDelivery`. If no listener is ready, normal forwarding continues to the user-space sender or local socket. Lossless frames bypass these packet receivers even when the session runtime is unavailable.
+For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and register a receiver slot in `PythonInterfaceHandle`. For local IPv4 packets, `python_interface.deliver` sends the payload to a matching listener as `PayloadDelivery`. If no listener is ready, normal forwarding continues to the user-space sender or local socket. Lossless transfers bypass these packet receivers.
 
 That boundary is channel based, so `channel_backpressure` controls whether full queues block or drop at that edge.
 
@@ -43,16 +43,11 @@ Group and multicast calls (`create_group`, `join_group`, `leave_group`, `set_gro
 
 ## Lossless integration
 
-Lossless methods also run inside existing runtime state. `Dataplane` captures the shared `LosslessRuntimeHandle` from `Conductor` and delegates sender/receiver setup to it.
+`Dataplane` sends requests to the transfer registry over a channel. The registry keeps active handles and completed results under local IDs. The source and receivers derive a common lookup key from `(group_id, source_node_id)`.
 
-`send_data` validates the request (`receiver_ids`, `block_size`, non-empty buffer) and starts a sender session.
-Both ends derive a 64-bit session ID from `(group_id, source_node_id)`. The sender uses its local node ID. The receiver supplies `source_node_id`. The tunnel carries the session ID in the flow label of each `0x88B5` frame. Lossless frames have no IP or TCP header and use no ports.
+The sender chooses a fresh transfer number and opens [one stream per tree and hop](/docs/design/dataplane#lossless-transfer-streams). The receiver registers a buffer or file under the lookup key. All trees of a transfer share that registration.
 
-`receive_data` and `receive_data_async` register an empty buffer under the session ID. The first manifest supplies the byte count and block size. `receive_data_to_file` writes to a file instead. Both buffer and file transfers use the shared packet links in normal and max mode.
-
-`lossless_wait` and `lossless_wait_async` poll runtime completion and then stop the session so handle state is cleaned up.
-
-`get_data_buffer(session_id, consume=True)` returns reconstructed bytes through the same immutable `PacketView` type used by normal send paths.
+`lossless_wait` and `lossless_wait_async` wait for a result. A timeout cancels the transfer. The sender can query `lossless_receivers` for the confirmed receivers. After a receive ends, `get_data_buffer(session_id, consume=True)` returns the available bytes as an immutable `PacketView`, including partial data after failure.
 
 ## What to remember
 

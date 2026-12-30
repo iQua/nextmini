@@ -1,7 +1,5 @@
 mod buffer;
 
-#[cfg(feature = "python-extension")]
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -17,8 +15,7 @@ use pyo3::prelude::PyModuleMethods;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
 use pyo3_async_runtimes::tokio::future_into_py;
-use tokio::sync::{Mutex, Notify, mpsc};
-use tracing::info;
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
 
 use nextmini::node::conductor::Conductor;
@@ -30,10 +27,9 @@ use nextmini::node::processor::ProcessorHandle;
 use nextmini::node::python::interface::{
     PayloadDelivery as RustPayloadDelivery, PythonDelivery, PythonEvent, PythonInterfaceHandle,
 };
+use nextmini::node::python::transfer::{self, Receipt, Transfer};
 #[cfg(feature = "python-extension")]
 use nextmini::node::session;
-#[cfg(feature = "python-extension")]
-use nextmini::node::session::api::{LosslessRuntimeHandle, LosslessSessionHandle, SessionOutcome};
 use nextmini::node::{NodeId, NodeIdExt};
 #[cfg(feature = "python-extension")]
 use nextmini_messages::DataplaneToController;
@@ -43,42 +39,106 @@ pub use crate::buffer::{PacketBuilder, PacketView};
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static TRACING: OnceLock<()> = OnceLock::new();
 
-#[cfg(feature = "python-extension")]
-type BufferRegistry = Arc<Mutex<HashMap<u64, Arc<Mutex<Vec<u8>>>>>>;
-#[cfg(feature = "python-extension")]
-type SessionRegistry = Arc<Mutex<HashMap<u64, LosslessSessionHandle>>>;
+type Order = (u64, oneshot::Sender<Vec<Transfer>>);
+type Snapshot = (Transfer, Option<Receipt>);
 
-#[cfg(feature = "python-extension")]
-async fn store_session_handle(
-    session_registry: &SessionRegistry,
-    session: LosslessSessionHandle,
-) -> u64 {
-    let session_id = session.id();
-    let mut guard = session_registry.lock().await;
-    guard.insert(session_id, session);
-    session_id
+enum Request {
+    Store(Transfer, Option<Order>),
+    Waited(u64),
+    Lookup(u64, bool, oneshot::Sender<Option<Snapshot>>),
 }
 
-#[cfg(feature = "python-extension")]
-async fn wait_for_session_handle(
-    session: &mut LosslessSessionHandle,
-    timeout_ms: Option<u64>,
-) -> PyResult<bool> {
-    let result = if let Some(ms) = timeout_ms {
-        match tokio::time::timeout(Duration::from_millis(ms), session.wait_result()).await {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                session.abort();
-                let _ = session.wait().await;
-                return Ok(false);
+#[derive(Clone)]
+struct SessionRegistry(mpsc::Sender<Request>);
+
+impl SessionRegistry {
+    fn new() -> Self {
+        let (tx, mut rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut recent = VecDeque::new();
+            let mut sessions = VecDeque::<(Option<u64>, Transfer)>::new();
+            while let Some(request) = rx.recv().await {
+                match request {
+                    Request::Store(t, order) => {
+                        let key = order.map(|(key, start)| {
+                            // Include every predecessor so cancelling a queued send cannot let the next jump ahead.
+                            let earlier = sessions
+                                .iter()
+                                .filter(|(k, t)| *k == Some(key) && t.result().is_none())
+                                .map(|(_, t)| t.clone())
+                                .collect();
+                            let _ = start.send(earlier);
+                            key
+                        });
+                        sessions.push_back((key, t));
+                    }
+                    Request::Waited(id) => {
+                        // Pending results and unconsumed buffers stay in sessions.
+                        if let Some(i) = sessions.iter().position(|(_, t)| t.id == id)
+                            && sessions[i].1.result().is_some_and(|r| r.buffer.is_none())
+                        {
+                            recent.push_back(sessions.remove(i).unwrap().1);
+                            if recent.len() > 1024 {
+                                recent.pop_front();
+                            }
+                        }
+                    }
+                    Request::Lookup(id, consume, reply) => {
+                        let found = sessions.iter().position(|(_, t)| t.id == id);
+                        let snapshot = found
+                            .map(|i| {
+                                let t = sessions[i].1.clone();
+                                let result = t.result();
+                                if consume && result.as_ref().is_some_and(|r| r.buffer.is_some()) {
+                                    sessions.remove(i);
+                                }
+                                (t, result)
+                            })
+                            .or_else(|| {
+                                recent
+                                    .iter()
+                                    .find(|t| t.id == id)
+                                    .map(|t| (t.clone(), t.result()))
+                            });
+                        let _ = reply.send(snapshot);
+                    }
+                }
             }
-        }
-    } else {
-        session.wait_result().await
-    };
-    result
-        .map(|outcome| outcome == SessionOutcome::Completed)
-        .map_err(PyRuntimeError::new_err)
+        });
+        Self(tx)
+    }
+
+    async fn store(&self, transfer: Transfer, order: Option<Order>) -> PyResult<u64> {
+        let id = transfer.id;
+        self.0
+            .send(Request::Store(transfer, order))
+            .await
+            .map_err(|_| PyRuntimeError::new_err("transfer registry stopped"))?;
+        Ok(id)
+    }
+
+    async fn get(&self, id: u64, consume: bool) -> Option<Snapshot> {
+        let (tx, rx) = oneshot::channel();
+        self.0.send(Request::Lookup(id, consume, tx)).await.ok()?;
+        rx.await.ok()?
+    }
+
+    async fn wait(&self, id: u64, ms: Option<u64>) -> PyResult<bool> {
+        let Some((session, _)) = self.get(id, false).await else {
+            return Ok(false);
+        };
+        let result = session.wait(ms).await;
+        let _ = self.0.send(Request::Waited(id)).await;
+        result.map_err(PyRuntimeError::new_err)
+    }
+
+    async fn result(&self, id: u64, consume: bool) -> PyResult<Receipt> {
+        let (_, result) = self
+            .get(id, consume)
+            .await
+            .ok_or_else(|| PyKeyError::new_err(id))?;
+        result.ok_or_else(|| PyRuntimeError::new_err("transfer is still running"))
+    }
 }
 
 fn rt() -> &'static tokio::runtime::Runtime {
@@ -265,11 +325,7 @@ struct Dataplane {
     controller: ControllerInterfaceHandle,
     _conductor_task: tokio::task::JoinHandle<()>,
     #[cfg(feature = "python-extension")]
-    lossless_runtime: Option<LosslessRuntimeHandle>,
-    #[cfg(feature = "python-extension")]
     session_registry: SessionRegistry,
-    #[cfg(feature = "python-extension")]
-    buffer_registry: BufferRegistry,
     event_stash: EventStash,
 }
 
@@ -277,40 +333,16 @@ impl Dataplane {
     #[cfg(feature = "python-extension")]
     fn start_receiver(
         &self,
-        handle: &LosslessRuntimeHandle,
         sid: u64,
-        source_node_id: usize,
         file: Option<std::fs::File>,
     ) -> impl Future<Output = PyResult<u64>> + use<> {
-        let handle = handle.clone();
         let sessions = self.session_registry.clone();
-        let buffers = self.buffer_registry.clone();
-        let route = session::runtime::TransportRoute {
-            src_ip: self
-                .cfg
-                .node_id
-                .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-            dst_ip: source_node_id.ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-        };
-        let buffer = file.is_none().then(|| Arc::new(Mutex::new(Vec::new())));
-        let cfg = session::runtime::ReceiverRequest {
-            session_id: sid,
-            route,
-            local_node_id: self.cfg.node_id,
-            sink_buffer: buffer.clone(),
-            sink_file: file.map(|file| Arc::new(Mutex::new(file))),
-            progress: Some(Arc::new(session::runtime::ReceiverProgress::default())),
-        };
+        let p = self.processor.clone();
         async move {
-            let session = handle.start_receiver(cfg).await.map_err(|err| {
-                PyRuntimeError::new_err(format!(
-                    "lossless receiver start rejected session {sid}: {err}"
-                ))
-            })?;
-            if let Some(buffer) = buffer {
-                buffers.lock().await.insert(sid, buffer);
-            }
-            Ok(store_session_handle(&sessions, session).await)
+            let t = transfer::receive(&p, sid, file, None)
+                .await
+                .map_err(PyRuntimeError::new_err)?;
+            sessions.store(t, None).await
         }
     }
 
@@ -343,49 +375,48 @@ impl Dataplane {
             ));
         }
 
-        // Compute deterministic session_id from group_id and source_node_id
         #[allow(unused_variables)]
         let sid = multicast_session_id(group_id, self.cfg.node_id);
         #[cfg(feature = "python-extension")]
         {
-            if let Some(handle) = &self.lossless_runtime {
-                let runtime_config = &self.cfg.lossless_runtime_config;
-                let session_cfg = session::runtime::SessionConfig {
-                    session_id: sid,
-                    block_size,
-                };
-                let route = session::runtime::TransportRoute {
-                    src_ip: self
-                        .cfg
-                        .node_id
-                        .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
-                    dst_ip: dest_ip_addr,
-                };
-                let cfg = session::runtime::SenderRequest {
-                    session: session_cfg,
-                    route,
-                    pacing: runtime_config.data_bucket.clone(),
-                    receiver_ids,
-                    total_bytes,
-                    source_buffer: source,
-                    ready_grace_ms: runtime_config.ready_grace_ms,
-                    peer_report_timeout_ms: runtime_config.peer_report_timeout_ms,
-                };
-                return block_on(py, async {
-                    let session = handle.start_sender(cfg).await.map_err(|err| {
-                        PyRuntimeError::new_err(format!(
-                            "lossless sender preflight rejected session {sid}: {err}"
-                        ))
-                    })?;
-                    Ok(store_session_handle(&self.session_registry, session).await)
-                })?;
-            }
+            let runtime_config = &self.cfg.lossless_runtime_config;
+            let session_cfg = session::runtime::SessionConfig {
+                session_id: sid,
+                block_size,
+            };
+            let route = session::runtime::TransportRoute {
+                src_ip: self
+                    .cfg
+                    .node_id
+                    .ip_addr(self.cfg.user_space_base_addr, self.cfg.local_netmask),
+                dst_ip: dest_ip_addr,
+            };
+            let cfg = session::runtime::SenderRequest {
+                session: session_cfg,
+                route,
+                pacing: runtime_config.data_bucket.clone(),
+                receiver_ids,
+                total_bytes,
+                source_buffer: source,
+                ready_grace_ms: runtime_config.ready_grace_ms,
+                peer_report_timeout_ms: runtime_config.peer_report_timeout_ms,
+            };
+            block_on(py, async {
+                let (start, earlier) = oneshot::channel();
+                let sender = transfer::send(&self.processor, cfg, Some(earlier))
+                    .await
+                    .map_err(PyRuntimeError::new_err)?;
+                self.session_registry
+                    .store(sender, Some((sid, start)))
+                    .await
+            })?
         }
 
         #[cfg(not(feature = "python-extension"))]
-        let _ = total_bytes;
-
-        Ok(sid)
+        {
+            let _ = total_bytes;
+            Ok(sid)
+        }
     }
 }
 
@@ -412,8 +443,7 @@ fn map_file_bytes(path: &std::path::Path) -> PyResult<Bytes> {
 
 #[pymethods]
 impl Dataplane {
-    /// Plain and Cloudcast sessions accept blocks up to 65,451 bytes. For FEC,
-    /// each encoded symbol must fit in 65,443 bytes.
+    /// Blocks can contain up to 4 MiB. Each FEC symbol must fit in 65,535 bytes.
     #[pyo3(signature = (group_id, dest_ip, receiver_ids, buffer, *, block_size=8500))]
     fn send_data(
         &self,
@@ -454,16 +484,13 @@ impl Dataplane {
 
     #[pyo3(signature = (group_id, source_node_id))]
     fn receive_data(&self, py: Python<'_>, group_id: u64, source_node_id: usize) -> PyResult<u64> {
-        // Compute deterministic session_id from group_id and source_node_id
         #[allow(unused_variables)]
         let sid = multicast_session_id(group_id, source_node_id);
         #[cfg(feature = "python-extension")]
         {
-            if let Some(handle) = &self.lossless_runtime {
-                return block_on(py, self.start_receiver(handle, sid, source_node_id, None))?;
-            }
+            block_on(py, self.start_receiver(sid, None))?
         }
-
+        #[cfg(not(feature = "python-extension"))]
         Ok(sid)
     }
 
@@ -478,41 +505,38 @@ impl Dataplane {
         let sid = multicast_session_id(group_id, source_node_id);
         #[cfg(feature = "python-extension")]
         {
-            if let Some(handle) = &self.lossless_runtime {
-                let output_path = output_path.to_owned();
-                let file = file_io(py, move || {
-                    let path = std::path::Path::new(&output_path);
-                    if let Some(parent) = path.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        std::fs::create_dir_all(parent).map_err(|err| {
-                            PyRuntimeError::new_err(format!(
-                                "failed to create receiver output directory {parent:?}: {err}"
-                            ))
-                        })?;
-                    }
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .truncate(true)
-                        .write(true)
-                        .open(path)
-                        .map_err(|err| {
-                            PyRuntimeError::new_err(format!(
-                                "failed to open receiver output file {output_path}: {err}"
-                            ))
-                        })
-                })?;
-                return block_on(
-                    py,
-                    self.start_receiver(handle, sid, source_node_id, Some(file)),
-                )?;
-            }
+            transfer::check_transport(&self.cfg).map_err(PyRuntimeError::new_err)?;
+            let output_path = output_path.to_owned();
+            let file = file_io(py, move || {
+                let path = std::path::Path::new(&output_path);
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        PyRuntimeError::new_err(format!(
+                            "failed to create receiver output directory {parent:?}: {err}"
+                        ))
+                    })?;
+                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(path)
+                    .map_err(|err| {
+                        PyRuntimeError::new_err(format!(
+                            "failed to open receiver output file {output_path}: {err}"
+                        ))
+                    })
+            })?;
+            block_on(py, self.start_receiver(sid, Some(file)))?
         }
 
         #[cfg(not(feature = "python-extension"))]
-        let _ = output_path;
-
-        Ok(sid)
+        {
+            let _ = output_path;
+            Ok(sid)
+        }
     }
 
     #[pyo3(signature = (group_id, source_node_id))]
@@ -522,19 +546,18 @@ impl Dataplane {
         group_id: u64,
         source_node_id: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        // Compute deterministic session_id from group_id and source_node_id
         let sid = multicast_session_id(group_id, source_node_id);
 
         #[cfg(feature = "python-extension")]
         {
-            if let Some(handle) = &self.lossless_runtime {
-                return future_into_py(py, self.start_receiver(handle, sid, source_node_id, None));
-            }
+            future_into_py(py, self.start_receiver(sid, None))
         }
 
-        // Fallback if feature disabled (immediate return)
+        #[cfg(not(feature = "python-extension"))]
         future_into_py(py, async move {
-            info!("receive_data_async: lossless runtime not available, returning immediate sid");
+            tracing::info!(
+                "receive_data_async: lossless runtime not available, returning immediate sid"
+            );
             Ok(sid)
         })
     }
@@ -549,31 +572,7 @@ impl Dataplane {
         session_id: u64,
         timeout_ms: Option<u64>,
     ) -> PyResult<bool> {
-        #[cfg(feature = "python-extension")]
-        {
-            let session = block_on(py, async {
-                self.session_registry.lock().await.remove(&session_id)
-            })?;
-            if let Some(mut session) = session {
-                return match block_on(py, wait_for_session_handle(&mut session, timeout_ms)) {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        // An interrupted caller can resume waiting for the same transfer.
-                        block_on(py, async {
-                            self.session_registry
-                                .lock()
-                                .await
-                                .entry(session_id)
-                                .or_insert(session);
-                        })?;
-                        Err(err)
-                    }
-                };
-            }
-        }
-        // feature disabled ⇒ nothing to wait for
-        let _ = (session_id, timeout_ms);
-        Ok(false)
+        block_on(py, self.session_registry.wait(session_id, timeout_ms))?
     }
 
     #[pyo3(signature = (session_id, timeout_ms=None))]
@@ -583,29 +582,15 @@ impl Dataplane {
         session_id: u64,
         timeout_ms: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        #[cfg(feature = "python-extension")]
-        {
-            if self.lossless_runtime.is_some() {
-                let session_registry = self.session_registry.clone();
-                return future_into_py(py, async move {
-                    let session = {
-                        let mut guard = session_registry.lock().await;
-                        guard.remove(&session_id)
-                    };
-                    match session {
-                        Some(mut session) => {
-                            wait_for_session_handle(&mut session, timeout_ms).await
-                        }
-                        None => Ok(false),
-                    }
-                });
-            }
-        }
-        // Fallback
-        future_into_py(py, async move {
-            info!("lossless_wait_async: lossless runtime not available, returning false");
-            Ok(false)
-        })
+        let sessions = self.session_registry.clone();
+        future_into_py(
+            py,
+            async move { sessions.wait(session_id, timeout_ms).await },
+        )
+    }
+
+    fn lossless_receivers(&self, py: Python<'_>, session_id: u64) -> PyResult<Vec<usize>> {
+        Ok(block_on(py, self.session_registry.result(session_id, false))??.receivers)
     }
 
     #[cfg(feature = "python-extension")]
@@ -616,30 +601,10 @@ impl Dataplane {
         session_id: u64,
         consume: bool,
     ) -> PyResult<PacketView> {
-        block_on(py, async {
-            let buf_arc = {
-                let guard = self.buffer_registry.lock().await;
-                guard.get(&session_id).cloned().ok_or_else(|| {
-                    PyKeyError::new_err(format!("no buffer for session {session_id}"))
-                })?
-            };
-
-            let bytes = {
-                let mut guard = buf_arc.lock().await;
-                if consume {
-                    Bytes::from(std::mem::take(&mut *guard))
-                } else {
-                    Bytes::copy_from_slice(&guard)
-                }
-            };
-
-            if consume {
-                let mut guard = self.buffer_registry.lock().await;
-                guard.remove(&session_id);
-            }
-
-            Ok(PacketView::from_bytes(bytes))
-        })?
+        block_on(py, self.session_registry.result(session_id, consume))??
+            .buffer
+            .map(PacketView::from_bytes)
+            .ok_or_else(|| PyKeyError::new_err(session_id))
     }
 
     #[new]
@@ -662,9 +627,6 @@ impl Dataplane {
             cfg.config_path = config_path.to_string();
             let controller = conductor.controller_handle();
 
-            #[cfg(feature = "python-extension")]
-            let lossless_runtime = conductor.lossless_runtime_handle();
-
             let py_if = PythonInterfaceHandle::new(cfg.channel_capacity, cfg.channel_backpressure);
             processor.connect_python_interface(py_if.clone());
             controller.attach_python_interface(py_if.clone()).await;
@@ -674,9 +636,7 @@ impl Dataplane {
             });
 
             #[cfg(feature = "python-extension")]
-            let session_registry = Arc::new(Mutex::new(HashMap::new()));
-            #[cfg(feature = "python-extension")]
-            let buffer_registry = Arc::new(Mutex::new(HashMap::new()));
+            let session_registry = SessionRegistry::new();
 
             Ok(Self {
                 cfg,
@@ -685,11 +645,7 @@ impl Dataplane {
                 controller,
                 _conductor_task: conductor_task,
                 #[cfg(feature = "python-extension")]
-                lossless_runtime: Some(lossless_runtime),
-                #[cfg(feature = "python-extension")]
                 session_registry,
-                #[cfg(feature = "python-extension")]
-                buffer_registry,
                 event_stash: EventStash::default(),
             })
         })?
@@ -1114,6 +1070,76 @@ mod file_source_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_registry_keeps_every_unwaited_result_and_the_last_1024_waited_results() {
+        let processors = ProcessorHandle::new(LocalConfig {
+            node_id: 1,
+            n_nodes: 2,
+            num_packet_processors: 1,
+            ..Default::default()
+        });
+        let sessions = SessionRegistry::new();
+        let path = std::env::temp_dir().join(format!("nextmini-registry-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let buffered = transfer::receive(&processors, 1, None, None).await.unwrap();
+        let buffered = sessions.store(buffered, None).await.unwrap();
+        assert!(!sessions.wait(buffered, Some(0)).await.unwrap());
+
+        let mut ids = Vec::new();
+        for key in 2..=1026 {
+            let t = transfer::receive(&processors, key, Some(file.try_clone().unwrap()), None)
+                .await
+                .unwrap();
+            ids.push(sessions.store(t.clone(), None).await.unwrap());
+            // Finish the underlying task before the Python caller waits.
+            assert!(!t.wait(Some(0)).await.unwrap());
+        }
+        for &id in &ids {
+            assert!(sessions.result(id, false).await.is_ok());
+            assert!(!sessions.wait(id, None).await.unwrap());
+        }
+        assert!(sessions.get(ids[0], false).await.is_none());
+        for &id in &ids[1..] {
+            assert!(sessions.result(id, false).await.is_ok());
+        }
+        assert!(
+            sessions
+                .result(buffered, true)
+                .await
+                .unwrap()
+                .buffer
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn consuming_a_buffer_is_atomic_with_the_completion_check() {
+        let cfg = LocalConfig {
+            node_id: 1,
+            n_nodes: 2,
+            num_packet_processors: 1,
+            ..Default::default()
+        };
+        let processors = ProcessorHandle::new(cfg);
+        let receiver = transfer::receive(&processors, 7, None, None).await.unwrap();
+        let sessions = SessionRegistry::new();
+        let id = sessions.store(receiver.clone(), None).await.unwrap();
+
+        let mut early = std::pin::pin!(sessions.result(id, true));
+        std::future::poll_fn(|cx| {
+            assert!(early.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The registry handled the first lookup, but its caller hasn't resumed.
+        assert!(sessions.get(id, false).await.is_some());
+        assert!(!receiver.wait(Some(1)).await.unwrap());
+        assert!(early.await.is_err());
+        let (a, b) = tokio::join!(sessions.result(id, true), sessions.result(id, true));
+        assert_ne!(a.is_ok(), b.is_ok());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn timed_out_python_waiters_preserve_every_unmatched_event() {

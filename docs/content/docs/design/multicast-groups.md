@@ -53,11 +53,9 @@ The group directory maps a destination IP to its group ID. The controller sends 
 
 The controller assigns path number `8388608 + group_id * 256 + tree_id`. Groups range from 1 to 32,767 and trees from 0 to 255. The path stays the same when the edges change. Each forwarding node sends a copy to every next hop, including itself when it is a member.
 
-## Control-frame routing in the absence of `tree_id`
+## Transfer routes
 
-When a lossless control frame has no `tree_id`, the source chooses the smallest installed tree ID for that source and group, including zero if available. Without a tree the source drops the packet. Each relay follows the path number in the header and keeps the incoming link scope. A control frame on the main link continues over the main link even when the selected path belongs to a tree.
-
-In the [lossless session protocol](/docs/config/lossless), the sender sends `Manifest` and `SourceDone` to the group without a tree ID. These frames use kind `0x88B5` with the session ID as the label. They follow the selected control tree over the main link even if the data link for that tree is stalled. Receivers send `Ready` and `Need` back to the source by unicast.
+Plain transfers use [one stream per hop](/docs/design/dataplane#lossless-transfer-streams) on the lowest installed tree ID. [FEC and Cloudcast](/docs/config/lossless) open a stream per selected tree and hop. Answers travel upstream on those streams. A relay can deliver locally while forwarding.
 
 ## Lifecycle at a glance
 

@@ -3,7 +3,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import subprocess
+import sys
 import tempfile
+import tomllib
 import unittest
 
 
@@ -76,15 +79,45 @@ class SolutionImportTests(unittest.TestCase):
         self.assertEqual(rows[0]["jitter_ms"], 1.5)
         self.assertEqual(rows[0]["loss_pct"], 0.2)
 
-    def test_worker_feasibility_requires_one_lane_beyond_dense_tree_ids(self) -> None:
-        degraded = generator.worker_feasibility(2, [0, 1])
-        feasible = generator.worker_feasibility(3, [0, 1])
-
-        self.assertFalse(degraded["feasible"])
-        self.assertIn("SharedQueue", degraded["warning"])
-        self.assertEqual(degraded["required_minimum"], 3)
-        self.assertTrue(feasible["feasible"])
-        self.assertIsNone(feasible["warning"])
+    def test_two_imported_trees_run_with_one_packet_processor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            solution = root / "solution.json"
+            solution.write_text(json.dumps(self.sample_solution()), encoding="utf-8")
+            run = subprocess.run(
+                [
+                    sys.executable,
+                    str(NS_DIR / "generate.py"),
+                    "--case-name",
+                    "two",
+                    "--mode",
+                    "fec",
+                    "--receivers",
+                    "1",
+                    "--trees",
+                    "2",
+                    "--block-size",
+                    "131072",
+                    "--symbols-per-block",
+                    "16",
+                    "--payload-size",
+                    "10",
+                    "--solution-json",
+                    str(solution),
+                    "--out-dir",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertNotIn("SharedQueue", run.stderr)
+            config = tomllib.loads((root / "dataplane-config.toml").read_text())
+            self.assertEqual(config["num_packet_processors"], 1)
+            self.assertEqual(
+                config["lossless_runtime_config"]["fec_default_tree_ids"], [0, 1]
+            )
+            self.assertFalse((root / "run-ledger.json").exists())
 
     def test_node_budget_plan_targets_namespace_egress_and_host_ingress(self) -> None:
         solution = self.sample_solution()

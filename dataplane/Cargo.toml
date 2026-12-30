@@ -38,7 +38,7 @@ time.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

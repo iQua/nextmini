@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import collections
 import json
 import pathlib
 import re
@@ -11,12 +10,10 @@ from typing import Any
 from ledger import update_ledger
 
 
-COUNTER_FIELDS = {
-    "admitted_packets",
-    "deficit_symbols",
-    "stall_entries",
-}
-COUNTER_PATTERN = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=(\d+)\b")
+TREE_SUMMARY = re.compile(
+    r"Lossless transfer tree node_id=(\d+) transfer=(\d+) tree=(\d+) "
+    r"records=(\d+) extra_symbols=(\d+) seconds_without_room=(\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?=\s|$)"
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -41,24 +38,28 @@ def parse_metrics(path: pathlib.Path) -> dict[str, str]:
 
 
 def collect_log_counters(paths: list[pathlib.Path]) -> dict[str, Any]:
-    maxima: dict[str, int] = collections.defaultdict(int)
-    event_counts: dict[str, int] = collections.Counter()
-
+    trees = []
     files = []
     for path in paths:
         files.extend(sorted(path.glob("*.log")) if path.is_dir() else [path])
     for path in files:
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            fields = {key: int(value) for key, value in COUNTER_PATTERN.findall(line)}
-            for key in COUNTER_FIELDS & fields.keys():
-                maxima[key] = max(maxima[key], fields[key])
-            if "Child-scoped fan-out dispatcher statistics" in line:
-                event_counts["fanout_statistics"] += 1
-    return {
-        "files": [str(path) for path in files],
-        "maxima": dict(sorted(maxima.items())),
-        "event_counts": dict(sorted(event_counts.items())),
-    }
+        with path.open(encoding="utf-8", errors="replace") as log:
+            for line in log:
+                if "Lossless transfer tree" not in line:
+                    continue
+                match = TREE_SUMMARY.search(re.sub(r"\x1b\[[0-9;]*m", "", line))
+                if match:
+                    trees.append(
+                        {
+                            "node_id": int(match[1]),
+                            "transfer": int(match[2]),
+                            "tree": int(match[3]),
+                            "records": int(match[4]),
+                            "extra_symbols": int(match[5]),
+                            "seconds_without_room": float(match[6]),
+                        }
+                    )
+    return {"files": [str(path) for path in files], "trees": trees}
 
 
 def compare(

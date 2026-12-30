@@ -105,6 +105,8 @@ class Trainer:
         receiver_ids = [conn["node_id"] for conn in self.worker_connections]
         edges, throughput = self._compute_multicast_routes(receiver_ids)
         self.dataplane.set_group_routes(self.group_id, edges)
+        if not self.dataplane.wait_for_group_routes(self.group_id, self.node_id, timeout_ms=30_000):
+            raise TimeoutError(f"Routes for group {self.group_id} did not arrive")
         if throughput is not None:
             print(f"Applied LP multicast routes (throughput={throughput:.3f})")
         print(f"Installed multicast routes for group {self.group_id} ({len(edges)} edges)")
@@ -348,7 +350,8 @@ class Trainer:
         multicast_transfer_start = time.time()
         ok = self.dataplane.lossless_wait(sid, timeout_ms=config.MULTICAST_TIMEOUT_MS)
         multicast_transfer_end = time.time()
-        print(f"Multicast completion: {ok}")
+        if not ok:
+            raise RuntimeError(f"Weight broadcast incomplete. Delivered to {self.dataplane.lossless_receivers(sid)}")
         
         # ============ TIMING: Weight Broadcast End ============
         weight_broadcast_end = time.time()
@@ -523,7 +526,7 @@ class Trainer:
         
         ok = self.dataplane.lossless_wait(sid, timeout_ms=config.MULTICAST_TIMEOUT_MS)
         if not ok:
-            raise RuntimeError(f"Failed to send shard {name}")
+            raise RuntimeError(f"Shard {name} incomplete. Delivered to {self.dataplane.lossless_receivers(sid)}")
 
     def train_step(self, batch):
         """Execute one training step"""
