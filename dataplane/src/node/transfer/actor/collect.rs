@@ -1,9 +1,10 @@
-//! A registration is owned by one collector, including when the receiver
-//! forwards records on some of its paths.
+//! One collector orders blocks from all paths. Its writer owns the registration
+//! until the final flush, cancellation, or return of an unused registration.
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
+use smallvec::SmallVec;
 use tokio::time::timeout;
 
 use super::*;
@@ -15,10 +16,12 @@ pub(in crate::node::transfer) enum Input {
     Data(Record),
 }
 
+type Parts = SmallVec<Bytes, 1>;
+
 #[derive(Default)]
 struct Block {
     parts: BTreeMap<u32, Bytes>,
-    complete: Option<Bytes>,
+    complete: Option<Parts>,
 }
 
 impl Block {
@@ -28,7 +31,7 @@ impl Block {
             return;
         }
         if open.symbols == 1 {
-            self.complete = Some(record.bytes);
+            self.complete = Some(SmallVec::from([record.bytes]));
             return;
         }
         let std::collections::btree_map::Entry::Vacant(slot) = self.parts.entry(record.symbol)
@@ -39,12 +42,9 @@ impl Block {
         if self.parts.len() < k as usize {
             return;
         }
-        let mut data = if self.parts.keys().copied().take(k as usize).eq(0..k) {
-            let mut data = Vec::with_capacity((open.record_size() * k) as usize);
-            for part in self.parts.values().take(k as usize) {
-                data.extend_from_slice(part);
-            }
-            data
+        if self.parts.keys().copied().take(k as usize).eq(0..k) {
+            let parts = std::mem::take(&mut self.parts);
+            self.complete = Some(parts.into_values().take(k as usize).collect());
         } else {
             let decoder =
                 Decoder::from_block(BlockParams::new(k as usize, open.record_size() as usize, 0));
@@ -56,12 +56,50 @@ impl Block {
             let Ok(data) = decoder.decode(&parts) else {
                 return;
             };
-            data.source_symbols.concat()
-        };
-        data.truncate(open.block_len(record.block));
-        self.complete = Some(data.into());
-        self.parts.clear();
+            self.complete = Some(SmallVec::from([data.source_symbols.concat().into()]));
+            self.parts.clear();
+        }
     }
+}
+
+async fn store(
+    mut reg: Registration,
+    open: Opening,
+    silence: Duration,
+    mut blocks: mpsc::Receiver<Parts>,
+) -> (Registration, Option<io::Result<()>>) {
+    let write = async {
+        let sink = reg.sink.writer();
+        for block in 0..open.blocks() {
+            // Losing the input is different from a sink reporting UnexpectedEof.
+            let Some(parts) = blocks.recv().await else {
+                return Ok(None);
+            };
+            let mut left = open.block_len(block);
+            for part in parts {
+                let mut rest = &part[..left.min(part.len())];
+                while !rest.is_empty() {
+                    let n = timeout(silence, sink.write(rest)).await??;
+                    if n == 0 {
+                        return Err(ErrorKind::WriteZero.into());
+                    }
+                    rest = &rest[n..];
+                    left -= n;
+                }
+            }
+            if left != 0 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+        }
+        timeout(silence, sink.flush()).await??;
+        Ok(Some(()))
+    };
+    let result = tokio::select! {
+        biased;
+        _ = reg.end.closed() => Err(io::Error::from(ErrorKind::Interrupted)),
+        result = write => result,
+    };
+    (reg, result.transpose())
 }
 
 pub(super) async fn run(
@@ -73,7 +111,7 @@ pub(super) async fn run(
 ) {
     let node = actor.node;
     let mut paths = vec![];
-    let mut reg = loop {
+    let reg = loop {
         tokio::select! {
             biased;
             result = &mut offered => match result {
@@ -100,8 +138,10 @@ pub(super) async fn run(
     let mut blocks = BTreeMap::<u32, Block>::new();
     let mut round = 0;
     let mut missing = Vec::new();
+    let depth = ((512 << 10) / open.block_size).clamp(1, 4);
+    let (tx, queue) = mpsc::channel(depth as usize);
+    let writer = tokio::spawn(store(reg, open, silence, queue));
     let work = async {
-        let sink = reg.sink.writer();
         for (path, _) in &paths {
             if let Some(tx) = path.upgrade() {
                 let _ = report(&tx, Answer::Ready(node));
@@ -151,44 +191,40 @@ pub(super) async fn run(
                 continue;
             }
             blocks.entry(r.block).or_default().add(open, r);
-            while let Some(bytes) = blocks.get_mut(&next).and_then(|b| b.complete.take()) {
+            while let Some(parts) = blocks.get_mut(&next).and_then(|b| b.complete.take()) {
                 blocks.remove(&next);
-                let mut rest = bytes.as_ref();
-                while !rest.is_empty() {
-                    let n = timeout(silence, sink.write(rest)).await??;
-                    if n == 0 {
-                        return Err(ErrorKind::WriteZero.into());
-                    }
-                    rest = &rest[n..];
+                if tx.send(parts).await.is_err() {
+                    return;
                 }
                 next += 1;
             }
             if next == open.blocks() {
-                return timeout(silence, sink.flush()).await?;
+                return;
             }
         }
-        Err(ErrorKind::UnexpectedEof.into())
     };
-    let result = tokio::select! {
-        _ = reg.end.closed() => Err(io::Error::from(ErrorKind::Interrupted)),
-        result = work => result,
+    // A failed write must also stop a collector waiting for the next record.
+    tokio::select! {
+        _ = tx.closed() => {}
+        () = work => {}
+    }
+    drop(tx);
+    let stored = if let Ok((reg, result)) = writer.await {
+        if !admitted && !reg.end.is_closed() {
+            let _ = actor.requests.send(Request::Restore(open.key, reg)).await;
+            return;
+        }
+        let Some(result) = result else { return };
+        reg.finish(open, result.as_ref());
+        result.is_ok()
+    } else {
+        false
     };
-    if !admitted && !reg.end.is_closed() {
-        let _ = actor.requests.send(Request::Restore(open.key, reg)).await;
-        return;
-    }
-    if result
-        .as_ref()
-        .is_err_and(|e| e.kind() == ErrorKind::UnexpectedEof)
-    {
-        return;
-    }
-    reg.finish(open, result.as_ref());
     for (path, _) in paths {
         if let Some(tx) = path.upgrade() {
             let _ = report(
                 &tx,
-                if result.is_ok() {
+                if stored {
                     Answer::Done(node)
                 } else {
                     Answer::Lost(node)

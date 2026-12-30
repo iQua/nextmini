@@ -608,6 +608,7 @@ async fn repairs_behind_stalled_writer(quic: bool, depth: usize) {
 }
 mod replies;
 mod topologies;
+mod writer;
 
 #[tokio::test]
 async fn losing_a_cloudcast_stripe_releases_the_failed_receivers_other_branches() {
