@@ -124,7 +124,7 @@ dependencies = [
  "nom",
  "num-traits",
  "rusticata-macros",
- "thiserror",
+ "thiserror 2.0.24",
  "time",
 ]
 
@@ -238,6 +238,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "bitfield-struct"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8769c4854c5ada2852ddf6fd09d15cf43d4c2aaeccb4de6432f5402f08a6003b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -459,6 +470,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
+name = "constant_time_eq"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
 name = "controller"
 version = "0.1.0"
 dependencies = [
@@ -482,7 +499,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
- "thiserror",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tokio-rustls",
@@ -687,6 +704,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "duplicate"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e92f10a49176cbffacaedabfaa11d51db1ea0f80a83c26e1873b43cd1742c24"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -760,6 +783,17 @@ name = "explicit"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cef5bc609287d1e60c8628e4c900681d75ae84b243012979d96b20c9920968ac"
+
+[[package]]
+name = "eyre"
+version = "0.6.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08309dbcc659c5549a24ddb9b27027640641b282ef5768267c7e675558986a3"
+dependencies = [
+ "autocfg",
+ "indenter",
+ "once_cell",
+]
 
 [[package]]
 name = "fastrand"
@@ -1031,6 +1065,57 @@ dependencies = [
  "r-efi 7.2.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "gotatun-crypto"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "201cd9256c20175934cda02b6414dde8bd1443a94ba199511b472cc4b3738f69"
+dependencies = [
+ "aws-lc-rs",
+ "ring",
+ "x25519-dalek",
+]
+
+[[package]]
+name = "gotatun-noise"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9133fc92d58494ddcc53952b40be1020c46303414405260a10abd4196b5936ed"
+dependencies = [
+ "aead",
+ "blake2",
+ "bytes",
+ "chacha20poly1305",
+ "constant_time_eq",
+ "gotatun-crypto",
+ "gotatun-packet",
+ "hmac",
+ "mock_instant",
+ "nix 0.31.4",
+ "parking_lot",
+ "portable-atomic",
+ "rand 0.10.5",
+ "tracing",
+ "web-time",
+ "zerocopy",
+ "zeroize",
+]
+
+[[package]]
+name = "gotatun-packet"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf7921051f103446468150a29346d36d21cfd42fddcaf3f86febc9897abfebcf"
+dependencies = [
+ "bitfield-struct",
+ "bytes",
+ "duplicate",
+ "either",
+ "eyre",
+ "thiserror 1.0.69",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1322,6 +1407,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "indenter"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "964de6e86d545b246d84badc0fef527924ace5134f30641c203ef52ba83f58d5"
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1540,6 +1631,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "mock_instant"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bb517913cfcfb9eeda59f36020269075a152701a01606c612f547e4890be399"
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1583,7 +1680,7 @@ dependencies = [
  "nix 0.30.1",
  "scopeguard",
  "system-configuration-sys",
- "thiserror",
+ "thiserror 2.0.24",
  "widestring",
  "windows",
 ]
@@ -1671,7 +1768,7 @@ dependencies = [
  "static_assertions",
  "strum",
  "strum_macros",
- "thiserror",
+ "thiserror 2.0.24",
  "zerocopy",
 ]
 
@@ -1710,7 +1807,7 @@ checksum = "4ddcb8865ad3d9950f22f42ffa0ef0aecbfbf191867b3122413602b0a360b2a6"
 dependencies = [
  "cc",
  "libc",
- "thiserror",
+ "thiserror 2.0.24",
  "winapi",
 ]
 
@@ -1719,15 +1816,21 @@ name = "nextmini"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "blake2",
  "byteorder",
  "bytes",
  "clap",
  "clap-serde-derive",
  "crossbeam-queue",
+ "data-encoding",
  "flume",
  "futures-util",
+ "gotatun-noise",
+ "gotatun-packet",
  "hex",
  "jumphash",
+ "libc",
+ "mock_instant",
  "network-interface",
  "nextmini-messages",
  "nextmini-tcp",
@@ -1756,6 +1859,7 @@ dependencies = [
  "tracing-subscriber",
  "tun-rs",
  "url",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -1791,7 +1895,7 @@ dependencies = [
  "netstack3-trace",
  "packet-formats",
  "rand 0.10.5",
- "thiserror",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1833,6 +1937,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -1965,7 +2070,7 @@ dependencies = [
  "fuchxia-packet",
  "log",
  "net-types",
- "thiserror",
+ "thiserror 2.0.24",
  "zerocopy",
 ]
 
@@ -2817,7 +2922,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smallvec 1.16.7",
- "thiserror",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tokio-stream",
@@ -2860,7 +2965,7 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
- "thiserror",
+ "thiserror 2.0.24",
  "tokio",
  "url",
 ]
@@ -2887,7 +2992,7 @@ dependencies = [
  "sha1",
  "sha2",
  "sqlx-core",
- "thiserror",
+ "thiserror 2.0.24",
  "time",
  "tracing",
 ]
@@ -2922,7 +3027,7 @@ dependencies = [
  "smallvec 1.16.7",
  "sqlx-core",
  "stringprep",
- "thiserror",
+ "thiserror 2.0.24",
  "time",
  "tracing",
  "whoami",
@@ -2947,7 +3052,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sqlx-core",
- "thiserror",
+ "thiserror 2.0.24",
  "time",
  "tracing",
  "url",
@@ -3079,11 +3184,31 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
 version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 2.0.24",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3375,7 +3500,7 @@ dependencies = [
  "log",
  "rand 0.10.5",
  "sha1",
- "thiserror",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3548,6 +3673,16 @@ name = "web-sys"
 version = "0.3.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -3851,6 +3986,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
  "curve25519-dalek",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
  "zeroize",
 ]
@@ -3869,7 +4005,7 @@ dependencies = [
  "nom",
  "oid-registry",
  "rusticata-macros",
- "thiserror",
+ "thiserror 2.0.24",
  "time",
 ]
 

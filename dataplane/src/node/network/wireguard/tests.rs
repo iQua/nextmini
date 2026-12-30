@@ -1,0 +1,653 @@
+use super::*;
+use mock_instant::thread_local::MockClock;
+use tokio::time::timeout;
+
+const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+const REMOTE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+
+fn addr(socket: usize) -> Endpoint {
+    (socket, (Ipv4Addr::LOCALHOST, 0).into())
+}
+
+fn pair() -> (Peers, Peers) {
+    let mut a = Peers::new(StaticSecret::random(), vec![LOCAL], 1280, 100);
+    let mut b = Peers::new(StaticSecret::random(), vec![REMOTE], 1280, 100);
+    a.install(1, b.public, Some(addr(0)), vec![REMOTE]);
+    b.install(1, a.public, Some(addr(0)), vec![LOCAL]);
+    (a, b)
+}
+
+fn take(result: Option<(NodeId, TunnResult)>) -> Packet {
+    let (_, TunnResult::WriteToNetwork(packet)) = result.unwrap() else {
+        panic!()
+    };
+    packet.into()
+}
+
+fn tick(peers: &mut Peers) -> Vec<Packet> {
+    let mut out = vec![];
+    peers.start_turn();
+    peers.tick(|_, p| out.push(p));
+    out
+}
+
+#[test]
+fn only_confirmed_sessions_send_and_only_fresh_direct_packets_roam() {
+    let (mut a, mut b) = pair();
+    let first = tick(&mut a).pop().unwrap();
+    let reply = take(b.receive(addr(1), None, first));
+    assert_eq!(b.peers[&1].endpoint(), Some(addr(0)));
+    let mut ip = [0u8; 21];
+    ip[0] = 0x45;
+    ip[3] = 21;
+    ip[12..16].copy_from_slice(&REMOTE.octets());
+    ip[16..20].copy_from_slice(&LOCAL.octets());
+    let packet = Packet::copy_from(&ip[..]);
+    let packet = b.seal(1, packet).unwrap_err();
+    let confirm = answer(&mut a, reply);
+    assert_eq!(a.peers[&1].endpoint(), Some(addr(1)));
+    assert_eq!(confirm.len(), 32);
+    b.receive(addr(2), None, confirm);
+    assert_eq!(b.peers[&1].endpoint(), Some(addr(2)));
+    for byte in [0, 3, 12, 16] {
+        let mut bad = packet.clone();
+        bad[byte] ^= 128;
+        let wire = b.seal(1, bad).unwrap();
+        assert!(a.receive(addr(1), None, wire).is_none());
+    }
+    let data = b.seal(1, packet).unwrap();
+    assert_eq!(data.len(), 64);
+    assert!(a.receive(addr(2), Some(2), data.clone()).is_none());
+    let (_, TunnResult::WriteToTunnel(plain)) = a.receive(addr(2), Some(1), data.clone()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(&plain[..], ip);
+    assert!(a.receive(addr(2), None, data).is_none());
+    assert_eq!(a.peers[&1].endpoint(), Some(addr(1)));
+}
+
+#[test]
+fn replacing_a_key_invalidates_pending_responses_at_the_same_address() {
+    let (mut a, mut b) = pair();
+    let init = tick(&mut a).pop().unwrap();
+    let reply = take(b.receive(addr(0), None, init));
+    let key = PublicKey::from(&StaticSecret::random());
+    a.install(1, key, Some(addr(0)), vec![REMOTE]);
+    a.start_turn();
+    assert!(a.receive(addr(0), None, reply).is_none());
+    assert_eq!(a.local_budget, 1);
+    assert!(a.peers[&1].tunnel.is_none());
+}
+
+#[test]
+fn malformed_and_unknown_handshakes_cannot_trigger_cookies() {
+    let (mut a, mut b) = pair();
+    b.limiter = Arc::new(RateLimiter::new(&b.public, 0));
+    let init = tick(&mut a).pop().unwrap();
+    for i in [1, 116] {
+        let mut bad = init.clone();
+        bad.buf_mut()[i] ^= 1;
+        assert!(b.receive(addr(1), None, bad).is_none());
+    }
+    assert!(b.receive(addr(1), Some(2), init.clone()).is_none());
+    let mut stranger = Peers::new(StaticSecret::random(), vec![], 1280, 100);
+    stranger.install(1, b.public, Some(addr(0)), vec![]);
+    let unknown = tick(&mut stranger).pop().unwrap();
+    assert!(b.receive(addr(1), None, unknown).is_none());
+    assert!(b.receive(addr(1), None, init.clone()).is_none());
+    b.start_turn();
+    assert_eq!(take(b.receive(addr(1), None, init.clone()))[0], 3);
+    assert!(b.receive(addr(1), None, init).is_none());
+    assert_eq!(b.peers[&1].endpoint(), Some(addr(0)));
+}
+
+async fn advance(ms: u64) {
+    MockClock::advance(Duration::from_millis(ms));
+    tokio::time::advance(Duration::from_millis(ms)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_peers_retry_after_expiry_in_bounded_turns() {
+    let (mut a, _) = pair();
+    for id in 2..=3 {
+        let key = PublicKey::from(&StaticSecret::random());
+        a.install(id, key, Some(addr(0)), vec![]);
+    }
+    for (seconds, count) in [(0, 1), (6, 1), (84, 0), (29, 0), (1, 1)] {
+        advance(seconds * 1000).await;
+        for _ in 0..3 {
+            assert_eq!(tick(&mut a).len(), count);
+        }
+    }
+}
+
+/// Everybody knows the public key, so mac1 is right.
+fn forged<const N: usize>(to: &Peers, kind: u8, index: u32) -> Packet {
+    let mut packet = [0; N];
+    packet[0] = kind;
+    packet[8..12].copy_from_slice(&index.to_le_bytes());
+    let tag = to.mac.clone().chain_update(&packet[..N - 32]).finalize();
+    packet[N - 32..N - 16].copy_from_slice(&tag.into_bytes());
+    Packet::copy_from(&packet[..])
+}
+
+#[tokio::test(start_paused = true)]
+async fn forged_requests_cannot_block_local_handshakes_or_expiry() {
+    let (mut a, mut b) = pair();
+    a.install(2, PublicKey::from(&StaticSecret::random()), None, vec![]);
+    let forged = forged::<148>(&a, 1, 0);
+    let flood = |a: &mut Peers| {
+        a.start_turn();
+        for _ in 0..2 {
+            assert!(a.receive(addr(1), None, forged.clone()).is_none());
+        }
+    };
+    let mut sent = vec![];
+    flood(&mut a);
+    assert!(a.tick(|_, p| sent.push(p)) > Instant::now());
+    let reply = take(b.receive(addr(0), None, sent.pop().unwrap()));
+    flood(&mut a);
+    let confirm = take(a.receive(addr(0), None, reply));
+    b.receive(addr(0), None, confirm).unwrap();
+    assert!(a.peers[&1].confirmed);
+    MockClock::advance(Duration::from_secs(181));
+    flood(&mut a);
+    assert!(a.tick(|_, p| sent.push(p)) > Instant::now());
+    assert!(!a.peers[&1].confirmed);
+    assert_eq!(sent[0][0], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn forged_replies_cannot_block_local_handshakes_or_expiry() {
+    let (mut a, mut b) = connected();
+    let offline = PublicKey::from(&StaticSecret::random());
+    a.install(2, offline, Some(addr(2)), vec![]);
+    let mut reply = None;
+    for _ in 0..220 {
+        advance(1000).await;
+        a.start_turn();
+        let mut pending = a.indices.iter().filter(|(_, v)| **v == (2, true));
+        if let Some(reply) = reply.take() {
+            let confirm = take(a.receive(addr(1), None, reply));
+            b.receive(addr(1), None, confirm).unwrap();
+        } else if let Some((index, _)) = pending.next() {
+            let forged = forged::<92>(&a, 2, *index);
+            assert!(a.receive(addr(2), None, forged).is_none());
+        }
+        let mut sent = vec![];
+        let next = a.tick(|id, p| sent.push((id, p)));
+        assert!(next > Instant::now() || !sent.is_empty(), "spinning");
+        // b stays silent, so its session expires and a asks for a new one.
+        if let Some((_, init)) = sent.into_iter().find(|(id, p)| *id == 1 && p[0] == 1) {
+            assert!(!a.peers[&1].confirmed);
+            reply = Some(answer(&mut b, init));
+        }
+    }
+    assert!(a.peers[&2].retry.is_some() && a.peers[&1].confirmed);
+}
+
+fn batch(to: SocketAddr, n: u8) -> Vec<(SocketAddr, Packet)> {
+    (0..n)
+        .map(|i| (to, Packet::copy_from(&[i; 40][..])))
+        .collect()
+}
+
+#[test]
+fn partial_send_retries_only_the_suffix_and_isolates_a_bad_datagram() {
+    use std::io::ErrorKind::*;
+    let batch = batch(addr(0).1, 5);
+    let mut attempts = vec![];
+    let mut sent = vec![];
+    let send = |pending: &[(SocketAddr, Packet)]| {
+        let id = pending[0].1[0];
+        attempts.push((id, pending.len()));
+        match id {
+            0 => Ok(2),
+            2 => Err(InvalidInput.into()),
+            3 => Ok(1),
+            _ => Err(WouldBlock.into()),
+        }
+    };
+    let n = socket::flush(&batch, send, |ok| sent.push(ok));
+    assert_eq!(n, 4);
+    assert_eq!(attempts, [(0, 5), (2, 3), (2, 1), (3, 2), (4, 1)]);
+    assert_eq!(sent, [true, true, false, true]);
+}
+
+#[tokio::test]
+async fn a_refused_buffer_size_does_not_prevent_socket_setup() {
+    let udp = std::net::UdpSocket::bind(addr(0).1).unwrap();
+    socket::Socket::with_buffer_size(udp, 0).unwrap();
+}
+
+#[tokio::test]
+async fn loopback_splits_gro_and_rechecks_a_full_batch_once() -> std::io::Result<()> {
+    use socket::Socket;
+    let raw = std::net::UdpSocket::bind(addr(0).1).unwrap();
+    let to = raw.local_addr().unwrap();
+    let socket = Socket::new(raw)?;
+    let mut buffers = Default::default();
+    let mut batch = batch(to, 20);
+    batch[9].1.truncate(35); // Three sendmmsg slots, with GSO on either side.
+    let run = async {
+        for packets in [1, 20] {
+            let mut seen = vec![];
+            for group in batch.chunks(packets) {
+                let sent = socket.send(group, |ok| assert!(ok)).await.unwrap();
+                assert_eq!(sent, group.len());
+            }
+            socket.receive(&mut buffers, |_, p| seen.push(p[0])).await?;
+            if packets == 1 {
+                assert_eq!(seen.len(), 16);
+            } else if std::env::var_os("WG_KERNEL_REQUIRED").is_some() {
+                // Twenty datagrams only fit in two eight-slot calls when GRO worked.
+                assert_eq!(seen.len(), 20);
+            }
+            while seen.len() < 20 {
+                socket.receive(&mut buffers, |_, p| seen.push(p[0])).await?;
+            }
+            assert_eq!(seen, (0..20).collect::<Vec<_>>());
+        }
+        Ok(())
+    };
+    timeout(Duration::from_secs(5), run).await?
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires a privileged Linux container"
+)]
+async fn kernel_wireguard() -> std::io::Result<()> {
+    use data_encoding::BASE64;
+    use tokio::net::UdpSocket;
+
+    async fn shell(script: &str) -> String {
+        let out = tokio::process::Command::new("sh")
+            .args(["-ec", script])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "kernel setup failed ({})", out.status);
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    let ready = std::path::Path::new("/.dockerenv").exists()
+        && nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let ready = false;
+    if !ready {
+        eprintln!("Skipping WireGuard interop: requires root in a privileged Linux container");
+        assert!(std::env::var_os("WG_KERNEL_REQUIRED").is_none());
+        return Ok(());
+    }
+    let run = async {
+        shell("ip link set lo up").await;
+        let wire = UdpSocket::bind(addr(0).1).await?;
+        let me = wire.local_addr().unwrap();
+        let mut peers = Peers::new(StaticSecret::random(), vec![LOCAL], 1280, 100);
+        let key = BASE64.encode(peers.public.as_bytes());
+        let mut buf = [0; 1500];
+        for restart in [false, true] {
+            let config = shell(&format!("ip link add wg0 type wireguard
+                wg genkey | wg set wg0 private-key /dev/stdin listen-port 0 peer {key} allowed-ips {LOCAL}/32 endpoint {me}
+                ip addr add {REMOTE}/24 dev wg0
+                ip link set wg0 up
+                wg show wg0 public-key
+                wg show wg0 listen-port")).await;
+            let (public, port) = config.trim().split_once('\n').unwrap();
+            let decoded = BASE64.decode(public.as_bytes()).unwrap();
+            let bytes: [u8; 32] = decoded.try_into().unwrap();
+            let dst = SocketAddr::from((Ipv4Addr::LOCALHOST, port.parse().unwrap()));
+            peers.install(1, bytes.into(), Some((0, dst)), vec![REMOTE]);
+            assert!(!peers.peers[&1].confirmed);
+            let udp = UdpSocket::bind((REMOTE, 0)).await?;
+            let target = (LOCAL, udp.local_addr().unwrap().port());
+            let mut controls = vec![];
+            let rounds = if restart { 1 } else { 3 };
+            for phase in 0..rounds {
+                if phase == 1 {
+                    shell("wg set wg0 listen-port 0").await;
+                }
+                if phase == 2 {
+                    MockClock::advance(Duration::from_secs(1));
+                    assert!(tick(&mut peers).is_empty());
+                    let init = peers.initiate(1).unwrap();
+                    let remote = peers.peers[&1].endpoint().unwrap().1;
+                    wire.send_to(&init, remote).await?;
+                    let (n, from) = wire.recv_from(&mut buf).await?;
+                    assert_eq!(buf[0], 2);
+                    peers.start_turn();
+                    let confirm =
+                        take(peers.receive((0, from), None, Packet::copy_from(&buf[..n])));
+                    assert_eq!(confirm.len(), 32);
+                    wire.send_to(&confirm, from).await?;
+                }
+                udp.send_to(&[phase], target).await?;
+                if restart && phase == 0 {
+                    wire.readable().await?;
+                    let init = tick(&mut peers).pop().unwrap();
+                    wire.send_to(&init, dst).await?;
+                }
+                loop {
+                    let (n, from) = wire.recv_from(&mut buf).await?;
+                    let packet = Packet::copy_from(&buf[..n]);
+                    if !restart && packet[0] == 1 && controls.is_empty() {
+                        for _ in 0..100 {
+                            peers.limiter.verify_packet(from, packet.clone()).unwrap();
+                        }
+                    }
+                    peers.start_turn();
+                    match peers.receive((0, from), None, packet) {
+                        Some((_, TunnResult::WriteToNetwork(p))) => {
+                            let reply = Packet::from(p);
+                            controls.push(reply[0]);
+                            wire.send_to(&reply, from).await?;
+                        }
+                        Some((_, TunnResult::WriteToTunnel(mut ip))) if !ip.is_empty() => {
+                            assert_eq!(ip[28..], [phase]);
+                            // Both UDP ports match. Swapping IPs preserves both checksums.
+                            ip[12..20].rotate_left(4);
+                            let echo = peers.seal(1, ip).unwrap();
+                            wire.send_to(&echo, from).await?;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(udp.recv(&mut buf).await?, 1);
+                assert_eq!(buf[0], phase);
+                if phase == 1 {
+                    assert_ne!(peers.peers[&1].endpoint().unwrap().1, dst);
+                }
+            }
+            assert_eq!(controls, if restart { [2, 4] } else { [3, 2] });
+            shell("ip link del wg0").await;
+        }
+        Ok(())
+    };
+    timeout(Duration::from_secs(25), run).await?
+}
+
+fn answer(peers: &mut Peers, packet: Packet) -> Packet {
+    peers.start_turn();
+    take(peers.receive(addr(1), None, packet))
+}
+
+fn confirmation(a: &mut Peers, b: &mut Peers, init: Packet) -> Packet {
+    let reply = answer(b, init);
+    answer(a, reply)
+}
+
+fn connected() -> (Peers, Peers) {
+    let (mut a, mut b) = pair();
+    let init = tick(&mut a).pop().unwrap();
+    let confirm = confirmation(&mut a, &mut b, init);
+    b.receive(addr(1), None, confirm).unwrap();
+    (a, b)
+}
+
+#[test]
+fn only_an_unchanged_hint_preserves_the_learned_endpoint() {
+    let (mut a, mut b) = connected();
+    a.install(1, b.public, Some(addr(0)), vec![REMOTE]);
+    assert_eq!(a.peers[&1].endpoint(), Some(addr(1)));
+    a.install(1, b.public, Some(addr(2)), vec![REMOTE]);
+    assert_eq!(a.peers[&1].endpoint(), Some(addr(2)));
+    b.install(1, a.public, None, vec![LOCAL]);
+    assert_eq!(b.peers[&1].endpoint(), None);
+}
+
+#[test]
+fn failed_rekey_falls_back_to_the_direct_hint() {
+    let (mut a, _) = connected();
+    a.start_turn();
+    a.initiate(1).unwrap();
+    MockClock::advance(Duration::from_secs(90));
+    assert!(tick(&mut a).is_empty());
+    assert_eq!(a.peers[&1].endpoint(), Some(addr(0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_relay_stays_idle_until_needed() {
+    let (mut a, b) = pair();
+    a.install(1, b.public, None, vec![REMOTE]);
+    a.initiate(1).unwrap();
+    MockClock::advance(Duration::from_secs(90));
+    assert!(tick(&mut a).is_empty());
+    assert!(a.peers[&1].tunnel.is_none());
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(tick(&mut a).is_empty());
+}
+
+#[test]
+fn a_timer_rekey_keeps_sending_until_confirmation_and_expires_in_time() {
+    let (mut a, mut b) = connected();
+    MockClock::advance(Duration::from_secs(25));
+    assert_eq!(tick(&mut a)[0].len(), 32);
+    a.seal(1, Packet::copy_from(&[1][..])).unwrap();
+    a.receive(addr(1), None, tick(&mut b).pop().unwrap())
+        .unwrap();
+    MockClock::advance(Duration::from_secs(95));
+    let init = tick(&mut a).pop().unwrap();
+    let reply = take(b.receive(addr(1), None, init));
+    let old = b.seal(1, Packet::default()).unwrap();
+    a.receive(addr(1), None, old).unwrap();
+    let confirm = answer(&mut a, reply);
+    b.receive(addr(1), None, confirm).unwrap();
+    assert!(b.seal(1, Packet::default()).is_ok());
+    MockClock::advance(Duration::from_secs(181));
+    assert_eq!(tick(&mut b)[0][0], 1);
+    assert!(!b.peers[&1].confirmed);
+    assert!(b.seal(1, Packet::default()).is_err());
+}
+
+fn request(a: &mut Peers) -> Packet {
+    MockClock::advance(Duration::from_secs(6));
+    a.start_turn();
+    a.initiate(1).or_else(|| tick(a).pop()).unwrap()
+}
+
+#[test]
+fn a_delayed_reply_confirms_an_older_session() {
+    let (mut a, mut b) = pair();
+    let delayed = answer(&mut b, request(&mut a));
+    let _lost = answer(&mut b, request(&mut a));
+    let confirm = answer(&mut a, delayed);
+    b.receive(addr(1), None, confirm).unwrap();
+    let data = b.seal(1, Packet::default()).unwrap();
+    a.receive(addr(1), None, data).unwrap();
+}
+
+#[test]
+fn after_four_unconfirmed_answers_only_the_newest_session_confirms() {
+    let (mut a, mut b) = pair();
+    let init = tick(&mut b).pop().unwrap();
+    let reply = answer(&mut b, tick(&mut a).pop().unwrap());
+    let confirm = confirmation(&mut b, &mut a, init);
+    a.receive(addr(1), None, confirm).unwrap();
+    // Both sessions have one time stamp, so the library goes back to the older one.
+    let confirm = answer(&mut a, reply);
+    b.receive(addr(1), None, confirm).unwrap();
+    let mut held = vec![];
+    for n in 1..=8 {
+        if n == 6 {
+            // An expiry keeps the slots. The seventh answer takes the one b sends from.
+            request(&mut b);
+            MockClock::advance(Duration::from_secs(90));
+        }
+        let init = request(&mut a);
+        tick(&mut b);
+        held.push(confirmation(&mut a, &mut b, init));
+        let data = b.seal(1, Packet::default());
+        assert_eq!(data.is_ok(), n <= 4);
+        data.map(|p| a.receive(addr(1), None, p).unwrap()).ok();
+    }
+    b.receive(addr(1), None, held.remove(5)).unwrap();
+    assert!(b.seal(1, Packet::default()).is_err());
+    b.receive(addr(1), None, held.pop().unwrap()).unwrap();
+    assert!(b.seal(1, Packet::default()).is_ok());
+}
+
+#[test]
+fn recorded_requests_stay_refused_after_lost_answers_or_an_expiry() {
+    for expiry in [false, true] {
+        let (mut a, mut b) = connected();
+        let recorded: Vec<_> = (0..5).map(|_| request(&mut a)).collect();
+        for init in &recorded {
+            let _lost = answer(&mut b, init.clone());
+        }
+        if expiry {
+            request(&mut b);
+            MockClock::advance(Duration::from_secs(90));
+            tick(&mut b);
+            assert!(b.peers[&1].retry.is_some());
+        }
+        for old in recorded {
+            b.start_turn();
+            assert!(b.receive(addr(1), None, old).is_none());
+        }
+    }
+}
+
+#[test]
+fn only_a_fresh_request_ends_the_pause_after_an_expiry() {
+    let (mut a, mut b) = connected();
+    let recorded = request(&mut a);
+    confirmation(&mut a, &mut b, recorded.clone());
+    request(&mut b);
+    MockClock::advance(Duration::from_secs(90));
+    assert!(tick(&mut b).is_empty());
+    b.start_turn();
+    assert!(b.receive(addr(1), None, recorded).is_none());
+    assert!(b.peers[&1].retry.is_some());
+    let first = request(&mut a);
+    let late = confirmation(&mut a, &mut b, first);
+    assert!(tick(&mut b).is_empty());
+    let second = request(&mut a);
+    let confirm = confirmation(&mut a, &mut b, second.clone());
+    b.receive(addr(1), None, confirm).unwrap();
+    b.receive(addr(1), None, late).unwrap();
+    // The library's clock ran in between, so late data cannot bring back the first session.
+    let data = b.seal(1, Packet::default()).unwrap();
+    assert_eq!(data[4..8], second[4..8]);
+}
+
+/// (a) The other side can open data at once. It must have stored the session at some time, and
+/// may refuse only if it has lost all its sessions at once since, or this one after 180 seconds
+/// or to eight newer ones, which fill the library's ring.
+/// (b) Opening data allows sending, unless more than four answers in a row are unconfirmed.
+async fn random_exchange(seed: u64) {
+    use rand::{RngExt, SeedableRng};
+    println!("seed {seed}");
+    let word = |p: &Packet, at: usize| u32::from_le_bytes(*p[at..].first_chunk().unwrap());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let (mut a, b) = pair();
+    let hint = (!seed.is_multiple_of(4)).then_some(addr(0));
+    a.install(1, b.public, hint, vec![REMOTE]);
+    let (mut sides, mut wire, mut loss) = ([a, b], [vec![], vec![]], [0.0; 2]);
+    // Every session a side ever stored, by its own index: its number and the last tick before it,
+    // where the library starts its age. None once the side has lost all its sessions at once.
+    let mut stored = [(); 2].map(|_| HashMap::<u32, (usize, Option<Instant>)>::new());
+    let mut ticked = [Instant::now(); 2];
+    let expired = |t: Instant| t.elapsed() > Duration::from_secs(180);
+    for step in 0..60 {
+        if step % 30 == 0 {
+            loss = loss.map(|_| [0.0, 0.3, 1.0][rng.random_range(0..3)]);
+        }
+        let ms = [0, 0, 1000, 5400, 5400, 5400][rng.random_range(0..6)];
+        advance(if rng.random_bool(0.03) { 200_000 } else { ms }).await;
+        let me = rng.random_range(0..2);
+        let (side, len, mut out) = (&mut sides[me], wire[me].len(), vec![]);
+        side.start_turn();
+        out.extend(rng.random_bool(0.2).then(|| side.initiate(1)).flatten());
+        if rng.random_bool(0.8) {
+            let next = side.tick(|_, p| out.push(p));
+            // Deferred work and a peer waiting to retry leave the library's clock alone.
+            if next > Instant::now() && side.peers[&1].retry.is_none() {
+                ticked[me] = Instant::now();
+            }
+            if !stored[me].keys().any(|&i| side.table.in_use(i)) {
+                stored[me].values_mut().for_each(|(_, t)| *t = None);
+            }
+        }
+        out.extend(side.seal(1, Packet::default()));
+        let mut queue: Vec<_> = out.into_iter().map(|p| (1 - me, p, false)).collect();
+        if len > 0 && rng.random_bool(0.9) {
+            let delay = rng.random_range(0..len) * rng.random_range(0..2);
+            let packet = wire[me].swap_remove(len - 1 - delay);
+            queue.extend((!rng.random_bool(loss[me])).then_some((me, packet, true)));
+        }
+        while let Some((to, packet, delayed)) = queue.pop() {
+            let since = (packet[0] == 4).then(|| stored[to][&word(&packet, 4)]);
+            if !delayed && (since.is_none() || rng.random()) {
+                wire[to].push(packet);
+                continue;
+            }
+            let (side, mut own) = (&mut sides[to], word(&packet, 8));
+            side.start_turn();
+            let source = side.peers[&1].hint.is_none().then_some(1);
+            match side.receive(addr(1), source, packet) {
+                Some((_, TunnResult::WriteToNetwork(answer))) => {
+                    let answer = Packet::from(answer);
+                    if answer[0] == 2 {
+                        own = word(&answer, 4);
+                    }
+                    let number = stored[to].len();
+                    stored[to].insert(own, (number, Some(ticked[to])));
+                    queue.push((1 - to, answer, false));
+                }
+                Some(_) => {
+                    let data = side.seal(1, Packet::default()).ok();
+                    assert!(data.is_some() || side.peers[&1].unconfirmed_answers > 4);
+                    queue.extend(data.map(|p| (1 - to, p, false)));
+                }
+                None if delayed => {}
+                None => {
+                    let (number, since) = since.unwrap();
+                    let displaced = stored[to].len() > number + 8;
+                    assert!(displaced || since.is_none_or(expired));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn random_loss_delay_and_reordering_never_strand_a_sender() {
+    let run = |first: u64| {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_time().start_paused(true).build().unwrap();
+        let seeds = (first..200).step_by(4);
+        seeds.for_each(|seed| runtime.block_on(random_exchange(seed)));
+    };
+    std::thread::scope(|s| (0..4).for_each(|n| drop(s.spawn(move || run(n)))));
+}
+
+#[tokio::test]
+async fn oversize_in_the_middle_drops_only_one_datagram() -> std::io::Result<()> {
+    let raw = std::net::UdpSocket::bind(addr(0).1)?;
+    let to = raw.local_addr()?;
+    let socket = socket::Socket::new(raw)?;
+    let mut buffers = Default::default();
+    let mut out = batch(to, 3);
+    out[1].1.buf_mut().resize(65536, 1);
+    let mut sent = vec![];
+    assert_eq!(socket.send(&out, |ok| sent.push(ok)).await?, 3);
+    assert_eq!(sent, [true, false, true]);
+    let mut seen = vec![];
+    timeout(Duration::from_secs(2), async {
+        while seen.len() < 2 {
+            socket
+                .receive(&mut buffers, |_, p| seen.push(p[0]))
+                .await
+                .unwrap();
+        }
+    })
+    .await?;
+    assert_eq!(seen, [0, 2]);
+    Ok(())
+}

@@ -8,6 +8,7 @@ unmaintained = "all"
 unsound = "all"
 
 [licenses]
+include-dev = true
 allow = [
     "AGPL-3.0-only", # Workspace license.
     "Apache-2.0",
@@ -20,6 +21,11 @@ allow = [
     "Zlib",
 ]
 exceptions = [
+    { crate = "gotatun-crypto@0.1.0", allow = ["MPL-2.0"] },
+    { crate = "gotatun-noise@0.1.0", allow = ["MPL-2.0"] },
+    { crate = "gotatun-packet@0.1.0", allow = ["MPL-2.0"] },
+    # The test clock advances WireGuard's timers without sleeping.
+    { crate = "mock_instant@0.6.1", allow = ["0BSD"] },
     # The CLI configuration derives permit distribution under the workspace's AGPL v3.
     { crate = "clap-serde-derive", allow = ["AGPL-3.0-or-later"] },
     { crate = "clap-serde-proc", allow = ["AGPL-3.0-or-later"] },
