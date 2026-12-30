@@ -5,7 +5,7 @@ description: "Plan a multicast, deliver a file over several trees and reproduce 
 
 Spring sends one file from a trainer to many workers. Every tree reaches every worker. When a tree stalls, another tree can deliver a useful symbol for the same block of the file. A relay only copies symbols. A worker can both decode and forward them.
 
-Xindan Zhang and Baochun Li describe the design in *Spring: Fountain-Coded Multicast as a Service* (ICNP 2026). Xindan Zhang wrote the planner. The [example folder](https://github.com/iQua/nextmini/tree/main/examples/spring) contains its single-session version, a transfer driver and the measurements behind Figures 3 through 7.
+The design of *Spring* is presented in full detail in the paper co-authored by Xindan Zhang and Baochun Li, titled [Spring: Fountain-Coded Multicast as a Service](https://iqua.ece.toronto.edu/papers/xzhang-icnp26.pdf), published in the 34th IEEE International Conference on Network Protocols (ICNP 2026). The [example folder](https://github.com/iQua/nextmini/tree/main/examples/spring) contains its single-session version, a transfer driver and the measurements behind Figures 3 through 7.
 
 ## Try two workers
 
@@ -267,7 +267,9 @@ The paper reports means and sample standard deviations over five transfers per s
 @inproceedings{zhang2026spring,
   author = {Xindan Zhang and Baochun Li},
   title = {{Spring: Fountain-Coded Multicast as a Service}},
-  booktitle = {Proceedings of the IEEE International Conference on Network Protocols (ICNP)},
+  booktitle = {Proceedings of the 34th IEEE International Conference on Network Protocols (ICNP)},
+  month = {October},
+  location = {Tempe, Arizona, USA},
   year = {2026}
 }
 ```
