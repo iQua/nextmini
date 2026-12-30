@@ -29,7 +29,7 @@ The harness should stay small. It should not become a second test framework, and
    Reuse the built-in namespace deployment path instead of introducing a second `ip netns` orchestration layer.
 
 2. Add a narrow native e2e role inside selected namespace children.
-   Source and receiver behavior should run in-process on top of the child node's existing `Conductor`, `ControllerInterfaceHandle`, and `LosslessRuntimeHandle`, rather than through `nextmini_py`.
+   Source and receiver behavior should run in-process on top of the child node's existing `Conductor`, `ControllerInterfaceHandle`, and lossless transfers, rather than through `nextmini_py`.
 
 3. Keep the test harness explicit.
    The test should run through a dedicated script and generated config under `examples/ns-lossless/`, not through the default unit/integration test path.
@@ -79,7 +79,7 @@ The native role should only implement what this harness needs:
   - install one tree or multiple trees
   - wait for receiver readiness
   - read source file from disk
-  - start one sender session through `LosslessRuntimeHandle`
+  - start one lossless transfer
   - wait for completion
   - write sender SHA256 metadata
 - receiver role
