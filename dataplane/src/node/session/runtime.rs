@@ -906,6 +906,73 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn late_data_cannot_block_receiver_completion_or_replay() {
+        let (mut runtime, mut packet_rx, route) = test_runtime().await;
+        runtime.config.session_inbox_capacity = 1;
+        runtime.config.session_control_inbox_capacity = 1;
+        let session = 42;
+        let mut receiver = runtime
+            .start_receiver_session(ReceiverRequest {
+                session_id: session,
+                route,
+                local_node_id: RECEIVER_NODE_ID,
+                sink_buffer: None,
+                sink_file: None,
+                progress: None,
+            })
+            .unwrap();
+        let frame = |bytes: Vec<u8>| InboundFrame {
+            bytes: bytes.into(),
+            peer_id: Some(SOURCE_NODE_ID),
+        };
+        let manifest = LosslessSessionManifest {
+            block_size: 8,
+            total_bytes: 8,
+            total_blocks: 1,
+            mode: lossless_session::LosslessSessionMode::Plain,
+        };
+        let control = |msg| frame(lossless_session::encode_control(session, &msg));
+        let block = frame(lossless_session::encode_block_data(session, 0, b"abcdefgh"));
+        let done = control(LosslessSessionControl::SourceDone { round_id: 0 });
+        runtime
+            .deliver_frame(
+                session,
+                control(LosslessSessionControl::Manifest { manifest }),
+            )
+            .await;
+        assert_eq!(
+            test_link::recv_control(&mut packet_rx).await,
+            LosslessSessionControl::Ready
+        );
+        runtime.deliver_frame(session, block.clone()).await;
+        runtime.deliver_frame(session, done.clone()).await;
+        assert_complete_for_round(&mut packet_rx, 0).await;
+
+        // Hold the runtime until the passive receiver finishes. Two late deliveries
+        // precede registration, so the second cannot fit in the one-slot inbox.
+        let handle = LosslessRuntimeHandle {
+            message_sender: runtime.message_sender.clone(),
+        };
+        handle.deliver(session, block.clone()).await;
+        handle.deliver(session, block).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(runtime.message_receiver.len(), 3);
+
+        // The runtime will see this request after registration but before exit.
+        handle.deliver(session, done.clone()).await;
+        let task = tokio::spawn(async move { runtime.run().await });
+        let outcome = timeout(Duration::from_millis(500), receiver.wait())
+            .await
+            .expect("late data blocked the completion acknowledgment");
+        assert_eq!(outcome, SessionOutcome::Completed);
+        assert_complete_for_round(&mut packet_rx, 0).await;
+
+        handle.deliver(session, done).await;
+        assert_complete_for_round(&mut packet_rx, 0).await;
+        task.abort();
+    }
+
     #[tokio::test]
     async fn deliver_frame_falls_back_to_completed_plain_receiver_on_source_done() {
         let (mut runtime, mut packet_rx, route) = test_runtime().await;
