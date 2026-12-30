@@ -86,7 +86,7 @@ volumes:
 
 Choose a preset with `type` (legacy alias `topology`) and supply its matching configuration in the same `[topology]` table. A missing or mismatched preset block stops startup.
 
-The controller starts an experiment when all nodes in the topology have reported ready. Without a topology the expected number is unknown, so the nodes never receive the ready signal and configured flows never start.
+The controller starts an experiment when all nodes in the topology have reported ready. Without a topology the expected number is unknown, so the nodes never receive the ready signal and configured flows never start. The controller logs a warning when the first node reports ready. Set `type`, `edges` or `n_nodes` to fix it.
 
 For a preset, the controller counts distinct nodes across generated and custom edges. A one-node full mesh counts as one node even though it has no links. If you also set `topology.n_nodes`, it must equal this count.
 
