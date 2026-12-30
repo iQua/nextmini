@@ -458,9 +458,24 @@ where
             if record.block != u32::MAX || record.bytes.is_empty() {
                 up.alive(tree.send(record)).await?;
             }
-            let Some(next) = up.read(&mut tree, &mut read, open).await? else {
-                break;
+            let relay = tree.connected();
+            let next = up.read(&mut tree, &mut read, open);
+            tokio::pin!(next);
+            let next = if let Some(inbox) = &joined {
+                tokio::select! {
+                    biased;
+                    result = &mut next => result?,
+                    _ = inbox.closed() => {
+                        if !relay { break; }
+                        joined = None;
+                        // Children still need the prefix or body already read.
+                        next.await?
+                    }
+                }
+            } else {
+                next.await?
             };
+            let Some(next) = next else { break };
             if next.block == u32::MAX && !next.bytes.is_empty() {
                 return Err(ErrorKind::InvalidData.into());
             }

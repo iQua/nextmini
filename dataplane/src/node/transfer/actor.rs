@@ -83,7 +83,9 @@ impl Actor {
                     if active.len() >= MAX_PENDING {
                         continue;
                     }
-                    let (tx, rx) = mpsc::channel(1);
+                    // Let readers queue several symbols while the collector runs on another worker.
+                    let depth = ((128 << 10) / open.record_size()).clamp(2, 64);
+                    let (tx, rx) = mpsc::channel(depth as usize);
                     active.insert(key, (open, BTreeSet::from([path]), tx.downgrade()));
                     if reply.send(tx).is_err() {
                         continue;

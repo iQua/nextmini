@@ -57,6 +57,112 @@ async fn admitted(links: &mut [Socket], open: Opening) {
     }
 }
 
+#[tokio::test]
+async fn collector_inbox_bounds_records_by_their_size() {
+    use transfer::actor::Input;
+
+    for (symbols, size, capacity) in [
+        (16, 8 << 10, 16),
+        (16, 10_000, 13),
+        (16, 1024, 64),
+        (1, 256 << 10, 2),
+    ] {
+        let mut open = coded();
+        open.symbols = symbols;
+        open.block_size = size * open.k();
+        open.total = 1 << 20;
+        let actor = Actor::new(2);
+        let _done = actor.register(open.key, open.total, sink()).await.unwrap();
+        let (up, mut answers) = mpsc::channel(1);
+        let inbox = actor.join(open, &up, SECOND).await.unwrap();
+        assert_eq!(answers.recv().await, Some(Answer::Ready(2)));
+
+        // Ready confirms Path was consumed. Fill without yielding to the collector.
+        let record = Record {
+            block: 0,
+            symbol: 0,
+            bytes: Bytes::from(vec![0; size as usize]),
+        };
+        for _ in 0..capacity {
+            inbox.try_send(Input::Data(record.clone())).unwrap();
+        }
+        assert!(matches!(
+            inbox.try_send(Input::Data(record)),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relay_keeps_a_partial_record_when_its_collector_finishes_on_another_tree() {
+    let open = Opening {
+        total: 8,
+        ..coded()
+    };
+    let actor = Actor::new(2);
+    let done = actor.register(open.key, open.total, sink()).await.unwrap();
+    let mut other = open;
+    other.header.path += 1;
+    let (up, mut replies) = mpsc::channel(2);
+    let inbox = actor.join(other, &up, SECOND).await.unwrap();
+    assert_eq!(replies.recv().await, Some(Answer::Ready(2)));
+
+    let ((mut read, mut write), relay) = pipe(1);
+    let (branch, (mut child, mut answers)) = pipe(128);
+    let next = std::future::ready(Ok(to(3, branch)));
+    let node = tokio::spawn(transfer::forward(
+        2,
+        open,
+        relay,
+        next,
+        Options::default(),
+        Some(actor),
+    ));
+    Opening::read(&mut child, SECOND).await.unwrap();
+    assert_eq!(
+        Answer::read(&mut read, open).await.unwrap(),
+        Answer::Ready(2)
+    );
+    Answer::Ready(3).write(&mut answers).await.unwrap();
+    assert_eq!(
+        Answer::read(&mut read, open).await.unwrap(),
+        Answer::Ready(3)
+    );
+    data(u32::MAX, 0, b"\0\0\0\x02\0\0\0\x03")
+        .write(&mut write)
+        .await
+        .unwrap();
+    assert!(Record::read(&mut child, open).await.unwrap().includes(3));
+
+    // The one-byte pipe forces the relay to read past the prefix before Done.
+    let first = data(0, 0, b"abcd");
+    let second = data(0, 1, b"efgh");
+    write.write_all(&first.prefix()).await.unwrap();
+    write.write_all(b"ab").await.unwrap();
+    for record in [&first, &second] {
+        inbox
+            .send(transfer::actor::Input::Data(record.clone()))
+            .await
+            .unwrap();
+    }
+    done.await.unwrap().unwrap();
+    assert_eq!(
+        Answer::read(&mut read, open).await.unwrap(),
+        Answer::Done(2)
+    );
+    write.write_all(b"cd").await.unwrap();
+    second.write(&mut write).await.unwrap();
+    assert_eq!(Record::read(&mut child, open).await.unwrap(), first);
+    assert_eq!(Record::read(&mut child, open).await.unwrap(), second);
+    Answer::Done(3).write(&mut answers).await.unwrap();
+    assert_eq!(
+        Answer::read(&mut read, open).await.unwrap(),
+        Answer::Done(3)
+    );
+    write.shutdown().await.unwrap();
+    node.await.unwrap().unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn with_several_trees_answers_before_the_first_record_keep_the_branch() {
     let open = coded();
