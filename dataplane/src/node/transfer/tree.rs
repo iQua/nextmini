@@ -217,6 +217,7 @@ pub(super) struct Tree {
     pub done: BTreeSet<u32>,
     pub local: bool,
     pub started: bool,
+    several: bool,
     blocks: u32,
 }
 
@@ -246,6 +247,7 @@ impl Tree {
             done: BTreeSet::new(),
             local: false,
             started: false,
+            several: open.trees > 1,
             blocks: open.blocks(),
         }
     }
@@ -317,7 +319,10 @@ impl Tree {
         {
             return Ok(None);
         }
-        if !self.started {
+        // With several trees, a receiver can end a round or the whole transfer
+        // before this tree gets its first record.
+        let valid = self.started || self.several;
+        if !valid {
             hop.admission_answers += 1;
             if hop.admission_answers > MAX_RECEIVERS {
                 answer = None;
@@ -325,7 +330,7 @@ impl Tree {
         }
         match answer {
             Some(Answer::Done(node) | Answer::Lost(node) | Answer::Missing(node, ..))
-                if self.started && !self.ready.contains_key(&node) =>
+                if valid && !self.ready.contains_key(&node) =>
             {
                 return Ok(None);
             }
@@ -333,9 +338,7 @@ impl Tree {
                 self.ready.insert(node, i);
                 self.notify(Answer::Ready(node))?;
             }
-            Some(msg @ Answer::Missing(node, ..))
-                if self.started && self.ready.get(&node) == Some(&i) =>
-            {
+            Some(msg @ Answer::Missing(node, ..)) if valid && self.ready.get(&node) == Some(&i) => {
                 let Some(tx) = &self.parent else {
                     return Ok(Some(msg));
                 };
@@ -349,7 +352,7 @@ impl Tree {
                 return Ok(None);
             }
             Some(Answer::Done(node))
-                if self.started && hop.can_complete && self.ready.get(&node) == Some(&i) =>
+                if valid && hop.can_complete && self.ready.get(&node) == Some(&i) =>
             {
                 self.ready.remove(&node);
                 self.done.insert(node);

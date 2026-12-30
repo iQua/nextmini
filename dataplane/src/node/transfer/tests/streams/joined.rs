@@ -57,6 +57,75 @@ async fn admitted(links: &mut [Socket], open: Opening) {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn with_several_trees_answers_before_the_first_record_keep_the_branch() {
+    let open = coded();
+    for receivers in [2, 400] {
+        let last = receivers + 1;
+        let (hop, (mut read, mut write)) = pipe(1 << 20);
+        let (parent, mut answers) = mpsc::channel(2 * transfer::MAX_RECEIVERS + 16);
+        let next = vec![(peer(2), hop)];
+        let mut tree = transfer::Tree::new(open, next, Options::default(), Some(parent));
+        Opening::read(&mut read, SECOND).await.unwrap();
+        let missing = |node, round| Answer::Missing(node, round, vec![(0, 1)]);
+        for stray in [missing(900, 1), Answer::Done(900)] {
+            stray.write(&mut write).await.unwrap();
+            tree.answer(|_| true).await.unwrap();
+        }
+        let mut early = vec![Answer::Ready(last)];
+        early.extend((1..=4).map(|round| missing(last, round)));
+        for node in 2..last {
+            early.extend([Answer::Ready(node), missing(node, 1), Answer::Done(node)]);
+        }
+        for answer in early {
+            answer.write(&mut write).await.unwrap();
+            tree.answer(|_| true).await.unwrap();
+            assert_eq!(answers.try_recv(), Ok(answer));
+        }
+        tree.start(open);
+        let list = Record::read(&mut read, open).await.unwrap();
+        assert!(list.includes(last) && !list.includes(2));
+        // The first marker starts a new count for the answers that follow it.
+        tree.send(data(u32::MAX, 1, b"")).await.unwrap();
+        missing(last, 5).write(&mut write).await.unwrap();
+        tree.answer(|_| true).await.unwrap();
+        assert_eq!(answers.try_recv(), Ok(missing(last, 5)));
+    }
+}
+
+#[tokio::test]
+async fn a_receiver_done_before_the_list_is_never_reported_lost() {
+    let open = coded();
+    for quic in [false, true] {
+        let opts = Options {
+            quic,
+            ..Default::default()
+        };
+        let (first, a) = hop(1, 2, quic).await;
+        let (second, b) = hop(2, 3, quic).await;
+        let (third, leaf) = hop(3, 4, quic).await;
+        let mut up = link::connect(first, opts).await.unwrap();
+        open.write(&mut up.1, SECOND).await.unwrap();
+        for (node, socket, next) in [(2, a, to(3, second)), (3, b, to(4, third))] {
+            tokio::spawn(async move {
+                let (open, socket) = incoming(socket).await;
+                let next = transfer::dial(next, opts);
+                transfer::forward(node, open, socket, next, opts, None).await
+            });
+        }
+        let (_, (_read, mut write)) = incoming(leaf).await;
+        for answer in [Answer::Ready(4), Answer::Done(4)] {
+            answer.write(&mut write).await.unwrap();
+            write.flush().await.unwrap();
+            assert_eq!(Answer::read(&mut up.0, open).await.unwrap(), answer);
+        }
+        // The source named the receiver before its last answer arrived.
+        put(&mut up, data(u32::MAX, 0, b"\0\0\0\x04")).await;
+        let end = timeout(3 * SECOND, Answer::read(&mut up.0, open)).await;
+        assert!(end.unwrap().is_err());
+    }
+}
+
 #[tokio::test]
 async fn one_registration_joins_two_trees_and_answers_the_first_mark_on_both() {
     for quic in [false, true] {
