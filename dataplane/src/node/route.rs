@@ -790,6 +790,29 @@ mod tests {
     }
 
     #[test]
+    fn a_transfer_uses_user_space_addresses_and_its_pinned_path_at_source_and_relay() {
+        let key = 0x0000_ffff_0102_0304;
+        let expected = 0xc0a8_0001_c0a8_0005_0000_ffff_0102_0304;
+        let mut source = RoutingTable::new(make_config(1));
+        source.install_routes(vec![unicast_route(12, vec![2]), unicast_route(13, vec![3])]);
+        for (path, hop) in [(12, 2), (13, 3)] {
+            source.pin_route_for_flow(expected, path).unwrap();
+            // The caller can name the endpoints by their TUN addresses.
+            let mut id = Packet::lossless_flow_id([10, 0, 0, 1].into(), [10, 0, 0, 5].into(), key);
+            let (header, hops) = source.choose_lossless_path(&mut id, None).unwrap();
+            assert_eq!((id, header.path as usize), (expected, path));
+            assert_eq!((header.kind, header.label), (LOSSLESS, key));
+            assert_eq!(&hops[..], &[hop]);
+
+            let mut relay = RoutingTable::new(make_config(hop));
+            relay.install_routes(vec![unicast_route(path, vec![5])]);
+            let mut id = 0;
+            assert_eq!(&relay.follow(header, &mut id).unwrap()[..], &[5]);
+            assert_eq!(id, expected);
+        }
+    }
+
+    #[test]
     fn unicast_spreads_flows_across_routes_and_keeps_each_on_one_path() {
         let mut table = RoutingTable::new(make_config(1));
         let mut routes: Vec<_> = (2..=4)

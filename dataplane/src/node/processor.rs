@@ -1,6 +1,5 @@
-//! Sequential workers keep a flow on one lane. Each configured FEC or Cloudcast
-//! tree uses lane `tree_id + 1` when available. Ordinary flows hash across the
-//! remaining lanes. Concurrent workers share a single queue.
+//! Sequential workers keep a flow on one lane, chosen by the hash of its flow
+//! ID. Concurrent workers share a single queue.
 //!
 //! With backpressure enabled a full egress queue can stall a whole lane,
 //! including transit traffic, and two peers can end up waiting on each other.
@@ -9,7 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ahash::AHashMap;
-use jumphash::JumpHasher;
 use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::SendError;
@@ -42,9 +40,6 @@ use crate::node::run::Run;
 use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
-// Keep tree-aware ingress hashing deterministic and aligned with FlowIdExt::hash.
-const FLOW_TREE_HASH_KEY_0: u64 = 0x1234567890ABCDEF;
-const FLOW_TREE_HASH_KEY_1: u64 = 0xFEDCBA0987654321;
 const PROCESSOR_CONTROL_BROADCAST_CAPACITY: usize = 1024;
 const FANOUT_STATS_LOG_MASK: u64 = (1 << 12) - 1;
 
@@ -96,25 +91,6 @@ pub enum SendOutcome {
     Closed,
 }
 
-/// Describes how lossless/FEC senders can interpret non-blocking processor ingress.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LosslessIngressContract {
-    /// Non-blocking submission is supported and `WouldBlock` is scoped to the
-    /// tree-selected ingress lane. Collaborative multi-tree FEC is allowed.
-    TreeVisibleNonBlocking,
-    /// Non-blocking submission is supported, but all trees collapse onto one
-    /// shared queue. `WouldBlock` is global and collaborative multi-tree FEC
-    /// must be treated as unsupported on this path.
-    SharedQueueNonBlocking,
-}
-
-/// Result of a non-blocking lossless submission attempt at processor ingress.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LosslessIngressSubmission {
-    pub contract: LosslessIngressContract,
-    pub outcome: SendOutcome,
-}
-
 #[derive(Debug, Clone)]
 pub enum ProcessorMessage {
     UpdateRoutingTable(Vec<RoutingTableEntry>),
@@ -154,7 +130,6 @@ pub enum ProcessorHandle {
 
 fn uses_connector(config: &LocalConfig, packet: &Packet) -> bool {
     config.operating_mode == OperatingMode::Max
-        && !packet.envelope.lossless
         && packet.envelope.header.is_none()
         && config.ip_to_node_id(packet.flow_id.dst_ip()) != config.node_id
 }
@@ -181,7 +156,6 @@ impl ProcessorHandle {
             config,
             broadcast_sender,
             packet_senders: vec![packet_sender],
-            ordinary_lanes: Arc::from([0]),
             drops: Drops::default(),
             connector_packet_sender,
             connector_message_sender,
@@ -451,7 +425,7 @@ impl ProcessorHandle {
                 let sender = if connector {
                     &h.connector_packet_sender
                 } else {
-                    &h.packet_senders[h.select_processor_ingress_lane(&packet)]
+                    &h.packet_senders[h.ingress_lane(packet.flow_id)]
                 };
                 sender
                     .send(ProcessorPacket::ProcessPacket(packet))
@@ -495,24 +469,6 @@ impl ProcessorHandle {
             ProcessorHandle::Sequential(handle) => handle.try_process_packet(packet),
             ProcessorHandle::Concurrent(handle) => handle.try_process_packet(packet),
         }
-    }
-
-    /// Returns how a lossless sender should interpret non-blocking submission
-    /// for this packet's ingress path.
-    pub fn lossless_ingress_contract(&self, packet: &Packet) -> LosslessIngressContract {
-        match self {
-            ProcessorHandle::Sequential(handle) => handle.lossless_ingress_contract(packet),
-            ProcessorHandle::Concurrent(handle) => handle.lossless_ingress_contract(packet),
-        }
-    }
-
-    /// Non-blocking packet submission for lossless/FEC senders. The returned
-    /// contract makes it explicit whether `WouldBlock` is tree-specific or a
-    /// shared-queue/global signal for the selected ingress path.
-    pub fn try_submit_lossless_packet(&self, packet: Packet) -> LosslessIngressSubmission {
-        let contract = self.lossless_ingress_contract(&packet);
-        let outcome = self.try_process_packet(packet);
-        LosslessIngressSubmission { contract, outcome }
     }
 
     #[allow(
@@ -647,7 +603,6 @@ pub struct SequentialProcHandle {
     config: LocalConfig,
     broadcast_sender: broadcast::Sender<ProcessorMessage>,
     packet_senders: Vec<mpsc::Sender<ProcessorPacket>>,
-    ordinary_lanes: Arc<[usize]>,
     connector_packet_sender: mpsc::Sender<ProcessorPacket>,
     connector_message_sender: mpsc::Sender<ConnectorMessage>,
     sync_tracker: Arc<SyncTracker>,
@@ -655,20 +610,6 @@ pub struct SequentialProcHandle {
 }
 
 impl SequentialProcHandle {
-    // Reserve configured tree lanes once, outside the packet path. Lane zero
-    // always remains available, even when every other lane belongs to a tree.
-    fn ordinary_lanes(config: &LocalConfig, lane_count: usize) -> Arc<[usize]> {
-        let lossless = &config.lossless_runtime_config;
-        let trees = if lossless.fec_enabled || lossless.session_mode.is_cloudcast() {
-            lossless.fec_default_tree_ids.as_slice()
-        } else {
-            &[]
-        };
-        (0..lane_count)
-            .filter(|&lane| !trees.iter().any(|&tree| usize::from(tree) + 1 == lane))
-            .collect()
-    }
-
     pub fn new(config: LocalConfig) -> Self {
         let (broadcast_sender, _) = broadcast::channel(
             config
@@ -725,7 +666,6 @@ impl SequentialProcHandle {
         Self {
             homes,
             drops: Drops::default(),
-            ordinary_lanes: Self::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
             packet_senders,
@@ -781,46 +721,15 @@ impl SequentialProcHandle {
         }
     }
 
-    fn lossless_ingress_contract(&self, packet: &Packet) -> LosslessIngressContract {
-        if !uses_connector(&self.config, packet)
-            && let Some(tree_id) = packet.lossless_fec_tree_id()
-            && usize::from(tree_id) + 1 < self.packet_senders.len()
-        {
-            return LosslessIngressContract::TreeVisibleNonBlocking;
-        }
-        LosslessIngressContract::SharedQueueNonBlocking
-    }
-
-    fn select_processor_ingress_lane(&self, packet: &Packet) -> usize {
-        self.ingress_lane(packet.flow_id, packet.envelope)
-    }
-
-    fn ingress_lane(&self, flow_id: FlowId, envelope: Envelope) -> usize {
-        let lane_count = self.packet_senders.len();
-        if lane_count <= 1 {
-            return 0;
-        }
-        // The source knows the endpoint addresses before the first hop. A link
-        // reader only knows the session label. Both must select the same lane.
-        let flow_id = if envelope.lossless {
-            u128::from(flow_id as u64)
-        } else {
-            flow_id
-        };
-        match envelope.scope {
-            TransportScope::Default => self.ordinary_lanes[flow_id.hash(self.ordinary_lanes.len())],
-            TransportScope::Tree(tree_id) if usize::from(tree_id) + 1 < lane_count => {
-                usize::from(tree_id) + 1
-            }
-            TransportScope::Tree(tree_id) => {
-                let hasher = JumpHasher::new_with_keys(FLOW_TREE_HASH_KEY_0, FLOW_TREE_HASH_KEY_1);
-                hasher.slot(&(flow_id, tree_id), lane_count as u32) as usize
-            }
+    fn ingress_lane(&self, flow_id: FlowId) -> usize {
+        match self.packet_senders.len() {
+            0 | 1 => 0,
+            count => flow_id.hash(count),
         }
     }
 
     fn process_run(&mut self, run: Run) {
-        let lane = self.ingress_lane(run.flow_id, run.envelope);
+        let lane = self.ingress_lane(run.flow_id);
         let dropped = run.try_send(
             &self.packet_senders[lane],
             ProcessorPacket::ProcessRun,
@@ -838,7 +747,7 @@ impl SequentialProcHandle {
     }
 
     fn try_send_to_processor(&self, packet: Packet) -> SendOutcome {
-        let idx = self.select_processor_ingress_lane(&packet);
+        let idx = self.ingress_lane(packet.flow_id);
         let sender = &self.packet_senders[idx];
         map_tokio_try_send_outcome(sender.try_send(ProcessorPacket::ProcessPacket(packet)))
     }
@@ -860,7 +769,7 @@ impl SequentialProcHandle {
     }
 
     fn send_to_processor_blocking(&self, packet: Packet) {
-        let idx = self.select_processor_ingress_lane(&packet);
+        let idx = self.ingress_lane(packet.flow_id);
         let sender = &self.packet_senders[idx];
 
         if self.config.channel_backpressure {
@@ -1012,10 +921,6 @@ impl ConcurrentProcHandle {
         } else {
             self.try_send_to_processor(packet)
         }
-    }
-
-    fn lossless_ingress_contract(&self, _packet: &Packet) -> LosslessIngressContract {
-        LosslessIngressContract::SharedQueueNonBlocking
     }
 
     pub fn process_packet_blocking(&self, packet: Packet) {
@@ -1322,7 +1227,7 @@ impl Processor {
         }
     }
 
-    // Select only while waiting for a message. A lossless send inside a handler
+    // Select only while waiting for a message. A send inside a handler
     // can wait for room and must finish on this thread before the lane moves.
     async fn run(
         &mut self,
@@ -1484,13 +1389,10 @@ impl Processor {
             return Some(HopBuffer::from(&[local][..]));
         }
         let tree = envelope.scope.tree_id();
-        let path = if envelope.lossless {
-            self.routing_table.choose_lossless_path(flow_id, tree)
-        } else {
-            self.routing_table
-                .choose_path(*flow_id, tree, self.flowstats_reporter.as_ref())
-        };
-        match path {
+        match self
+            .routing_table
+            .choose_path(*flow_id, tree, self.flowstats_reporter.as_ref())
+        {
             Ok((header, hops)) => {
                 envelope.header = Some(header);
                 Some(hops)
@@ -1510,8 +1412,7 @@ impl Processor {
         };
         if let [next_hop_id] = hops[..] {
             if next_hop_id == self.routing_table.local_id {
-                if !run.envelope.lossless
-                    && run.flow_id.dst_ip() == self.config.local_address
+                if run.flow_id.dst_ip() == self.config.local_address
                     && let Some(local_interface) = &mut self.local_interface
                 {
                     if let Some(header) = run.envelope.header
@@ -1665,28 +1566,22 @@ mod tests {
         Packet::build_ipv4_tcp_packet(Ipv4Addr::new(10, 0, 0, 9), 4000, dst_ip, 5000, b"x")
     }
 
-    fn make_fec_packet(dst_ip: Ipv4Addr, tree_id: u16) -> Packet {
-        Packet::lossless([10, 0, 0, 9].into(), dst_ip, 17, Some(tree_id), vec![b'x'])
-    }
-
-    fn make_multicast_fec_packet(dst_ip: Ipv4Addr, tree_id: u16, sequence: u8) -> Packet {
-        Packet::lossless(
-            [10, 0, 0, 1].into(),
+    fn make_tree_packet(dst_ip: Ipv4Addr, tree_id: u16, sequence: u8) -> Packet {
+        let mut packet = Packet::build_ipv4_tcp_packet(
+            Ipv4Addr::new(10, 0, 0, 1),
+            4000,
             dst_ip,
-            17,
-            Some(tree_id),
-            vec![sequence],
-        )
+            5000,
+            &[sequence],
+        );
+        packet.envelope.scope = TransportScope::Tree(tree_id);
+        packet
     }
 
     fn packet_sequence(packet: &Packet) -> u8 {
-        if packet.envelope.lossless {
-            packet.bytes()[0]
-        } else {
-            packet
-                .tcp_payload()
-                .expect("forwarded packet should carry its sequence")[0]
-        }
+        packet
+            .tcp_payload()
+            .expect("forwarded packet should carry its sequence")[0]
     }
 
     async fn recv_scheduler_sequence(receiver: &mut mpsc::Receiver<SchedulerReaderMessage>) -> u8 {
@@ -1720,7 +1615,6 @@ mod tests {
         SequentialProcHandle {
             homes: None,
             drops: Drops::default(),
-            ordinary_lanes: SequentialProcHandle::ordinary_lanes(&config, packet_senders.len()),
             config,
             broadcast_sender,
             packet_senders,
@@ -1913,7 +1807,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_lane_finishes_a_blocked_lossless_send_before_moving() {
+    async fn a_lane_finishes_a_blocked_send_before_moving() {
         use crate::node::home::{self, Home};
         use nextmini_messages::Protocol;
 
@@ -1925,14 +1819,14 @@ mod tests {
         let mut lane = multicast_processor(config, group, 3, vec![4]).await;
         let (out, mut link) = mpsc::channel(1);
         let mut scheduler = SchedulerHandle::new_for_test(out, true);
-        scheduler.send(make_multicast_fec_packet(group, 3, 0)).await;
+        scheduler.send(make_tree_packet(group, 3, 0)).await;
         lane.schedulers
             .insert(ScopedNode::new(4, TransportScope::Tree(3)), scheduler);
         let (tx, rx) = mpsc::channel(1);
         lane.packet_receiver = PacketReceiver::Sequential(rx);
         let (_control, rx) = broadcast::channel(1);
         lane.broadcast_receiver = rx;
-        tx.try_send(ProcessorPacket::ProcessPacket(make_multicast_fec_packet(
+        tx.try_send(ProcessorPacket::ProcessPacket(make_tree_packet(
             group, 3, 1,
         )))
         .unwrap();
@@ -1969,9 +1863,7 @@ mod tests {
                 links.push((node, scope, rx));
             }
 
-            let packets = (0..2)
-                .map(|n| make_multicast_fec_packet(group_ip, 3, n))
-                .collect();
+            let packets = (0..2).map(|n| make_tree_packet(group_ip, 3, n)).collect();
             let run = Run::split(packets).next().unwrap();
             processor.process_run(run).await;
             for (node, scope, mut rx) in links {
@@ -2055,7 +1947,7 @@ mod tests {
         let forward_task = tokio::spawn(async move {
             for sequence in 0..PACKET_COUNT as u8 {
                 processor
-                    .process_packet(make_multicast_fec_packet(group_ip, TREE_ID, sequence))
+                    .process_packet(make_tree_packet(group_ip, TREE_ID, sequence))
                     .await;
             }
         });
@@ -2110,25 +2002,21 @@ mod tests {
         let scoped_node = ScopedNode::new(3, TransportScope::Tree(TREE_ID));
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(1);
         scheduler_sender
-            .try_send(SchedulerReaderMessage::InboundPacket(
-                make_multicast_fec_packet(dst_ip, TREE_ID, SENTINEL),
-            ))
+            .try_send(SchedulerReaderMessage::InboundPacket(make_tree_packet(
+                dst_ip, TREE_ID, SENTINEL,
+            )))
             .expect("failed to prefill scheduler channel");
         let scheduler = SchedulerHandle::new_for_test(scheduler_sender, true);
         let dispatcher = FanoutDispatcher::new(scoped_node, scheduler, 1);
 
-        dispatcher
-            .send(make_multicast_fec_packet(dst_ip, TREE_ID, 0))
-            .await;
+        dispatcher.send(make_tree_packet(dst_ip, TREE_ID, 0)).await;
         wait_for_dispatcher_capacity(&dispatcher, 1).await;
-        dispatcher
-            .send(make_multicast_fec_packet(dst_ip, TREE_ID, 1))
-            .await;
+        dispatcher.send(make_tree_packet(dst_ip, TREE_ID, 1)).await;
 
         let parked_dispatcher = dispatcher.clone();
         let parked_send = tokio::spawn(async move {
             parked_dispatcher
-                .send(make_multicast_fec_packet(dst_ip, TREE_ID, 2))
+                .send(make_tree_packet(dst_ip, TREE_ID, 2))
                 .await;
         });
         timeout(COMPLETION_BOUND, async {
@@ -2242,30 +2130,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lossless_run_waits_for_each_place_on_its_tree_lane() {
+    async fn a_run_waits_for_each_place_on_its_lane() {
         let config = base_config(OperatingMode::Normal);
-        let (ordinary, mut other) = mpsc::channel(1);
-        let (tree, mut lane) = mpsc::channel(1);
+        let (senders, mut lanes): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel(1)).unzip();
         let mut handle = ProcessorHandle::Sequential(make_sequential_handle_with_lanes(
             config,
-            vec![ordinary, tree],
+            senders,
             mpsc::channel(1).0,
         ));
-        let packets = (0..3)
-            .map(|n| make_multicast_fec_packet([10, 0, 0, 200].into(), 0, n))
+        let packets: Vec<_> = (0..3)
+            .map(|n| make_tree_packet([10, 0, 0, 200].into(), 0, n))
             .collect();
+        let chosen = packets[0].flow_id.hash(2);
         let mut sending = std::pin::pin!(handle.process_packets(packets));
         for id in 0..3 {
             let polled = futures_util::poll!(&mut sending);
             assert_eq!(polled.is_ready(), id == 2);
-            let ProcessorPacket::ProcessPacket(packet) = lane.try_recv().unwrap() else {
+            let ProcessorPacket::ProcessPacket(packet) = lanes[chosen].try_recv().unwrap() else {
                 panic!("backpressure must admit one packet at a time");
             };
             assert_eq!(packet_sequence(&packet), id);
-            assert_eq!(packet.lossless_session_id(), Some(17));
         }
-        assert!(other.try_recv().is_err());
-        assert!(lane.try_recv().is_err());
+        assert!(lanes.iter_mut().all(|lane| lane.try_recv().is_err()));
     }
 
     #[tokio::test]
@@ -2333,9 +2219,9 @@ mod tests {
         let scoped_node = ScopedNode::new(3, TransportScope::Tree(TREE_ID));
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(config.channel_capacity);
         scheduler_sender
-            .try_send(SchedulerReaderMessage::InboundPacket(
-                make_multicast_fec_packet(dst_ip, TREE_ID, SENTINEL),
-            ))
+            .try_send(SchedulerReaderMessage::InboundPacket(make_tree_packet(
+                dst_ip, TREE_ID, SENTINEL,
+            )))
             .expect("failed to prefill scheduler channel");
         let scheduler = SchedulerHandle::new_for_test(scheduler_sender, true);
         let dispatcher = FanoutDispatcher::new(
@@ -2344,13 +2230,11 @@ mod tests {
             config.effective_fanout_pending_capacity(),
         );
 
-        dispatcher
-            .send(make_multicast_fec_packet(dst_ip, TREE_ID, 0))
-            .await;
+        dispatcher.send(make_tree_packet(dst_ip, TREE_ID, 0)).await;
         wait_for_dispatcher_capacity(&dispatcher, FANOUT_PENDING_CAPACITY).await;
         for sequence in 1..=FANOUT_PENDING_CAPACITY as u8 {
             dispatcher
-                .send(make_multicast_fec_packet(dst_ip, TREE_ID, sequence))
+                .send(make_tree_packet(dst_ip, TREE_ID, sequence))
                 .await;
         }
 
@@ -2534,173 +2418,10 @@ mod tests {
             }
         }
         assert!(used.into_iter().all(|used| used));
-
-        for tree in 0..3 {
-            assert_eq!(
-                handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, tree)),
-                usize::from(tree) + 1
-            );
-        }
     }
 
     #[test]
-    fn ordinary_flows_avoid_configured_tree_lanes() {
-        let mut config = base_config(OperatingMode::Normal);
-        config.num_packet_processors = 5;
-        config.lossless_runtime_config.fec_enabled = true;
-        config.lossless_runtime_config.fec_default_tree_ids = vec![0, 2];
-        let senders = (0..5).map(|_| mpsc::channel(1).0).collect();
-        let handle = make_sequential_handle_with_lanes(config, senders, mpsc::channel(1).0);
-        let dst = Ipv4Addr::new(10, 0, 0, 2);
-        for port in 4000..4256 {
-            let packet =
-                Packet::build_ipv4_tcp_packet(Ipv4Addr::new(10, 0, 0, 9), port, dst, 5000, b"data");
-            assert_eq!(
-                handle.select_processor_ingress_lane(&packet),
-                [0, 2, 4][packet.flow_id.hash(3)]
-            );
-        }
-        assert_eq!(
-            handle.select_processor_ingress_lane(&make_fec_packet(dst, 0)),
-            1
-        );
-        assert_eq!(
-            handle.select_processor_ingress_lane(&make_fec_packet(dst, 2)),
-            3
-        );
-    }
-
-    #[test]
-    fn main_link_lossless_lane_hashes_only_the_session_label() {
-        let mut config = base_config(OperatingMode::Normal);
-        config.num_packet_processors = 4;
-        let senders = (0..4).map(|_| mpsc::channel(1).0).collect();
-        let handle = make_sequential_handle_with_lanes(config, senders, mpsc::channel(1).0);
-        for label in 0..32 {
-            let packet = Packet::from_link(
-                Header {
-                    kind: 0x88b5,
-                    label,
-                    ..TEST_HEADER
-                },
-                TransportScope::Default,
-                vec![0; 32].into(),
-            );
-            assert_eq!(
-                handle.select_processor_ingress_lane(&packet),
-                u128::from(label).hash(4)
-            );
-        }
-    }
-
-    #[test]
-    fn sequential_lossless_ingress_contract_is_tree_visible_on_dedicated_lane() {
-        let mut config = base_config(OperatingMode::Normal);
-        config.num_packet_processors = 4;
-        let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
-
-        let mut processor_senders = Vec::new();
-        for _ in 0..config.num_packet_processors {
-            let (sender, receiver) = mpsc::channel(1);
-            drop(receiver);
-            processor_senders.push(sender);
-        }
-        let (connector_sender, connector_receiver) = mpsc::channel(1);
-        drop(connector_receiver);
-        let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
-        let packet = make_fec_packet(remote_ip, 1);
-
-        assert_eq!(
-            handle.lossless_ingress_contract(&packet),
-            LosslessIngressContract::TreeVisibleNonBlocking
-        );
-    }
-
-    #[test]
-    fn sequential_lossless_ingress_contract_is_shared_with_one_lane() {
-        let config = base_config(OperatingMode::Normal);
-        let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
-        let (processor_sender, processor_receiver) = mpsc::channel(1);
-        drop(processor_receiver);
-        let (connector_sender, connector_receiver) = mpsc::channel(1);
-        drop(connector_receiver);
-        let handle = make_sequential_handle(config, processor_sender, connector_sender);
-
-        assert_eq!(
-            handle.lossless_ingress_contract(&make_fec_packet(remote_ip, 0)),
-            LosslessIngressContract::SharedQueueNonBlocking
-        );
-    }
-
-    #[test]
-    fn sequential_lossless_ingress_contract_is_shared_on_hashed_lane() {
-        let mut config = base_config(OperatingMode::Normal);
-        config.num_packet_processors = 4;
-        let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
-        let mut processor_senders = Vec::new();
-        for _ in 0..config.num_packet_processors {
-            let (sender, receiver) = mpsc::channel(1);
-            drop(receiver);
-            processor_senders.push(sender);
-        }
-        let (connector_sender, connector_receiver) = mpsc::channel(1);
-        drop(connector_receiver);
-        let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
-
-        assert_eq!(
-            handle.lossless_ingress_contract(&make_fec_packet(remote_ip, 7)),
-            LosslessIngressContract::SharedQueueNonBlocking
-        );
-    }
-
-    #[test]
-    fn sequential_try_process_packet_exposes_per_tree_backpressure_domains() {
-        let mut config = base_config(OperatingMode::Normal);
-        config.num_packet_processors = 4;
-        let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
-
-        let mut processor_senders = Vec::new();
-        // Keep receivers alive so lanes can become Full instead of Closed.
-        let mut _processor_receivers = Vec::new();
-        for _ in 0..config.num_packet_processors {
-            let (sender, receiver) = mpsc::channel(1);
-            processor_senders.push(sender);
-            _processor_receivers.push(receiver);
-        }
-        let (connector_sender, connector_receiver) = mpsc::channel(1);
-        drop(connector_receiver);
-        let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
-
-        let blocked_tree = 0;
-        let writable_tree = 1;
-        let blocked_lane =
-            handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, blocked_tree));
-        let writable_lane =
-            handle.select_processor_ingress_lane(&make_fec_packet(remote_ip, writable_tree));
-        assert_ne!(blocked_lane, writable_lane);
-        handle.packet_senders[blocked_lane]
-            .try_send(ProcessorPacket::ProcessPacket(make_packet(remote_ip)))
-            .expect("failed to fill selected tree lane");
-
-        let blocked_attempt = ProcessorHandle::Sequential(handle.clone())
-            .try_submit_lossless_packet(make_fec_packet(remote_ip, blocked_tree));
-        assert_eq!(
-            blocked_attempt.contract,
-            LosslessIngressContract::TreeVisibleNonBlocking
-        );
-        assert_eq!(blocked_attempt.outcome, SendOutcome::WouldBlock);
-
-        let writable_attempt = ProcessorHandle::Sequential(handle)
-            .try_submit_lossless_packet(make_fec_packet(remote_ip, writable_tree));
-        assert_eq!(
-            writable_attempt.contract,
-            LosslessIngressContract::TreeVisibleNonBlocking
-        );
-        assert_eq!(writable_attempt.outcome, SendOutcome::Queued);
-    }
-
-    #[test]
-    fn sequential_process_packet_blocking_routes_fec_tree_to_selected_lane() {
+    fn sequential_process_packet_blocking_uses_the_lane_of_the_flow() {
         let mut config = base_config(OperatingMode::Normal);
         config.num_packet_processors = 4;
         let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
@@ -2716,8 +2437,8 @@ mod tests {
         drop(connector_receiver);
         let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
 
-        let packet = make_fec_packet(remote_ip, 3);
-        let expected_lane = handle.select_processor_ingress_lane(&packet);
+        let packet = make_packet(remote_ip);
+        let expected_lane = packet.flow_id.hash(4);
         handle.process_packet_blocking(packet);
 
         for (idx, receiver) in processor_receivers.iter_mut().enumerate() {
@@ -2734,25 +2455,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn sequential_max_remote_lossless_ingress_contract_uses_shared_queue() {
-        let config = base_config(OperatingMode::Max);
-        let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
-
-        let (processor_sender, processor_receiver) = mpsc::channel(1);
-        drop(processor_receiver);
-        let (connector_sender, connector_receiver) = mpsc::channel(1);
-        drop(connector_receiver);
-
-        let handle = make_sequential_handle(config, processor_sender, connector_sender);
-        let packet = make_fec_packet(remote_ip, 9);
-
-        assert_eq!(
-            handle.lossless_ingress_contract(&packet),
-            LosslessIngressContract::SharedQueueNonBlocking
-        );
     }
 
     #[test]
@@ -2792,30 +2494,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_try_submit_lossless_packet_reports_shared_queue_backpressure() {
-        let config = base_config(OperatingMode::Normal);
-        let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
-
-        let (packet_sender, _packet_receiver) = flume::bounded(1);
-        let (connector_sender, connector_receiver) = mpsc::channel(1);
-        drop(connector_receiver);
-
-        packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(make_packet(remote_ip)))
-            .expect("failed to fill shared concurrent ingress queue");
-
-        let handle = make_concurrent_handle(config, packet_sender, connector_sender);
-        let attempt = ProcessorHandle::Concurrent(handle)
-            .try_submit_lossless_packet(make_fec_packet(remote_ip, 5));
-
-        assert_eq!(
-            attempt.contract,
-            LosslessIngressContract::SharedQueueNonBlocking
-        );
-        assert_eq!(attempt.outcome, SendOutcome::WouldBlock);
-    }
-
-    #[test]
     fn processor_handle_try_process_packet_reports_queued() {
         let config = base_config(OperatingMode::Normal);
         let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
@@ -2829,24 +2507,6 @@ mod tests {
             handle.try_process_packet(make_packet(remote_ip)),
             SendOutcome::Queued
         );
-    }
-
-    #[test]
-    fn processor_handle_try_submit_lossless_packet_reports_contract_and_outcome() {
-        let config = base_config(OperatingMode::Normal);
-        let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
-
-        let (processor_sender, _processor_receiver) = mpsc::channel(1);
-        let (connector_sender, _connector_receiver) = mpsc::channel(1);
-        let inner = make_sequential_handle(config, processor_sender, connector_sender);
-        let handle = ProcessorHandle::Sequential(inner);
-
-        let attempt = handle.try_submit_lossless_packet(make_fec_packet(remote_ip, 3));
-        assert_eq!(
-            attempt.contract,
-            LosslessIngressContract::SharedQueueNonBlocking
-        );
-        assert_eq!(attempt.outcome, SendOutcome::Queued);
     }
 
     fn path(number: usize, hops: &[NodeId]) -> RoutingTableEntry {
@@ -3172,7 +2832,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_relay_keeps_incoming_packets_and_lossless_off_the_connector() {
+    async fn max_relay_keeps_incoming_packets_off_the_connector() {
         let config = base_config(OperatingMode::Max);
         let (tx, mut local) = mpsc::channel(4);
         let (cx, remote) = mpsc::channel(4);
@@ -3180,10 +2840,6 @@ mod tests {
         let mut packet = ip(2, 1);
         packet.envelope.header = Some(TEST_HEADER);
         handle.process_packet(packet).await;
-        assert!(local.try_recv().is_ok());
-        handle
-            .process_packet(make_fec_packet([10, 0, 0, 2].into(), 1))
-            .await;
         assert!(local.try_recv().is_ok());
         assert!(remote.is_empty());
     }
@@ -3257,88 +2913,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_sends_manifest_on_the_main_link_while_the_lowest_tree_is_stalled() {
-        use nextmini_messages::lossless_session::{
-            LosslessSessionControl, LosslessSessionManifest, LosslessSessionMode, encode_control,
-        };
-        let group = [239, 1, 2, 3].into();
-        let mut relay =
-            multicast_processor(base_config(OperatingMode::Normal), group, 0, vec![4]).await;
-        let mut main = link(&mut relay, 4);
-        let (tx, stalled) = mpsc::channel(1);
-        let mut tree = SchedulerHandle::new_for_test(tx, true);
-        tree.send(make_multicast_fec_packet(group, 0, 0)).await;
-        relay
-            .schedulers
-            .insert(ScopedNode::new(4, TransportScope::Tree(0)), tree);
-        let header = Header {
-            kind: 0x88b5,
-            path: 9_000_001,
-            destination: 7,
-            label: 0x0123_4567_89ab_cdef,
-            ..TEST_HEADER
-        };
-        let manifest = LosslessSessionControl::Manifest {
-            manifest: LosslessSessionManifest {
-                block_size: 8500,
-                total_bytes: 100,
-                total_blocks: 1,
-                mode: LosslessSessionMode::Plain,
-            },
-        };
-        for control in [manifest, LosslessSessionControl::SourceDone { round_id: 2 }] {
-            let frame = encode_control(header.label, &control);
-            let input = Packet::from_link(header, TransportScope::Default, frame.clone().into());
-            timeout(Duration::from_secs(1), relay.process_packet(input))
-                .await
-                .unwrap();
-            let output = take(&mut main);
-            assert_eq!(output.envelope.scope, TransportScope::Default);
-            assert_eq!(output.envelope.header, Some(Header { hops: 63, ..header }));
-            assert_eq!(output.flow_id, 0xc0a8_0001_ef01_0203_0123_4567_89ab_cdef);
-            assert_eq!(output.bytes(), frame);
-        }
-        assert_eq!(stalled.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn lossless_source_and_relay_use_path_addresses_and_the_pinned_session() {
-        let session_id = 0x0000_ffff_0102_0304;
-        let expected = 0xc0a8_0001_c0a8_0002_0000_ffff_0102_0304;
-        let mut source = worker(1, vec![path(1, &[4]), path(2, &[3])]);
-        source
-            .routing_table
-            .pin_route_for_flow(expected, 2)
-            .unwrap();
-        let mut first = link(&mut source, 3);
-        let mut relay = worker(3, vec![path(2, &[2])]);
-        let mut second = link(&mut relay, 2);
-        let payload =
-            nextmini_messages::lossless_session::encode_block_data(session_id, 1, b"data");
-        let packet = Packet::lossless(
-            [10, 0, 0, 1].into(),
-            [10, 0, 0, 2].into(),
-            session_id,
-            None,
-            payload.clone(),
-        );
-        source.process_packet(packet).await;
-        let sent = take(&mut first);
-        let header = sent.envelope.header.unwrap();
-        assert_eq!(
-            (header.kind, header.path, header.label),
-            (0x88b5, 2, session_id)
-        );
-        assert_eq!(sent.flow_id, expected);
-        let input = Packet::from_link(header, TransportScope::Default, payload.clone().into());
-        relay.process_packet(input).await;
-        let forwarded = take(&mut second);
-        assert_eq!(forwarded.flow_id, expected);
-        assert_eq!(forwarded.bytes(), payload);
-    }
-
-    #[tokio::test]
-    async fn multicast_control_uses_the_chosen_tree_on_the_main_link() {
+    async fn a_group_packet_follows_its_chosen_tree_on_the_main_link() {
         let group = [239, 1, 2, 3].into();
         let mut relay =
             multicast_processor(base_config(OperatingMode::Normal), group, 3, vec![4]).await;
@@ -3356,13 +2931,12 @@ mod tests {
         );
         let mut chosen = link(&mut relay, 4);
         let lowest = link(&mut relay, 5);
-        let header = Header {
-            kind: 0x88b5,
+        let mut packet = Packet::build_ipv4_tcp_packet([192, 168, 0, 1].into(), 1, group, 2, b"x");
+        packet.envelope.header = Some(Header {
             path: 9_000_001,
             destination: 7,
             ..TEST_HEADER
-        };
-        let packet = Packet::from_link(header, TransportScope::Default, b"control".to_vec().into());
+        });
         relay.process_packet(packet).await;
         assert!(lowest.is_empty());
         assert_eq!(take(&mut chosen).envelope.scope, TransportScope::Default);

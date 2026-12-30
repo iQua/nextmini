@@ -138,10 +138,8 @@ impl SchedulerHandle {
         }
     }
 
-    /// Expose the scheduler input to the session integration tests.
-    #[doc(hidden)]
-    #[allow(dead_code, reason = "Integration tests link the library directly")]
-    pub fn new_for_test(
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
         reader_sender: mpsc::Sender<SchedulerReaderMessage>,
         backpressure: bool,
     ) -> Self {

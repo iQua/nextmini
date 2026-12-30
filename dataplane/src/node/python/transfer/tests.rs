@@ -121,3 +121,49 @@ async fn a_large_reservation_returns_only_the_bytes_received() {
     drop(sink);
     assert_eq!(output.recv().await.unwrap().0.as_ref(), b"prefix");
 }
+
+#[tokio::test]
+async fn sends_refuse_unsupported_symbol_counts_and_sizes_before_they_start() {
+    use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
+
+    for (symbols, block_size, reason) in [
+        (0, 4096, "symbol count"),
+        (56_404, 1 << 20, "symbol count"),
+        (1, 65_536, "symbol size"),
+        (32, 0, "invalid data"),
+        (32, 16, "geometry"),
+    ] {
+        let mut cfg = LocalConfig {
+            node_id: 1,
+            num_packet_processors: 1,
+            ..Default::default()
+        };
+        cfg.lossless_runtime_config.fec_enabled = true;
+        cfg.lossless_runtime_config.fec_default_symbols_per_block = symbols;
+        let processors = ProcessorHandle::new(cfg);
+        processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 1,
+                src_node_id: 1,
+                dst_node_id: 2,
+                next_hops: vec![2],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        let request = SenderRequest {
+            session_id: 1,
+            block_size,
+            src_ip: [192, 168, 0, 1].into(),
+            dst_ip: [192, 168, 0, 2].into(),
+            pacing: None,
+            receiver_ids: vec![2],
+            total_bytes: 1 << 20,
+            source_buffer: Bytes::new(),
+        };
+        let error = send(&processors, request, None).await.err().unwrap();
+        assert!(
+            error.contains(reason),
+            "{symbols} and {block_size}: {error}"
+        );
+    }
+}

@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes};
 use nextmini_messages::MAX_WIRE_ID;
-use nextmini_messages::lossless_session::{MAX_RAPTORQ_SOURCE_SYMBOLS, MAX_RAPTORQ_SYMBOL_ID};
 use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
+use super::fec::{MAX_RAPTORQ_SOURCE_SYMBOLS, MAX_RAPTORQ_SYMBOL_ID};
 use crate::node::FlowId;
 use crate::node::header::{CONTROL, Header, LOSSLESS};
 use crate::node::network::tcp_max;

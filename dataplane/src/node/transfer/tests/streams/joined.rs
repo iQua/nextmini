@@ -330,7 +330,7 @@ async fn a_late_opening_joins_the_current_round_after_a_missing_reply() {
 
 #[tokio::test]
 async fn a_singular_set_of_k_symbols_needs_one_more() {
-    use crate::node::session::fec::{BlockParams, Decoder, Encoder};
+    use crate::node::transfer::fec::{BlockParams, Decoder, Encoder};
     let params = BlockParams::new(2, 4, 0);
     let encoder = Encoder::from_block(params, b"abcdefgh").unwrap();
     let decoder = Decoder::from_block(params);
@@ -406,7 +406,7 @@ async fn dropping_unadmitted_trees_restores_exactly_one_registration() {
     }
 }
 
-use crate::node::session::sender::BlockSource;
+use crate::node::transfer::source::BlockSource;
 
 #[tokio::test]
 async fn disjoint_surviving_trees_repair_each_others_gaps() {

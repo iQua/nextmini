@@ -16,8 +16,7 @@ use nextmini_messages::GroupRouteTree;
 use crate::node::config::{IntegrationNodeRole, IntegrationTestConfig, LocalConfig};
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::python::interface::PythonInterfaceHandle;
-use crate::node::python::transfer;
-use crate::node::session::runtime::{SenderRequest, SessionConfig, TransportRoute};
+use crate::node::python::transfer::{self, SenderRequest};
 
 use self::controller_helpers::ControllerHarness;
 use self::hash::write_artifact_with_hash;
@@ -159,20 +158,14 @@ async fn run_source(
 
     let sid = multicast_session_id(group_id as u64, config.node_id);
     let sender_cfg = SenderRequest {
-        session: SessionConfig {
-            session_id: sid,
-            block_size,
-        },
-        route: TransportRoute {
-            src_ip: config.user_space_address,
-            dst_ip: group_ip,
-        },
+        session_id: sid,
+        block_size,
+        src_ip: config.user_space_address,
+        dst_ip: group_ip,
         pacing: config.lossless_runtime_config.data_bucket.clone(),
         receiver_ids: harness_cfg.receiver_ids.clone(),
         total_bytes,
         source_buffer,
-        ready_grace_ms: config.lossless_runtime_config.ready_grace_ms,
-        peer_report_timeout_ms: config.lossless_runtime_config.peer_report_timeout_ms,
     };
 
     let sender = transfer::send(&processors, sender_cfg, None).await?;
