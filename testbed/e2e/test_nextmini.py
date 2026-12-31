@@ -188,8 +188,7 @@ while out.write(wire.recv(65535)):
             marker.sendto(end, ("192.0.2.2", 9))
         relay.wait_for(lambda: end in relay.log.read_bytes(), "end of the recording")
         assert (text in relay.log.read_bytes()) == (protocol == "udp")
-        mtu = 1280 if protocol == "wireguard" else 1400
-        assert f" mtu {mtu} " in net.hosts[0].run("ip", "link", "show", "nm0")
+        assert f" mtu {1280 if protocol == 'wireguard' else 1400} " in net.hosts[0].run("ip", "link", "show", "nm0")
 
 
 def test_a_wireguard_mtu_above_the_underlay_loses_only_large_packets_and_says_why():

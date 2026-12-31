@@ -22,10 +22,6 @@ With `protocol = "wireguard"`, nodes exchange ordinary traffic in encrypted [Wir
 
 ```toml
 protocol = "wireguard"
-
-[topology]
-n_nodes = 3
-edges = [[1, 2], [2, 3]]
 ```
 
 Each node makes a new X25519 key when it starts and keeps the secret in memory. The controller passes on the public keys. A restarted node replaces its old key on all other nodes. Links and routes stay up while the controller is away.

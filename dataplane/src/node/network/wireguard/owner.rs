@@ -169,6 +169,7 @@ pub(crate) fn start(
         routes: RoutingTable::new(config.clone()),
         // This key never leaves the node, so nobody can guess a flow from its label.
         labels: Blake2sMac::new_from_slice(StaticSecret::random().as_bytes()).unwrap(),
+        label: (0, 0),
         hops: Hops::default(),
         drops: Drops::default(),
         arrived: Vec::new(),
@@ -193,6 +194,7 @@ struct Owner {
     /// Handshakes, answers and keepalives need a route, but no processor sees them.
     routes: RoutingTable,
     labels: Blake2sMac<U16>,
+    label: (FlowId, u64), // the latest
     hops: Hops,
     drops: Drops,
     arrived: Vec<IpPacket>,
@@ -431,9 +433,13 @@ impl Owner {
     }
 
     /// Relays tell flows apart by this number, but cannot find their addresses or ports in it.
-    fn label(&self, flow_id: FlowId) -> u64 {
-        let mac = self.labels.clone().chain_update(flow_id.to_be_bytes());
-        u64::from_be_bytes(*mac.finalize().into_bytes().first_chunk().unwrap())
+    fn label(&mut self, flow_id: FlowId) -> u64 {
+        if self.label.0 != flow_id {
+            let mac = self.labels.clone().chain_update(flow_id.to_be_bytes());
+            let tag = mac.finalize().into_bytes();
+            self.label = (flow_id, u64::from_be_bytes(*tag.first_chunk().unwrap()));
+        }
+        self.label.1
     }
 
     /// Handshakes and keepalives go straight to a neighbour, unless its packets take a relay.
