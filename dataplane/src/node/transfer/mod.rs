@@ -444,6 +444,9 @@ where
     if open.striped() {
         if !first.includes(node) {
             joined = None;
+        } else if let Some(inbox) = &joined {
+            let admitted = actor::Input::Admitted(inbox.clone());
+            let _ = up.alive(async { Ok(inbox.send(admitted).await) }).await?;
         }
         let mut record = first;
         loop {

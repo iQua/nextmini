@@ -328,6 +328,77 @@ async fn a_late_opening_joins_the_current_round_after_a_missing_reply() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_tree_that_opens_after_the_only_joined_one_died_completes_the_transfer() {
+    use transfer::actor::Input;
+
+    let open = coded();
+    let actor = Actor::new(2);
+    let (sink, mut file) = duplex(13);
+    let mut done = actor.register(open.key, open.total, sink).await.unwrap();
+    let (up, mut answers) = mpsc::channel(4);
+    let inbox = actor.join(open, &up, SECOND).await.unwrap();
+    assert_eq!(answers.recv().await, Some(Answer::Ready(2)));
+    let admitted = Input::Admitted(inbox.clone());
+    inbox.send(admitted).await.unwrap();
+    for record in [data(0, 0, b"abcd"), data(0, 1, b"efgh")] {
+        inbox.send(Input::Data(record)).await.unwrap();
+    }
+    drop((inbox, up));
+    // The paused clock moves only once the collector has seen its last path end.
+    assert!(timeout(SECOND / 2, &mut done).await.is_err());
+
+    let mut late = open;
+    late.header.path += 1;
+    let (up, mut answers) = mpsc::channel(4);
+    let inbox = actor.join(late, &up, SECOND).await.unwrap();
+    let ready = timeout(SECOND, answers.recv()).await.unwrap();
+    assert_eq!(ready, Some(Answer::Ready(2)));
+    for record in [data(1, 0, b"ijkl"), data(1, 1, b"m\0\0\0")] {
+        inbox.send(Input::Data(record)).await.unwrap();
+    }
+    assert_eq!(answers.recv().await, Some(Answer::Done(2)));
+    assert_eq!(done.await.unwrap().unwrap(), open.header.label);
+    let mut result = vec![];
+    file.read_to_end(&mut result).await.unwrap();
+    assert_eq!(result, b"abcdefghijklm");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receiver_without_a_path_waits_only_for_trees_that_have_not_opened() {
+    use transfer::actor::Input;
+
+    let none = Duration::ZERO;
+    for (joined, lived, wait) in [
+        (1, none, SECOND),
+        (1, SECOND / 4, SECOND * 3 / 4),
+        (1, 2 * SECOND, none),
+        (2, none, none),
+    ] {
+        let open = coded();
+        let actor = Actor::new(2);
+        let done = actor.register(open.key, open.total, sink()).await.unwrap();
+        let (up, _answers) = mpsc::channel(4);
+        let mut paths = vec![];
+        for path in 0..joined {
+            let mut open = open;
+            open.header.path += path;
+            paths.push(actor.join(open, &up, SECOND).await.unwrap());
+        }
+        let admitted = Input::Admitted(paths[0].clone());
+        paths[0].send(admitted).await.unwrap();
+        let record = Input::Data(data(0, 0, b"abcd"));
+        paths[0].send(record).await.unwrap();
+        tokio::time::sleep(lived).await;
+        let start = Instant::now();
+        drop(paths);
+        assert!(done.await.is_err());
+        // Timers have a resolution of a millisecond.
+        let waited = start.elapsed();
+        assert!(waited.abs_diff(wait) < SECOND / 100, "{waited:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_singular_set_of_k_symbols_needs_one_more() {
     use crate::node::transfer::fec::{BlockParams, Decoder, Encoder};
