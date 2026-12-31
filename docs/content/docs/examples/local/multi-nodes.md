@@ -77,5 +77,5 @@ docker compose exec node1 ifconfig
 ## Tear down
 
 ```bash
-docker compose down
+docker compose down --volumes
 ```

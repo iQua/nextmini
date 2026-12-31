@@ -122,38 +122,47 @@ The controller rebuilds the per-node routes from the stored edges. Node `6` rece
 
 ---
 
-## Python helper snippet
+## The same steps in Python
 
-The `nextmini_py` bindings expose helpers for create/join/leave and receiver registration, so applications do not need a
-separate CLI:
-
-The packet receiver below registers by `(src_node_id, group_ip)` and optional ports. Run the source and receiver on separate nodes, sharing the group details between them.
+These two programs follow the steps above with the [`nextmini_py` bindings](/docs/python-api) and one [lossless transfer](/docs/python-api#lossless-sessions). They need a controller and six nodes with a link from node `1` to `3` and from `1` to `6`, for example a full mesh. Start the first program on node `1`.
 
 ```python
 import nextmini_py as nm
 
-# Source node
-dp = nm.Dataplane("/abs/path/source-config.toml")
+dp = nm.Dataplane("/abs/path/node1.toml")
+dp.wait_for_topology_ready(timeout_ms=60_000)
 dp.create_group("job-42")
 group = dp.group_is_ready(timeout_ms=5_000)
-assert group, "controller did not acknowledge the group"
+assert group, "The controller did not create the group. Is the label in use?"
 group_id, group_ip, src_node_id = group
-edges = [(src_node_id, 3), (src_node_id, 6)]
-dp.set_group_routes(group_id, edges)
-dp.wait_for_group_routes(group_id, src_node_id, timeout_ms=5_000)
+dp.set_group_routes(group_id, [(src_node_id, 3), (src_node_id, 6)])
+assert dp.wait_for_group_routes(group_id, src_node_id, timeout_ms=5_000)
 
-# Receiver node
-rx_dp = nm.Dataplane("/abs/path/receiver-config.toml")
-rx_dp.join_group(group_id)
-rx = rx_dp.register_receiver_for_group(
-    src_node_id=src_node_id,
-    group_ip=group_ip,
-)
-payload = rx.recv(timeout_ms=2_000)
-rx_dp.leave_group(group_id)
-# Nothing confirms the leave. Keep rx_dp for a moment, because a node that stops discards unsent messages.
+input(f"Group {group_id}, {group_ip}. Press Enter when nodes 3 and 6 are ready. ")
+session = dp.send_data(group_id, group_ip, [3, 6], nm.PacketView(b"hello"))
+print(dp.lossless_wait(session, timeout_ms=30_000), dp.lossless_receivers(session))
+input("Press Enter when nodes 3 and 6 have left. ")
 ```
 
+Start the second one on nodes `3` and `6`, each with its own node file, and enter the group ID that node `1` printed.
+
+```python
+import nextmini_py as nm
+
+dp = nm.Dataplane("/abs/path/receiver.toml")
+dp.wait_for_topology_ready(timeout_ms=60_000)
+group_id = int(input("Group ID from node 1? "))
+dp.join_group(group_id)
+assert dp.wait_for_local_membership(group_id, timeout_ms=5_000)
+
+session = dp.receive_data(group_id, source_node_id=1)
+print("Ready", dp.node_id)
+assert dp.lossless_wait(session, timeout_ms=60_000)
+print(bytes(dp.get_data_buffer(session).read()))
+dp.leave_group(group_id)
+# Nothing confirms the leave, and a node that stops discards unsent messages.
+input("Press Enter to stop the node. ")
+```
 
 ---
 

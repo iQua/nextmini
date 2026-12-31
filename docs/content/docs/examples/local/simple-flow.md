@@ -5,7 +5,7 @@ description: "Run controller-defined flows across four local dataplane container
 
 This example runs a local Docker topology with four Nextmini dataplane nodes (`node1` to `node4`), one controller, and Postgres. The behavior is defined in `examples/simple-flow/controller-config.toml`: TCP transport, FIFO scheduler, `flow_transport = "lossless_unicast"`, and three controller-driven flows from node 1 to node 2.
 
-To repeat the experiment, save any results and run `docker compose down` from the example directory first. The next launch gets a fresh database. A controller restart keeps registered nodes and completed flows.
+To repeat the experiment, save any results and run `docker compose down --volumes` from the example directory first. The next launch gets a fresh database. A controller restart keeps registered nodes and completed flows.
 
 From the repository root:
 
@@ -29,7 +29,7 @@ docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS no
 
 The expected count is `4`.
 
-The controller starts the flows as soon as all links are up. The longest one takes about two seconds. Check that all three are finished:
+The controller starts the flows as soon as all links are up. They end within milliseconds, because a lossless flow may send two seconds of its `flow_rate` at once. Set `flow_len` to a larger number of bytes to see the rate limit. Check that all three are finished:
 
 ```bash
 docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, flow_len_bytes, is_finished, finish_time - start_time AS milliseconds FROM flows ORDER BY id;"
@@ -45,5 +45,5 @@ docker compose exec node2 ip addr show | grep 10.0.0.2
 Stop the example when finished:
 
 ```bash
-docker compose down
+docker compose down --volumes
 ```

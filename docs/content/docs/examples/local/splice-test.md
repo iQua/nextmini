@@ -39,5 +39,5 @@ docker compose up
 Stop containers when finished:
 
 ```bash
-docker compose down
+docker compose down --volumes
 ```

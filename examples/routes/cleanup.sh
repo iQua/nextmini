@@ -49,7 +49,7 @@ if [[ -f "$LOCK_DIR/pid" ]]; then
 fi
 rm -rf "$LOCK_DIR" >/dev/null 2>&1 || true
 
-docker compose down
+docker compose down --volumes
 
 shopt -s nullglob
 rm -f "$ROOT_DIR"/.controller-config.toml.bak.* "$ROOT_DIR"/.controller-config.toml.tmp.* "$LOG_FILE" >/dev/null 2>&1 || true

@@ -171,7 +171,7 @@ rate = 100_000_000         # bytes per second
 bucket_size = 312_000_000  # token bucket size in bytes
 ```
 
-Each directed link has separate allowances for ordinary scheduled traffic and for [lossless transfer streams](/docs/design/dataplane#lossless-transfer-streams). Each can use the full configured rate, so together they can reach **twice the link rate**. In this example the two can carry 200,000,000 bytes per second in total if the network permits it. Each bucket can also allow a short burst.
+Each directed link has separate allowances for ordinary scheduled traffic and for [lossless transfer streams](/docs/design/dataplane#lossless-transfer-streams). Each can use the full configured rate, so together they can reach **twice the link rate**. In this example the two can carry 200,000,000 bytes per second in total if the network permits it. Each bucket can also allow a short burst. Set `bucket_size` to at least 10 milliseconds of the rate, for example 1,000,000 bytes at 100,000,000 bytes per second. A sender waits at least a millisecond when its bucket is empty and discards what the bucket cannot hold, so with a small bucket the link stays far below its rate.
 
 ## Flow configuration
 
@@ -193,7 +193,7 @@ flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_we
 | Field | Type | Description |
 |-------|------|-------------|
 | `flow_len` | `FlowLen` | `{ Bytes = n }` or `{ Duration = seconds }` |
-| `flow_rate` | `Option<usize>` | Rate in bytes per second (required for Duration flows with lossless_unicast). |
+| `flow_rate` | `Option<usize>` | Rate in bytes per second (required for Duration flows with lossless_unicast). A lossless flow may send up to two seconds of this rate at once. |
 | `flow_weight` | `Option<usize>` | Weight for weighted round-robin scheduling. Lossless transfer streams ignore weights. The controller warns once when it sees different weights. |
 
 ## Node specifications
