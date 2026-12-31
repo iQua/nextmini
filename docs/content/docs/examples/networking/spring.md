@@ -11,7 +11,7 @@ The design of *Spring* is presented in full detail in the paper co-authored by X
 
 The [steps before you start](/docs/examples#before-you-start) and [`uv`](https://docs.astral.sh/uv/getting-started/installation/), which also fetches Python 3.13, NumPy and SciPy. The demo limits each link with Linux's traffic shaper HTB (Hierarchical Token Bucket). Figures 4 and 5a also use the virtual interface `ifb`. Linux loads both kernel modules when they are needed. If a run reports that one is missing, load them with `sudo modprobe -a sch_htb ifb`.
 
-TIME
+The first run takes longer, because it builds two images of about 0.5 GB each. When they are built, the demo takes about 2 minutes. The table under [Reproduce the figures](#reproduce-the-figures) gives the time of each figure.
 
 ## Try two workers
 
