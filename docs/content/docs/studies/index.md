@@ -1,11 +1,22 @@
 ---
 title: "7. Studies"
-description: "Two complete studies of multicast that you can repeat and change."
+description: "Complete studies that you can repeat and change, from a question to numbers."
 ---
 
-How do the parts come together in a real study? The pages of this chapter go all the way from a question to numbers that you can repeat.
+You know how to describe a network, run it and read its results. How does a question become a study whose numbers somebody else can check?
 
-Afterwards you have a pattern for a study of your own: measure the network, compute a plan, install it, send data and compare.
+Every page of this chapter goes the same way: ask, calculate what should come out, run it, compare. The calculation comes before the run. If the two agree, you have understood your network. If they don't, you have found something.
 
-1. [Multicast trees from a linear program](/docs/studies/tree-program) measures three links and computes the best tree for them.
-2. [Spring](/docs/studies/spring) plans several trees for one file and repeats the figures of a published paper.
+Afterwards you have three patterns for studies of your own:
+
+- change one thing in the network and repeat the same traffic,
+- measure the network first, and let a program compute the best plan for it,
+- repeat the figures of a published paper, and then go on with your own network.
+
+1. [Compare topologies](/docs/studies/compare-topologies): five nodes in three shapes. Which one is finished first?
+2. [Trees from a linear program](/docs/studies/tree-program): measure three links and compute the best tree for them.
+3. Spring plans several trees for one file:
+   - [Try two workers](/docs/studies/spring): four methods on the same small network.
+   - [Plan your own network](/docs/studies/spring-plan): what the planner needs and how it works.
+   - [Reproduce the figures](/docs/studies/spring-figures): the evaluation of the paper on one machine.
+   - [Run it on real machines](/docs/studies/spring-machines): measure a wide-area network, plan and send.

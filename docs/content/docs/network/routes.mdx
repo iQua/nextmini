@@ -54,7 +54,7 @@ docker compose exec postgres psql -U pgusr -d nextmini -c \
 
 Five nodes have 20 such pairs, so there are 20 routes, and every node can reach every other. This is the quickest way to a network in which everything works.
 
-But look at the route to node 4. Why over node 3? Both ways have two links, so both are shortest. With the same list of links, the controller always chooses the same one. But nothing in the file says which one it will be. **If your experiment depends on the way, write it yourself.**
+But look at the route to node 4. Why over node 3? Both ways have two links, so both are shortest. With the same list of links, the controller always chooses the same one. But nothing in the file says which one it will be. A shortest path also doesn't look at the load, so a link can be crowded while another one is idle. [Compare topologies](/docs/studies/compare-topologies) shows such a case. **If your experiment depends on the way, write it yourself.**
 
 ## Write the way yourself
 
@@ -136,7 +136,7 @@ The controller knows the whole routes. A node gets only its next step on each on
 
 The number of a path is the `route_id` in the table `routes`. Node 4 gets its own number as the next step. That tells it that the packet has arrived.
 
-The numbers begin at 1 in a fresh database. In the code, the message to the nodes is called `InstallRoutes`, and the next steps are `next_hops`. If two paths leave node 1 over the same neighbor and part later, node 1 has the same next step for both.
+The numbers begin at 1 in a fresh database. In the code, the message to the nodes is called `InstallRoutes`, and the next steps are `next_hops`. If two paths leave node 1 over the same neighbor and part later, node 1 has the same next step for both. A [larger example](/docs/reference/example-configurations#several-routes-for-a-pair-of-nodes) has eight routes with all their entries.
 
 ## Change routes while the network runs
 

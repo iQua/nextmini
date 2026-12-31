@@ -46,7 +46,7 @@ Start other Python processes with the `spawn` method, or fork before the first `
 
 ### Run a node in each network namespace
 
-In [namespace mode](/docs/run/namespace-mode#python), `nextmini --config-path nodes.toml -- .venv/bin/python worker.py` starts one copy of `worker.py` per namespace. Each copy starts its own node with `nextmini_py.Dataplane(os.environ["NEXTMINI_CONFIG"])`.
+In [namespace mode](/docs/run/own-program#python), `nextmini --config-path nodes.toml -- .venv/bin/python worker.py` starts one copy of `worker.py` per namespace. Each copy starts its own node with `nextmini_py.Dataplane(os.environ["NEXTMINI_CONFIG"])`.
 
 ## Core classes
 

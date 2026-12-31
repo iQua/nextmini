@@ -1,0 +1,107 @@
+---
+title: "Stop it and clean up"
+description: "What a run leaves on your machine, who removes it, and what to do after a crash."
+---
+
+You press `Ctrl+C`. Is everything gone now? A run has made processes, interfaces, firewall rules and a database. Some of it disappears by itself, and some stays on purpose.
+
+## In Docker
+
+`Ctrl+C` or `docker compose stop` stops the containers and keeps them, together with the database. That is useful if you want to go on later or still read the results. To remove them with the network between them and the data:
+
+```bash
+docker compose down --volumes
+```
+
+Run it in the folder of the example. It touches nothing that belongs to other projects. The images stay, so that the next start is fast. [Install](/docs/install#remove-everything) shows how to remove those too.
+
+## In namespace mode
+
+Here the interfaces and the firewall rules are on your machine itself, so somebody must remove them. That is the job of the [supervisor](/docs/run/namespace-mode#how-it-is-built).
+
+<Figure
+  name="run-stop"
+  width={794}
+  height={114}
+  alt="Four boxes from left to right: Ctrl+C stops the launcher, the nodes are asked to stop and killed after two seconds, the firewall rules are removed, the bridge and the links are removed."
+>
+  Everything goes in the reverse order of the start, so nothing is left without an owner.
+</Figure>
+
+Press `Ctrl+C` in the terminal of the launcher, or send it `SIGTERM`. This also works while nodes are still starting. The supervisor asks the nodes to stop, kills those that still run after two seconds, and removes everything that it created:
+
+- its `iptables` rules
+- IPv4 forwarding, if it turned it on
+- the bridges and veth pairs
+- the node files for your programs
+
+The same happens when you close the terminal, unless you started the launcher with `nohup`, and when only the launcher is killed. Wait for the command to end before you start the next run.
+
+A run removes only what it created. It never changes or deletes an interface or rule that was there before. To see that nothing is left:
+
+```bash
+ip -brief link | grep "^nm" || echo "No Nextmini devices are left."
+sudo iptables -S | grep "nextmini:" || echo "No Nextmini rules are left."
+```
+
+The controller and the database are not part of this. Stop the controller with `Ctrl+C`. The database keeps your results until you remove its container:
+
+```bash
+docker rm --force --volumes nextmini-database
+```
+
+### After SIGKILL
+
+A process that gets `SIGKILL` can't do anything any more, also no cleanup. If this happens to the supervisor, for example because the memory is full, some parts stay.
+
+The nodes die with the supervisor, and the kernel removes their namespaces and veth pairs. These parts can remain:
+
+- the bridges
+- the `iptables` rules and IPv4 forwarding
+- processes that your own program started
+- the folder `nextmini-` plus 12 random characters in the temporary directory, which can hold your invite
+
+Rules carry the comment `nextmini:<PID>` with the launcher's PID, and the bridge names contain the same PID in hexadecimal. So look at what is there first:
+
+```bash
+ip -brief link | grep "^nm"
+sudo iptables -S | grep "nextmini:"
+```
+
+```text
+nm28d0-br0       DOWN           02:00:00:00:00:13 <NO-CARRIER,BROADCAST,MULTICAST,UP>
+-A FORWARD -i eth0 -o nm28d0-br0 -m comment --comment "nextmini:10448" -m state --state RELATED,ESTABLISHED -j ACCEPT
+-A FORWARD -i nm28d0-br0 -o eth0 -m comment --comment "nextmini:10448" -j ACCEPT
+-A FORWARD -i nm28d0-br0 -o nm28d0-br0 -m comment --comment "nextmini:10448" -j ACCEPT
+```
+
+This run had the PID 10448, which is `28d0` in hexadecimal. The bridge has no cable any more, and three rules are left.
+
+For the PID 42, remove them as follows. Write your number in the first line.
+
+```bash
+pid=42
+sudo ip link del "nm$(printf %x $pid)-br0"
+for table in filter nat; do
+  sudo iptables -t $table -S | grep "\"nextmini:$pid\"" | sed 's/^-A/-D/' |
+    sudo xargs -r -L 1 iptables -t $table
+done
+```
+
+Runs with more than 1,020 nodes also have `-br1` and so on. If forwarding was off before the run, turn it off with `sudo sysctl -w net.ipv4.ip_forward=0`.
+
+## On several machines
+
+Stop the nodes first and the controller last. The nodes would survive the other order, but they would go on trying to reach the controller and fill their logs. [Several machines](/docs/run/several-machines#clean-up) has the commands.
+
+`--volumes` on the controller's machine removes the database and, if you use [invites](/docs/run/invites), also the key. Without it, both are there for the next start.
+
+## Stop, or start afresh?
+
+If you start again with the same database, the controller finds the old experiment and [continues it](/docs/run/results#why-the-old-results-are-still-there). Flows that are finished don't run again. For a new experiment, remove the database, or start the controller once with `--reset-db`.
+
+## What to remember
+
+- `Ctrl+C` in namespace mode removes all interfaces and rules. Wait until the command has ended.
+- Containers and databases stay until you remove them, and a kept database continues the old experiment.
+- After a crash, look for names that begin with `nm` and rules with the comment `nextmini:`.
