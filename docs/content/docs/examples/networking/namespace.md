@@ -5,7 +5,7 @@ description: "Start a ring of namespace nodes and measure registration time and 
 
 The launcher in `examples/namespace` runs one dataplane process per Linux network namespace. Docker Compose runs the controller and PostgreSQL. This example disables the per-node TUN interface to measure startup and memory use.
 
-Namespace nodes support TCP, QUIC and UDP links, max mode, split TCP through the SOCKS5 proxy, and [lossless transfers](/docs/examples/networking/ns-lossless) over one or more trees. Enable `enable_local_interface` for application traffic through TUN. QUIC uses the same [socket threads](/docs/design/dataplane#quic-threads-on-linux) as a standalone Linux node.
+Namespace nodes support TCP, QUIC, UDP and WireGuard links, max mode, split TCP through the SOCKS5 proxy, and [lossless transfers](/docs/examples/networking/ns-lossless) over one or more trees. Enable `enable_local_interface` for application traffic through TUN. QUIC uses the same [socket threads](/docs/design/dataplane#quic-threads-on-linux) as a standalone Linux node.
 
 With `n_nodes > 1`, append `-- PROGRAM [ARGS...]` to the `nextmini` command to run a program in each namespace in place of the built-in node. Put node settings in the configuration file because the launcher accepts only the controller address, configuration path, node count, node ID offset and forwarding or NAT options before `--`. Each program inherits the environment and gets its node number in `NEXTMINI_NODE_ID` and the path to its single-node configuration in `NEXTMINI_CONFIG`. The supervisor removes the private configuration directory at shutdown. See the [Python worker example](/docs/python-api#run-a-worker-in-each-linux-network-namespace).
 

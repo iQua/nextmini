@@ -20,7 +20,7 @@ use nextmini_messages::{
 };
 
 use crate::node::scheduler::drop::DropStrategy;
-use crate::node::{FlowId, FlowIdExt, NodeId, NodeIdExt};
+use crate::node::{FlowId, FlowIdExt, MAX_MTU, NodeId, NodeIdExt};
 
 /// The choice of congestion control algorithm in QUIC. Only BBR and CUBIC are supported by s2n-quic.
 #[derive(Clone, Default, Debug, PartialEq, Deserialize, clap::ValueEnum)]
@@ -270,11 +270,11 @@ pub struct LocalConfig {
     #[arg(long)]
     pub tun_interface_name: String,
 
-    /// The MTU of the tun interface, from 68 to 65535. A larger value reduces CPU load when transmitting
-    /// large files, but increases the cost of retransmission.
-    #[default(1400)]
+    /// The MTU of the tun interface, from 68 to 65535, or to 9000 on WireGuard links. Without a value
+    /// it is 1280 on WireGuard links and 1400 on others. A larger value reduces CPU load when transmitting large files, but increases the cost of retransmission.
+    #[default(None)]
     #[arg(long)]
-    pub mtu: i32,
+    pub mtu: Option<i32>,
 
     /// Maximum microseconds to hold a flow waiting for a missing TCP segment before emitting newer data.
     #[default(500)]
@@ -479,10 +479,21 @@ impl LocalConfig {
     /// The TUN device takes a `u16`, so another value would silently become a different MTU.
     fn check_mtu(&self) -> Result<(), String> {
         // The smallest and largest IPv4 packet sizes.
-        if (68..=i32::from(u16::MAX)).contains(&self.mtu) {
-            return Ok(());
+        match self.mtu {
+            Some(mtu) if !(68..=i32::from(u16::MAX)).contains(&mtu) => {
+                Err(format!("mtu = {mtu} is outside 68 to 65535"))
+            }
+            _ => Ok(()),
         }
-        Err(format!("mtu = {} is outside 68 to 65535", self.mtu))
+    }
+
+    /// The default depends on the link protocol, which the controller chooses.
+    pub fn mtu(&self) -> u16 {
+        match (self.mtu, &self.protocol) {
+            (Some(mtu), _) => mtu as u16,
+            (None, Protocol::WireGuard) => 1280,
+            (None, _) => 1400,
+        }
     }
 
     #[cfg(feature = "python-extension")]
@@ -787,6 +798,16 @@ impl LocalConfig {
                                 "the controller asks for split TCP with {protocol:?} links. Split TCP needs protocol = \"quic\"."
                             ));
                         }
+                        if protocol == Protocol::WireGuard {
+                            if self.channel_backpressure {
+                                return Err("channel_backpressure = true cannot work on WireGuard links. Remove the line.".into());
+                            }
+                            if let Some(mtu) = self.mtu.filter(|mtu| *mtu > MAX_MTU as i32) {
+                                return Err(format!(
+                                    "mtu = {mtu} is above the {MAX_MTU} bytes that WireGuard links carry."
+                                ));
+                            }
+                        }
                         self.node_id = node_id;
                         self.protocol = protocol;
                         self.local_netmask = net_mask;
@@ -1082,7 +1103,15 @@ mod tests {
     fn start(
         protocol: super::Protocol,
         node_spec: nextmini_messages::NodeSpec,
-    ) -> Result<LocalConfig, String> {
+    ) -> Result<super::LocalConfig, String> {
+        start_with(super::LocalConfig::default(), protocol, node_spec)
+    }
+
+    fn start_with(
+        mut config: super::LocalConfig,
+        protocol: super::Protocol,
+        node_spec: nextmini_messages::NodeSpec,
+    ) -> Result<super::LocalConfig, String> {
         use super::*;
 
         let reply = ControllerToDataplane::StartUp {
@@ -1098,7 +1127,6 @@ mod tests {
             quic: None,
         };
         let reply = Message::binary(rmp_serde::to_vec(&reply).unwrap());
-        let mut config = LocalConfig::default();
         config.update(Ok(reply))?;
         Ok(config)
     }
@@ -1109,7 +1137,7 @@ mod tests {
 
         let normal = toml::from_str("node_id = 1").unwrap();
         let max = toml::from_str("node_id = 1\noperating_mode = 'max'").unwrap();
-        for protocol in [Protocol::Udp, Protocol::Quic] {
+        for protocol in [Protocol::Udp, Protocol::Quic, Protocol::WireGuard] {
             start(protocol.clone(), normal).unwrap();
             let error = start(protocol, max).unwrap_err();
             assert!(error.contains("protocol = \"tcp\""), "{error}");
@@ -1118,11 +1146,31 @@ mod tests {
     }
 
     #[test]
+    fn wireguard_has_its_own_mtu_and_refuses_what_its_links_cannot_do() {
+        use super::*;
+        let normal = toml::from_str("node_id = 1").unwrap();
+        let start = |settings: &str, protocol| {
+            start_with(LocalConfig::parse_file(settings).unwrap(), protocol, normal)
+        };
+        assert_eq!(start("", Protocol::WireGuard).unwrap().mtu(), 1280);
+        assert_eq!(start("", Protocol::Quic).unwrap().mtu(), 1400);
+        for (settings, reason) in [
+            ("mtu = 9001", "9000"),
+            ("channel_backpressure = true", "channel_backpressure"),
+        ] {
+            start(settings, Protocol::Udp).unwrap();
+            let error = start(settings, Protocol::WireGuard).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        start("mtu = 9000", Protocol::WireGuard).unwrap();
+    }
+
+    #[test]
     fn accepts_split_tcp_only_with_quic_in_the_startup_reply() {
         use super::*;
 
         let proxy = toml::from_str("node_id = 1\nsplit_tcp = 'proxy'").unwrap();
-        for protocol in [Protocol::Tcp, Protocol::Udp] {
+        for protocol in [Protocol::Tcp, Protocol::Udp, Protocol::WireGuard] {
             let error = start(protocol, proxy).unwrap_err();
             assert!(error.contains("protocol = \"quic\""), "{error}");
         }
@@ -1207,8 +1255,9 @@ mod tests {
         }
         for mtu in [68, 65_535] {
             let config = LocalConfig::parse_file(&format!("mtu = {mtu}")).unwrap();
-            assert_eq!(config.mtu, mtu);
+            assert_eq!(i32::from(config.mtu()), mtu);
         }
+        assert_eq!(LocalConfig::parse_file("").unwrap().mtu(), 1400);
         // The flag replaces the file's value after the file has been read.
         let args = Args::try_parse_from(["nextmini", "--mtu", "66936", "localhost"]).unwrap();
         let error = LocalConfig::from_args(args).unwrap_err();

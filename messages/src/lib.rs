@@ -275,6 +275,8 @@ pub enum Protocol {
     Tcp,
     Udp,
     Quic,
+    #[value(name = "wireguard")]
+    WireGuard,
 }
 
 /// The scheduling discipline for all schedulers.

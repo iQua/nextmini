@@ -4,23 +4,24 @@ use std::future::poll_fn;
 use std::task::Poll;
 
 use ahash::AHashMap;
-use nextmini_messages::{SchedulingDiscipline, TokenBucketSpec};
+use nextmini_messages::SchedulingDiscipline;
 use smallvec::SmallVec;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tracing::{error, warn};
 
 use super::drop::{CapacityUnit, DropStrategy, PacketDrop, Red};
+use super::sched::{SchedulerHandle, SchedulerReaderMessage, SchedulerWriterMessage};
 use super::token_bucket::TokenBucket;
-use crate::node::{FlowId, NodeId, config::LocalConfig, network::framing::Drops, packet::Packet};
+use crate::node::network::{framing::Drops, wireguard::charge};
+use crate::node::{FlowId, NodeId, config::LocalConfig, packet::Packet, run::Run};
 
 const QUOTA: usize = 64;
-type Batch = SmallVec<Packet, 1>;
+pub(crate) type Batch = SmallVec<Packet, 1>;
 
 #[derive(Default)]
 struct Queue {
     capacity: usize,
     len: usize,
-    backpressure: bool,
     red: Option<Red>,
     fifo: VecDeque<Packet>,
     counts: AHashMap<FlowId, usize>,
@@ -40,7 +41,6 @@ impl Queue {
         };
         Self {
             capacity,
-            backpressure: config.channel_backpressure,
             red: matches!(config.scheduler_drop_strategy, DropStrategy::Red)
                 .then(|| Red::new(capacity, CapacityUnit::Packets, 0.7, 0.9, 0.8)),
             weighted: matches!(config.scheduler_type, SchedulingDiscipline::Wrr),
@@ -58,10 +58,10 @@ impl Queue {
 
     fn push(&mut self, packet: Packet) -> bool {
         let id = packet.flow_id;
-        let reserve = !self.weighted && !self.backpressure && self.red.is_none();
+        let reserve = !self.weighted && self.red.is_none();
         if self.len >= self.capacity {
             let extra = self.len - self.capacity;
-            let admit = if self.weighted && !self.backpressure {
+            let admit = if self.weighted {
                 // Share admission space equally. Weights govern service order.
                 let share = (self.capacity / self.flows.len().max(1)).max(8);
                 extra < self.capacity && self.flows.get(&id).is_none_or(|q| q.len() < share)
@@ -72,9 +72,8 @@ impl Queue {
             if !admit {
                 return false;
             }
-        } else if !self.backpressure
-            && let Some(red) = &mut self.red
-            && red.should_drop(packet.packet_size, 0, self.len)
+        } else if let Some(red) = &mut self.red
+            && red.should_drop(charge(&packet), 0, self.len)
         {
             return false;
         }
@@ -124,11 +123,6 @@ impl Queue {
     }
 }
 
-enum Update {
-    Weight(FlowId, usize),
-    Rate(TokenBucketSpec),
-}
-
 struct Hop {
     id: NodeId,
     ready: mpsc::Receiver<Batch>,
@@ -145,17 +139,13 @@ impl Hop {
 }
 
 #[derive(Default)]
-struct Hops(VecDeque<Hop>);
+pub(crate) struct Hops(VecDeque<Hop>);
 
 impl Hops {
-    async fn replace(
-        &mut self,
-        id: NodeId,
-        config: &LocalConfig,
-    ) -> (mpsc::Sender<Packet>, mpsc::Sender<Update>) {
+    pub(crate) async fn replace(&mut self, id: NodeId, config: &LocalConfig) -> SchedulerHandle {
         self.remove(id).await;
         let (send, input) = mpsc::channel(config.channel_capacity.max(1));
-        let (control, updates) = mpsc::channel(32);
+        let (control, updates) = mpsc::unbounded_channel();
         let (out, ready) = mpsc::channel(1);
         let queue = Queue::new(config);
         let task = tokio::spawn(async move {
@@ -166,11 +156,14 @@ impl Hops {
             }
         });
         self.0.push_back(Hop { id, ready, task });
-        (send, control)
+        SchedulerHandle::from_channels(send, control)
     }
 
     /// Leave blocked batches in their own channel and rotate after each service.
-    async fn recv(&mut self, eligible: impl Fn(NodeId) -> bool) -> Option<(NodeId, Batch)> {
+    pub(crate) async fn recv(
+        &mut self,
+        eligible: impl Fn(NodeId) -> bool,
+    ) -> Option<(NodeId, Batch)> {
         poll_fn(|cx| {
             let mut pending = false;
             for _ in 0..self.0.len() {
@@ -195,13 +188,13 @@ impl Hops {
         .await
     }
 
-    async fn remove(&mut self, id: NodeId) {
+    pub(crate) async fn remove(&mut self, id: NodeId) {
         if let Some(i) = self.0.iter().position(|hop| hop.id == id) {
             self.0.remove(i).unwrap().stop().await;
         }
     }
 
-    async fn shutdown(&mut self) {
+    pub(crate) async fn shutdown(&mut self) {
         while let Some(hop) = self.0.pop_front() {
             hop.stop().await;
         }
@@ -211,8 +204,8 @@ impl Hops {
 async fn schedule(
     node_id: NodeId,
     mut queue: Queue,
-    mut input: mpsc::Receiver<Packet>,
-    mut updates: mpsc::Receiver<Update>,
+    mut input: mpsc::Receiver<SchedulerReaderMessage>,
+    mut updates: mpsc::UnboundedReceiver<SchedulerWriterMessage>,
     out: &mpsc::Sender<Batch>,
 ) {
     let mut drops = Drops::default();
@@ -220,19 +213,16 @@ async fn schedule(
     let mut incoming = Vec::with_capacity(QUOTA);
     let mut open = true;
     while (open || queue.len > 0) && !out.is_closed() {
-        let limit = if queue.backpressure {
-            QUOTA.min(queue.capacity - queue.len)
-        } else {
-            QUOTA
-        };
         tokio::select! {
             biased;
             Some(update) = updates.recv() => match update {
-                Update::Weight(flow, weight) => queue.weight(flow, weight),
-                Update::Rate(spec) if spec.rate == 0 || spec.bucket_size == 0 => {
+                SchedulerWriterMessage::SetFlowWeight(flow, weight) => queue.weight(flow, weight),
+                SchedulerWriterMessage::RateLimit(spec) if spec.rate == 0 || spec.bucket_size == 0 => {
                     warn!(node_id, ?spec, "Ignored invalid WireGuard rate limit");
                 }
-                Update::Rate(spec) => bucket = Some(TokenBucket::new(spec)),
+                SchedulerWriterMessage::RateLimit(spec) => bucket = Some(TokenBucket::new(spec)),
+                // The controller refuses probes unless the links use TCP.
+                SchedulerWriterMessage::LinkProbePackets(_) => {}
             },
             Ok(permit) = out.reserve(), if queue.len > 0 => {
                 // Hand off paced packets as soon as their tokens are available.
@@ -242,19 +232,27 @@ async fn schedule(
                     batch.push(queue.pop().unwrap());
                 }
                 if let Some(bucket) = &mut bucket
-                    && let Err(error) = bucket.wait_for_record(batch[0].packet_size).await
+                    && let Err(error) = bucket.wait_for_record(charge(&batch[0])).await
                 {
                     warn!(node_id, %error, "Invalid WireGuard rate limit");
                     return;
                 }
                 permit.send(batch);
             }
-            n = input.recv_many(&mut incoming, limit), if open && limit > 0 => {
+            n = input.recv_many(&mut incoming, QUOTA), if open => {
                 open = n > 0;
-                for packet in incoming.drain(..) {
+                let mut push = |packet: Packet| {
                     let flow_id = packet.flow_id;
-                    if !queue.push(packet) && let Some(drops) = drops.record_count(1) {
-                        warn!(node_id, flow_id, drops, "WireGuard scheduler dropped packets");
+                    if !queue.push(packet) {
+                        drops.add(1, "WireGuard queue of the next hop is full", None, Some(flow_id));
+                    }
+                };
+                for message in incoming.drain(..) {
+                    match message {
+                        SchedulerReaderMessage::InboundPacket(packet) => push(packet),
+                        SchedulerReaderMessage::InboundRun(run) => {
+                            run.into_iter().flat_map(Run::into_packets).for_each(&mut push);
+                        }
                     }
                 }
             }
@@ -266,6 +264,7 @@ async fn schedule(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nextmini_messages::TokenBucketSpec;
     use tokio::time::{Duration, Instant, timeout};
 
     fn packet(flow: FlowId) -> Packet {
@@ -348,27 +347,24 @@ mod tests {
     }
 
     #[test]
-    fn red_and_backpressure_keep_their_own_limits_without_a_fifo_reserve() {
-        for backpressure in [false, true] {
-            let config = LocalConfig {
-                queue_capacity: 10,
-                channel_backpressure: backpressure,
-                scheduler_drop_strategy: DropStrategy::Red,
-                ..Default::default()
-            };
-            let mut queue = Queue::new(&config);
-            assert!(queue.red.is_some());
-            // The average follows the queue length, so the tenth packet is dropped early.
-            let mut red = Red::new(10, CapacityUnit::Packets, 0.9, 0.9, 1.0);
-            red.weight_factor = 0;
-            queue.red = Some(red);
-            for _ in 0..9 {
-                assert!(queue.push(packet(1)));
-            }
-            assert_eq!(queue.push(packet(2)), backpressure);
-            assert!(queue.pop().is_some());
-            assert!(queue.push(packet(2)));
+    fn red_keeps_its_own_limit_without_a_fifo_reserve() {
+        let config = LocalConfig {
+            queue_capacity: 10,
+            scheduler_drop_strategy: DropStrategy::Red,
+            ..Default::default()
+        };
+        let mut queue = Queue::new(&config);
+        assert!(queue.red.is_some());
+        // The average follows the queue length, so the tenth packet is dropped early.
+        let mut red = Red::new(10, CapacityUnit::Packets, 0.9, 0.9, 1.0);
+        red.weight_factor = 0;
+        queue.red = Some(red);
+        for _ in 0..9 {
+            assert!(queue.push(packet(1)));
         }
+        assert!(!queue.push(packet(2)));
+        assert!(queue.pop().is_some());
+        assert!(queue.push(packet(2)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -377,66 +373,66 @@ mod tests {
         let config = LocalConfig {
             channel_capacity: 2,
             queue_capacity: 2,
-            channel_backpressure: true,
             ..Default::default()
         };
-        let (busy, _control) = hops.replace(1, &config).await;
-        let (quiet, _quiet_control) = hops.replace(2, &config).await;
-        for _ in 0..10 {
-            while busy.try_send(packet(1)).is_ok() {}
+        let mut busy = hops.replace(1, &config).await;
+        let mut quiet = hops.replace(2, &config).await;
+        for _ in 0..200 {
+            busy.send(packet(1)).await;
             tokio::task::yield_now().await;
         }
-        assert!(matches!(
-            busy.try_send(packet(1)),
-            Err(mpsc::error::TrySendError::Full(_))
-        ));
-        quiet.try_send(packet(2)).unwrap();
+        quiet.send(packet(2)).await;
         let (id, batch) = hops.recv(|id| id != 1).await.unwrap();
         assert_eq!((id, batch[0].flow_id), (2, 2));
+        // One batch was on its way out. Two packets and the reserve of eight were queued.
+        let mut kept = 0;
+        while let Ok(Some((_, batch))) =
+            timeout(Duration::from_millis(1), hops.recv(|id| id == 1)).await
+        {
+            kept += batch.len();
+        }
+        assert!((8..20).contains(&kept), "{kept}");
         timeout(Duration::from_millis(1), hops.shutdown())
             .await
             .unwrap();
-        assert!(busy.is_closed() && quiet.is_closed());
+        assert!(busy.reader_sender.is_closed() && quiet.reader_sender.is_closed());
         assert!(hops.recv(|_| true).await.is_none());
     }
 
     #[tokio::test]
     async fn dropping_both_senders_and_a_blocked_output_ends_the_worker() {
-        for backpressure in [true, false] {
-            let queue = Queue {
-                capacity: 1,
-                backpressure,
-                ..Default::default()
-            };
-            let (send, input) = mpsc::channel(1);
-            let (control, updates) = mpsc::channel(1);
-            let (out, ready) = mpsc::channel(1);
-            out.try_send(Batch::from_iter([packet(1)])).unwrap();
-            send.try_send(packet(2)).unwrap();
-            drop((send, control, ready));
-            schedule(1, queue, input, updates, &out).await;
-        }
+        let queue = Queue {
+            capacity: 1,
+            ..Default::default()
+        };
+        let (send, input) = mpsc::channel(1);
+        let (control, updates) = mpsc::unbounded_channel();
+        let (out, ready) = mpsc::channel(1);
+        out.try_send(Batch::from_iter([packet(1)])).unwrap();
+        send.try_send(SchedulerReaderMessage::InboundPacket(packet(2)))
+            .unwrap();
+        drop((send, control, ready));
+        schedule(1, queue, input, updates, &out).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn pacing_stays_local_survives_invalid_updates_and_stops_promptly() {
         let mut hops = Hops::default();
-        let (slow, control) = hops.replace(1, &LocalConfig::default()).await;
-        let (fast, _ctrl) = hops.replace(2, &LocalConfig::default()).await;
-        control.send(Update::Weight(1, 2)).await.unwrap();
+        let mut slow = hops.replace(1, &LocalConfig::default()).await;
+        let mut fast = hops.replace(2, &LocalConfig::default()).await;
+        slow.set_flow_weight(1, 2);
         for (rate, bucket_size) in [(32, 32), (32, 0), (0, 32)] {
-            let spec = TokenBucketSpec { rate, bucket_size };
-            control.send(Update::Rate(spec)).await.unwrap();
+            slow.limit_rate(TokenBucketSpec { rate, bucket_size });
         }
         let start = Instant::now();
-        slow.send(packet(1)).await.unwrap();
-        fast.send(packet(2)).await.unwrap();
+        slow.send(packet(1)).await;
+        fast.send(packet(2)).await;
         assert_eq!(hops.recv(|_| true).await.unwrap().0, 2);
         assert_eq!(Instant::now(), start);
         let paced = timeout(Duration::from_secs(2), hops.recv(|_| true)).await;
         assert_eq!(paced.unwrap().unwrap().0, 1);
         assert!(start.elapsed() >= Duration::from_secs(1));
-        slow.send(packet(1)).await.unwrap();
+        slow.send(packet(1)).await;
         tokio::task::yield_now().await;
         timeout(Duration::from_millis(1), hops.shutdown())
             .await
@@ -450,19 +446,19 @@ mod tests {
             channel_capacity: 1,
             ..Default::default()
         };
-        let (a, _a_control) = hops.replace(1, &config).await;
-        let (b, _b_control) = hops.replace(2, &config).await;
-        a.send(packet(1)).await.unwrap();
-        b.send(packet(2)).await.unwrap();
+        let mut a = hops.replace(1, &config).await;
+        let mut b = hops.replace(2, &config).await;
+        a.send(packet(1)).await;
+        b.send(packet(2)).await;
         tokio::task::yield_now().await;
         let first = hops.recv(|_| true).await.unwrap().0;
-        a.send(packet(3)).await.unwrap();
-        b.send(packet(4)).await.unwrap();
+        a.send(packet(3)).await;
+        b.send(packet(4)).await;
         tokio::task::yield_now().await;
         assert_ne!(first, hops.recv(|_| true).await.unwrap().0);
-        let (new, _control) = hops.replace(1, &config).await;
-        assert!(a.is_closed());
-        new.send(packet(5)).await.unwrap();
+        let mut new = hops.replace(1, &config).await;
+        assert!(a.reader_sender.is_closed());
+        new.send(packet(5)).await;
         let (_, batch) = hops.recv(|id| id == 1).await.unwrap();
         assert_eq!(batch[0].flow_id, 5);
         hops.shutdown().await;

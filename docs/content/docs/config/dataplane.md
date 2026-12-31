@@ -64,7 +64,7 @@ The controller does not assign node numbers. A single node with `node_id = 0` su
 | `public_network_addr` | `String` | `""` | `--public-network-addr` | Explicit IPv4 address for public network interface (auto-detected when empty). |
 | `public_network_port` | `String` | `"8080"` | `--public-network-port` | Port for public network communication. |
 | `tun_interface_name` | `String` | `"utun"` | `--tun-interface-name` | Name of the TUN interface. |
-| `mtu` | `i32` | `1400` | `--mtu` | TUN MTU in bytes, from 68 to 65535. The dataplane refuses other values when it reads the configuration. UDP links, and the TUN reader on macOS, carry at most 9000 bytes. |
+| `mtu` | `i32` | `1400`, or `1280` on WireGuard links | `--mtu` | TUN MTU in bytes, from 68 to 65535. The dataplane refuses other values when it reads the configuration. UDP links, and the TUN reader on macOS, carry at most 9000 bytes. With WireGuard links, the node refuses to start with more. |
 | `enable_local_interface` | `bool` | `true` | `--enable-local-interface false` | Enable the kernel TUN interface. Disable it when using the Python API. |
 
 For node ID inference before the controller handshake, the file also accepts `external_base_addr` (default `172.16.8.3`) and `local_netmask` (default `255.255.255.0`). The controller supplies both values at startup. The spelling `external_base_address` is invalid.

@@ -19,16 +19,17 @@ pub struct Run {
 
 #[derive(Debug)]
 enum Packets {
-    #[cfg(any(target_os = "linux", test))]
     Loose(std::vec::IntoIter<Packet>),
     /// The QUIC reader checked each length. Leave the packets together until a writer
     /// or scheduler actually needs the individual packets.
-    Framed { data: Bytes, count: usize },
+    Framed {
+        data: Bytes,
+        count: usize,
+    },
 }
 
 impl Run {
     /// Splits packets into runs.
-    #[cfg(any(target_os = "linux", test))]
     pub fn split(mut packets: Vec<Packet>) -> impl Iterator<Item = Self> {
         std::iter::from_fn(move || {
             let first = packets.first()?;
@@ -61,7 +62,6 @@ impl Run {
     /// At a TUN exit, check the inner addresses before handing off the whole run.
     pub(crate) fn addresses_match(&self) -> bool {
         match &self.packets {
-            #[cfg(any(target_os = "linux", test))]
             Packets::Loose(_) => true, // Grouped by locally computed flow ID.
             Packets::Framed { data, .. } => {
                 let mut bytes = data.as_ref();
@@ -79,7 +79,6 @@ impl Run {
 
     pub fn count(&self) -> usize {
         match &self.packets {
-            #[cfg(any(target_os = "linux", test))]
             Packets::Loose(packets) => packets.len(),
             Packets::Framed { count, .. } => *count,
         }
@@ -114,7 +113,6 @@ impl Run {
     pub fn into_packets(self) -> impl Iterator<Item = Packet> {
         let mut packets = self.packets;
         std::iter::from_fn(move || match &mut packets {
-            #[cfg(any(target_os = "linux", test))]
             Packets::Loose(packets) => {
                 let mut packet = packets.next()?;
                 packet.flow_id = self.flow_id;

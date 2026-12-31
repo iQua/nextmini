@@ -96,6 +96,8 @@ dp.send_to_node(dst_node_id=2, frozen=payload, src_port=40000, dst_port=50000)
 input("Press Enter when node 2 has printed the packet. ")
 ```
 
+On [WireGuard links](/docs/config/transport#wireguard-links), `send_to_node` raises an error if the payload is longer than the MTU minus 40 bytes, 1,240 by default.
+
 `register_receiver_from_node` subscribes to a `(src_node_id, src_port, dst_port)` flow. If you omit the ports, both calls use `user_space_client_port` (45535) and `user_space_server_port` (8888) from the node file. `send_to_node` sends one `PacketView` as an IPv4/TCP payload. It raises `RuntimeError` before sending if the payload exceeds 65,495 bytes. The packet is not acknowledged or sent again if it is lost. Use a [lossless session](#lossless-sessions) when every byte must arrive.
 
 A `PayloadDelivery` has `payload` (bytes), `frozen_payload` (a `PacketView`), `flow_id`, `src_ip`, `dst_ip`, `src_port` and `dst_port`. The fields `message_id`, `total_len` and `fragment_count` are always `None` today.

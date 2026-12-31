@@ -32,7 +32,7 @@ can cause Cargo to reuse stale binaries.
 TESTBED_NAME=nextmini-testbed-second ./testbed/run e2e
 ```
 
-The Nextmini tests run TCP, UDP and QUIC links and max mode between two nodes
+The Nextmini tests run TCP, UDP, WireGuard and QUIC links and max mode between two nodes
 and across a three-node chain. Firewall rules prevent the chain endpoints from bypassing
 the middle node. The tests use real TUN interfaces, a private Postgres cluster
 and a controller. They check ping, UDP, single and parallel TCP checksums,
@@ -59,7 +59,7 @@ node reconnects, with one control connection per node.
 The split TCP tests send checksummed data through the SOCKS5 proxy in both
 directions across one and two hops. They cover half-closed and reset
 connections, a stalled reader, nodes that die and a controller that is down.
-The namespace tests run two hops with TCP, QUIC and UDP links, max mode and
+The namespace tests run two hops with TCP, QUIC, UDP and WireGuard links, max mode and
 split TCP, and a ping across a QUIC ring of 60 nodes.
 
 The suite also checks NAT mappings from two outside servers, traffic shaping,
@@ -128,8 +128,8 @@ TESTBED_OUTPUT="$PWD/testbed/artifacts" ./testbed/run bench
 ./testbed/run bench --adapter direct --adapter nextmini-quic --scenario tcp8
 ```
 
-The full matrix covers direct, kernel WireGuard, Tailscale and all three
-Nextmini protocols. It rotates the order over five rounds for a total of 180
+The full matrix covers direct, kernel WireGuard, Tailscale and all four
+Nextmini protocols. It rotates the order over five rounds for a total of 210
 measurements when all adapters succeed. Use `--repeats` to increase the count.
 Each arm starts a fresh pair of hosts. Results go to `testbed/artifacts/` by default.
 Each attempt writes JSON with versions, source commit, release binary hashes,
@@ -147,6 +147,7 @@ the link between hosts. Compare encrypted paths separately from plaintext paths.
 | `direct` | No | No tunnel, 1,500-byte link |
 | `nextmini-tcp`, `nextmini-udp` | No | 1,400 |
 | `nextmini-quic` | Yes, QUIC | 1,400 |
+| `nextmini-wireguard` | Yes, WireGuard | 1,280 |
 | `wireguard` | Yes, WireGuard | 1,420 |
 | `tailscale` | Yes, WireGuard | 1,280 |
 

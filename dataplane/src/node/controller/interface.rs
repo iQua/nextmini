@@ -4,11 +4,12 @@ use tokio::sync::mpsc;
 #[cfg(feature = "python-extension")]
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, warn};
 
 use nextmini_messages::{
     ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupDirectoryEntry,
-    GroupRoutingTableEntry, RoutingTableEntry,
+    GroupRoutingTableEntry, RoutingTableEntry, TunnelPeer,
 };
 
 use crate::node::config::LocalConfig;
@@ -19,6 +20,7 @@ use crate::node::flow::UserSpaceFlows;
 use crate::node::header::{CONTROL, Header, PROBE};
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::network::tcp_max::TcpMaxClient;
+use crate::node::network::wireguard::owner::{self, Tunnel, Update};
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 #[cfg(feature = "python-extension")]
@@ -42,11 +44,19 @@ pub struct ControllerInterfaceHandle {
 impl ControllerInterfaceHandle {
     pub async fn new(
         config: LocalConfig,
-    ) -> Result<(Self, ControllerReporterHandle, FlowStatsReporterHandle), String> {
+    ) -> Result<
+        (
+            Self,
+            ControllerReporterHandle,
+            FlowStatsReporterHandle,
+            Option<(Tunnel, AbortOnDropHandle<()>)>,
+        ),
+        String,
+    > {
         // creates an unbounded channel, the 'northbridge', for sending messages to the controller
         let (northbridge_sender, northbridge_receiver) = mpsc::unbounded_channel();
 
-        let (config, events) = connection::start(config, northbridge_receiver).await?;
+        let (config, events, secret) = connection::start(config, northbridge_receiver).await?;
         let processors = ProcessorHandle::new(config.clone());
 
         let controller_interface = Self {
@@ -62,6 +72,16 @@ impl ControllerInterfaceHandle {
             config.metrics_collection_interval,
         );
 
+        let links = match secret {
+            Some(secret) => {
+                let sockets = owner::bind(&config)?;
+                let (config, processors) = (config.clone(), processors.clone());
+                let links = owner::start(config, secret, sockets, processors, reporter.clone())?;
+                Some(links)
+            }
+            None => None,
+        };
+
         let flowstats_reporter =
             FlowStatsReporterHandle::new(controller_interface.clone(), config.clone());
 
@@ -75,14 +95,15 @@ impl ControllerInterfaceHandle {
             TcpMaxClient::new(config.clone(), processors.clone(), reporter.clone());
         processors.connect_tcp_max_client(tcp_max_client).await;
 
-        let receiver = ControllerToDataplaneReceiver::new(
+        let mut receiver = ControllerToDataplaneReceiver::new(
             controller_interface.clone(),
             reporter.clone(),
             flowstats_reporter.clone(),
         );
+        receiver.tunnel = links.as_ref().map(|(tunnel, _)| tunnel.clone());
         tokio::spawn(receiver.run(events));
 
-        Ok((controller_interface, reporter, flowstats_reporter))
+        Ok((controller_interface, reporter, flowstats_reporter, links))
     }
 
     /// Sends a message to the controller.
@@ -127,6 +148,8 @@ struct ControllerToDataplaneReceiver {
     group_routes: HashMap<usize, (usize, Vec<GroupRoutingTableEntry>)>,
     replayed_groups: HashSet<usize>,
     neighbor_addrs: HashMap<usize, String>,
+    /// The task with the WireGuard links. Other links are dialed from here.
+    tunnel: Option<Tunnel>,
     connected: HashSet<usize>,
     routes_installed: bool,
     group_directory_installed: bool,
@@ -173,6 +196,7 @@ impl ControllerToDataplaneReceiver {
             group_routes: HashMap::new(),
             replayed_groups: HashSet::new(),
             neighbor_addrs: HashMap::new(),
+            tunnel: None,
             connected: HashSet::new(),
             routes_installed: false,
             group_directory_installed: false,
@@ -218,8 +242,12 @@ impl ControllerToDataplaneReceiver {
             ControllerToDataplane::AddNode {
                 remote_node_id,
                 remote_addr,
-                ..
+                tunnel,
             } => {
+                if self.tunnel.is_some() {
+                    let address = Some(remote_addr.as_str());
+                    return self.set_tunnel_peer(remote_node_id, tunnel, address).await;
+                }
                 self.set_node_address(remote_node_id, remote_addr.clone())
                     .await;
                 self.ensure_connection(remote_node_id, remote_addr).await;
@@ -228,8 +256,11 @@ impl ControllerToDataplaneReceiver {
             ControllerToDataplane::AddNodeAddress {
                 remote_node_id,
                 remote_addr,
-                ..
-            } => self.set_node_address(remote_node_id, remote_addr).await,
+                tunnel,
+            } => match self.tunnel {
+                Some(_) => self.set_tunnel_peer(remote_node_id, tunnel, None).await,
+                None => self.set_node_address(remote_node_id, remote_addr).await,
+            },
 
             ControllerToDataplane::SetLinkRate { node_id, spec } => {
                 info!(
@@ -245,6 +276,9 @@ impl ControllerToDataplaneReceiver {
                 if self.routes.as_ref() != Some(&routes) {
                     self.processors.update_routing_table(routes.clone()).await;
                     self.processors.sync_workers().await;
+                    if let Some(tunnel) = &self.tunnel {
+                        tunnel.update(Update::Routes(routes.clone())).await;
+                    }
                     self.routes = Some(routes);
                 }
                 self.routes_installed = true;
@@ -555,7 +589,6 @@ impl ControllerToDataplaneReceiver {
         if let Some(previous) = self.neighbor_addrs.get(&remote_node_id) {
             if previous != &remote_addr {
                 self.connected.remove(&remote_node_id);
-                self.group_routes.clear();
             } else if self.config.protocol != nextmini_messages::Protocol::Quic {
                 return;
             }
@@ -568,6 +601,18 @@ impl ControllerToDataplaneReceiver {
                 .await;
         }
         self.neighbor_addrs.insert(remote_node_id, remote_addr);
+    }
+
+    /// The controller names an address only for a neighbour. The others are behind relays.
+    async fn set_tunnel_peer(&self, id: usize, peer: Option<TunnelPeer>, address: Option<&str>) {
+        let update = peer.and_then(|peer| Update::peer(id, peer, address));
+        match (&self.tunnel, update) {
+            (Some(tunnel), Some(update)) => tunnel.update(update).await,
+            _ => error!(
+                node_id = id,
+                "Ignored a node without a WireGuard key or address"
+            ),
+        }
     }
 
     async fn ensure_connection(&mut self, remote_node_id: usize, remote_addr: String) {
@@ -1156,27 +1201,6 @@ mod tests {
             receiver.processors.connector_message_sender().capacity(),
             before - 1
         );
-    }
-
-    #[tokio::test]
-    async fn a_changed_peer_address_invalidates_the_remembered_group_routes() {
-        let mut receiver = state();
-        let before = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let after = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = |peer: &TcpListener| ControllerToDataplane::AddNodeAddress {
-            remote_node_id: 2,
-            remote_addr: peer.local_addr().unwrap().to_string(),
-            tunnel: None,
-        };
-        receiver.process_control_msg(address(&before)).await;
-        receiver.process_control_msg(group_update(2)).await;
-        let nonce = receiver.latest_group_route_nonce;
-        assert!(receiver.group_routes.contains_key(&1));
-        receiver.new_connection();
-        receiver.process_control_msg(address(&after)).await;
-        assert!(receiver.group_routes.is_empty());
-        receiver.process_control_msg(group_update(2)).await;
-        assert_eq!(receiver.latest_group_route_nonce, nonce + 1);
     }
 
     #[tokio::test]

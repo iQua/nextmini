@@ -45,10 +45,15 @@ impl LosslessUnicastFlowManager {
             };
             let key = session_id_for_flow(&flow);
             let sender = flow.src_node_id == self.cfg.node_id;
-            if self.cfg.protocol == Protocol::Udp {
+            if matches!(self.cfg.protocol, Protocol::Udp | Protocol::WireGuard) {
                 if sender {
                     let controller_id = flow.controller_id;
-                    error!(controller_id, "Lossless transfers cannot use UDP");
+                    let protocol = &self.cfg.protocol;
+                    error!(
+                        controller_id,
+                        ?protocol,
+                        "Lossless transfers need TCP or QUIC links"
+                    );
                 }
                 continue;
             }

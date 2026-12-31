@@ -247,6 +247,7 @@ impl NetworkInterface {
             Protocol::Tcp => NetworkStream::Tcp(TcpClient { config }.connect(peer, addr).await),
             Protocol::Quic => NetworkStream::Quic(QuicClient { config }.connect(peer, addr).await?),
             Protocol::Udp => NetworkStream::Udp(UdpClient { config }.connect(peer, addr).await),
+            Protocol::WireGuard => return Err(std::io::ErrorKind::Unsupported.into()),
         };
         Ok(self.init(stream, Some(peer)))
     }

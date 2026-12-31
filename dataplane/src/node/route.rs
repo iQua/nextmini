@@ -12,7 +12,7 @@ use nextmini_messages::{
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::flow;
-use crate::node::header::{CONTROL, Header, IPV4, LOSSLESS, MAX_HOPS};
+use crate::node::header::{CONTROL, Header, IPV4, LOSSLESS, MAX_HOPS, WIREGUARD};
 use crate::node::packet::Packet;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
@@ -245,18 +245,53 @@ impl RoutingTable {
         })
     }
 
+    fn address(&self, base: Ipv4Addr, node: NodeId) -> Result<Ipv4Addr, &'static str> {
+        let base = u32::from(base);
+        u32::try_from(node)
+            .ok()
+            .and_then(|n| base.checked_add(n))
+            .filter(|ip| (ip ^ base) & u32::from(self.config.local_netmask) == 0)
+            .map(Ipv4Addr::from)
+            .ok_or("node outside its subnet")
+    }
+
+    /// A relay sees only the end nodes. The label tells their flows apart in its queues.
+    pub(crate) fn sealed_flow_id(&self, header: Header) -> Result<FlowId, &'static str> {
+        let address = |id: u32| self.address(self.config.virtual_base_addr, id as usize);
+        let (src, dst) = (address(header.source)?, address(header.destination)?);
+        Ok(Packet::lossless_flow_id(src, dst, header.label))
+    }
+
+    /// Whether a sealed packet came along an installed path that ends at this node.
+    pub(crate) fn ends_here(&self, header: Header) -> bool {
+        self.lookup(header).is_ok_and(|path| {
+            path.key == RouteKey::Unicast(header.source as usize, self.local_id)
+                && path.nodes == [self.local_id]
+        })
+    }
+
+    /// A path for handshakes and keepalives to a node behind a relay. Their label is zero, so
+    /// every node follows the first branch.
+    pub(crate) fn control_path(
+        &self,
+        to: NodeId,
+        usable: impl Fn(NodeId) -> bool,
+    ) -> Option<(Header, NodeId)> {
+        let numbers = self
+            .available_routes
+            .get(&RouteKey::Unicast(self.local_id, to))?;
+        let mut paths = numbers.iter().filter_map(|&number| {
+            let choice = Selection { number, label: 0 };
+            let (header, hops) = self.source_hops(choice, WIREGUARD).ok()?;
+            Some((header, *hops.first()?))
+        });
+        paths.find(|&(_, hop)| usable(hop))
+    }
+
     /// The caller can supply a TUN address. Metrics and controller flow pins
     /// always use the user-space addresses of the installed endpoints.
     fn lossless_flow_id(&self, key: RouteKey, session: u64) -> Result<FlowId, &'static str> {
-        let addr = |node: NodeId| {
-            let base = u32::from(self.config.user_space_base_addr);
-            u32::try_from(node)
-                .ok()
-                .and_then(|n| base.checked_add(n))
-                .filter(|ip| (ip ^ base) & u32::from(self.config.local_netmask) == 0)
-                .map(Ipv4Addr::from)
-                .ok_or("node outside user-space subnet")
-        };
+        let addr = |node| self.address(self.config.user_space_base_addr, node);
         let (src, dst) = match key {
             RouteKey::Unicast(src, dst) => (src, addr(dst)?),
             RouteKey::Multicast {
@@ -333,10 +368,20 @@ impl RoutingTable {
         header: Header,
         flow_id: &mut FlowId,
     ) -> Result<HopBuffer, &'static str> {
-        if header.path == 0 || !matches!(header.kind, IPV4 | LOSSLESS) {
+        if header.path == 0 || !matches!(header.kind, IPV4 | LOSSLESS | WIREGUARD) {
             return Err("invalid packet path");
         }
         let path = self.lookup(header)?;
+        if header.kind == WIREGUARD {
+            // Only the WireGuard task may take a message that ends here, to open it.
+            let RouteKey::Unicast(_, dst) = path.key else {
+                return Err("sealed packet on a multicast path");
+            };
+            if dst == self.local_id || path.nodes.contains(&self.local_id) {
+                return Err("sealed packet outside WireGuard");
+            }
+            *flow_id = self.sealed_flow_id(header)?;
+        }
         if header.kind == LOSSLESS {
             *flow_id = self.lossless_flow_id(path.key, header.label)?;
         }

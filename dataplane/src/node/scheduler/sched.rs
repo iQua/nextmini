@@ -38,7 +38,7 @@ pub enum SchedulerWriterMessage {
 /// The handle for the scheduler actor, which is between the processors and the network interface.
 #[derive(Clone, Debug)]
 pub struct SchedulerHandle {
-    reader_sender: mpsc::Sender<SchedulerReaderMessage>,
+    pub(super) reader_sender: mpsc::Sender<SchedulerReaderMessage>,
     writer_sender: mpsc::UnboundedSender<SchedulerWriterMessage>,
     backpressure: bool,
     drops: Drops,
@@ -146,9 +146,20 @@ impl SchedulerHandle {
         let (writer_sender, mut writer_receiver) = mpsc::unbounded_channel();
         tokio::spawn(async move { while writer_receiver.recv().await.is_some() {} });
         Self {
+            backpressure,
+            ..Self::from_channels(reader_sender, writer_sender)
+        }
+    }
+
+    /// The worker behind these channels ends by itself, once its link is gone.
+    pub(super) fn from_channels(
+        reader_sender: mpsc::Sender<SchedulerReaderMessage>,
+        writer_sender: mpsc::UnboundedSender<SchedulerWriterMessage>,
+    ) -> Self {
+        Self {
             reader_sender,
             writer_sender,
-            backpressure,
+            backpressure: false,
             drops: Drops::default(),
             _in_use: Arc::new(oneshot::channel().0),
         }

@@ -3,6 +3,8 @@ use byteorder::{BigEndian, ByteOrder};
 pub const IPV4: u16 = 0x0800;
 pub const LOSSLESS: u16 = 0x88b5;
 pub const CONTROL: u16 = 0x88b6;
+/// A complete WireGuard message for the path's last node. Relays cannot open it.
+pub const WIREGUARD: u16 = 0x7a12;
 pub const PROBE: u8 = 1;
 pub const MAX_HOPS: u8 = u8::MAX;
 

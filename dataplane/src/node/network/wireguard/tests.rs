@@ -9,6 +9,19 @@ fn addr(socket: usize) -> Endpoint {
     (socket, (Ipv4Addr::LOCALHOST, 0).into())
 }
 
+impl Peers {
+    /// Starts a handshake before `tick` would.
+    fn initiate(&mut self, id: NodeId) -> Option<Packet> {
+        if self.local_budget == 0 || self.peers.get(&id)?.retry.is_some() {
+            return None;
+        }
+        let packet = self.tunnel(id).format_handshake_initiation(false)?;
+        self.local_budget -= 1;
+        self.indices.insert(packet.sender_idx.get(), (id, true));
+        Some(packet.into())
+    }
+}
+
 fn pair() -> (Peers, Peers) {
     let mut a = Peers::new(StaticSecret::random(), vec![LOCAL], 1280, 100);
     let mut b = Peers::new(StaticSecret::random(), vec![REMOTE], 1280, 100);
@@ -178,13 +191,65 @@ async fn forged_replies_cannot_block_local_handshakes_or_expiry() {
         let mut sent = vec![];
         let next = a.tick(|id, p| sent.push((id, p)));
         assert!(next > Instant::now() || !sent.is_empty(), "spinning");
-        // b stays silent, so its session expires and a asks for a new one.
+        // b stays silent, so a asks for a new session before the old one ends.
         if let Some((_, init)) = sent.into_iter().find(|(id, p)| *id == 1 && p[0] == 1) {
-            assert!(!a.peers[&1].confirmed);
+            assert!(a.peers[&1].confirmed);
             reply = Some(answer(&mut b, init));
         }
     }
     assert!(a.peers[&2].retry.is_some() && a.peers[&1].confirmed);
+}
+
+#[test]
+fn neighbours_that_start_together_all_connect_in_one_turn() {
+    let mut hub = Peers::new(StaticSecret::random(), vec![LOCAL], 1280, 100);
+    let mut others = vec![];
+    for id in 0..15 {
+        let mut peer = Peers::new(StaticSecret::random(), vec![REMOTE], 1280, 100);
+        peer.install(99, hub.public, Some(addr(99)), vec![LOCAL]);
+        hub.install(id, peer.public, Some(addr(id)), vec![REMOTE]);
+        others.push(peer);
+    }
+    let mut answers = vec![];
+    for _ in 0..15 {
+        hub.start_turn();
+        hub.tick(|id, p| answers.push((id, answer(&mut others[id], p))));
+    }
+    hub.start_turn();
+    for (id, reply) in answers {
+        take(hub.receive(addr(id), None, reply));
+    }
+    assert!(hub.peers.values().all(|p| p.confirmed));
+}
+
+#[test]
+fn crossed_requests_with_lost_answers_leave_the_link_down_for_seconds_only() {
+    let (mut a, mut b) = pair();
+    let (x, y) = (tick(&mut a).pop().unwrap(), tick(&mut b).pop().unwrap());
+    let _lost = (answer(&mut b, x), answer(&mut a, y));
+    let mut requests = 0;
+    // Afterwards the link is idle, so nobody has a reason to ask again.
+    for step in 0..640 {
+        MockClock::advance(Duration::from_millis(250));
+        // Both ends renew at the same moment, before either sees the other's request.
+        let mut wire = [tick(&mut b), tick(&mut a)];
+        while wire.iter().any(|w| !w.is_empty()) {
+            for to in [0, 1] {
+                for packet in std::mem::take(&mut wire[to]) {
+                    requests += usize::from(packet[0] == 1);
+                    let peers = if to == 0 { &mut a } else { &mut b };
+                    peers.start_turn();
+                    if let Some((_, TunnResult::WriteToNetwork(reply))) =
+                        peers.receive(addr(1), None, packet)
+                    {
+                        wire[1 - to].push(reply.into());
+                    }
+                }
+            }
+        }
+        assert!(step < 40 || a.peers[&1].confirmed && b.peers[&1].confirmed);
+    }
+    assert_eq!(requests, 2);
 }
 
 fn batch(to: SocketAddr, n: u8) -> Vec<(SocketAddr, Packet)> {
@@ -209,10 +274,11 @@ fn partial_send_retries_only_the_suffix_and_isolates_a_bad_datagram() {
             _ => Err(WouldBlock.into()),
         }
     };
-    let n = socket::flush(&batch, send, |ok| sent.push(ok));
+    let n = socket::flush(&batch, send, |r| sent.push(r.is_ok()));
     assert_eq!(n, 4);
     assert_eq!(attempts, [(0, 5), (2, 3), (2, 1), (3, 2), (4, 1)]);
     assert_eq!(sent, [true, true, false, true]);
+    assert_eq!(socket::flush(&batch, |_| Ok(0), |r| assert!(r.is_err())), 5);
 }
 
 #[tokio::test]
@@ -234,7 +300,7 @@ async fn loopback_splits_gro_and_rechecks_a_full_batch_once() -> std::io::Result
         for packets in [1, 20] {
             let mut seen = vec![];
             for group in batch.chunks(packets) {
-                let sent = socket.send(group, |ok| assert!(ok)).await.unwrap();
+                let sent = socket.send(group, |r| r.unwrap()).await.unwrap();
                 assert_eq!(sent, group.len());
             }
             socket.receive(&mut buffers, |_, p| seen.push(p[0])).await?;
@@ -328,7 +394,7 @@ async fn kernel_wireguard() -> std::io::Result<()> {
                 }
                 udp.send_to(&[phase], target).await?;
                 if restart && phase == 0 {
-                    wire.readable().await?;
+                    wire.peek_from(&mut buf).await?; // readable() can still hold from before.
                     let init = tick(&mut peers).pop().unwrap();
                     wire.send_to(&init, dst).await?;
                 }
@@ -636,7 +702,7 @@ async fn oversize_in_the_middle_drops_only_one_datagram() -> std::io::Result<()>
     let mut out = batch(to, 3);
     out[1].1.buf_mut().resize(65536, 1);
     let mut sent = vec![];
-    assert_eq!(socket.send(&out, |ok| sent.push(ok)).await?, 3);
+    assert_eq!(socket.send(&out, |r| sent.push(r.is_ok())).await?, 3);
     assert_eq!(sent, [true, false, true]);
     let mut seen = vec![];
     timeout(Duration::from_secs(2), async {

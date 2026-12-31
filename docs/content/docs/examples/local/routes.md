@@ -73,7 +73,7 @@ You can also list the edges yourself. The controller then counts distinct node I
 edges = [[1, 2], [2, 4], [1, 3], [3, 4]]
 ```
 
-Nextmini's controller uses the network topology to determine which neighboring nodes a new node should connect with when it joins. The dataplane only sets up links (TCP, UDP or QUIC) between neighboring nodes in the network topology.
+Nextmini's controller uses the network topology to determine which neighboring nodes a new node should connect with when it joins. The dataplane only sets up links (TCP, UDP, WireGuard or QUIC) between neighboring nodes in the network topology.
 
 ### Defining the Routing Protocol or Custom Routes
 
