@@ -74,7 +74,8 @@ pub(crate) fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits
 pub struct FlowLink {
     connection: connection::Handle,
     home: Home,
-    round_trip: watch::Receiver<Duration>,
+    /// How long the handshake took: one round trip and the work on both nodes.
+    pub(crate) round_trip: Duration,
 }
 
 pub(crate) fn dial(
@@ -99,20 +100,21 @@ pub(crate) fn dial_with(
             Err(error) => return warn!(%address, %error, "Failed to start a flow socket"),
         };
         home.clone().spawn(async move {
-            let (measured, round_trip) = watch::channel(Duration::ZERO);
             let connect = async {
                 let addr = address.parse::<SocketAddr>()?;
                 let limits = limits(window, count, 0)?;
-                let home = Some(home.clone());
-                let client = quic::measured_client(home, limits, identity.as_deref(), measured)?;
+                let client = quic::client(Some(home.clone()), limits, identity.as_deref())?;
+                let start = Instant::now();
                 let mut conn = quic::dial(&client, addr, peer).await?;
+                let round_trip = start.elapsed();
+                debug!(peer, %address, ?round_trip, "Connected to a flow peer");
                 conn.keep_alive(true)?;
-                StartResult::Ok(conn)
+                StartResult::Ok((conn, round_trip))
             };
-            let mut conn = tokio::select! {
+            let (mut conn, round_trip) = tokio::select! {
                 _ = publish.closed() => return,
                 result = connect => match result {
-                    Ok(conn) => conn,
+                    Ok(dialed) => dialed,
                     Err(error) => return warn!(peer, %address, %error, "Failed to dial a flow peer"),
                 }
             };
@@ -330,11 +332,6 @@ impl Flows {
 impl FlowLink {
     pub(crate) fn runtime(&self) -> tokio::runtime::Handle {
         self.home.runtime.clone()
-    }
-
-    /// The smallest one that the connection has measured so far.
-    pub(crate) fn round_trip(&self) -> Duration {
-        *self.round_trip.borrow()
     }
 
     pub(crate) async fn stream(&mut self) -> io::Result<BidirectionalStream> {

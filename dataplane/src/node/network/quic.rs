@@ -6,7 +6,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use tokio::io::Result;
-use tokio::sync::watch;
 
 use nextmini_messages::Protocol;
 use s2n_quic::provider::event::{ConnectionInfo, ConnectionMeta, Subscriber, events};
@@ -111,29 +110,6 @@ impl Subscriber for NodeNames {
     }
 }
 
-/// Tells the task that dialed the smallest round trip measured so far.
-struct RoundTrip(watch::Sender<Duration>);
-
-impl Subscriber for RoundTrip {
-    type ConnectionContext = Duration;
-
-    fn create_connection_context(&mut self, _: &ConnectionMeta, _: &ConnectionInfo) -> Duration {
-        Duration::ZERO
-    }
-
-    fn on_recovery_metrics(
-        &mut self,
-        last: &mut Duration,
-        _: &ConnectionMeta,
-        event: &events::RecoveryMetrics,
-    ) {
-        if *last != event.min_rtt {
-            *last = event.min_rtt;
-            self.0.send_replace(*last);
-        }
-    }
-}
-
 fn peer_id(conn: &Connection) -> Option<usize> {
     conn.query_event_context(|id: &Option<usize>| *id)
         .ok()
@@ -194,15 +170,6 @@ pub(super) fn client(
     limits: Limits,
     identity: Option<&QuicIdentity>,
 ) -> StartResult<Client> {
-    measured_client(socket, limits, identity, watch::Sender::default())
-}
-
-pub(super) fn measured_client(
-    socket: Option<Home>,
-    limits: Limits,
-    identity: Option<&QuicIdentity>,
-    round_trip: watch::Sender<Duration>,
-) -> StartResult<Client> {
     let id = identity.ok_or("missing QUIC identity")?;
     let tls = tls::Client::builder()
         .with_empty_trust_store()?
@@ -211,7 +178,7 @@ pub(super) fn measured_client(
         .build()?;
     Ok(Client::builder()
         .with_tls(tls)?
-        .with_event((NodeNames, RoundTrip(round_trip)))?
+        .with_event(NodeNames)?
         .with_io(socket_io(SocketAddr::from(([0, 0, 0, 0], 0)), socket)?)?
         .with_limits(limits)?
         .start()?)

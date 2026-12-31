@@ -77,7 +77,7 @@ pub(super) async fn connect(link: Link, opts: Options) -> io::Result<Socket> {
                     .clone()
                     .unwrap();
                 let stream = link.stream().await?;
-                let budget = budget(link.round_trip());
+                let budget = budget(link.round_trip);
                 Ok(quic(stream, Some((dial, budget)), link.runtime()))
             })
             .await?
