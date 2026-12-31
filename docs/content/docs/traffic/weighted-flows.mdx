@@ -1,9 +1,26 @@
 ---
-title: "User-space TCP scheduling"
-description: "Exercise weighted flows and link-rate limits in a three-node local Docker topology."
+title: "Weighted flows"
+description: "Two flows share a link one to two. Calculate the shares first, then measure them."
 ---
 
-Two flows of 10 GB each share one link from node 1 to node 2. The link is limited to 100 MB/s (800 Mbps), and the flows have the weights 1 and 2. The example shows that the scheduler divides the link by these weights. Its folder keeps the name `smoltcp-test`.
+Two downloads share one link, and one of them is more urgent. You don't want to stop the other one. It should just get less. Can you say "twice as much for this one"?
+
+You can, with **weights**. The scheduler `wrr` keeps [a queue for each flow](/docs/network/queues#a-queue-for-each-flow) and takes packets from them in turn. With the weights 1 and 2, it takes one packet from the first flow and two from the second.
+
+Here the link from node 1 to node 2 carries 100 MB per second, which is 800 Mbit/s. Two [flows of the controller](/docs/traffic/flows) with 10 GB each want all of it.
+
+<Figure
+  name="weights"
+  width={748}
+  height={194}
+  alt="Flow A has weight 1 and flow B weight 2. The link takes one packet of A, then two of B, and so on. A gets a third of the link and B two thirds."
+>
+  Read the packets on the link from the right. For each A, there are two B.
+</Figure>
+
+**Three shares of 800 Mbit/s are 267 each. The first flow should get about 267 and the second about 533.**
+
+A weight counts at the node where the flow begins, so the limited link must begin there too. The nodes behind it don't know the weights and treat all flows alike. The folder of this example keeps its old name `smoltcp-test`.
 
 ## What you need
 
@@ -63,11 +80,13 @@ The [steps before you start](/docs/install#before-you-start) and nothing else. T
 (3 rows)
 ```
 
-The first row is the ping. The last row is about twice the row before it, and together they stay just below 800 Mbps. The flows end after a few minutes, so measure before that.
+The first row is the ping. The last row is about twice the row before it, and together they stay just below 800 Mbit/s, close to what we calculated. The average includes the first seconds, in which the flows were still getting started. The flows end after a few minutes, so measure before that.
 
 ## Repeat it or change it
 
 Clean up first, because the controller doesn't repeat finished flows. The weights, the length and the link rate are in `controller-config.toml`. `git checkout -- controller-config.toml` restores the file.
+
+When one flow ends, the other gets the whole link. So with 10 GB each, the second flow finishes first, and the first one speeds up at the end. Weights divide a link only while both flows want it.
 
 ## Clean up
 

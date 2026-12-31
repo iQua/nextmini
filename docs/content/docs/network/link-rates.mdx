@@ -1,0 +1,193 @@
+---
+title: "Link rates and delay"
+description: "Make a link slow or long on purpose, and calculate what you will measure."
+---
+
+All your nodes run on one laptop, and a link between them carries several gigabits per second. The network that you want to study has a radio link with 80 Mbit/s and a cable across an ocean. How do you get these onto the laptop?
+
+You slow the links down. Nextmini limits the **rate**, how much a link carries per second. Linux adds the **delay**, how long each packet is on its way.
+
+## Prepare the folder
+
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 10 minutes.
+
+```bash
+cd ~/nextmini/examples
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+```
+
+## Limit a link
+
+Write a network in which the link from node 1 to node 2 carries 10 MB per second. One flow of 50 MB uses it.
+
+```bash
+cat > controller-config.toml <<'TOML'
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+
+[[link_rates]]
+src_node_id = 1
+dst_node_id = 2
+rate = 10_000_000
+bucket_size = 100_000
+
+[[flows]]
+src_node_id = 1
+dst_node_id = 4
+flow_spec = { flow_len = { Bytes = 50_000_000 } }
+TOML
+docker compose up --build --wait --wait-timeout 90
+```
+
+`rate` counts **bytes** per second, not bits. 10,000,000 bytes per second are 80 Mbit/s.
+
+How long will the flow take? **50 MB at 10 MB per second are 5 seconds.** Wait ten seconds and look:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT id, is_finished, finish_time - start_time AS milliseconds FROM flows;"
+```
+
+```text
+ id | is_finished | milliseconds
+----+-------------+--------------
+  1 | t           |         5179
+(1 row)
+```
+
+The rest, a little under 0.2 seconds, is the start of the flow and the headers of its packets.
+
+## A rate has a direction
+
+You limited the way from 1 to 2. The way from 2 to 1 is still free. Send for five seconds in each direction. With `-R`, node 4 sends:
+
+```bash
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -t 5 | grep receiver
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -t 5 -R | grep receiver
+```
+
+```text
+[  4]   0.00-5.12   sec  47.0 MBytes  77.0 Mbits/sec                  receiver
+[  4]   0.00-5.00   sec  3.00 GBytes  5.15 Gbits/sec                  receiver
+```
+
+Many real links are like this, for example a home connection with a fast download and a slow upload. To limit both directions, write two entries.
+
+## The bucket
+
+How does a node send at exactly 10 MB per second? It can't send slowly. Each packet leaves at full speed. The node can only wait between packets, and it keeps account of how long.
+
+<Figure
+  name="rate-bucket"
+  width={628}
+  height={308}
+  alt="A bucket fills with 10 MB of allowance per second and holds at most bucket_size. Each packet that leaves takes 1,400 bytes out of it."
+>
+  The bucket fills at the rate of the link. A packet leaves only if there is enough in it.
+</Figure>
+
+Imagine a bucket that fills with allowance, 10 million bytes in each second. Each packet takes its size out of it. When the bucket is empty, the next packet waits.
+
+If nobody sends for a while, the bucket fills up to `bucket_size`. The next data may then use this store and leaves at once. That is a **burst**. How much does it matter? Let the bucket hold half of the flow:
+
+```bash
+sed -i.bak 's/^bucket_size = .*/bucket_size = 25_000_000/' controller-config.toml
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+```
+
+**25 MB leave at once, and the other 25 MB take 2.5 seconds.** Wait ten seconds, then ask again:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT id, is_finished, finish_time - start_time AS milliseconds FROM flows;"
+```
+
+```text
+ id | is_finished | milliseconds
+----+-------------+--------------
+  1 | t           |         2690
+(1 row)
+```
+
+A second run took 2.9 seconds.
+
+The link looks twice as fast as it is. **In a measurement, keep the bucket small**, or send so much that the burst doesn't count.
+
+Can it be too small? A node that waits often sleeps a few milliseconds longer than it should. So that this doesn't cost rate, the bucket always holds 5 milliseconds of the rate on top of your number, 50,000 bytes here. Even with `bucket_size = 1_000`, the flow took 5.2 seconds.
+
+## Two buckets on one link
+
+Ordinary packets and [lossless transfers](/docs/traffic/lossless-transfers) each have a bucket of their own. If both use a link at the same time, each gets the full rate, and together they reach up to **twice the rate**. So don't let a lossless transfer compete with `iperf3` on one limited link and expect them to share it.
+
+## Add a delay
+
+Nextmini has no setting for the delay, because Linux does this well. The tool is `tc`, and `netem` is the part of it that imitates long networks. The images of the nodes don't contain `tc`. Build a small image that has it:
+
+```bash
+docker build -t network-tools - <<'DOCKER'
+FROM alpine
+RUN apk add --no-cache iproute2-tc
+DOCKER
+```
+
+First measure without a delay:
+
+```bash
+docker compose exec node1 ping -c 5 10.0.0.4 | tail -1
+```
+
+Now start `tc` in the network of node 2, and hold every packet that leaves this node for 20 milliseconds:
+
+```bash
+docker run --rm --network "container:$(docker compose ps -q node2)" --cap-add NET_ADMIN \
+  network-tools tc qdisc add dev eth0 root netem delay 20ms limit 100000
+docker compose exec node1 ping -c 5 10.0.0.4 | tail -1
+```
+
+```text
+rtt min/avg/max/mdev = 0.299/0.347/0.385/0.032 ms
+rtt min/avg/max/mdev = 40.494/40.897/41.247/0.246 ms
+```
+
+Why 40 and not 20? The question leaves node 2 on its way to node 4, and the answer leaves node 2 on its way back to node 1. **Each waits 20 milliseconds, so the round trip has 40 more.**
+
+The delay is on everything that leaves node 2, also to node 5 and to the controller. A single link can't be chosen this way, because all links of a container go through one interface. If you need a delay for each link, let your nodes run in [Linux namespaces](/docs/run/namespace-mode#add-a-delay-or-a-rate-limit), where each node has a cable of its own.
+
+`limit` is the number of packets that `netem` can hold. Without it, the number is 1,000. At several gigabits per second, more than that are on their way within 20 milliseconds, and `netem` drops the rest. Your link would then lose packets, and you didn't ask for that.
+
+If Linux answers `Specified qdisc kind is unknown`, the kernel of your Docker has no `netem`. Then use a Linux machine.
+
+To take the delay away, stop the network, or delete it:
+
+```bash
+docker run --rm --network "container:$(docker compose ps -q node2)" --cap-add NET_ADMIN \
+  network-tools tc qdisc del dev eth0 root
+```
+
+## Clean up
+
+```bash
+docker compose down --volumes
+docker image rm network-tools
+cd ..
+rm -r my-network
+```
+
+## What to remember
+
+- `rate` is in bytes per second and holds for one direction.
+- Whatever fits into `bucket_size` leaves at once. Keep it small in measurements.
+- A delay on a node counts each time a packet leaves this node, so twice in a round trip.

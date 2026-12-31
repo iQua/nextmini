@@ -65,8 +65,8 @@ Lossless means that no block is dropped on the way, and that you learn how the t
 | Who can use it | every program | flows of the controller, Python programs |
 | Unit | a packet, up to the size that the interface allows | a block, up to 4 MiB |
 | When a queue is full | the packet is dropped | the node before it waits |
-| Receivers | one, or a [group](/docs/traffic/multicast-group) | one, or up to 1,024 at once |
-| Kind of link | all | TCP or QUIC, also [beside WireGuard](/docs/links/transport#transfers-and-split-tcp-beside-wireguard) |
+| Receivers | one, or a [group](/docs/traffic/multicast-groups) | one, or up to 1,024 at once |
+| Kind of link | all | TCP or QUIC, also [beside WireGuard](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard) |
 | Good for | testing real programs | bringing a file or a model to many nodes |
 
 You turn it on for the flows of the controller with `flow_transport = "lossless_unicast"`. The sizes of blocks and queues are in the [settings](/docs/reference/lossless).

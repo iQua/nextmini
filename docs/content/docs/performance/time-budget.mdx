@@ -51,11 +51,11 @@ Each packet costs 1.8 µs of work, and still one leaves every 1.0 µs. Three thi
 
 ## An example: encryption
 
-On a [WireGuard link](/docs/links/transport#wireguard-links), one thread encrypts all packets that a node sends and decrypts all that it receives. On the laptop VM, with eight connections, this thread needs 0.98 µs for each packet. About 80% of that is the cipher.
+On a [WireGuard link](/docs/reference/transport#wireguard-links), one thread encrypts all packets that a node sends and decrypts all that it receives. On the laptop VM, with eight connections, this thread needs 0.98 µs for each packet. About 80% of that is the cipher.
 
 This gives a limit without any further measurement. A thread that needs 0.98 µs for 1,280 bytes can't do more than 10.4 Gbit/s, headers included.
 
-You can test the claim about the cipher, because Nextmini can [switch the encryption off](/docs/links/transport#wireguard-links-without-encryption) for experiments. If the cipher takes most of the time, the link must become much faster without it.
+You can test the claim about the cipher, because Nextmini can [switch the encryption off](/docs/reference/transport#wireguard-links-without-encryption) for experiments. If the cipher takes most of the time, the link must become much faster without it.
 
 | Laptop VM, two runs | One connection | Eight connections |
 | --- | ---: | ---: |

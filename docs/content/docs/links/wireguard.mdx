@@ -1,0 +1,169 @@
+---
+title: "WireGuard links"
+description: "Locked from the first node to the last. Relays pass on what they can't read, and loss stays loss."
+---
+
+Your traffic goes over a relay that belongs to somebody else. It should pass your packets on, but not read them. With TCP and QUIC links, it can. How do you lock a packet for node 4, so that node 2 can still find the way for it?
+
+[WireGuard](https://www.wireguard.com/protocol/) locks the packet with a key that only nodes 1 and 4 have. Outside of the lock, Nextmini writes the path and the two ends, so that node 2 knows where to send it.
+
+## Start the five nodes
+
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 5 minutes.
+
+```bash
+cd ~/nextmini/examples
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+cat > controller-config.toml <<'TOML'
+protocol = "wireguard"
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+TOML
+docker compose up --build --wait --wait-timeout 90
+```
+
+## Listen again
+
+The same experiment as on the last two pages: a script listens at node 2, while node 1 sends a line of text to node 4.
+
+```bash
+docker build -t network-tools - <<'DOCKER'
+FROM alpine
+RUN apk add --no-cache iproute2-tc tcpdump
+DOCKER
+cat > at-node2.sh <<'SH'
+docker run --rm --network "container:$(docker compose ps -q node2)" \
+  --cap-add NET_ADMIN --cap-add NET_RAW network-tools "$@"
+SH
+cat > listen.sh <<'SH'
+bash at-node2.sh timeout 8 tcpdump -i eth0 -n -A > seen.txt 2> /dev/null &
+sleep 3
+docker compose exec -T node1 sh -c 'echo "the secret word is banana" | nc -u -w 1 10.0.0.4 9000'
+wait
+echo "$(grep -a -c ' > ' seen.txt) packets seen"
+grep -a -o -m 1 "the secret word is [a-z]*" seen.txt || echo "no secret word"
+SH
+bash listen.sh
+```
+
+```text
+14 packets seen
+no secret word
+```
+
+Nothing to read, as with QUIC. The difference is inside node 2.
+
+## What the relay sees
+
+Send something with TCP:
+
+```bash
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -t 2 | grep receiver
+```
+
+Wait ten seconds, so that the nodes have reported. Then ask what nodes 1 and 2 know about it:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT local_node_id AS node, encode(flow_id, 'hex') AS flow, sum(bytes) AS bytes
+   FROM metrics WHERE remote_node_id IN (2, 4) AND local_node_id < 4 GROUP BY 1, 2 ORDER BY 1, 2;"
+```
+
+```text
+ node |               flow               |   bytes
+------+----------------------------------+------------
+    1 | 0a0000010a000004e970145100000000 |       1234
+    1 | 0a0000010a000004e97c145100000000 | 1284462629
+    1 | 0a0000010a000004fe3a232800000000 |         54
+    2 | 0a0000010a0000040000000000000000 | 1284466688
+(4 rows)
+```
+
+Node 1 made the packets, so it can name each connection with its ports. Node 2 has one line for everything from node 1 to node 4, and the ports are zero. It knows the two ends, the path, and the size and time of each packet. It also sees a random label for each flow, so that flows can stand in different queues. It can't tell what they are.
+
+This has a price. **A relay that can't see flows can't count them one by one.** In your results, use the numbers of the source.
+
+## Lose one packet in a hundred
+
+```bash
+bash at-node2.sh tc qdisc add dev eth0 root netem loss 1% limit 100000
+docker compose exec node1 ping -c 200 -i 0.02 10.0.0.4 | tail -2
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -u -b 10M -l 1200 -t 10 | grep receiver
+```
+
+```text
+200 packets transmitted, 193 received, 3.5% packet loss, time 4203ms
+rtt min/avg/max/mdev = 0.110/0.192/0.699/0.065 ms
+[  4]   0.00-10.00  sec  11.8 MBytes  9.90 Mbits/sec  0.247 ms  101/10418 (0.97%)  receiver
+```
+
+This time, packets are missing: of the UDP packets, about one in a hundred. A ping leaves node 2 twice, on the way there and on the way back, so it is lost more often. And the slowest ping took only 0.7 milliseconds. A WireGuard link doesn't repair anything, so nothing has to wait. If a program needs the data, its own TCP connection sends it again, from node 1 and not from the link.
+
+That makes WireGuard links the right choice if you want to see what loss does to a program.
+
+## Look inside, for an experiment
+
+What if you want this behavior, but also want to read the packets in a capture? Or find out what the encryption costs? Then switch it off:
+
+```bash
+sed -i.bak 's/^protocol = .*/&\nwireguard_encryption = false/' controller-config.toml
+head -3 controller-config.toml
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+bash listen.sh
+```
+
+```text
+10 packets seen
+the secret word is banana
+```
+
+The same packets travel over the same links, but everybody on the way can read, change and even forge them. The controller and each node warn about it when they start. Use it only in a network that you trust. The [details](/docs/reference/transport#wireguard-links-without-encryption) say what such a network needs.
+
+## What to keep in mind
+
+- **Packets are smaller.** The lock needs up to 88 bytes, and a packet must still fit into the network below. So your programs get 1,280 bytes per packet instead of 1,400. If the network below carries more, set [`mtu`](/docs/reference/node) to the same larger value at all nodes.
+- **Two paths should be about equally long.** The receiver throws a packet away if it comes more than 8,000 packets after the newest one. With two routes of very different delay, that can happen.
+- **Up to 512 nodes**, and the controller must know their number, from the topology or from `n_nodes`.
+- **A neighbor that is gone** is noticed after 90 seconds without an answer.
+- **Keys come from the controller**, as with QUIC. Between machines that others can reach, use [invites](/docs/reference/controller#node-invites).
+
+Multicast groups, max mode, probes of links and backpressure don't work on these links.
+
+## Transfers travel beside the links
+
+Lossless transfers and [split TCP](/docs/links/split-tcp) need connections that repair. They don't use the WireGuard links but QUIC connections beside them, which you switch on with a port:
+
+```toml
+protocol = "wireguard"
+transfer_port = 8082
+```
+
+**Your relays can read these transfers.** QUIC locks them only from neighbor to neighbor. If a relay must not see the data, encrypt it before you send it. [Transfers beside WireGuard](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard) has the ports and the rules.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+docker image rm network-tools
+cd ..
+rm -r my-network
+```
+
+## What to remember
+
+- Only the two ends have the key. A relay sees who talks to whom, how much and when.
+- What the network below loses stays lost, and nothing waits for it.
+- Transfers and split TCP go over QUIC beside the links, and relays can read those.

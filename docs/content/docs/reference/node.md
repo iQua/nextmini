@@ -82,7 +82,7 @@ For node ID inference before the controller handshake, the file also accepts `ex
 
 ## Transport and scheduling
 
-The [controller](/docs/reference/controller) selects the link protocol and scheduling discipline for all nodes. Each dataplane configures its own queue drop strategy and [QUIC congestion control](/docs/links/transport).
+The [controller](/docs/reference/controller) selects the link protocol and scheduling discipline for all nodes. Each dataplane configures its own queue drop strategy and [QUIC congestion control](/docs/reference/transport).
 
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|

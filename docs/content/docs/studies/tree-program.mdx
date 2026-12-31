@@ -67,7 +67,7 @@ The [steps before you start](/docs/install#before-you-start). For the solver alo
    docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT group_id, node_id FROM group_members ORDER BY group_id, node_id;"
    ```
 
-What happened in this half minute? Node 1 sent one [lossless flow](/docs/how-it-works/lossless) of 1 GB over each link in each direction, all at once, and took the rates from the times in the table `flows`. Then it gave the rates to the solver, installed the tree for its [group](/docs/traffic/multicast-group) and sent the message.
+What happened in this half minute? Node 1 sent one [lossless flow](/docs/how-it-works/lossless) of 1 GB over each link in each direction, all at once, and took the rates from the times in the table `flows`. Then it gave the rates to the solver, installed the tree for its [group](/docs/traffic/multicast-groups) and sent the message.
 
 ## Check the result
 

@@ -1,1 +1,1 @@
-{ "pages": ["topology-and-routes", "custom-routes"] }
+{ "pages": ["topologies", "addresses", "routes", "link-rates", "queues"] }

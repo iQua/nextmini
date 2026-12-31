@@ -119,7 +119,7 @@ Nobody in Nextmini sends the packet again. If it belongs to a TCP connection, TC
 
 Three kinds of traffic travel differently:
 
-- On [WireGuard links](/docs/links/transport#wireguard-links), node 1 also encrypts the packet for node 4. Node 2 sees the header but not what is behind it.
+- On [WireGuard links](/docs/links/wireguard), node 1 also encrypts the packet for node 4. Node 2 sees the header but not what is behind it.
 - In [max mode](/docs/links/max-mode), a flow gets TCP connections of its own along the path, and relays don't look at packets at all.
 - A [lossless transfer](/docs/reference/lossless) has its own stream on each link and doesn't use the queues for packets.
 

@@ -1,0 +1,203 @@
+---
+title: "Queues and schedulers"
+description: "How long the queue is, what it drops and who goes next: three settings, measured one by one."
+---
+
+You download a large file, and the video call on the same line begins to stutter. The line isn't broken. The packets of the call stand in a queue behind those of the file.
+
+Can the call get through quickly while the file still uses the whole line? Here you make a slow link, fill it with a download and measure with `ping` how long a small packet waits. Then you change the queue in three ways.
+
+[When a queue is full](/docs/how-it-works/queues) explains why packets wait and get lost at all. Read it first if this is new to you.
+
+## Fill a queue
+
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 10 minutes. The link from node 1 to node 2 gets a rate of 10 MB per second:
+
+```bash
+cd ~/nextmini/examples
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+cat > controller-config.toml <<'TOML'
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+
+[[link_rates]]
+src_node_id = 1
+dst_node_id = 2
+rate = 10_000_000
+bucket_size = 100_000
+TOML
+docker compose up --build --wait --wait-timeout 90
+```
+
+You will do the same measurement several times, so put it into a small script. It sends with TCP for ten seconds, and meanwhile it sends 20 pings.
+
+```bash
+cat > measure.sh <<'SH'
+docker compose exec -d node4 iperf3 -s -1
+sleep 1
+docker compose exec -T node1 iperf3 -c 10.0.0.4 -t 10 > download.txt &
+sleep 3
+docker compose exec -T node1 ping -c 20 -i 0.2 10.0.0.4 | tail -1
+wait
+grep -E "sender|receiver" download.txt
+SH
+bash measure.sh
+```
+
+```text
+rtt min/avg/max/mdev = 101.031/121.474/135.666/11.165 ms
+[  4]   0.00-10.00  sec  94.8 MBytes  79.5 Mbits/sec   52            sender
+[  4]   0.00-10.11  sec  92.9 MBytes  77.0 Mbits/sec                  receiver
+```
+
+The download uses the link completely: 77 Mbit/s of data, and the headers fill the rest of the 80. The second number of the `ping` line is the average, 121 milliseconds. Without the download, it is 0.3.
+
+**1,000 packets of 1,400 bytes at 10 MB per second need 140 milliseconds.** TCP keeps the queue almost full, so the small packet waits almost that long.
+
+## A shorter queue
+
+The first idea is to let fewer packets wait. The length is a setting of each node, not of the controller. A second file for Docker changes the command of node 1:
+
+```bash
+cat > docker-compose.override.yml <<'YAML'
+services:
+  node1:
+    command: /var/nextmini/nextmini --node-id 1 --queue-capacity 100 controller:3000
+YAML
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+bash measure.sh
+```
+
+```text
+rtt min/avg/max/mdev = 4.675/9.564/14.837/2.742 ms
+[  4]   0.00-10.00  sec  92.5 MBytes  77.6 Mbits/sec   41            sender
+[  4]   0.00-10.01  sec  92.0 MBytes  77.1 Mbits/sec                  receiver
+```
+
+A tenth of the places, a tenth of the waiting, and the download is as fast as before. So why isn't the queue always short? Try 10 places:
+
+```bash
+sed -i.bak 's/--queue-capacity 100 /--queue-capacity 10 /' docker-compose.override.yml
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+bash measure.sh
+```
+
+```text
+rtt min/avg/max/mdev = 0.109/0.626/2.929/0.703 ms
+[  4]   0.00-10.00  sec  92.1 MBytes  77.3 Mbits/sec  2552            sender
+[  4]   0.00-10.00  sec  91.9 MBytes  77.1 Mbits/sec                  receiver
+```
+
+Look at the number before `sender`. TCP had to send 2,552 packets again instead of 41. A queue takes up the small waves in which TCP sends. If it is too short, the waves spill over. On this short path, TCP repairs that so quickly that the rate doesn't suffer.
+
+On a long path, it does. We gave node 2 a [delay](/docs/network/link-rates#add-a-delay), so that a round trip took 40 milliseconds, and sent for 15 seconds with each length:
+
+| Places in the queue | Arrived at |
+| ---: | ---: |
+| 10 | 3 Mbit/s |
+| 100 | 32 Mbit/s |
+| 300 | 76 Mbit/s |
+| 1,000 | 76 Mbit/s |
+
+**A rule of thumb: the queue should hold as much as the link carries during one round trip.** At 10 MB per second, that is 400,000 bytes in 40 milliseconds, or about 290 packets. The table agrees.
+
+## Drop earlier
+
+A queue normally drops only when it is full. TCP hears about it late, and then loses several packets at once. **Random early detection**, `red`, begins sooner. It watches the average length of the queue. Below 70% of the places, nothing happens. From there on, it drops a random packet now and then, and more often as the average grows, so that TCP slows down in time.
+
+```bash
+cat > docker-compose.override.yml <<'YAML'
+services:
+  node1:
+    command: /var/nextmini/nextmini --node-id 1 --scheduler-drop-strategy red controller:3000
+YAML
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+bash measure.sh
+```
+
+```text
+rtt min/avg/max/mdev = 57.010/61.509/65.591/2.361 ms
+[  4]   0.00-10.00  sec  95.8 MBytes  80.3 Mbits/sec   52            sender
+[  4]   0.00-10.07  sec  92.5 MBytes  77.1 Mbits/sec                  receiver
+```
+
+The queue has 1,000 places again, but only about half of them are taken. In another run, the average was 85 milliseconds. The small packet waits less, but it still stands behind the download. A shorter queue doesn't change that either.
+
+## A queue for each flow
+
+Until now, all packets stood in one line, first in, first out. That is the scheduler `fifo`. With `wrr`, weighted round robin, each flow gets a line of its own, and the node takes packets from the lines in turn.
+
+<Figure
+  name="queue-turns"
+  width={706}
+  height={228}
+  alt="With fifo, the ping stands behind all packets of the download in one queue. With wrr, the download and the ping each have a queue, and the ping is next."
+>
+  A is the download, B is the ping. Look at where B stands: at the top it is last, at the bottom it is next.
+</Figure>
+
+The scheduler is the same for the whole network, so it belongs into the controller's file, before the first table. Remove the special command of node 1 and switch:
+
+```bash
+rm docker-compose.override.yml
+{ echo 'scheduler_type = "wrr"'; cat controller-config.toml; } > new.toml
+mv new.toml controller-config.toml
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+bash measure.sh
+```
+
+```text
+rtt min/avg/max/mdev = 0.218/2.039/3.991/1.270 ms
+[  4]   0.00-10.00  sec  95.6 MBytes  80.2 Mbits/sec    1            sender
+[  4]   0.00-10.01  sec  91.9 MBytes  77.0 Mbits/sec                  receiver
+```
+
+That is the answer to the question at the beginning. The download has its full rate, and the small packet waits 2 milliseconds instead of 121. The queue of the download is as long as before, but it is the download's own problem.
+
+The rest of the waiting comes from the packets that the node has already taken out of the queue. It takes up to 32 at a time on a link with a rate.
+
+Flows can also have weights, so that one gets twice as much as another. [Weighted flows](/docs/traffic/weighted-flows) measures that.
+
+## Which one should you take?
+
+| Network | Average `ping` during the download | Sent again |
+| --- | ---: | ---: |
+| `fifo`, 1,000 places | 121 ms | 52 |
+| `fifo`, 100 places | 10 ms | 41 |
+| `fifo`, 10 places | 0.6 ms | 2,552 |
+| `red`, 1,000 places | 62 ms | 52 |
+| `wrr`, 1,000 places | 2 ms | 1 |
+
+- Take **`fifo` with the normal length** if you study TCP itself, or if you only want to move data. Most routers work like this.
+- Take **`wrr`** if small and large flows share a link and each should get its part.
+- Change **the length** or take **`red`** if the queue is what you study.
+
+There is one more way to deal with a full queue. Instead of dropping, the source can wait. This is called [backpressure](/docs/how-it-works/queues#let-the-waiting-travel-back). The exact thresholds, the 256 places for small flows and the longer queues of WireGuard links are described in [How a node works](/docs/extend/node#packet-runs-and-queue-limits).
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -r my-network
+```
+
+## What to remember
+
+- A packet waits as long as the link needs for everything in front of it. A shorter queue means less waiting.
+- With `wrr`, a small flow doesn't wait behind a large one.
+- The scheduler is set once in the controller's file, the length and the drop strategy at each node.

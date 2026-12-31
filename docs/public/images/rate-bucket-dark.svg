@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="628" height="308" viewBox="0 0 628 308">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<text x="336.00" y="21.60" font-size="16.00" fill="#74aef2" text-anchor="middle" dominant-baseline="alphabetic">10 MB of allowance per second</text>
+<path d="M 336.00 30.00 L 336.00 60.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 336.00 68.00 L 328.40 49.00 L 343.60 49.00 Z" fill="#74aef2" stroke="none"/>
+<rect x="246.00" y="74.00" width="180.00" height="96.00" rx="14.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="336.00" y="113.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">bucket</text>
+<text x="336.00" y="133.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">up to 100 kB</text>
+<path d="M 336.00 174.00 L 336.00 204.00" fill="none" stroke="#74aef2" stroke-width="3.00"/><path d="M 336.00 212.00 L 329.80 195.50 L 342.20 195.50 Z" fill="#74aef2" stroke="none"/>
+<rect x="6.00" y="218.00" width="34.00" height="34.00" rx="0.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="10 7"/>
+<rect x="40.00" y="218.00" width="34.00" height="34.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="74.00" y="218.00" width="34.00" height="34.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="108.00" y="218.00" width="34.00" height="34.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="142.00" y="218.00" width="34.00" height="34.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="176.00" y="218.00" width="34.00" height="34.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="108.00" y="205.60" font-size="16.00" fill="#a88ff2" text-anchor="middle" dominant-baseline="alphabetic">Queue</text>
+<path d="M 215.00 235.00 L 283.00 235.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 291.00 235.00 L 277.00 239.80 L 277.00 230.20 Z" fill="#ececec" stroke="none"/>
+<rect x="296.00" y="216.00" width="80.00" height="38.00" rx="9.50" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="336.00" y="240.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Writer</text>
+<path d="M 380.00 235.00 L 548.00 235.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 556.00 235.00 L 537.00 242.60 L 537.00 227.40 Z" fill="#74aef2" stroke="none"/>
+<text x="468.00" y="221.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">link to node 2</text>
+<ellipse cx="592.00" cy="235.00" rx="30.00" ry="30.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="592.00" y="242.00" font-size="20.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">2</text>
+<text x="108.00" y="277.60" font-size="16.00" fill="#a9adb1" text-anchor="middle" dominant-baseline="alphabetic">packets wait</text>
+<text x="336.00" y="277.60" font-size="16.00" fill="#a9adb1" text-anchor="middle" dominant-baseline="alphabetic">takes 1,400 bytes of</text>
+<text x="336.00" y="297.60" font-size="16.00" fill="#a9adb1" text-anchor="middle" dominant-baseline="alphabetic">allowance for each packet</text>
+</g></svg>

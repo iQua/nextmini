@@ -14,7 +14,7 @@ Invalid TOML, unknown keys, incorrect types and invalid presets stop startup bef
 | `port` | `u16` | `3000` | Port for the controller WebSocket server. |
 | `require_invite` | `bool` | `false` | Require TLS 1.3 and a valid invite on this port for every registration and reconnect. |
 | `max_server_port` | `u16` | `8081` | Port for max mode or [split TCP](#node-specifications). SOCKS5 uses the same port number over TCP. Set it to `0` to disable these listeners. |
-| `transfer_port` | `u16` | `0` | UDP port for [lossless transfers beside WireGuard links](/docs/links/transport#transfers-and-split-tcp-beside-wireguard). `0` turns them off. Other links carry transfers on their own port and ignore this setting. |
+| `transfer_port` | `u16` | `0` | UDP port for [lossless transfers beside WireGuard links](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard). `0` turns them off. Other links carry transfers on their own port and ignore this setting. |
 
 With TCP links, every node opens this port to any client if a node uses max mode or a configured route reaches outside the topology. Routes stored only in the database do not count.
 
@@ -39,7 +39,7 @@ By default the controller uses plain WebSocket. Anyone who can reach the port ca
 2. Run `controller invite` in that directory. It checks the configuration and creates `signer.pem` if needed, even with TCP links. It prints the full file path to standard error and one secret line to standard output. It needs no running controller or database.
 3. Give the same line to each node over a private channel. Put it in the node's [`invite` setting](/docs/reference/node#controller-connection). Start the controller and then the nodes. The port number stays the same.
 
-The first part of the line identifies the controller certificate. The second proves membership. All invited nodes trust each other. The invite does not reserve a number. It protects the controller connection only. See [link protection](/docs/links/transport#quic-certificates).
+The first part of the line identifies the controller certificate. The second proves membership. All invited nodes trust each other. The invite does not reserve a number. It protects the controller connection only. See [link protection](/docs/reference/transport#quic-certificates).
 
 The controller derives the line from the signer. It never expires and survives restarts and `--reset-db`. There is no individual revocation. If the line leaks, stop the controller and nodes, replace `signer.pem` by running `controller invite` after removing the old file, distribute the new line to every node and restart everything. If you lose the signer, restore a private backup or follow the same steps. Restarting alone leaves nodes with the old line.
 
@@ -66,7 +66,7 @@ Set these fields at the top of the controller file, before any TOML table. The c
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `protocol` | `Protocol` | `tcp` | Transport protocol: `tcp`, `wireguard`, or `quic`. |
-| `wireguard_encryption` | `bool` | `true` | Only for `protocol = "wireguard"`, refused with other links. With `false`, [WireGuard links carry readable packets](/docs/links/transport#wireguard-links-without-encryption) for experiments. **Anyone on the way can then read, change and forge them.** |
+| `wireguard_encryption` | `bool` | `true` | Only for `protocol = "wireguard"`, refused with other links. With `false`, [WireGuard links carry readable packets](/docs/reference/transport#wireguard-links-without-encryption) for experiments. **Anyone on the way can then read, change and forge them.** |
 | `flow_transport` | `FlowTransport` | `tcp` | Transport for controller-managed flows: `tcp` or `lossless_unicast`. |
 | `scheduler_type` | `SchedulingDiscipline` | `fifo` | Scheduler discipline: `fifo` or `wrr` (weighted round-robin). |
 
