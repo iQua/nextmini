@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use nextmini_messages::{ControllerToDataplane, Protocol, TokenBucketSpec, TunnelPeer};
+use nextmini_messages::{
+    ControllerToDataplane, Protocol, TokenBucketSpec, TunnelPeer, first_client,
+};
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -17,6 +19,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::addr::shares_private_network;
 use crate::config::{Config, LinkRate};
 use crate::models::Node;
+use crate::tailnet::entry::{Clients, EntryNode};
 use crate::tailnet::keys::NodeKey;
 
 const NODE_QUEUE_CAPACITY: usize = 1024;
@@ -79,9 +82,10 @@ pub fn link_rate(link: &LinkRate) -> ControllerToDataplane {
 }
 
 impl Nodes {
-    pub fn start(pool: Arc<PgPool>, config: &Config) -> Self {
+    pub fn start(pool: Arc<PgPool>, config: &Config, clients: Option<Clients>) -> Self {
         let (tx, rx) = mpsc::channel(256);
-        let registry = Registry::new(config);
+        let mut registry = Registry::new(config);
+        registry.clients = clients;
         tokio::spawn(registry.run(pool, rx));
         Self(tx)
     }
@@ -149,6 +153,7 @@ struct Registry {
     ready_logged: HashSet<usize>,
     rates: Vec<LinkRate>,
     topology_ready: bool,
+    clients: Option<Clients>,
 }
 
 impl Registry {
@@ -173,6 +178,7 @@ impl Registry {
             ready_logged: HashSet::new(),
             rates: config.link_rates.clone(),
             topology_ready: false,
+            clients: None,
         }
     }
 
@@ -182,7 +188,11 @@ impl Registry {
         let mut pending = HashMap::new();
         let mut saves = FuturesUnordered::new();
         loop {
+            self.publish_entry();
             tokio::select! {
+                Some(()) = async { self.clients.as_mut()?.list.changed().await.ok() } => if let Err(error) = self.send_clients() {
+                    warn!(%error, "Failed to encode the list of Tailscale clients");
+                },
                 Some((Join { node, reply }, result)) = saves.next() => {
                     pending.remove(&node.id);
                     if reply.is_closed() {
@@ -222,8 +232,49 @@ impl Registry {
         }
     }
 
+    /// Every list is complete, so a node that was away misses nothing.
+    fn send_clients(&mut self) -> Result<()> {
+        let Some(link) = &mut self.clients else {
+            return Ok(());
+        };
+        let clients = link.list.borrow_and_update().clone();
+        if let Some(peer) = self.active.get(&link.entry)
+            && !peer.send(encode(&ControllerToDataplane::SetClients { clients })?)
+        {
+            self.active.remove(&link.entry);
+        }
+        Ok(())
+    }
+
+    /// Clients keep the last key and address while the entry is away. A new key waits until the
+    /// entry is ready. Its list of clients is then on the way and normally arrives before their
+    /// first handshake, which the entry would refuse otherwise.
+    fn publish_entry(&self) {
+        let Some(link) = &self.clients else {
+            return;
+        };
+        let entry = self.active.get(&link.entry).filter(|peer| peer.ready);
+        let current = entry.and_then(|peer| entry_node(&peer.node));
+        link.node.send_if_modified(|last| {
+            let away = |last: &EntryNode| EntryNode {
+                online: false,
+                ..last.clone()
+            };
+            let next = current.or_else(|| last.as_ref().map(away));
+            let modified = *last != next;
+            *last = next;
+            modified
+        });
+    }
+
     fn conflict(&self, node: &Node, pending: &HashMap<i32, Option<NodeKey>>) -> Option<String> {
         let id = node.id;
+        let first = first_client(self.net_mask);
+        if self.clients.is_some() && id as usize >= first {
+            return Some(format!(
+                "node ID {id} belongs to a Tailscale client. Use a number below {first}"
+            ));
+        }
         if self.active.contains_key(&(id as usize)) || pending.contains_key(&id) {
             return Some(format!("node ID {id} is already in use"));
         }
@@ -335,6 +386,15 @@ impl Registry {
             connected = self.active.len(),
             "Registered node"
         );
+        if self.clients.as_ref().is_some_and(|link| link.entry == id) {
+            self.send_clients()?;
+            if entry_node(&self.active[&id].node).is_none() {
+                warn!(
+                    node_id = id,
+                    "Tailscale clients cannot dial the entry node. Set its public_network_addr to an IP address"
+                );
+            }
+        }
         if !self.registration_logged
             && let Some(expected) = self.expected
         {
@@ -435,6 +495,16 @@ impl Registry {
     }
 }
 
+/// The entry as clients dial it. They need a numeric address.
+fn entry_node(node: &Node) -> Option<EntryNode> {
+    let public = node.public_network_addr.parse();
+    Some(EntryNode {
+        key: node.node_key?,
+        endpoint: public.or_else(|_| node.private_network_addr.parse()).ok()?,
+        online: true,
+    })
+}
+
 fn announce(
     dial: bool,
     remote_node_id: usize,
@@ -481,7 +551,10 @@ async fn save_address(pool: &PgPool, mut join: Join) -> (Join, Result<()>) {
 
 #[cfg(test)]
 mod tests {
+    use nextmini_messages::TailnetClient;
+
     use super::*;
+    use crate::tailnet::entry::{Network, channels};
 
     fn node(id: i32) -> Node {
         Node {
@@ -599,6 +672,78 @@ mod tests {
         assert_eq!(nodes.conflict(&keyed(4, 4), &pending), Some(refusal));
         nodes.leave(&first.key);
         assert_eq!(nodes.conflict(&keyed(4, 4), &pending), None);
+    }
+
+    #[test]
+    fn the_entry_gets_every_client_list_and_reports_its_address_until_it_leaves() {
+        let mut config = Config {
+            protocol: Protocol::WireGuard,
+            ..Config::default()
+        };
+        config.topology.edges = vec![(1, 2)];
+        config.topology.n_nodes = Some(2);
+        let (clients, tailnet) = channels(Network {
+            entry: 1,
+            user: "alice".into(),
+            base_addr: config.base_addr,
+            net_mask: config.net_mask,
+            others: vec![2],
+        });
+        let mut nodes = Registry::new(&config);
+        nodes.clients = Some(clients);
+        let client = |number| TailnetClient {
+            number,
+            node_key: String::new(),
+            disco_key: None,
+            endpoint: None,
+        };
+        let sent = |number| ControllerToDataplane::SetClients {
+            clients: vec![client(number)],
+        };
+        let refusal = nodes.conflict(&keyed(32_768, 9), &HashMap::new()).unwrap();
+        assert!(refusal.contains("below 32768"), "{refusal}");
+        assert_eq!(nodes.conflict(&keyed(32_767, 9), &HashMap::new()), None);
+
+        // Clients can change while the entry is away. It gets the latest list when it joins.
+        tailnet.clients.send_replace(vec![client(5)]);
+        nodes.send_clients().unwrap();
+        let mut other = nodes.register(keyed(2, 2)).unwrap();
+        nodes.publish_entry();
+        assert!(tailnet.node.borrow().is_none());
+        let mut entry = nodes.register(keyed(1, 1)).unwrap();
+        assert_eq!(queued(&mut entry), sent(5));
+        // Before that list arrives, the entry refuses the clients' handshakes.
+        nodes.publish_entry();
+        assert!(tailnet.node.borrow().is_none());
+        nodes.ready(&entry.key).unwrap();
+        nodes.publish_entry();
+        let seen = tailnet.node.borrow().clone().unwrap();
+        assert_eq!(seen.key, keyed(1, 1).node_key.unwrap());
+        assert_eq!(
+            (seen.endpoint.to_string(), seen.online),
+            ("192.0.2.1:2".into(), true)
+        );
+        tailnet.clients.send_replace(vec![client(6)]);
+        nodes.send_clients().unwrap();
+        assert_eq!(queued(&mut entry), sent(6));
+        assert!(matches!(
+            queued(&mut other),
+            ControllerToDataplane::AddNode { .. }
+        ));
+        assert!(other.queue.try_recv().is_err());
+        nodes.leave(&entry.key);
+        nodes.publish_entry();
+        let away = tailnet.node.borrow().clone().unwrap();
+        assert!(away.key == seen.key && !away.online);
+
+        // Without a public address, clients dial the private one.
+        let mut private = keyed(1, 3);
+        private.public_network_addr = "".into();
+        let session = nodes.register(private).unwrap();
+        nodes.ready(&session.key).unwrap();
+        nodes.publish_entry();
+        let endpoint = tailnet.node.borrow().clone().unwrap().endpoint;
+        assert_eq!(endpoint.to_string(), "192.0.2.1:1");
     }
 
     #[test]

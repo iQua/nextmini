@@ -124,7 +124,7 @@ impl ControllerReporter {
                 _ = metrics_tick.tick() => {
                     if !self.flow_metrics.is_empty() {
                         let now = OffsetDateTime::now_utc();
-                        let metrics = self.flow_metrics
+                        let mut metrics: Vec<_> = self.flow_metrics
                             .drain()
                             .map(|((flow_id, local_node_id, remote_node_id), bytes)| Metric {
                                 flow_id: flow_id.to_be_bytes(),
@@ -134,7 +134,11 @@ impl ControllerReporter {
                                 time_read: now,
                             })
                             .collect();
-                        self.controller.send(DataplaneToController::Metrics { metrics }).await;
+                        // The controller closes the connection on a message above 16 MiB.
+                        while !metrics.is_empty() {
+                            let metrics = metrics.split_off(metrics.len().saturating_sub(10_000));
+                            self.controller.send(DataplaneToController::Metrics { metrics }).await;
+                        }
                     }
                 }
             }
@@ -174,5 +178,29 @@ mod tests {
             .collect();
         totals.sort_unstable();
         assert_eq!(totals, [(3, 5_000_000_000), (4, 42)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_flows_are_reported_in_several_messages() {
+        let (controller, mut reports) = ControllerInterfaceHandle::test_handle();
+        let reporter = ControllerReporterHandle::new(controller, 5);
+        let sample = |flow_id| FlowMetric {
+            flow_id,
+            local_node_id: 2,
+            remote_node_id: 3,
+            bytes: 1,
+        };
+        // The first report comes at once, so that the next one holds all flows.
+        reporter.send(vec![sample(0)]);
+        reports.recv().await.unwrap();
+        reporter.send((0..25_000).map(sample).collect());
+        let mut flows = std::collections::HashSet::new();
+        while flows.len() < 25_000 {
+            let DataplaneToController::Metrics { metrics } = reports.recv().await.unwrap() else {
+                panic!("expected metrics");
+            };
+            assert!(metrics.len() <= 10_000, "{}", metrics.len());
+            flows.extend(metrics.iter().map(|metric| metric.flow_id));
+        }
     }
 }

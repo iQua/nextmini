@@ -8,14 +8,14 @@ use bytes::{Buf, BytesMut};
 use futures_util::FutureExt;
 use gotatun_noise::TunnResult;
 use gotatun_packet::Packet;
-use nextmini_messages::{FIRST_TREE_PATH, RoutingTableEntry, TunnelPeer};
+use nextmini_messages::{FIRST_TREE_PATH, RoutingTableEntry, TailnetClient, TunnelPeer};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use super::{Endpoint, Peer, Peers, charge, ipv4, socket::Socket, well_formed};
+use super::{Endpoint, Peer, Peers, charge, ipv4, node_key, socket::Socket, well_formed};
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::{Header, IPV4, WIREGUARD};
@@ -43,15 +43,14 @@ pub(crate) enum Update {
         neighbour: Option<SocketAddr>,
     },
     Routes(Vec<RoutingTableEntry>),
+    Clients(Vec<TailnetClient>),
 }
 
 impl Update {
     pub(crate) fn peer(id: NodeId, peer: TunnelPeer, address: Option<&str>) -> Option<Self> {
-        let mut key = [0; 32];
-        hex::decode_to_slice(peer.node_key.strip_prefix("nodekey:")?, &mut key).ok()?;
         Some(Self::Peer {
             id,
-            key,
+            key: node_key(&peer.node_key)?,
             allowed: vec![peer.virtual_addr, peer.user_space_addr],
             neighbour: address.map(str::parse).transpose().ok()?,
         })
@@ -175,6 +174,7 @@ pub(crate) fn start(
     let local = vec![config.local_address, config.user_space_address];
     let mut peers = Peers::new(secret, local, config.mtu().into(), 100);
     peers.encrypted = config.wireguard_encryption;
+    peers.config = config.clone();
     if !peers.encrypted {
         warn!(
             node_id = config.node_id,
@@ -224,6 +224,10 @@ struct Owner {
 
 impl Owner {
     async fn run(mut self) {
+        // The queue of all clients has the entry's own number, so an idle client needs no task.
+        if self.config.entry == Some(self.config.node_id) {
+            self.link(self.config.node_id).await;
+        }
         loop {
             self.peers.start_turn();
             let mut update = None;
@@ -323,6 +327,11 @@ impl Owner {
                 }
                 return;
             }
+            Update::Clients(clients) => {
+                self.peers.set_clients(clients);
+                self.next_tick = Instant::now();
+                return;
+            }
         };
         if !self.peers.usable(&key) {
             error!(
@@ -342,12 +351,16 @@ impl Owner {
         if neighbour.is_none() {
             self.hops.remove(id).await;
         } else if fresh || !known {
-            let scheduler = self.hops.replace(id, &self.config).await;
-            if self.processors.add_node(id, scheduler).is_err() {
-                error!(node_id = id, "No packet processor took the WireGuard link");
-            }
+            self.link(id).await;
             info!(node_id = id, "Added a WireGuard neighbour");
             self.next_tick = Instant::now();
+        }
+    }
+
+    async fn link(&mut self, id: NodeId) {
+        let scheduler = self.hops.replace(id, &self.config).await;
+        if self.processors.add_node(id, scheduler).is_err() {
+            error!(node_id = id, "No packet processor took the WireGuard link");
         }
     }
 
@@ -431,12 +444,15 @@ impl Owner {
     }
 
     fn transmit(&mut self, hop: NodeId, packets: Batch) {
-        if self.peers.peers.get(&hop).is_none_or(|p| p.retry.is_some()) {
+        let clients = hop == self.config.node_id;
+        if !clients && self.peers.peers.get(&hop).is_none_or(|p| p.retry.is_some()) {
             let reason = "no session with the next hop";
             return self.drops.add(packets.len(), reason, None, None);
         }
         for packet in packets {
             let (flow_id, header) = (packet.flow_id, packet.envelope.header);
+            let client = header.filter(|_| clients).map(|h| h.destination as NodeId);
+            let hop = client.unwrap_or(hop);
             if let Err(reason) = self.send(hop, packet) {
                 self.drops.add(1, reason, header, Some(flow_id));
             }
@@ -501,7 +517,7 @@ impl Owner {
     fn control(&mut self, id: NodeId, message: Packet) {
         let peer = &self.peers.peers[&id];
         let relayed = peer.waiting.iter().any(|(hop, _)| *hop != id);
-        let result = if peer.hint.is_some() && !relayed {
+        let result = if peer.endpoint().is_some() && !relayed {
             self.post(id, None, message, None)
         } else {
             self.relay_control(id, message)
@@ -540,14 +556,16 @@ impl Owner {
     }
 }
 
-/// A next hop whose handshake failed is served too, to drop its packets.
+/// A next hop whose handshake failed is served too, to drop its packets. The queue of the
+/// clients has no peer. It waits for both ports.
 fn eligible<'a>(peers: &'a Peers, ports: &[Port]) -> impl Fn(NodeId) -> bool + use<'a> {
     let open = [0, 1].map(|i| {
         let port = ports.get(i);
         port.is_some_and(|p| p.outgoing.len() < OUTGOING)
     });
+    let all_open = ports.iter().all(|p| p.outgoing.len() < OUTGOING);
     move |id| {
-        peers.peers.get(&id).is_some_and(|p| {
+        peers.peers.get(&id).map_or(all_open, |p| {
             p.retry.is_some() || p.confirmed && p.endpoint().is_some_and(|(port, _)| open[port])
         })
     }

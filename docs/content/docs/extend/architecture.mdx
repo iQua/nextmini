@@ -29,7 +29,7 @@ The Rust workspace contains five crates.
   </figcaption>
 </figure>
 
-The controller accepts WebSocket connections from dataplane nodes, assigns startup parameters (`StartUp`), computes routes and pushes updates (`InstallRoutes`, `AddFlows`, multicast directory and route messages). The configuration schema lives in `controller/src/config.rs`. The modules in `controller/src/db/` handle PostgreSQL persistence and notifications. The helpers in `controller/src/utils.rs` derive route entries for each node. The optional [Tailscale control server](/docs/tailscale/setup) is in `controller/src/tailnet/`. It shares the process and the database but has no part in routing between Nextmini nodes.
+The controller accepts WebSocket connections from dataplane nodes, assigns startup parameters (`StartUp`), computes routes and pushes updates (`InstallRoutes`, `AddFlows`, multicast directory and route messages). The configuration schema lives in `controller/src/config.rs`. The modules in `controller/src/db/` handle PostgreSQL persistence and notifications. The helpers in `controller/src/utils.rs` derive route entries for each node. The optional [Tailscale control server](/docs/tailscale/setup) is in `controller/src/tailnet/`. It shares the process and the database but has no part in routing between Nextmini nodes. With an [entry node](/docs/tailscale/setup#reach-nextmini-nodes), it tells that node which clients to accept.
 
 ### Dataplane (`nextmini`)
 

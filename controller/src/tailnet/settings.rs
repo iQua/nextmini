@@ -29,7 +29,10 @@ pub struct TailnetConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub relays: Option<PathBuf>,
-    policy: Option<PathBuf>,
+    pub policy: Option<PathBuf>,
+    /// The node through which the machines of `entry_user` reach Nextmini's nodes.
+    pub entry: Option<usize>,
+    pub entry_user: Option<String>,
     node_key_days: Option<i32>,
     #[serde(default)]
     login: Login,

@@ -900,6 +900,32 @@ mod tests {
         assert_eq!(reused.app_flows.len(), 1);
     }
 
+    #[test]
+    fn routes_of_client_flows_are_not_reported() {
+        let (sender, mut receiver) = unbounded_channel();
+        let config = LocalConfig {
+            node_id: 2,
+            entry: Some(2),
+            virtual_base_addr: [10, 0, 0, 0].into(),
+            local_netmask: [255, 255, 0, 0].into(),
+            ..LocalConfig::default()
+        };
+        let mut routes = crate::node::route::RoutingTable::new(config.clone());
+        routes.install_routes(vec![nextmini_messages::RoutingTableEntry {
+            route_id: 7,
+            next_hops: vec![3],
+            src_node_id: 2,
+            dst_node_id: 3,
+            forward_mode: Default::default(),
+        }]);
+        let handle = FlowStatsReporterHandle { sender, config };
+        for (source, reported) in [([10, 0, 128, 1], false), ([10, 0, 0, 2], true)] {
+            let id = Packet::lossless_flow_id(source.into(), [10, 0, 0, 3].into(), 1);
+            routes.choose_path(id, None, Some(&handle)).unwrap();
+            assert_eq!(receiver.try_recv().is_ok(), reported);
+        }
+    }
+
     #[tokio::test]
     async fn ack_only_direction_releases_its_route_at_debug() {
         let (sender, receiver) = unbounded_channel();

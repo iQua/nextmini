@@ -440,6 +440,10 @@ impl RoutingTable {
             RouteKey::Unicast(_, _) => "No route ids available for route key".to_string(),
         })?;
         let choice = Selection::new(number, flow_id);
+        // Nothing here sees a client's flow end. Its choice is the same for every packet.
+        if self.config.client(flow_id.src_ip()).is_some() {
+            return Ok(choice);
+        }
         self.report_route_assignment(flow_id, number, flowstats_reporter);
         if matches!(key, RouteKey::Unicast(_, _)) {
             self.cache.insert(flow_id, choice);
@@ -888,6 +892,34 @@ mod tests {
         table.install_routes(routes);
         for (flow, hop) in choices {
             assert_eq!(table.opening(flow, None, None).unwrap().1, hop);
+        }
+    }
+
+    #[test]
+    fn a_client_flow_keeps_its_path_without_being_stored() {
+        let mut table = RoutingTable::new(LocalConfig {
+            entry: Some(1),
+            virtual_base_addr: [10, 0, 0, 0].into(),
+            local_netmask: [255, 255, 0, 0].into(),
+            ..make_config(1)
+        });
+        table.install_routes(vec![
+            unicast_route(12, vec![2, 3]),
+            unicast_route(13, vec![4]),
+        ]);
+        let flow = |port| make_flow_id([10, 0, 128, 1].into(), [10, 0, 0, 5].into(), port, 80);
+        let mut used = AHashMap::new();
+        for id in (4000..5000).map(flow) {
+            let first = table.choose_path(id, None, None).unwrap();
+            assert_eq!(table.choose_path(id, None, None).unwrap(), first);
+            *used.entry(first.1[0]).or_insert(0) += 1;
+        }
+        assert_eq!(used.len(), 3, "{used:?}");
+        assert!(table.cache.is_empty());
+        for path in [12, 13] {
+            table.pin_route_for_flow(flow(1), path).unwrap();
+            let (header, _) = table.choose_path(flow(1), None, None).unwrap();
+            assert_eq!(header.path as usize, path);
         }
     }
 

@@ -3,16 +3,17 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::net::Ipv4Addr;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{info, warn};
 
 use nextmini_messages::{
     FlowLen, FlowSpec, FlowTransport, NodeSpec, OperatingMode, Protocol, SchedulingDiscipline,
-    SplitTcp, config_diagnostic,
+    SplitTcp, config_diagnostic, first_client,
 };
 
 use crate::route_ser::deserialize_route_edges;
+use crate::tailnet::entry::Network;
 use crate::topology::{FatTreeConfig, FullMeshConfig, RingConfig, TorusConfig};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -323,6 +324,7 @@ pub fn get_config(filename: &str) -> Result<Config> {
             config.transfer_port
         );
     }
+    check_entry(&config).map_err(|error| anyhow!("{filename}: {error}"))?;
     info!(
         filename,
         routes = config.routes.len(),
@@ -331,7 +333,84 @@ pub fn get_config(filename: &str) -> Result<Config> {
     Ok(config)
 }
 
+/// Nodes and Tailscale clients share one subnet, and only encrypted links know who sends.
+fn check_entry(config: &Config) -> Result<()> {
+    let Some(tailnet) = &config.tailnet else {
+        return Ok(());
+    };
+    ensure!(
+        tailnet.entry.is_some() == tailnet.entry_user.is_some(),
+        "Set tailnet.entry and tailnet.entry_user together."
+    );
+    let Some(network) = config.entry() else {
+        return Ok(());
+    };
+    ensure!(
+        tailnet.policy.is_none(),
+        "tailnet.entry does not work with tailnet.policy yet. Remove one of the two."
+    );
+    ensure!(
+        config.protocol == Protocol::WireGuard && config.wireguard_encryption != Some(false),
+        "tailnet.entry works only with encrypted WireGuard links. Set protocol = \"wireguard\"."
+    );
+    ensure!(
+        config.nodes.iter().all(|n| n.split_tcp == SplitTcp::Off),
+        "tailnet.entry does not work with split_tcp = \"proxy\" yet. Remove one of the two."
+    );
+    let first = first_client(config.net_mask);
+    ensure!(
+        config.base_addr & !config.net_mask == Ipv4Addr::UNSPECIFIED,
+        "tailnet.entry needs the first address of the subnet as base_addr."
+    );
+    ensure!(
+        first >= 4,
+        "tailnet.entry needs a net_mask of at most 255.255.255.248, for nodes and clients."
+    );
+    // Tailscale's own addresses for the machines start here.
+    ensure!(
+        !(Ipv4Addr::new(100, 64, 0, 0)..Ipv4Addr::new(100, 96, 0, 0)).contains(&config.base_addr),
+        "tailnet.entry needs a base_addr that is not an address of a machine, such as 100.96.0.0."
+    );
+    let edges = &config.topology.edges;
+    let entry = network.entry as u32;
+    ensure!(
+        edges.is_empty() || edges.iter().any(|&(a, b)| a == entry || b == entry),
+        "tailnet.entry: node {entry} is not in the topology."
+    );
+    let edges = edges
+        .iter()
+        .chain(config.routes.iter().flat_map(|r| &r.route));
+    let numbers = edges.flat_map(|&(a, b)| [a as usize, b as usize]);
+    let nodes = config.nodes.iter().map(|node| node.node_id);
+    let mut numbers = numbers.chain(nodes).chain([network.entry]);
+    if let Some(node) = numbers.find(|node| !(1..first).contains(node)) {
+        bail!(
+            "tailnet.entry gives the numbers from {first} on to clients. Change node {node} to a number from 1 to {}.",
+            first - 1
+        );
+    }
+    Ok(())
+}
+
 impl Config {
+    /// The network that Tailscale clients enter through one node.
+    pub fn entry(&self) -> Option<Network> {
+        let tailnet = self.tailnet.as_ref()?;
+        let (entry, user) = tailnet.entry.zip(tailnet.entry_user.clone())?;
+        let ends = self.topology.edges.iter().flat_map(|&(a, b)| [a, b]);
+        let mut others: Vec<_> = ends.map(|node| node as usize).collect();
+        others.sort_unstable();
+        others.dedup();
+        others.retain(|node| *node != entry);
+        Some(Network {
+            entry,
+            user,
+            base_addr: self.base_addr,
+            net_mask: self.net_mask,
+            others,
+        })
+    }
+
     /// Beside WireGuard links, only transfers and split TCP use QUIC.
     pub fn uses_quic(&self) -> bool {
         match self.protocol {
@@ -459,6 +538,94 @@ mod tests {
             error.contains("nextmini-removed-") && error.ends_with(reason),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_entry_needs_encrypted_wireguard_links_a_user_and_node_numbers_in_the_lower_half() {
+        let load = |top: &str, tailnet: &str, rest: &str| {
+            let protocol = if top.contains("protocol") {
+                ""
+            } else {
+                "protocol = 'wireguard'"
+            };
+            let settings = format!(
+                "{protocol}\n{top}\n[tailnet]\nlisten = '127.0.0.1:0'\n\
+                 server_url = 'http://127.0.0.1'\nkey_file = 'tailnet.key'\n{tailnet}\n{rest}"
+            );
+            load("entry", &settings).map_err(|e| e.to_string())
+        };
+        const LINE: &str = "[topology]\nedges = [[1, 2], [2, 3]]";
+        const ENTRY: &str = "entry = 2\nentry_user = 'alice'";
+        for (top, tailnet, rest, reason) in [
+            (
+                "",
+                "entry = 2",
+                LINE,
+                "Set tailnet.entry and tailnet.entry_user together",
+            ),
+            (
+                "",
+                "entry_user = 'alice'",
+                LINE,
+                "Set tailnet.entry and tailnet.entry_user together",
+            ),
+            (
+                "",
+                &format!("{ENTRY}\npolicy = 'x.json'"),
+                LINE,
+                "does not work with tailnet.policy",
+            ),
+            (
+                "wireguard_encryption = false",
+                ENTRY,
+                LINE,
+                "encrypted WireGuard links",
+            ),
+            (
+                "protocol = 'quic'",
+                ENTRY,
+                LINE,
+                "encrypted WireGuard links",
+            ),
+            ("protocol = 'tcp'", ENTRY, LINE, "encrypted WireGuard links"),
+            (
+                "",
+                "entry = 4\nentry_user = 'alice'",
+                LINE,
+                "node 4 is not in the topology",
+            ),
+            (
+                "",
+                ENTRY,
+                "[topology]\nedges = [[1, 2], [2, 32768]]",
+                "node 32768",
+            ),
+            (
+                "",
+                ENTRY,
+                &format!("{LINE}\n[[nodes]]\nnode_id = 40000"),
+                "node 40000",
+            ),
+            (
+                "",
+                ENTRY,
+                &format!("{LINE}\n[[nodes]]\nnode_id = 3\nsplit_tcp = 'proxy'"),
+                "split_tcp",
+            ),
+            ("base_addr = '10.0.0.1'", ENTRY, LINE, "base_addr"),
+            ("base_addr = '100.64.0.0'", ENTRY, LINE, "100.96.0.0"),
+            ("net_mask = '255.255.255.252'", ENTRY, LINE, "net_mask"),
+        ] {
+            let error = load(top, tailnet, rest).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        let network = load("base_addr = '100.96.0.0'", ENTRY, LINE)
+            .unwrap()
+            .entry()
+            .unwrap();
+        assert_eq!((network.entry, &*network.user), (2, "alice"));
+        assert_eq!(network.others, [1, 3]);
+        assert!(load("", "", LINE).unwrap().entry().is_none());
     }
 
     #[test]

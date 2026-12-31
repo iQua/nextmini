@@ -277,6 +277,11 @@ impl ControllerToDataplaneReceiver {
                 None => self.set_node_address(remote_node_id, remote_addr).await,
             },
 
+            ControllerToDataplane::SetClients { clients } => match &self.tunnel {
+                Some(tunnel) => tunnel.update(Update::Clients(clients)).await,
+                None => error!("Ignored Tailscale clients, because the links are not WireGuard"),
+            },
+
             ControllerToDataplane::SetLinkRate { node_id, spec } => {
                 info!(
                     "The link rate from node {} to node {} is now set to {} bytes/second, with a bucket size of {} bytes.",
@@ -843,6 +848,7 @@ fn controller_msg_name(msg: &ControllerToDataplane) -> &'static str {
         ControllerToDataplane::StartUp { .. } => "StartUp",
         ControllerToDataplane::AddNode { .. } => "AddNode",
         ControllerToDataplane::AddNodeAddress { .. } => "AddNodeAddress",
+        ControllerToDataplane::SetClients { .. } => "SetClients",
         ControllerToDataplane::SetLinkRate { .. } => "SetLinkRate",
         ControllerToDataplane::InstallRoutes { .. } => "InstallRoutes",
         ControllerToDataplane::AddFlows { .. } => "AddFlows",

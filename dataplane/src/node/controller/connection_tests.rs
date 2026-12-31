@@ -91,7 +91,8 @@ fn startup(max_server_port: u16, quic: Option<nextmini_messages::QuicCertificate
             split_tcp: Default::default(),
         },
         transfer_port: None,
-        wireguard_encryption: true,
+        wireguard_encryption: None,
+        entry: None,
     }
 }
 
@@ -504,17 +505,19 @@ async fn a_silent_controller_gets_a_ping_after_ten_seconds_then_is_replaced() {
 async fn a_changed_startup_setting_is_identified_even_for_an_invalid_new_subnet() {
     let (listener, mut socket, node) = start().await;
     let mut changed = startup(0, None);
-    for (port, encryption, name) in [
-        (1, true, "transfer_port"),
-        (0, false, "wireguard_encryption"),
+    for (port, encryption, through, name) in [
+        (1, None, None, "transfer_port"),
+        (0, Some(false), None, "wireguard_encryption"),
+        (0, Some(true), Some(1), "entry"),
     ] {
         if let Down::StartUp {
             transfer_port,
             wireguard_encryption,
+            entry,
             ..
         } = &mut changed
         {
-            (*transfer_port, *wireguard_encryption) = (Some(port), encryption);
+            (*transfer_port, *wireguard_encryption, *entry) = (Some(port), encryption, through);
         }
         assert_eq!(
             super::connection::changed_setting(&node.config, &changed),

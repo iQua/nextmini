@@ -123,8 +123,11 @@ class Nextmini(Control):
     used_key_error = "Invalid or expired auth key"
     db = None
     tailnet_settings = ""
+    port = 0
+    network_settings = ""
+    arguments = ()
 
-    def start(self, relay):
+    def configure(self, relay):
         if self.db is None:
             self.db = Postgres(self.host)
         path = self.host.lab.path
@@ -134,7 +137,8 @@ class Nextmini(Control):
         }
         region = {"RegionID": 999, "RegionCode": "lab", "RegionName": "Testbed", "Nodes": [node]}
         (path / "relays.json").write_text(json.dumps({"Regions": {"999": region}}))
-        (path / "config.toml").write_text(f"""port = 0
+        (path / "config.toml").write_text(f"""port = {self.port}
+{self.network_settings}
 {self.db.config}
 [tailnet]
 listen = "{self.endpoint.ip}:{self.endpoint.port}"
@@ -145,7 +149,10 @@ tls_key = "tls.key"
 relays = "relays.json"
 {self.tailnet_settings}
 """)
-        self.server = self.host.start("controller", "controller", NEXTMINI_TEST_SHORT_EPHEMERAL="1")
+
+    def start(self, relay):
+        self.configure(relay)
+        self.server = self.host.start("controller", "controller", *self.arguments, NEXTMINI_TEST_SHORT_EPHEMERAL="1")
         self.server.wait_for(
             lambda: "Listening for Tailscale clients" in self.server.logs(), "tailnet listener"
         )
