@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="784" height="284" viewBox="0 0 784 284">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<text x="112.00" y="23.55" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">A copy for each</text>
+<path d="M 112.00 76.00 L 32.00 216.00" fill="none" stroke="#5f6367" stroke-width="1.00" stroke-dasharray="7 6"/>
+<path d="M 112.00 76.00 L 192.00 216.00" fill="none" stroke="#5f6367" stroke-width="1.00" stroke-dasharray="7 6"/>
+<path d="M 32.00 216.00 L 192.00 216.00" fill="none" stroke="#5f6367" stroke-width="1.00" stroke-dasharray="7 6"/>
+<path d="M 96.12 103.78 L 51.85 181.27" fill="none" stroke="#3b6fb6" stroke-width="4.00"/><path d="M 47.88 188.22 L 50.70 167.95 L 63.90 175.49 Z" fill="#3b6fb6" stroke="none"/>
+<text x="44.00" y="145.60" font-size="16.00" fill="#3b6fb6" text-anchor="middle" dominant-baseline="alphabetic">800</text>
+<path d="M 127.88 103.78 L 172.15 181.27" fill="none" stroke="#d9880f" stroke-width="4.00"/><path d="M 176.12 188.22 L 160.10 175.49 L 173.30 167.95 Z" fill="#d9880f" stroke="none"/>
+<text x="180.00" y="145.60" font-size="16.00" fill="#d9880f" text-anchor="middle" dominant-baseline="alphabetic">400</text>
+<ellipse cx="112.00" cy="76.00" rx="26.00" ry="26.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="112.00" y="83.00" font-size="20.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">1</text>
+<ellipse cx="32.00" cy="216.00" rx="26.00" ry="26.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="32.00" y="223.00" font-size="20.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">2</text>
+<ellipse cx="192.00" cy="216.00" rx="26.00" ry="26.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="192.00" y="223.00" font-size="20.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">3</text>
+<text x="112.00" y="273.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">both get 400 Mbit/s</text>
+<text x="392.00" y="23.55" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Over node 2</text>
+<path d="M 392.00 76.00 L 312.00 216.00" fill="none" stroke="#5f6367" stroke-width="1.00" stroke-dasharray="7 6"/>
+<path d="M 392.00 76.00 L 472.00 216.00" fill="none" stroke="#5f6367" stroke-width="1.00" stroke-dasharray="7 6"/>
+<path d="M 312.00 216.00 L 472.00 216.00" fill="none" stroke="#5f6367" stroke-width="1.00" stroke-dasharray="7 6"/>
+<path d="M 376.12 103.78 L 331.85 181.27" fill="none" stroke="#3b6fb6" stroke-width="4.00"/><path d="M 327.88 188.22 L 330.70 167.95 L 343.90 175.49 Z" fill="#3b6fb6" stroke="none"/>
+<text x="324.00" y="145.60" font-size="16.00" fill="#3b6fb6" text-anchor="middle" dominant-baseline="alphabetic">800</text>
+<path d="M 344.00 216.00 L 432.00 216.00" fill="none" stroke="#3b6fb6" stroke-width="4.00"/><path d="M 440.00 216.00 L 421.00 223.60 L 421.00 208.40 Z" fill="#3b6fb6" stroke="none"/>
+<text x="392.00" y="241.60" font-size="16.00" fill="#3b6fb6" text-anchor="middle" dominant-baseline="alphabetic">800</text>
+<ellipse cx="392.00" cy="76.00" rx="26.00" ry="26.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="392.00" y="83.00" font-size="20.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">1</text>
+<ellipse cx="312.00" cy="216.00" rx="26.00" ry="26.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="312.00" y="223.00" font-size="20.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">2</text>
+<ellipse cx="472.00" cy="216.00" rx="26.00" ry="26.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="472.00" y="223.00" font-size="20.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">3</text>
+<text x="392.00" y="273.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">both get 800 Mbit/s</text>
+<text x="672.00" y="23.55" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Over node 3</text>
+<path d="M 672.00 76.00 L 592.00 216.00" fill="none" stroke="#5f6367" stroke-width="1.00" stroke-dasharray="7 6"/>
+<path d="M 672.00 76.00 L 752.00 216.00" fill="none" stroke="#5f6367" stroke-width="1.00" stroke-dasharray="7 6"/>
+<path d="M 592.00 216.00 L 752.00 216.00" fill="none" stroke="#5f6367" stroke-width="1.00" stroke-dasharray="7 6"/>
+<path d="M 687.88 103.78 L 732.15 181.27" fill="none" stroke="#d9880f" stroke-width="4.00"/><path d="M 736.12 188.22 L 720.10 175.49 L 733.30 167.95 Z" fill="#d9880f" stroke="none"/>
+<text x="740.00" y="145.60" font-size="16.00" fill="#d9880f" text-anchor="middle" dominant-baseline="alphabetic">400</text>
+<path d="M 720.00 216.00 L 632.00 216.00" fill="none" stroke="#3b6fb6" stroke-width="4.00"/><path d="M 624.00 216.00 L 643.00 208.40 L 643.00 223.60 Z" fill="#3b6fb6" stroke="none"/>
+<text x="672.00" y="241.60" font-size="16.00" fill="#3b6fb6" text-anchor="middle" dominant-baseline="alphabetic">800</text>
+<ellipse cx="672.00" cy="76.00" rx="26.00" ry="26.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="672.00" y="83.00" font-size="20.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">1</text>
+<ellipse cx="592.00" cy="216.00" rx="26.00" ry="26.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="592.00" y="223.00" font-size="20.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">2</text>
+<ellipse cx="752.00" cy="216.00" rx="26.00" ry="26.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="752.00" y="223.00" font-size="20.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">3</text>
+<text x="672.00" y="273.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">both get 400 Mbit/s</text>
+</g></svg>
