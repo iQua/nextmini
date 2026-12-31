@@ -12,13 +12,13 @@ protocol = "quic"
 scheduler_type = "fifo"
 ```
 
-The link protocol defaults to `tcp`. Use `udp` for datagrams, `wireguard` for [encrypted datagrams](#wireguard-links) or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
+The link protocol defaults to `tcp`. Use `udp` for datagrams, `wireguard` for [datagrams that are encrypted by default](#wireguard-links) or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
 
 [Max mode](/docs/design/dataplane#max-mode) and SOCKS5 for external clients and servers require `tcp`. With `quic` or `wireguard`, [split TCP](/docs/design/dataplane#split-tcp) offers a local SOCKS5 proxy for connections to nodes' virtual IPv4 addresses. Enable it with [`split_tcp = "proxy"`](/docs/config/controller#node-specifications). Each hop uses a separate QUIC connection on UDP `max_server_port` for these streams.
 
 ## WireGuard links
 
-With `protocol = "wireguard"`, nodes exchange ordinary traffic in encrypted [WireGuard](https://www.wireguard.com/protocol/) messages. The two end nodes of a flow share the encryption keys. This also holds over several hops: a relay forwards messages that it cannot read or change.
+With `protocol = "wireguard"`, nodes exchange ordinary traffic in encrypted [WireGuard](https://www.wireguard.com/protocol/) messages, unless you [turn encryption off for an experiment](#wireguard-links-without-encryption). The two end nodes of a flow share the encryption keys. This also holds over several hops: a relay forwards messages that it cannot read or change.
 
 ```toml
 protocol = "wireguard"
@@ -41,6 +41,16 @@ Limits:
 - A packet that arrives more than 8,000 packets behind the newest one of the same two nodes is lost. Use paths of similar delay between two nodes.
 - After 90 seconds without an answer from a neighbor, a node drops the packets for it and tries again after 30 seconds.
 
+### WireGuard links without encryption
+
+Set `wireguard_encryption = false` beside `protocol = "wireguard"` on the controller to see the packets in a capture, or to measure what encryption costs. The same packets then travel over the same UDP links, queues and routes, each behind the [28-byte header](/docs/design/dataplane#link-records) and readable.
+
+**Anyone on the way can read, change and forge these packets.** Use this only for experiments on a trusted network. The controller and every node log a warning when they start. Transfers and split TCP beside the links stay encrypted between neighbors.
+
+- The setting holds for the whole network. Restart the controller and all nodes to change it. Nodes with different settings drop each other's messages and log it. A node never falls back to the other mode.
+- A node takes packets only from the address and port that the controller gave for a neighbor. `private_network_port` and `public_network_port` must therefore be equal, and NAT between neighbors must not change the address or the port.
+- The network below must carry 56 bytes more than the MTU, also behind a relay. Relays report the exact flow and size of each packet. With `wrr`, relays still give all flows the same weight, as on QUIC links.
+
 ### Transfers and split TCP beside WireGuard
 
 [Lossless transfers](/docs/config/lossless) and [split TCP](/docs/design/dataplane#split-tcp) don't travel in WireGuard messages. They use separate QUIC connections between neighbors, as on QUIC links. Both are off by default.
@@ -54,7 +64,7 @@ node_id = 1
 split_tcp = "proxy"   # split TCP, on max_server_port (8081 by default)
 ```
 
-**Relays can read this data.** QUIC encrypts it on each hop, but every relay on the path decrypts it and could change it. Only ordinary traffic is hidden from relays. Encrypt the data yourself if a relay must not see it.
+**Relays can read this data.** QUIC encrypts it on each hop, but every relay on the path decrypts it and could change it. Only ordinary traffic is hidden from relays, and only with encryption on. Encrypt the data yourself if a relay must not see it.
 
 - Every node listens on UDP `transfer_port`, and with split TCP also on UDP `max_server_port`. Neighbors must reach each other there. A port that is off opens no socket.
 - A node dials a neighbor when the first transfer or split TCP flow needs it, and then keeps the connection.
@@ -86,6 +96,6 @@ The dialer checks the next hop's number. On packet links, both peers also compar
 
 All invited nodes trust each other. An invite does not bind a node to a number. The controller refuses a second registration while the first is connected. A disconnect frees the number without revoking the certificate. Certificates are valid from 1970 to 4096 without renewal. If a credential leaks, replace the signer, distribute a new invite if enabled and restart all nodes.
 
-TCP, UDP and max mode have no link encryption or peer authentication. Protect the SOCKS5 ports and PostgreSQL separately.
+TCP, UDP, max mode and WireGuard links with `wireguard_encryption = false` have no link encryption or peer authentication. Protect the SOCKS5 ports and PostgreSQL separately.
 
 If a connection fails, check the dataplane logs for the peer address and TLS error. The client makes up to ten attempts for an ordinary link. For split TCP it tries once. A new flow can try again after a failed dial.

@@ -11,7 +11,7 @@ Transport protocol for inter-node communication.
 |-------|-------------|
 | `tcp` | TCP transport (default). |
 | `udp` | UDP transport. |
-| `wireguard` | Encrypted [WireGuard](/docs/config/transport#wireguard-links) transport. |
+| `wireguard` | [WireGuard](/docs/config/transport#wireguard-links) transport, encrypted unless `wireguard_encryption = false`. |
 | `quic` | QUIC transport with configurable congestion control. |
 
 ## FlowTransport

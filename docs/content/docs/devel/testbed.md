@@ -32,7 +32,7 @@ can cause Cargo to reuse stale binaries.
 TESTBED_NAME=nextmini-testbed-second ./testbed/run e2e
 ```
 
-The Nextmini tests run TCP, UDP, WireGuard and QUIC links and max mode between two nodes
+The Nextmini tests run TCP, UDP, QUIC and WireGuard links, the last also without encryption, and max mode between two nodes
 and across a three-node chain. Firewall rules prevent the chain endpoints from bypassing
 the middle node. The tests use real TUN interfaces, a private Postgres cluster
 and a controller. They check ping, UDP, single and parallel TCP checksums,
