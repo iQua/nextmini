@@ -11,7 +11,7 @@ The controller and two nodes run on three Linux machines. The nodes connect over
 - Free ports: TCP 3000 on the controller machine for the two nodes, and TCP 8080 on each node for the other node. Open them in your firewall for these machines only. PostgreSQL listens on the controller machine's loopback interface.
 - Use test machines and a trusted network, because the TCP links between the nodes aren't encrypted.
 
-TIME
+The first build took 3 to 4 minutes on each machine. The steps after it take a few minutes in all.
 
 Run `ip -4 addr` on each machine and write down its address and the name of its interface. The commands below use these addresses. Replace them with yours wherever they appear:
 
