@@ -32,7 +32,7 @@ pub(super) struct FifoReserve {
 
 impl FifoReserve {
     pub(super) fn for_config(config: &LocalConfig) -> (usize, Option<Self>) {
-        let capacity = config.queue_capacity;
+        let capacity = config.queue_capacity();
         if capacity == 0
             || config.channel_backpressure
             || !matches!(config.scheduler_type, SchedulingDiscipline::Fifo)
@@ -374,7 +374,7 @@ mod tests {
         use crate::node::scheduler::fifo::FifoQueue;
 
         let (slots, reserve) = FifoReserve::for_config(&LocalConfig {
-            queue_capacity: capacity,
+            queue_capacity: Some(capacity),
             ..LocalConfig::default()
         });
         let mut reader = SchedulerReader::new(
@@ -452,7 +452,7 @@ mod tests {
                 ..LocalConfig::default()
             };
             let (slots, reserve) = FifoReserve::for_config(&config);
-            assert_eq!(slots, config.queue_capacity);
+            assert_eq!(slots, config.queue_capacity());
             assert!(reserve.is_none());
         }
     }

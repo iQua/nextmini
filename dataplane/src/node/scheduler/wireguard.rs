@@ -35,7 +35,7 @@ struct Queue {
 impl Queue {
     fn new(config: &LocalConfig) -> Self {
         // Even an otherwise unlimited scheduler must bound an unreachable peer.
-        let capacity = match config.queue_capacity {
+        let capacity = match config.queue_capacity() {
             0 => config.channel_capacity.max(1),
             n => n,
         };
@@ -264,7 +264,7 @@ async fn schedule(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nextmini_messages::TokenBucketSpec;
+    use nextmini_messages::{Protocol, TokenBucketSpec};
     use tokio::time::{Duration, Instant, timeout};
 
     fn packet(flow: FlowId) -> Packet {
@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn fifo_reserves_eight_slots_per_quiet_flow_with_a_shared_ceiling() {
         let config = LocalConfig {
-            queue_capacity: 8,
+            queue_capacity: Some(8),
             ..Default::default()
         };
         let mut queue = Queue::new(&config);
@@ -300,10 +300,21 @@ mod tests {
     }
 
     #[test]
+    fn default_queue_takes_the_bursts_of_several_senders() {
+        let config = LocalConfig {
+            protocol: Protocol::WireGuard,
+            ..Default::default()
+        };
+        let mut queue = Queue::new(&config);
+        let taken = (0..5000).take_while(|_| queue.push(packet(1))).count();
+        assert_eq!(taken, 4000);
+    }
+
+    #[test]
     fn weighted_rounds_survive_batch_boundaries_and_reclaim_empty_flows() {
         let config = LocalConfig {
             scheduler_type: SchedulingDiscipline::Wrr,
-            queue_capacity: 9,
+            queue_capacity: Some(9),
             ..Default::default()
         };
         let mut queue = Queue::new(&config);
@@ -349,7 +360,7 @@ mod tests {
     #[test]
     fn red_keeps_its_own_limit_without_a_fifo_reserve() {
         let config = LocalConfig {
-            queue_capacity: 10,
+            queue_capacity: Some(10),
             scheduler_drop_strategy: DropStrategy::Red,
             ..Default::default()
         };
@@ -372,7 +383,7 @@ mod tests {
         let mut hops = Hops::default();
         let config = LocalConfig {
             channel_capacity: 2,
-            queue_capacity: 2,
+            queue_capacity: Some(2),
             ..Default::default()
         };
         let mut busy = hops.replace(1, &config).await;

@@ -54,7 +54,7 @@ impl SchedulerHandle {
         let (writer_sender, writer_receiver) = mpsc::unbounded_channel();
         let backpressure = config.channel_backpressure;
 
-        let capacity = config.queue_capacity;
+        let capacity = config.queue_capacity();
         let capacity_unit = CapacityUnit::Packets;
 
         let packet_drop: Box<dyn PacketDrop + Send + Sync> = match config.scheduler_drop_strategy {

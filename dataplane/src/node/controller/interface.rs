@@ -1366,7 +1366,7 @@ mod tests {
             node_id: SOURCE_NODE_ID,
             num_packet_processors: 3,
             channel_capacity: 8,
-            queue_capacity: 8,
+            queue_capacity: Some(8),
             fanout_pending_capacity: Some(1),
             channel_backpressure: true,
             ..Default::default()

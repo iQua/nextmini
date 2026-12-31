@@ -1102,7 +1102,7 @@ mod tests {
         let (alive, address) = listen().await;
         let config = LocalConfig {
             channel_backpressure: true,
-            queue_capacity: 4,
+            queue_capacity: Some(4),
             channel_capacity: 4,
             ..Default::default()
         };
