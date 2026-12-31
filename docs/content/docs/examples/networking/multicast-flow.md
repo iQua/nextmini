@@ -204,7 +204,7 @@ The controller rebuilds the per-node routes from the stored edges. Node `6` rece
 
 ## Check the code
 
-The unit tests of these steps need [Rust](https://rustup.rs) on your machine. In terminal 1:
+The unit tests of these steps need [Rust](https://rustup.rs) and a C compiler on your machine. In terminal 1:
 
 ```bash
 cd ~/nextmini

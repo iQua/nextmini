@@ -37,6 +37,8 @@ Every example page assumes these steps. You need them only once.
 
    The last command prints `Hello from Docker!`. If it reports `permission denied`, add yourself to the `docker` group with `sudo usermod -aG docker "$USER"`, log out and log in again. Members of this group have the rights of root. The scripts of the examples call `docker` without `sudo`.
 
+   On Ubuntu, use Docker's own packages from the link. With the package `docker.io`, the first build of an example can end with `already exists`. The image is there by then, so run the command again.
+
 3. **Get the code** into your home folder.
 
    ```bash
@@ -71,7 +73,7 @@ Every example page assumes these steps. You need them only once.
 
 ### Remove everything
 
-Each page cleans up its containers, networks and databases, but keeps the images for the next run. When you are done with all examples, remove the images and Docker's build cache. The second command clears the cache of your other projects too.
+Each page cleans up its containers, networks and databases, but keeps the images for the next run. When you are done with all examples, remove the images and Docker's build cache. The second command clears the cache of your other projects too. `docker image ls` shows what is left, such as `postgres`, `hello-world` and `namespace-controller`. Remove them with `docker image rm` if nothing else on your machine needs them.
 
 ```bash
 docker image rm $(docker image ls --quiet "nextmini*")

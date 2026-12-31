@@ -58,7 +58,7 @@ Unique checksums: 1
 VERIFICATION PASSED: All receivers got identical data
 ```
 
-The tensor has 1073743450 bytes. The checksum itself changes with each run because the tensor is random.
+The tensor has 1073743450 bytes. The tensor comes from a fixed random seed, so repeating the run with the same image gives the same checksum. Another PyTorch version or processor may give another one.
 
 ## Repeat it or change it
 
