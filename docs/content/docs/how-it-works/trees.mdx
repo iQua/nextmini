@@ -1,0 +1,107 @@
+---
+title: "Several trees and coded blocks"
+description: "One source, two receivers, two relays. What a second tree brings, and how a transfer survives a lost relay."
+---
+
+Node 1 has a file of 100 MB, and both node 4 and node 5 need it. Its links to nodes 2 and 3 carry 10 MB per second each. How fast can both receivers have the file?
+
+We ran every case of this page with the five nodes, with a [lossless transfer](/docs/how-it-works/lossless) from a Python program.
+
+## One tree: send once, copy late
+
+The simple way sends the file twice, once to each receiver. If both copies go over node 2, 200 MB have to cross the first link, and that takes 20 seconds.
+
+But the first half of the way is the same for both. So send it once and let node 2 make the copy. The way then has the shape of a **tree**: its root is node 1, it branches at node 2, and nodes 4 and 5 are its leaves.
+
+**100 MB at 10 MB per second take 10 seconds. We measured 10.0.**
+
+Now the first link carries each byte once, no matter how many receivers there are behind node 2.
+
+## Two trees: use the other half
+
+While the first tree works, node 3 and all its links do nothing. A second tree over node 3 can bring the same file to the same receivers.
+
+<Figure
+  name="trees-two"
+  width={677}
+  height={310}
+  alt="Tree 0 leads from node 1 to node 2 and on to nodes 4 and 5. Tree 1 leads from node 1 to node 3 and on to nodes 4 and 5."
+>
+  The two trees don't share a single link. Each one reaches both receivers.
+</Figure>
+
+Not the whole file goes over each tree, only a part. Together, the two first links carry 20 MB per second.
+
+**100 MB at 20 MB per second take 5 seconds. We measured 5.0.**
+
+## Who gets which part?
+
+You could cut the file in half and give each tree one half. That is right only if both trees are equally fast and stay so. Let us make the link to node 3 half as fast, 5 MB per second. Two halves would take 10 seconds, because the slow tree needs 10 seconds for its half. The second tree would have brought nothing.
+
+Nextmini decides later. It cuts each block of the file into small **pieces**, and whenever a tree has room in its queue, it gets the next piece. The fast tree has room more often, so it gets more:
+
+| Tree | Speed of its first link | Pieces it carried |
+| --- | ---: | ---: |
+| 0, over node 2 | 10 MB/s | 8,143 |
+| 1, over node 3 | 5 MB/s | 4,136 |
+
+That is two to one, and nobody had to know the speeds before. The transfer took 6.6 seconds. At 15 MB per second, 6.7 would be the best without the small reserve that a link may send at once.
+
+## Any pieces will do
+
+Now something worse happens. Node 3 fails, and the pieces that were on their way through it are gone. The two receivers may even miss different ones. Asking for each of them by its number would be slow.
+
+**Error correction** makes this simple. From the pieces of a block, the source can compute as many extra pieces as it wants. An extra piece doesn't replace a certain lost piece. It can replace any one.
+
+<Figure
+  name="trees-block"
+  width={812}
+  height={244}
+  alt="A block has four pieces. Pieces 1 and 3 go over tree 0, pieces 2 and 4 over tree 1. Piece 4 is lost. An extra piece over tree 0 takes its place, and node 4 has four pieces again."
+>
+  Count the pieces in node 4. It has four, and that is enough, although one of them is none of the first four.
+</Figure>
+
+It works like this:
+
+1. A block is divided into pieces, 32 by default. The drawing shows four.
+2. The source sends the original pieces first, over all trees.
+3. Then it asks: who is missing how many? A receiver answers with a number for each block, not with a list of pieces.
+4. For each missing piece, the source sends one extra piece over any tree that still reaches the receiver.
+5. A receiver with 32 different pieces of a block computes the block from them. Very rarely 32 are not enough. Then it asks for one more.
+
+One extra piece can help two receivers at once. If node 4 misses piece 4 and node 5 misses piece 2, the same extra piece repairs both.
+
+And if nothing is lost? Then the original pieces are the block, and nothing has to be computed. With two equal trees, the source sent 12,225 pieces in our run, and just one of them was an extra piece.
+
+## A relay fails
+
+We stopped node 3 two seconds after the start, in the middle of the transfer.
+
+| Case | Time | Both receivers have the file |
+| --- | ---: | --- |
+| One tree | 10.0 s | yes |
+| Two equal trees | 5.0 s | yes |
+| Two trees, one half as fast | 6.6 s | yes |
+| Two trees, node 3 fails after 2 s | 7.8 s | yes |
+| One tree, node 2 fails after 2 s | | **no** |
+
+Do the numbers fit? In the first two seconds, both trees carried about 40 MB. The other 60 MB had only tree 0 left and needed 6 seconds. That makes 8, and we measured 7.8. For everything that was lost in node 3, 65 extra pieces of 8 KiB were enough, about half a megabyte.
+
+With a single tree, the same failure ends the transfer. The source reports that nodes 4 and 5 didn't get the file.
+
+## When a second tree doesn't help
+
+- **The trees share the slow link.** If both trees began with the link from node 1 to node 2, they would divide its 10 MB per second, and the transfer would take 10 seconds again.
+- **One receiver is slow on all trees.** The transfer is finished when the last receiver has everything.
+- **The processor is the limit.** Computing extra pieces and putting blocks together costs time. On very fast links, this can cost more than the second tree brings.
+
+There is also a way to use several trees without error correction, called [Cloudcast](/docs/reference/lossless). It gives each tree a fixed share of the blocks. If one tree breaks, the transfer fails for the receivers that needed it.
+
+Where do good trees come from? For five nodes, you can draw them. For larger networks, [chapter 7](/docs/studies) computes them.
+
+## What to remember
+
+- In a tree, each link carries the data once, for any number of receivers.
+- A second tree over other links adds its speed, and each tree gets as many pieces as it can carry.
+- With coded blocks, it doesn't matter which pieces are lost, only how many. A transfer survives a broken tree.

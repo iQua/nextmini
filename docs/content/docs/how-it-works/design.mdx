@@ -1,0 +1,72 @@
+---
+title: "The design at a glance"
+description: "One controller that knows the whole network, and many nodes that carry the packets."
+---
+
+You started five nodes with a file of a few lines. Who read this file? And when a packet went from node 1 to node 4, who told node 2 to pass it on?
+
+Nextmini divides the work between two kinds of programs. One **controller** knows the whole network and decides. Many **nodes** know only their own part, and do the work.
+
+<Figure
+  name="design"
+  width={796}
+  height={484}
+  alt="A description of the network goes to the controller, which keeps it in a database. The controller sends settings, neighbors and routes down to the five nodes and gets ready signals and results back. The packets stay among the nodes."
+>
+  Two worlds that meet at one arrow. Decisions and results cross it, packets never do.
+</Figure>
+
+## What each one knows
+
+Take the route `[1, 2, 4]` from [your own experiment](/docs/own-experiment). The controller knows all of it. A node gets only the step that concerns it:
+
+| Node | What the controller told it about route 1 |
+| ---: | --- |
+| 1 | The route leads from node 1 to node 4. Your next node is 2. |
+| 2 | The route leads from node 1 to node 4. Your next node is 4. |
+| 4 | The route leads from node 1 to node 4. You are the end. |
+| 3, 5 | Nothing. |
+
+A node never has to ask the controller about a packet. It has all it needs in its own memory, and that is why the controller doesn't slow down the traffic. At 8 Gbit/s, node 2 passes on about 700,000 full packets per second. A question for each of them would be far too much.
+
+The database holds what must survive: the nodes, the routes, the flows and the results. You can read it with ordinary SQL, during the run and after it. You can also [change routes there](/docs/how-it-works/controller#you-change-a-row).
+
+## What is inside a node
+
+<Figure
+  name="birds-eye-view"
+  width={920}
+  height={786}
+  alt="The control plane with the controller, PostgreSQL and your algorithms is connected with each node. In the node, the TUN interface, user-space flows and the Python API are connected with the processor tasks, which use network interfaces to reach other nodes."
+>
+  One node and its surroundings. Three doors lead into it: for programs, for flows of the controller and for Python.
+</Figure>
+
+A node is one process. Inside, it consists of many small **tasks**. One reads from the network interface, another writes to a link, others look up routes. The principle is that a task owns its data, and that tasks pass messages to each other. A change of the routes, for example, reaches each processor as a message, and the processor changes its own table.
+
+Packets come in through one of three doors:
+
+- **The TUN interface**, for ordinary programs such as `ping`.
+- **User-space flows**, for traffic that the controller creates. The node then plays the program itself, with its own TCP.
+- **The [Python API](/docs/reference/python-api)**, if your Python program is the node.
+
+Behind these doors, all three take the same way.
+
+## One network inside another
+
+The addresses `10.0.0.1` to `10.0.0.5` exist only in Nextmini's network. To carry packets between two nodes, a link uses the network that is already there. For two containers, that is Docker's network. For two machines, it is the Internet or the cable between them. Such a network on top of another is called an **overlay**.
+
+You can see both in your experiment. Node 1 has two interfaces:
+
+| Interface | Address | Who uses it |
+| --- | --- | --- |
+| `utun` | `10.0.0.1` | your programs |
+| `eth0` | an address from Docker | the node, for its links and for the controller |
+
+The overlay is the reason why you can have any shape you like. All five containers could reach each other directly through Docker. That node 1 has no link to node 4 is only your description.
+
+## What to remember
+
+- The controller decides and records. Nodes carry packets, and no packet waits for the controller.
+- Each node knows only its neighbors and its own steps of the routes.
+- Nextmini's network lies on top of a real one. Its shape comes from your description alone.

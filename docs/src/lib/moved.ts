@@ -45,7 +45,7 @@ export const movedPages = new Map([
  * needs a line here only if it is no longer on the page that its old address leads to.
  */
 export const movedHeadings = new Map([
-	['/docs#birds-eye-architecture', '/docs/extend/architecture'],
+	['/docs#birds-eye-architecture', '/docs/how-it-works/design'],
 	['/docs/examples#before-you-start', '/docs/install#before-you-start'],
 	['/docs/examples#when-a-run-doesnt-start', '/docs/install#when-a-run-doesnt-start'],
 	['/docs/examples#remove-everything', '/docs/install#remove-everything'],
