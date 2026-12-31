@@ -8,7 +8,7 @@ export const movedPages = new Map([
 	['design/dataplane', 'extend/node'],
 	['design/multicast-groups', 'extend/multicast-groups'],
 	['design/python-api-design', 'extend/python-module'],
-	['design/routes_example', 'network/custom-routes'],
+	['design/routes_example', 'network/routes'],
 	['design/walkthrough', 'extend/code-tour'],
 	['config', 'reference'],
 	['config/controller', 'reference/controller'],
@@ -25,7 +25,7 @@ export const movedPages = new Map([
 	['examples/local/smoltcp-test', 'traffic/weighted-flows'],
 	['examples/local/splice-test', 'links/splice'],
 	['examples/local/curl', 'traffic/curl'],
-	['examples/local/routes', 'network/topology-and-routes'],
+	['examples/local/routes', 'network/topologies'],
 	['examples/local/multi-nodes', 'run/many-containers'],
 	['examples/networking/namespace', 'run/namespace-ring'],
 	['examples/networking/ns-flow', 'run/namespace-flows'],
@@ -38,6 +38,8 @@ export const movedPages = new Map([
 	['examples/workloads/lp', 'studies/tree-program'],
 	['namespace-mode', 'run/namespace-mode'],
 	['python-api', 'reference/python-api'],
+	['network/topology-and-routes', 'network/topologies'],
+	['network/custom-routes', 'network/routes'],
 ]);
 
 /**
@@ -49,4 +51,5 @@ export const movedHeadings = new Map([
 	['/docs/examples#before-you-start', '/docs/install#before-you-start'],
 	['/docs/examples#when-a-run-doesnt-start', '/docs/install#when-a-run-doesnt-start'],
 	['/docs/examples#remove-everything', '/docs/install#remove-everything'],
+	['/docs/network/topologies#define-the-routes', '/docs/network/routes'],
 ]);

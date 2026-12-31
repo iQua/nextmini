@@ -30,7 +30,7 @@ Packets never go through the controller. They travel from node to node over TCP,
 ## What you can do [#core-capabilities]
 
 - **Run ordinary programs** over the network, from `ping` to the [training of a neural network](/docs/traffic/pytorch).
-- **Choose the way.** Give two nodes [several routes](/docs/network/topology-and-routes#define-the-routes), let every TCP connection take one of them, and change the routes while the network runs.
+- **Choose the way.** Give two nodes [several routes](/docs/network/routes#two-ways-for-one-pair), let every TCP connection take one of them, and change the routes while the network runs.
 - **Limit and share links.** Set a rate for each link and [weights for the flows](/docs/traffic/weighted-flows) on it.
 - **Create traffic of an exact size.** The controller [starts flows](/docs/traffic/flows) and records when the last byte was confirmed.
 - **Send to many receivers at once**, over [one tree or several](/docs/traffic/multicast-file), without loss, with error correction if you want it.
