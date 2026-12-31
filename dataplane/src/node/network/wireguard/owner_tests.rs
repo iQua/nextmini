@@ -1,0 +1,395 @@
+//! Whole nodes without a controller: processors, sockets on loopback, and a tap between them.
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+
+use gotatun_packet::Packet;
+use nextmini_messages::{DataplaneToController, RouteForwardingMode, RoutingTableEntry};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Duration, timeout};
+use tokio_util::task::AbortOnDropHandle;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use super::owner::{Update, bind, start};
+use crate::node::controller::{
+    interface::ControllerInterfaceHandle, reporter::ControllerReporterHandle,
+};
+use crate::node::local::interface::{LocalInterfaceHandle, LocalInterfaceMessage};
+use crate::node::{
+    NodeId, config::LocalConfig, packet, processor::ProcessorHandle, route::RoutingTable,
+};
+
+const TEXT: &[u8] = b"nobody between the two ends reads this";
+
+fn address(id: NodeId) -> Ipv4Addr {
+    Ipv4Addr::new(10, 0, 0, id as u8)
+}
+
+fn text(from: NodeId, to: NodeId, bytes: &[u8]) -> packet::Packet {
+    packet::Packet::build_ipv4_tcp_packet(address(from), 4000, address(to), 5000, bytes)
+}
+
+struct Node {
+    id: NodeId,
+    key: [u8; 32],
+    socket: SocketAddr,
+    updates: mpsc::Sender<Update>,
+    processors: ProcessorHandle,
+    delivered: mpsc::Receiver<LocalInterfaceMessage>,
+    reports: mpsc::UnboundedReceiver<DataplaneToController>,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl Node {
+    async fn new(id: NodeId, routes: &[RoutingTableEntry]) -> Self {
+        let config = LocalConfig {
+            node_id: id,
+            local_address: address(id),
+            user_space_address: Ipv4Addr::new(192, 168, 0, id as u8),
+            mtu: Some(1280),
+            num_packet_processors: 1,
+            public_network_port: "0".into(),
+            private_network_port: "0".into(),
+            ..Default::default()
+        };
+        let secret = StaticSecret::random();
+        let key = PublicKey::from(&secret).to_bytes();
+        let udp = bind(&config).unwrap();
+        let [socket] = &udp[..] else { panic!() };
+        let socket = (Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port()).into();
+        let processors = ProcessorHandle::new(config.clone());
+        let (writer, delivered) = LocalInterfaceHandle::test_writer();
+        processors.connect_local_interface(writer);
+        let (controller, reports) = ControllerInterfaceHandle::test_handle();
+        let reporter = ControllerReporterHandle::new(controller, 1);
+        let (updates, _task) = start(config, secret, udp, processors.clone(), reporter).unwrap();
+        processors.update_routing_table(routes.to_vec()).await;
+        let (done, installed) = oneshot::channel();
+        let update = Update::Routes(routes.to_vec(), done);
+        updates.send(update).await.ok().unwrap();
+        installed.await.unwrap();
+        processors.sync_workers().await;
+        Self {
+            id,
+            key,
+            socket,
+            updates,
+            processors,
+            delivered,
+            reports,
+            _task,
+        }
+    }
+
+    async fn know(&self, id: NodeId, key: [u8; 32], neighbour: Option<SocketAddr>) {
+        let allowed = vec![address(id), Ipv4Addr::new(192, 168, 0, id as u8)];
+        let update = Update::Peer {
+            id,
+            key,
+            allowed,
+            neighbour,
+        };
+        self.updates.send(update).await.ok().unwrap();
+        // A route update is confirmed, and updates keep their order.
+        self.settle().await;
+    }
+
+    /// Waits until the owner and the processors have taken all earlier updates.
+    async fn settle(&self) {
+        while self.updates.capacity() < self.updates.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        self.processors.sync_workers().await;
+    }
+
+    async fn send(&mut self, packet: packet::Packet) {
+        self.processors.process_input(packet).await;
+    }
+
+    async fn next(&mut self) -> Vec<u8> {
+        let wait = async {
+            loop {
+                match self.delivered.recv().await.unwrap() {
+                    LocalInterfaceMessage::WritePacket(p) => return p.bytes().to_vec(),
+                    LocalInterfaceMessage::WriteRun(Some(run)) => {
+                        return run.into_packets().next().unwrap().bytes().to_vec();
+                    }
+                    LocalInterfaceMessage::WriteRun(None) => {}
+                }
+            }
+        };
+        timeout(Duration::from_secs(5), wait).await.expect("lost")
+    }
+
+    /// The next hop, bytes and lower half of the flow ID of the first metric.
+    async fn metric(&mut self) -> (NodeId, u64, u64) {
+        let wait = async {
+            loop {
+                if let DataplaneToController::Metrics { metrics } =
+                    self.reports.recv().await.unwrap()
+                {
+                    assert_eq!(metrics.len(), 1);
+                    let m = &metrics[0];
+                    assert_eq!(m.local_node_id, self.id);
+                    let ports = u128::from_be_bytes(m.flow_id) as u64;
+                    return (m.remote_node_id, m.bytes, ports);
+                }
+            }
+        };
+        timeout(Duration::from_secs(5), wait).await.unwrap()
+    }
+}
+
+/// Copies the messages between two nodes, and says what each of them must dial.
+struct Tap {
+    ends: [SocketAddr; 2],
+    seen: mpsc::UnboundedReceiver<Vec<u8>>,
+    right: Arc<tokio::net::UdpSocket>,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl Tap {
+    async fn new(a: SocketAddr, b: SocketAddr) -> Self {
+        let left = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let right = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let ends = [left.local_addr().unwrap(), right.local_addr().unwrap()];
+        let (copy, seen) = mpsc::unbounded_channel();
+        let wire = right.clone();
+        let task = async move {
+            let (mut x, mut y) = ([0; 2048], [0; 2048]);
+            loop {
+                let (bytes, out, to) = tokio::select! {
+                    n = left.recv(&mut x) => (&x[..n.unwrap()], &*wire, b),
+                    n = wire.recv(&mut y) => (&y[..n.unwrap()], &left, a),
+                };
+                let _ = copy.send(bytes.to_vec());
+                out.send_to(bytes, to).await.unwrap();
+            }
+        };
+        let _task = AbortOnDropHandle::new(tokio::spawn(task));
+        Self {
+            ends,
+            seen,
+            right,
+            _task,
+        }
+    }
+
+    async fn link(a: &Node, b: &Node) -> Self {
+        let tap = Self::new(a.socket, b.socket).await;
+        a.know(b.id, b.key, Some(tap.ends[0])).await;
+        b.know(a.id, a.key, Some(tap.ends[1])).await;
+        tap
+    }
+
+    fn take(&mut self) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| self.seen.try_recv().ok()).collect()
+    }
+}
+
+fn path(route_id: usize, ends: [NodeId; 2], next: NodeId) -> RoutingTableEntry {
+    RoutingTableEntry {
+        route_id,
+        next_hops: vec![next],
+        src_node_id: ends[0],
+        dst_node_id: ends[1],
+        forward_mode: RouteForwardingMode::Unicast,
+    }
+}
+
+fn direct(node: NodeId) -> Vec<RoutingTableEntry> {
+    let ways = [[1, 2], [2, 1], [1, 3], [3, 1]];
+    let ways = ways.into_iter().enumerate();
+    ways.filter(|(_, ends)| ends.contains(&node))
+        .map(|(i, ends)| path(i + 1, ends, ends[1]))
+        .collect()
+}
+
+fn hides_the_text(messages: &[Vec<u8>]) -> bool {
+    messages
+        .iter()
+        .all(|m| !m.windows(TEXT.len()).any(|w| w == TEXT))
+}
+
+#[tokio::test]
+async fn two_nodes_exchange_packets_up_to_the_mtu_that_the_wire_does_not_show() {
+    let mut a = Node::new(1, &direct(1)).await;
+    let mut b = Node::new(2, &direct(2)).await;
+    let mut tap = Tap::link(&a, &b).await;
+    a.send(text(1, 2, TEXT)).await;
+    assert_eq!(b.next().await, text(1, 2, TEXT).bytes());
+    b.send(text(2, 1, TEXT)).await;
+    assert_eq!(a.next().await, text(2, 1, TEXT).bytes());
+    let sent = text(1, 2, TEXT);
+    assert_eq!(a.metric().await, (2, 78, sent.flow_id as u64));
+
+    let messages = tap.take();
+    assert!(messages.iter().any(|m| m.len() == 80 + 32) && hides_the_text(&messages));
+    assert!(messages.iter().all(|m| m[0] < 5));
+
+    a.send(text(1, 2, &[1; 1241])).await;
+    a.send(text(1, 2, &[2; 1240])).await;
+    assert_eq!(b.next().await, text(1, 2, &[2; 1240]).bytes());
+    let longest = tap.take().iter().map(Vec::len).max();
+    assert_eq!(longest, Some(1280 + 32));
+}
+
+fn chain(node: NodeId) -> Vec<RoutingTableEntry> {
+    let next = |to: NodeId| {
+        if to > node {
+            node + 1
+        } else {
+            to.max(node - 1)
+        }
+    };
+    let hop = |to| if to == node { node } else { next(to) };
+    vec![path(7, [1, 3], hop(3)), path(8, [3, 1], hop(1))]
+}
+
+#[tokio::test]
+async fn a_relay_forwards_packets_that_it_cannot_read() {
+    let mut nodes = Vec::new();
+    for id in 1..=3 {
+        nodes.push(Node::new(id, &chain(id)).await);
+    }
+    let [mut a, mut relay, mut b] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    a.know(3, b.key, None).await;
+    b.know(1, a.key, None).await;
+    let mut first = Tap::link(&a, &relay).await;
+    let mut second = Tap::link(&relay, &b).await;
+    a.send(text(1, 3, TEXT)).await;
+    assert_eq!(b.next().await, text(1, 3, TEXT).bytes());
+    b.send(text(3, 1, TEXT)).await;
+    assert_eq!(a.next().await, text(3, 1, TEXT).bytes());
+
+    // The source knows the packet. The relay sees its padded length and no ports.
+    assert_eq!(a.metric().await, (2, 78, text(1, 3, TEXT).flow_id as u64));
+    assert_eq!(b.metric().await, (2, 78, text(3, 1, TEXT).flow_id as u64));
+    let DataplaneToController::Metrics { mut metrics } = relay.reports.recv().await.unwrap() else {
+        panic!()
+    };
+    metrics.sort_by_key(|m| m.remote_node_id);
+    let seen: Vec<_> = metrics
+        .iter()
+        .map(|m| (m.remote_node_id, m.bytes, m.flow_id))
+        .collect();
+    let flow = |src, dst| packet::Packet::lossless_flow_id(address(src), address(dst), 0);
+    let [back, there] = [flow(3, 1), flow(1, 3)].map(u128::to_be_bytes);
+    assert_eq!(seen, [(1, 80, back), (3, 80, there)]);
+    assert!(relay.delivered.try_recv().is_err());
+
+    let messages = [first.take(), second.take()].concat();
+    let sealed = |m: &&Vec<u8>| m.len() == 28 + 80 + 32 && m[..4] == [5, 0x40, 0x7a, 0x12];
+    let labels: Vec<_> = messages.iter().filter(sealed).map(|m| &m[20..28]).collect();
+    assert_eq!(labels.len(), 4);
+    // The flow's own number would let a relay test guesses of its addresses and ports.
+    let mut table = RoutingTable::new(a.processors.config().clone());
+    table.install_routes(chain(1));
+    let (open, _) = table
+        .choose_path(text(1, 3, TEXT).flow_id, None, None)
+        .unwrap();
+    assert!(!labels.contains(&&open.label.to_be_bytes()[..]));
+    assert!(hides_the_text(&messages));
+}
+
+#[tokio::test]
+async fn a_restarted_neighbour_replaces_its_old_key_at_the_same_address() {
+    let mut a = Node::new(1, &direct(1)).await;
+    let old = Node::new(2, &direct(2)).await;
+    let tap = Tap::link(&a, &old).await;
+    let mut new = Node::new(2, &direct(2)).await;
+    let moved = Tap::new(a.socket, new.socket).await;
+    new.know(1, a.key, Some(moved.ends[1])).await;
+    a.know(2, new.key, Some(moved.ends[0])).await;
+    drop((tap, old));
+    a.send(text(1, 2, TEXT)).await;
+    assert_eq!(new.next().await, text(1, 2, TEXT).bytes());
+    // Node 2 left, and its key registered again under a free ID.
+    a.know(3, new.key, Some(moved.ends[0])).await;
+    new.send(text(2, 1, TEXT)).await;
+    a.send(text(1, 2, TEXT)).await;
+    a.settle().await;
+    assert!(a.delivered.try_recv().is_err() && new.delivered.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn unusable_keys_and_a_silent_neighbour_leave_the_other_link_alone() {
+    let mut a = Node::new(1, &direct(1)).await;
+    let mut b = Node::new(3, &direct(3)).await;
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = silent.local_addr().unwrap();
+    let mut low_order = [0; 32];
+    for first in [0, 1] {
+        low_order[0] = first;
+        a.know(2, low_order, Some(to)).await;
+    }
+    a.know(2, a.key, Some(to)).await;
+    silent.set_nonblocking(true).unwrap();
+    assert!(silent.recv(&mut [0; 200]).is_err(), "answered a bad key");
+
+    let key = PublicKey::from(&StaticSecret::random()).to_bytes();
+    a.know(2, key, Some(to)).await;
+    let _tap = Tap::link(&a, &b).await;
+    for _ in 0..5000 {
+        a.send(text(1, 2, TEXT)).await;
+        tokio::task::yield_now().await;
+    }
+    a.send(text(1, 3, TEXT)).await;
+    assert_eq!(b.next().await, text(1, 3, TEXT).bytes());
+}
+
+#[tokio::test]
+async fn relayed_messages_need_a_neighbour_and_an_installed_path_that_ends_here() {
+    use crate::node::header::{Header, WIREGUARD};
+    let mut routes = chain(3);
+    routes.push(path(9, [1, 3], 2)); // Not for this node.
+    let b = Node::new(3, &routes).await;
+    let relay = Node::new(2, &chain(2)).await;
+    let mut tap = Tap::link(&relay, &b).await;
+    let mut a = super::Peers::new(StaticSecret::random(), vec![address(1)], 1280, 100);
+    b.know(1, a.public.to_bytes(), None).await;
+    a.install(3, b.key.into(), None, vec![address(3)]);
+    b.settle().await;
+
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let answers = async |a: &mut super::Peers, tap: &mut Tap, path, hops, neighbour: bool| {
+        a.start_turn();
+        let init: Packet = a
+            .tunnel(3)
+            .format_handshake_initiation(true)
+            .unwrap()
+            .into();
+        let header = Header {
+            kind: WIREGUARD,
+            path,
+            hops,
+            source: 1,
+            destination: 3,
+            label: 0,
+        };
+        let message = [&header.to_bytes()[..], &init].concat();
+        tap.take();
+        if neighbour {
+            // The relay itself would refuse the bad ones, so take its place on the wire.
+            tap.right.send_to(&message, b.socket).await.unwrap();
+        } else {
+            udp.send_to(&message, b.socket).await.unwrap();
+        }
+        // The fence shows that the owner has read the message.
+        udp.send_to(&[9; 9], b.socket).await.unwrap();
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        let answers = tap.take();
+        answers
+            .iter()
+            .any(|m| m.len() == 28 + 92 && m[..2] == [5, 0x40])
+    };
+    assert!(!answers(&mut a, &mut tap, 7, 1, false).await);
+    assert!(!answers(&mut a, &mut tap, 9, 1, true).await);
+    assert!(!answers(&mut a, &mut tap, 6, 1, true).await);
+    assert!(!answers(&mut a, &mut tap, 7, 0, true).await);
+    assert!(answers(&mut a, &mut tap, 7, 1, true).await);
+}

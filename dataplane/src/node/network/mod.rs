@@ -28,4 +28,4 @@ pub mod udp;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod wireguard;
+pub(crate) mod wireguard;

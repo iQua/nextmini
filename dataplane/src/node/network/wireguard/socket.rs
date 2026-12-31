@@ -87,7 +87,7 @@ impl Socket {
             let result = buffers.iter_mut().try_fold(0, |n, b| {
                 b.reserve(MAX);
                 let (_, addr) = self.io.try_recv_buf_from(b)?;
-                deliver(addr, Packet::from_bytes(b.split()));
+                deliver(addr, take(b, usize::MAX, false));
                 Ok::<_, io::Error>(n + 1)
             });
             match result {
@@ -100,11 +100,20 @@ impl Socket {
         Ok(())
     }
 
-    pub async fn send(&self, batch: &[Datagram], done: impl FnMut(bool)) -> io::Result<usize> {
+    pub async fn writable(&self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         self.io.writable().await?.retain_ready();
         #[cfg(not(target_os = "linux"))]
         self.io.writable().await?;
+        Ok(())
+    }
+
+    pub async fn send(
+        &self,
+        batch: &[Datagram],
+        done: impl FnMut(io::Result<()>),
+    ) -> io::Result<usize> {
+        self.writable().await?;
         #[cfg(target_os = "linux")]
         let send = |p: &[Datagram]| self.io.try_io(Interest::WRITABLE, |s| linux::send(s, p));
         #[cfg(not(target_os = "linux"))]
@@ -113,11 +122,22 @@ impl Socket {
     }
 }
 
+/// A slice keeps the whole buffer alive, so a queue of small datagrams needs copies.
+fn take(buffer: &mut BytesMut, size: usize, share: bool) -> Packet {
+    let size = size.min(buffer.len());
+    if share {
+        return Packet::from_bytes(buffer.split_to(size));
+    }
+    let packet = Packet::copy_from(&buffer[..size]);
+    bytes::Buf::advance(buffer, size);
+    packet
+}
+
 /// Return only the consumed prefix. The caller retains blocked work on its own link.
 pub(super) fn flush(
     batch: &[Datagram],
     mut send: impl FnMut(&[Datagram]) -> io::Result<usize>,
-    mut done: impl FnMut(bool),
+    mut done: impl FnMut(io::Result<()>),
 ) -> usize {
     let mut used = 0;
     let mut single = false;
@@ -129,12 +149,12 @@ pub(super) fn flush(
                 single = true;
                 continue;
             }
-            Err(_) | Ok(0) => {
-                done(false);
+            Err(error) => {
+                done(Err(error));
                 used += 1;
             }
             Ok(n) => {
-                (0..n).for_each(|_| done(true));
+                (0..n).for_each(|_| done(Ok(())));
                 used += n;
             }
         }
@@ -214,9 +234,9 @@ mod linux {
             }
             // SAFETY: truncation was rejected, so exactly len bytes are initialized.
             unsafe { buf.set_len(len) }
+            let share = len > MAX / 8;
             while !buf.is_empty() {
-                let packet = Packet::from_bytes(buf.split_to(unit.min(buf.len())));
-                deliver(h.path.remote_address.0.into(), packet);
+                deliver(h.path.remote_address.0.into(), take(buf, unit, share));
             }
         }
         Ok(n)

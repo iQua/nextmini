@@ -13,8 +13,12 @@ use gotatun_packet::{Decoder, Ipv4, Ipv4Decoder, Ipv4Options, Packet, WgKind};
 use tokio::time::Instant;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::node::NodeId;
+use crate::node::header::{Header, WIREGUARD};
+use crate::node::{NodeId, packet::Packet as IpPacket};
 
+mod owner;
+#[cfg(test)]
+mod owner_tests;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -25,6 +29,38 @@ type Endpoint = (usize, SocketAddr);
 /// answers fill its ring of eight and overwrite it. Beyond this many in a row, only data on
 /// the newest session shows that the peer has the keys. Expiry must not clear the count.
 const MAX_UNCONFIRMED: u8 = 4;
+
+/// Header, counter and tag around the encrypted packet of a data message.
+const OVERHEAD: usize = 32;
+
+/// What a packet costs its link. A relay sees only the length of the padded packet, and
+/// handshakes and keepalives are free.
+pub(crate) fn charge(packet: &IpPacket) -> usize {
+    match (packet.envelope.header, packet.bytes()) {
+        (
+            Some(Header {
+                kind: WIREGUARD, ..
+            }),
+            [4, ..],
+        ) => packet.packet_size - OVERHEAD,
+        (
+            Some(Header {
+                kind: WIREGUARD, ..
+            }),
+            _,
+        ) => 0,
+        _ => packet.packet_size,
+    }
+}
+
+/// Whether the type, the zero bytes and the length belong to a WireGuard message.
+fn well_formed(message: &[u8], mtu: usize) -> bool {
+    match (message, message.len()) {
+        ([1, 0, 0, 0, ..], 148) | ([2, 0, 0, 0, ..], 92) | ([3, 0, 0, 0, ..], 64) => true,
+        ([4, 0, 0, 0, ..], n) => (OVERHEAD..=mtu + OVERHEAD).contains(&n),
+        _ => false,
+    }
+}
 
 #[derive(Default)]
 struct Peer {
@@ -37,6 +73,9 @@ struct Peer {
     session: u32,
     confirmed: bool,
     unconfirmed_answers: u8,
+    /// Packets for this node that a relay will carry, each with its next hop. One relay serves
+    /// several nodes, so they cannot wait in its queue until this session is ready.
+    waiting: Vec<(NodeId, IpPacket)>,
 }
 
 impl Peer {
@@ -55,10 +94,12 @@ struct Peers {
     table: IndexTable,
     indices: HashMap<u32, (NodeId, bool)>, // peer, waiting for response
     peers: HashMap<NodeId, Peer>,
+    neighbours: HashMap<Endpoint, NodeId>, // by learned endpoint
     order: VecDeque<NodeId>,
     incoming_budget: u8,
     reply_budget: u8,
     local_budget: u8,
+    expired: usize, // packets that lost their place in `waiting`
 }
 
 impl Peers {
@@ -78,36 +119,87 @@ impl Peers {
             table: IndexTable::from_os_rng(),
             indices: HashMap::new(),
             peers: HashMap::new(),
+            neighbours: HashMap::new(),
             order: VecDeque::new(),
             incoming_budget: 1,
             reply_budget: 1,
             local_budget: 1,
+            expired: 0,
         }
     }
 
+    /// A key of low order would give a secret that everybody knows.
+    fn usable(&self, key: &PublicKey) -> bool {
+        *key != self.public && self.secret.diffie_hellman(key).was_contributory()
+    }
+
+    fn holder(&self, key: &[u8; 32]) -> Option<NodeId> {
+        let mut peers = self.peers.iter();
+        peers.find_map(|(&id, p)| (p.key == *key).then_some(id))
+    }
+
+    fn remove(&mut self, id: NodeId) {
+        self.learn(id, None);
+        let old = self.peers.remove(&id);
+        self.expired += old.map_or(0, |p| p.waiting.len());
+        self.order.retain(|peer| *peer != id);
+        self.indices.retain(|_, (owner, _)| *owner != id);
+    }
+
+    fn learn(&mut self, id: NodeId, endpoint: Option<Endpoint>) {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return;
+        };
+        if peer.learned == endpoint {
+            return;
+        }
+        if let Some(old) = std::mem::replace(&mut peer.learned, endpoint)
+            && self.neighbours.get(&old) == Some(&id)
+        {
+            self.neighbours.remove(&old);
+        }
+        if let Some(new) = endpoint {
+            self.neighbours.insert(new, id);
+        }
+    }
+
+    /// Returns whether the node is new or has restarted.
     fn install(
         &mut self,
         id: NodeId,
         key: PublicKey,
         hint: Option<Endpoint>,
         allowed: Vec<Ipv4Addr>,
-    ) {
+    ) -> bool {
+        let known = self.peers.get(&id);
+        let fresh = known.is_none_or(|p| p.key != *key.as_bytes());
+        if fresh || known.is_some_and(|p| p.hint != hint) {
+            self.learn(id, None);
+        }
         let peer = self.peers.entry(id).or_insert_with(|| {
             self.order.push_back(id);
             Peer::default()
         });
-        if peer.key != *key.as_bytes() {
+        if fresh {
+            self.expired += peer.waiting.len();
             *peer = Peer {
                 key: key.to_bytes(),
                 ..Default::default()
             };
             self.indices.retain(|_, (owner, _)| *owner != id);
         }
-        if peer.hint != hint {
-            peer.learned = None;
-        }
         peer.hint = hint;
         peer.allowed = allowed;
+        fresh
+    }
+
+    fn keep_waiting(&mut self, installed: impl Fn(Header) -> bool) {
+        for peer in self.peers.values_mut() {
+            let before = peer.waiting.len();
+            peer.waiting
+                .retain(|(_, packet)| packet.envelope.header.is_some_and(&installed));
+            self.expired += before - peer.waiting.len();
+        }
     }
 
     fn tunnel(&mut self, id: NodeId) -> &mut Tunn {
@@ -124,22 +216,12 @@ impl Peers {
         })
     }
 
-    /// Call start_turn once, then receive, initiate and tick in that order.
+    /// Call start_turn once, then receive and tick in that order.
     /// If tick deferred work, yield and start a new turn before ticking again.
     fn start_turn(&mut self) {
         self.incoming_budget = 1;
         self.reply_budget = 1;
         self.local_budget = 1;
-    }
-
-    fn initiate(&mut self, id: NodeId) -> Option<Packet> {
-        if self.local_budget == 0 || self.peers.get(&id)?.retry.is_some() {
-            return None;
-        }
-        let packet = self.tunnel(id).format_handshake_initiation(false)?;
-        self.local_budget -= 1;
-        self.indices.insert(packet.sender_idx.get(), (id, true));
-        Some(packet.into())
     }
 
     fn tick(&mut self, mut send: impl FnMut(NodeId, Packet)) -> Instant {
@@ -172,13 +254,14 @@ impl Peers {
                 }
                 Ok(Some(packet)) if p.confirmed => send(id, packet.into()),
                 Err(WireGuardError::ConnectionExpired) => {
-                    p.learned = None;
+                    self.expired += p.waiting.drain(..).count();
                     if p.hint.is_some() {
                         p.retry = Some(now + Duration::from_secs(30));
                         self.tunnel(id).reset();
                     } else {
                         p.tunnel = None;
                     }
+                    self.learn(id, None);
                 }
                 _ => {}
             }
@@ -206,22 +289,14 @@ impl Peers {
         source: Option<NodeId>,
         packet: Packet,
     ) -> Option<(NodeId, TunnResult)> {
-        let kind = *packet.first()?;
-        if packet.get(1..4)? != [0; 3] {
+        if !well_formed(&packet, self.mtu) {
             return None;
         }
-        match (kind, packet.len()) {
-            (1, 148) | (2, 92) => {
-                let (body, tags) = packet.split_at(packet.len() - 32);
-                self.mac
-                    .clone()
-                    .chain_update(body)
-                    .verify_slice(&tags[..16])
-                    .ok()?;
-            }
-            (3, 64) => {}
-            (4, n) if (32..=self.mtu + 32).contains(&n) => {}
-            _ => return None,
+        let kind = packet[0];
+        if matches!(kind, 1 | 2) {
+            let (body, tags) = packet.split_at(packet.len() - 32);
+            let mac = self.mac.clone().chain_update(body);
+            mac.verify_slice(&tags[..16]).ok()?;
         }
         let offset = if kind == 2 { 8 } else { 4 };
         let index = u32::from_le_bytes(*packet[offset..].first_chunk()?);
@@ -237,11 +312,7 @@ impl Peers {
             let key = parse_handshake_anon(&self.secret, &self.public, &init)
                 .ok()?
                 .peer_static_public;
-            let id = self
-                .peers
-                .iter()
-                .find_map(|(&id, p)| (p.key == key).then_some(id))?;
-            (id, init.into_bytes())
+            (self.holder(&key)?, init.into_bytes())
         } else {
             let &(id, pending) = self.indices.get(&index)?;
             if kind == 2 && !pending {
@@ -282,7 +353,7 @@ impl Peers {
                 peer.confirmed |= peer.unconfirmed_answers <= MAX_UNCONFIRMED;
                 peer.retry = None;
                 if source.is_none() {
-                    peer.learned = Some(from);
+                    self.learn(id, Some(from));
                 }
             }
             _ => return None,
@@ -297,7 +368,7 @@ impl Peers {
             let plain: &Ipv4<Ipv4Options> = decoder.decode_ref(&ip[..]).ok()?;
             let len = usize::from(plain.header.total_len.get());
             if ip.len() > len + 15
-                || !peer.allowed.contains(&plain.header.source())
+                || !self.peers[&id].allowed.contains(&plain.header.source())
                 || !self.local.contains(&plain.header.destination())
             {
                 return None;

@@ -1,0 +1,466 @@
+//! The task that owns the node's secret key, its peers, their sessions and the sockets.
+use std::net::{SocketAddr, UdpSocket};
+
+use blake2::Blake2sMac;
+use blake2::digest::{KeyInit, Mac, consts::U16};
+use bytes::{Buf, BytesMut};
+use futures_util::FutureExt;
+use gotatun_noise::TunnResult;
+use gotatun_packet::Packet;
+use nextmini_messages::{FIRST_TREE_PATH, RoutingTableEntry};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep_until};
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{debug, error, info, warn};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use super::{Endpoint, Peer, Peers, charge, socket::Socket, well_formed};
+use crate::node::config::LocalConfig;
+use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
+use crate::node::header::{Header, WIREGUARD};
+use crate::node::network::framing::Drops;
+use crate::node::packet::{Envelope, Packet as IpPacket, PacketBuf};
+use crate::node::processor::ProcessorHandle;
+use crate::node::route::RoutingTable;
+use crate::node::scheduler::wireguard::{Batch, Hops};
+use crate::node::{FlowId, MAX_MTU, NodeId};
+
+/// Messages that a port may hold before its next hops have to wait in their own queues.
+const OUTGOING: usize = 256;
+/// Packets that may wait for the first handshake with a node behind a relay.
+const WAITING: usize = 256;
+
+pub(crate) enum Update {
+    Peer {
+        id: NodeId,
+        key: [u8; 32],
+        allowed: Vec<std::net::Ipv4Addr>,
+        /// Only a neighbour has an address. Relays reach the other nodes.
+        neighbour: Option<SocketAddr>,
+    },
+    Routes(Vec<RoutingTableEntry>, oneshot::Sender<()>),
+}
+
+/// The flow, next hop and bytes that a sent message counts for. Handshakes count for nothing.
+type Account = Option<(FlowId, NodeId, usize)>;
+
+struct Port {
+    socket: Socket,
+    buffers: [BytesMut; 8],
+    received: Vec<(SocketAddr, Packet)>,
+    outgoing: Vec<(SocketAddr, Packet)>,
+    accounts: Vec<Account>, // of the outgoing messages
+}
+
+impl Port {
+    async fn ready(&mut self) {
+        let received = &mut self.received;
+        let deliver = |from, message| received.push((from, message));
+        tokio::select! {
+            result = self.socket.receive(&mut self.buffers, deliver) => if let Err(error) = result {
+                debug!(%error, "Failed to receive WireGuard messages");
+            },
+            _ = self.socket.writable(), if !self.outgoing.is_empty() => {}
+        }
+    }
+
+    /// What the socket cannot take stays here for the next turn.
+    fn flush(&mut self, node_id: NodeId, drops: &mut Drops, sent: &mut Vec<FlowMetric>) {
+        let mut done = 0;
+        while done < self.outgoing.len() {
+            let mut accounts = self.accounts[done..].iter();
+            let result = self.socket.send(&self.outgoing[done..], |result| {
+                let account = accounts.next().copied().flatten();
+                match (result, account) {
+                    (Err(error), _) => {
+                        if let Some(drops) = drops.record_count(1) {
+                            warn!(drops, %error, "Failed to send a WireGuard message. If it is too \
+                                long, lower `mtu` or raise the MTU of the network below");
+                        }
+                    }
+                    (Ok(()), Some((flow_id, hop, bytes))) => match sent.last_mut() {
+                        Some(m) if (m.flow_id, m.remote_node_id) == (flow_id, hop) => {
+                            m.bytes += bytes;
+                        }
+                        _ => sent.push(FlowMetric {
+                            flow_id,
+                            local_node_id: node_id,
+                            remote_node_id: hop,
+                            bytes,
+                        }),
+                    },
+                    (Ok(()), None) => {}
+                }
+            });
+            match result.now_or_never() {
+                Some(Ok(n)) if n > 0 => done += n,
+                _ => break,
+            }
+        }
+        self.outgoing.drain(..done);
+        self.accounts.drain(..done);
+    }
+}
+
+pub(crate) fn bind(config: &LocalConfig) -> Result<Vec<UdpSocket>, String> {
+    let mut ports = vec![&config.public_network_port, &config.private_network_port];
+    ports.dedup();
+    let open = |port: &String| {
+        UdpSocket::bind(format!("0.0.0.0:{port}"))
+            .map_err(|e| format!("cannot open UDP port {port} for WireGuard: {e}"))
+    };
+    ports.into_iter().map(open).collect()
+}
+
+/// The task ends when its handle or the last sender of updates is dropped.
+pub(crate) fn start(
+    config: LocalConfig,
+    secret: StaticSecret,
+    sockets: Vec<UdpSocket>,
+    processors: ProcessorHandle,
+    reporter: ControllerReporterHandle,
+) -> Result<(mpsc::Sender<Update>, AbortOnDropHandle<()>), String> {
+    let (sender, updates) = mpsc::channel(64);
+    let mut ports = Vec::new();
+    for socket in sockets {
+        ports.push(Port {
+            socket: Socket::new(socket).map_err(|e| format!("cannot set up WireGuard: {e}"))?,
+            buffers: Default::default(),
+            received: Vec::new(),
+            outgoing: Vec::new(),
+            accounts: Vec::new(),
+        });
+    }
+    let local = vec![config.local_address, config.user_space_address];
+    let mtu = config.mtu().into();
+    let owner = Owner {
+        peers: Peers::new(secret, local, mtu, 100),
+        routes: RoutingTable::new(config.clone()),
+        // This key never leaves the node, so nobody can guess a flow from its label.
+        labels: Blake2sMac::new_from_slice(StaticSecret::random().as_bytes()).unwrap(),
+        label: (0, 0),
+        hops: Hops::default(),
+        drops: Drops::default(),
+        arrived: Vec::new(),
+        next_tick: Instant::now(),
+        config,
+        ports,
+        updates,
+        processors,
+        reporter,
+    };
+    Ok((sender, AbortOnDropHandle::new(tokio::spawn(owner.run()))))
+}
+
+struct Owner {
+    config: LocalConfig,
+    ports: Vec<Port>,
+    updates: mpsc::Receiver<Update>,
+    peers: Peers,
+    /// Handshakes, answers and keepalives need a route, but no processor sees them.
+    routes: RoutingTable,
+    labels: Blake2sMac<U16>,
+    label: (FlowId, u64), // the latest
+    hops: Hops,
+    drops: Drops,
+    arrived: Vec<IpPacket>,
+    next_tick: Instant,
+    processors: ProcessorHandle,
+    reporter: ControllerReporterHandle,
+}
+
+impl Owner {
+    async fn run(mut self) {
+        loop {
+            self.peers.start_turn();
+            let mut update = None;
+            let mut batch = None;
+            {
+                let ready = eligible(&self.peers, &self.ports);
+                let (first, second) = self.ports.split_first_mut().unwrap();
+                let second = async {
+                    match second.first_mut() {
+                        Some(port) => port.ready().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    next = self.updates.recv() => match next {
+                        Some(next) => update = Some(next),
+                        None => break,
+                    },
+                    Some(next) = self.hops.recv(&ready) => batch = Some(next),
+                    _ = first.ready() => {}
+                    _ = second => {}
+                    _ = sleep_until(self.next_tick) => {}
+                }
+            }
+            if let Some(update) = update {
+                self.update(update).await;
+            }
+            for port in 0..self.ports.len() {
+                let mut received = std::mem::take(&mut self.ports[port].received);
+                for (from, message) in received.drain(..) {
+                    if let Err(reason) = self.accept((port, from), message) {
+                        self.drops.record(reason, None);
+                    }
+                }
+                self.ports[port].received = received;
+            }
+            if !self.arrived.is_empty() {
+                let arrived = std::mem::take(&mut self.arrived);
+                self.processors.process_packets(arrived).await;
+            }
+            for _ in 0..4 {
+                let Some((hop, packets)) = batch.take() else {
+                    break;
+                };
+                self.transmit(hop, packets);
+                let ready = eligible(&self.peers, &self.ports);
+                batch = self.hops.recv(ready).now_or_never().flatten();
+            }
+            if let Some((hop, packets)) = batch {
+                self.transmit(hop, packets);
+            }
+            if self.next_tick <= Instant::now() {
+                let mut messages = Vec::new();
+                self.next_tick = self.peers.tick(|id, message| messages.push((id, message)));
+                for (id, message) in messages {
+                    self.control(id, message);
+                }
+            }
+            let expired = std::mem::take(&mut self.peers.expired);
+            if expired > 0 {
+                self.drops
+                    .add(expired, "no session with the destination", None, None);
+            }
+            let mut sent = Vec::new();
+            for port in &mut self.ports {
+                port.flush(self.config.node_id, &mut self.drops, &mut sent);
+            }
+            self.reporter.send(sent);
+            tokio::task::yield_now().await;
+        }
+        self.hops.shutdown().await;
+    }
+
+    async fn update(&mut self, update: Update) {
+        let (id, key, allowed, neighbour) = match update {
+            Update::Peer {
+                id,
+                key,
+                allowed,
+                neighbour,
+            } => (id, PublicKey::from(key), allowed, neighbour),
+            Update::Routes(routes, done) => {
+                self.routes.install_routes(routes);
+                let routes = &self.routes;
+                self.peers.keep_waiting(|header| routes.installed(header));
+                let _ = done.send(());
+                return;
+            }
+        };
+        if !self.peers.usable(&key) {
+            error!(
+                node_id = id,
+                "Ignored a node with an unusable WireGuard key"
+            );
+            return;
+        }
+        // The controller hands out a free ID again. Its messages must count for one node.
+        if let Some(old) = self.peers.holder(key.as_bytes()).filter(|old| *old != id) {
+            self.peers.remove(old);
+            self.hops.remove(old).await;
+        }
+        let hint = neighbour.map(|address| (0, address));
+        let known = self.peers.peers.get(&id).is_some_and(|p| p.hint.is_some());
+        let fresh = self.peers.install(id, key, hint, allowed);
+        if neighbour.is_none() {
+            self.hops.remove(id).await;
+        } else if fresh || !known {
+            let scheduler = self.hops.replace(id, &self.config).await;
+            if self.processors.add_node(id, scheduler).is_err() {
+                error!(node_id = id, "No packet processor took the WireGuard link");
+            }
+            info!(node_id = id, "Added a WireGuard neighbour");
+            self.next_tick = Instant::now();
+        }
+    }
+
+    /// Anybody can send these bytes. A relay reads only the outer header, and checks that it
+    /// comes from a neighbour. Everything else needs a tag from the peer's session.
+    fn accept(&mut self, from: Endpoint, mut message: Packet) -> Result<(), &'static str> {
+        let mut source = None;
+        if message.first() == Some(&5) {
+            let header = Header::parse(&message)
+                .filter(|h| h.kind == WIREGUARD && h.hops > 0)
+                .filter(|h| (h.path as usize) < FIRST_TREE_PATH)
+                .ok_or("invalid header around a WireGuard message")?;
+            if !self.peers.neighbours.contains_key(&from) {
+                return Err("relayed message from an unknown neighbour");
+            }
+            message.buf_mut().advance(Header::LEN);
+            if !well_formed(&message, MAX_MTU) {
+                return Err("malformed WireGuard message");
+            }
+            if header.destination as NodeId != self.config.node_id {
+                let flow_id = self.routes.sealed_flow_id(header)?;
+                let header = Some(header);
+                let bytes = std::mem::take(message.buf_mut()).freeze();
+                let packet = IpPacket::of_flow(flow_id, Envelope { header }, bytes);
+                self.arrived.push(packet);
+                return Ok(());
+            }
+            if !self.routes.ends_here(header) {
+                return Err("relayed message outside its path");
+            }
+            source = Some(header.source as NodeId);
+        }
+        let (id, result) = self
+            .peers
+            .receive(from, source, message)
+            .ok_or("WireGuard message refused")?;
+        match result {
+            TunnResult::WriteToTunnel(mut ip) if !ip.is_empty() => {
+                let bytes = PacketBuf::from_bytes_mut(std::mem::take(ip.buf_mut()));
+                self.arrived.push(IpPacket::new(bytes.len(), bytes));
+            }
+            TunnResult::WriteToNetwork(reply) if source.is_none() => {
+                self.ports[from.0].outgoing.push((from.1, reply.into()));
+                self.ports[from.0].accounts.push(None);
+            }
+            TunnResult::WriteToNetwork(reply) => self.relay_control(id, reply.into())?,
+            _ => {}
+        }
+        if let Some(peer) = self.peers.peers.get_mut(&id)
+            && peer.confirmed
+        {
+            for (hop, packet) in std::mem::take(&mut peer.waiting) {
+                self.transmit(hop, Batch::from_iter([packet]));
+            }
+        }
+        Ok(())
+    }
+
+    fn transmit(&mut self, hop: NodeId, packets: Batch) {
+        if self.peers.peers.get(&hop).is_none_or(|p| p.retry.is_some()) {
+            let reason = "no session with the next hop";
+            return self.drops.add(packets.len(), reason, None, None);
+        }
+        for packet in packets {
+            let (flow_id, header) = (packet.flow_id, packet.envelope.header);
+            if let Err(reason) = self.send(hop, packet) {
+                self.drops.add(1, reason, header, Some(flow_id));
+            }
+        }
+    }
+
+    fn send(&mut self, hop: NodeId, packet: IpPacket) -> Result<(), &'static str> {
+        let header = packet.envelope.header.ok_or("packet without a path")?;
+        let bytes = charge(&packet);
+        if header.kind == WIREGUARD {
+            // The lower half of the flow ID is the label. The relay cannot know the ports.
+            let flow_id = packet.flow_id >> 64 << 64;
+            let account = (bytes > 0).then_some((flow_id, hop, bytes));
+            return self.post(
+                hop,
+                Some(header),
+                Packet::copy_from(packet.bytes()),
+                account,
+            );
+        }
+        if header.path as usize >= FIRST_TREE_PATH {
+            return Err("WireGuard links carry no multicast. Use lossless transfers");
+        }
+        if bytes > self.peers.mtu {
+            return Err("packet larger than the MTU");
+        }
+        let to = header.destination as NodeId;
+        let peer = self.peers.peers.get_mut(&to).ok_or("unknown destination")?;
+        if !peer.confirmed {
+            if peer.waiting.len() == WAITING {
+                return Err("no session with the destination yet");
+            }
+            peer.waiting.push((hop, packet));
+            if peer.tunnel.is_none() {
+                self.peers.tunnel(to);
+                self.next_tick = Instant::now();
+            }
+            return Ok(());
+        }
+        let account = Some((packet.flow_id, hop, bytes));
+        let outer = (hop != to).then(|| Header {
+            kind: WIREGUARD,
+            label: self.label(packet.flow_id),
+            ..header
+        });
+        let plain = Packet::from_bytes(packet.into_buffer());
+        let sealed = self.peers.seal(to, plain).map_err(|_| "session used up")?;
+        self.post(hop, outer, sealed, account)
+    }
+
+    /// Relays tell flows apart by this number, but cannot find their addresses or ports in it.
+    fn label(&mut self, flow_id: FlowId) -> u64 {
+        if self.label.0 != flow_id {
+            let mac = self.labels.clone().chain_update(flow_id.to_be_bytes());
+            let tag = mac.finalize().into_bytes();
+            self.label = (flow_id, u64::from_be_bytes(*tag.first_chunk().unwrap()));
+        }
+        self.label.1
+    }
+
+    /// Handshakes and keepalives go straight to a neighbour, unless its packets take a relay.
+    fn control(&mut self, id: NodeId, message: Packet) {
+        let peer = &self.peers.peers[&id];
+        let relayed = peer.waiting.iter().any(|(hop, _)| *hop != id);
+        let result = if peer.hint.is_some() && !relayed {
+            self.post(id, None, message, None)
+        } else {
+            self.relay_control(id, message)
+        };
+        if let Err(reason) = result {
+            self.drops.record(reason, None);
+        }
+    }
+
+    fn relay_control(&mut self, id: NodeId, message: Packet) -> Result<(), &'static str> {
+        let peers = &self.peers.peers;
+        let usable = |hop| hop != id && peers.get(&hop).is_some_and(|p| p.confirmed);
+        let path = self.routes.control_path(id, usable);
+        let (header, hop) = path.ok_or("no ready relay on a path to the node")?;
+        self.post(hop, Some(header), message, None)
+    }
+
+    fn post(
+        &mut self,
+        hop: NodeId,
+        header: Option<Header>,
+        mut message: Packet,
+        account: Account,
+    ) -> Result<(), &'static str> {
+        let peer = self.peers.peers.get(&hop);
+        let (port, to) = peer.and_then(Peer::endpoint).ok_or("unknown next hop")?;
+        if let Some(header) = header {
+            let mut bytes = BytesMut::with_capacity(Header::LEN + message.len());
+            bytes.extend_from_slice(&header.to_bytes());
+            bytes.extend_from_slice(&message);
+            message = Packet::from_bytes(bytes);
+        }
+        self.ports[port].outgoing.push((to, message));
+        self.ports[port].accounts.push(account);
+        Ok(())
+    }
+}
+
+/// A next hop whose handshake failed is served too, to drop its packets.
+fn eligible<'a>(peers: &'a Peers, ports: &[Port]) -> impl Fn(NodeId) -> bool + use<'a> {
+    let open = [0, 1].map(|i| {
+        let port = ports.get(i);
+        port.is_some_and(|p| p.outgoing.len() < OUTGOING)
+    });
+    move |id| {
+        peers.peers.get(&id).is_some_and(|p| {
+            p.retry.is_some() || p.confirmed && p.endpoint().is_some_and(|(port, _)| open[port])
+        })
+    }
+}

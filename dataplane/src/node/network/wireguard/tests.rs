@@ -9,6 +9,19 @@ fn addr(socket: usize) -> Endpoint {
     (socket, (Ipv4Addr::LOCALHOST, 0).into())
 }
 
+impl Peers {
+    /// Starts a handshake before `tick` would.
+    fn initiate(&mut self, id: NodeId) -> Option<Packet> {
+        if self.local_budget == 0 || self.peers.get(&id)?.retry.is_some() {
+            return None;
+        }
+        let packet = self.tunnel(id).format_handshake_initiation(false)?;
+        self.local_budget -= 1;
+        self.indices.insert(packet.sender_idx.get(), (id, true));
+        Some(packet.into())
+    }
+}
+
 fn pair() -> (Peers, Peers) {
     let mut a = Peers::new(StaticSecret::random(), vec![LOCAL], 1280, 100);
     let mut b = Peers::new(StaticSecret::random(), vec![REMOTE], 1280, 100);
@@ -209,7 +222,7 @@ fn partial_send_retries_only_the_suffix_and_isolates_a_bad_datagram() {
             _ => Err(WouldBlock.into()),
         }
     };
-    let n = socket::flush(&batch, send, |ok| sent.push(ok));
+    let n = socket::flush(&batch, send, |r| sent.push(r.is_ok()));
     assert_eq!(n, 4);
     assert_eq!(attempts, [(0, 5), (2, 3), (2, 1), (3, 2), (4, 1)]);
     assert_eq!(sent, [true, true, false, true]);
@@ -234,7 +247,7 @@ async fn loopback_splits_gro_and_rechecks_a_full_batch_once() -> std::io::Result
         for packets in [1, 20] {
             let mut seen = vec![];
             for group in batch.chunks(packets) {
-                let sent = socket.send(group, |ok| assert!(ok)).await.unwrap();
+                let sent = socket.send(group, |r| r.unwrap()).await.unwrap();
                 assert_eq!(sent, group.len());
             }
             socket.receive(&mut buffers, |_, p| seen.push(p[0])).await?;
@@ -636,7 +649,7 @@ async fn oversize_in_the_middle_drops_only_one_datagram() -> std::io::Result<()>
     let mut out = batch(to, 3);
     out[1].1.buf_mut().resize(65536, 1);
     let mut sent = vec![];
-    assert_eq!(socket.send(&out, |ok| sent.push(ok)).await?, 3);
+    assert_eq!(socket.send(&out, |r| sent.push(r.is_ok())).await?, 3);
     assert_eq!(sent, [true, false, true]);
     let mut seen = vec![];
     timeout(Duration::from_secs(2), async {

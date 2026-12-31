@@ -230,6 +230,17 @@ impl Packet {
         }
     }
 
+    /// The bytes of the packet in a buffer that can grow, copied only if others share them.
+    #[cfg(test)]
+    pub(crate) fn into_buffer(self) -> BytesMut {
+        let mut bytes = match self.buffer {
+            PacketData::Buffer(buf) => buf.0,
+            PacketData::Shared(bytes) => BytesMut::from(bytes),
+        };
+        bytes.truncate(self.packet_size);
+        bytes
+    }
+
     pub fn tcp_payload_range(&self) -> Option<std::ops::Range<usize>> {
         let buf = self.bytes();
         let offset = self.tcp_offset()?;
