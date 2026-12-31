@@ -203,5 +203,5 @@ its commands through the endpoint hosts in `measure`, wait for readiness,
 record the raw observations and return numeric metrics with units in the names.
 Include a parser or calculation test in `testbed/bench/test_results.py`.
 Run the new scenario against direct and an overlay first. The matrix,
-repetitions, load checks and table are shared. CI runs the end-to-end and
-calculation tests with `./testbed/run e2e`. It never runs a benchmark matrix.
+repetitions, load checks and table are shared. CI runs neither the end-to-end
+tests nor a benchmark matrix. Run `./testbed/run e2e` before a pull request.

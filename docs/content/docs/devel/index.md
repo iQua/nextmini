@@ -35,9 +35,9 @@ cargo nextest run --locked --workspace
 cargo deny --locked check advisories licenses sources
 ```
 
-The default suite runs without PostgreSQL. CI runs it on macOS and includes the database tests on Ubuntu. The workflow also runs weekly to check for new advisories.
+The default suite runs without PostgreSQL. For every pull request that changes code, CI runs these checks. It runs the suite on macOS, and on Ubuntu with the database tests. A weekly run finds new advisories.
 
-CI builds `controller/Dockerfile` and `dataplane/Dockerfile` with Docker Buildx from the repository root. It loads each image on the runner without publishing it. CI also runs the [README quick start](/docs/examples/local/simple), including pings over the three-node network. The dataplane must print its help text. The controller has no help flag, so CI starts it with disposable PostgreSQL and waits up to 30 seconds for its listener.
+CI doesn't run the [end-to-end tests](/docs/devel/testbed). Run them with `./testbed/run e2e` before you open a pull request that changes code. CI doesn't build the Docker images either, so run the [first example](/docs/examples/local/simple) after you change a `Dockerfile`.
 
 ### Include PostgreSQL tests
 

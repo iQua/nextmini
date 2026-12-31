@@ -3,7 +3,7 @@ title: "Examples"
 description: "Networks, transfers and workloads that you can run on one Linux machine or on several."
 ---
 
-Prepare your machine once with the section below. Then start with [three nodes on one machine](/docs/examples/local/simple), which CI runs on every pull request.
+Prepare your machine once with the section below. Then start with [three nodes on one machine](/docs/examples/local/simple).
 
 - **One machine:** [flows defined by the controller](/docs/examples/local/simple-flow), [topologies and routes](/docs/examples/local/routes), [max mode](/docs/examples/local/simple-max), [weighted flows](/docs/examples/local/smoltcp-test), [curl over several hops](/docs/examples/local/curl), [splice throughput](/docs/examples/local/splice-test) and [100 nodes](/docs/examples/local/multi-nodes).
 - **Networking:** [namespace nodes](/docs/examples/networking/namespace), [many flows](/docs/examples/networking/ns-flow) and [lossless transfers](/docs/examples/networking/ns-lossless) between them, [multicast](/docs/examples/networking/multicast-docker), the [steps of a multicast flow](/docs/examples/networking/multicast-flow) and [three hosts](/docs/examples/networking/public-network). [Spring](/docs/examples/networking/spring) plans multicast trees and sends one file over all of them with RaptorQ.
@@ -15,7 +15,7 @@ All examples here were run in December 2026 with this version. Only Spring's par
 
 Every example page assumes these steps. You need them only once.
 
-1. **Use a Linux machine.** We ran the examples on Debian 13 with 4 arm64 cores and 9 GB of memory. CI runs the first one on x86-64. Have 30 GB of free disk space.
+1. **Use a Linux machine.** We ran the examples on Debian 13 with 4 arm64 cores and 9 GB of memory. Have 30 GB of free disk space.
 
    ```bash
    uname -sm
