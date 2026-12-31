@@ -35,7 +35,7 @@ pub struct Conductor {
     reporter: ControllerReporterHandle,
     flowstats: FlowStatsReporterHandle,
 
-    /// the WireGuard links, which end with the conductor
+    /// the WireGuard links and Tailscale clients, which end with the conductor
     links: Option<(Tunnel, AbortOnDropHandle<()>)>,
 
     /// the controller interface for sending messages upstream to the controller

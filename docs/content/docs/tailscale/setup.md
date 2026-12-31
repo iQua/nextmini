@@ -18,7 +18,7 @@ the same addresses.
 ## What does not work
 
 - Tailscale clients reach Nextmini's own nodes only through
-  [one entry node](#reach-nextmini-nodes), and only with encrypted WireGuard links.
+  [one entry node](#reach-nextmini-nodes).
 - There is no sign-in with an outside account. A new machine needs a join
   key or [approval from the operator](#join-with-a-login-link).
 - A client can use only its own IPv4 and IPv6 addresses. The controller
@@ -193,10 +193,40 @@ from `100.96.128.1` on. They can also open connections to it.
 - A node can reach a machine that has not sent anything only if no NAT is
   between it and the entry. Clients need an IPv4 path to the entry's UDP port.
   The entry has no relay yet.
-- The controller refuses `entry` together with `policy`, split TCP, TCP or QUIC
-  links, and `wireguard_encryption = false`.
+- The controller refuses `entry` together with `policy`.
 
 Only Linux clients with version 1.104.7 were tested.
+
+### Use other links
+
+The entry works with every kind of links between the nodes. A client's own link
+to the entry is always encrypted WireGuard. Clients dial this UDP port of the entry:
+
+| Links | Port for clients |
+| --- | --- |
+| WireGuard, also with `wireguard_encryption = false` | The port of the links. The controller refuses `entry_port`. |
+| TCP | The number of the link port, but over UDP. Set `entry_port` in `[tailnet]` for another one. |
+| QUIC | `entry_port`, which you must set. |
+
+- With QUIC, `entry_port` must differ from the entry's `private_network_port` and
+  `public_network_port`, and from `max_server_port` if a node uses split TCP.
+  Otherwise the entry or the controller stops at the start and names both settings.
+- Relays between the nodes can also read the clients' packets, except on encrypted
+  WireGuard links.
+- With TCP links or `wireguard_encryption = false`, anyone on the way between two nodes
+  can read the clients' packets.
+- With TCP links, anyone who can reach the port of a node can take the place of another
+  node. They can then read the clients' packets and send packets in the name of nodes
+  and clients. With `wireguard_encryption = false`, someone who forges the address of a
+  node can send such packets. Use these links only in a network that you trust.
+- A node's [split TCP](/docs/extend/node#split-tcp) proxy reaches the nodes, but not the clients.
+- The entry cannot have `operating_mode = "max"`, and the controller refuses that. Other
+  nodes can. They then use a TCP connection for each connection of a client, without a
+  limit on their number, and close it [after some silence](/docs/extend/node#max-mode).
+- `entry_port` works only together with `entry`. Otherwise the controller refuses it.
+- In [namespace mode](/docs/run/namespace-mode), a client on the same machine reaches
+  the entry. Clients on other machines cannot reach it yet, because its address exists
+  only on that machine.
 
 ## Configure the controller
 

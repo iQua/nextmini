@@ -919,3 +919,22 @@ fn a_client_cannot_take_the_key_or_the_number_of_a_node() {
     assert_eq!(entry.peers.keys().collect::<Vec<_>>(), [&2]);
     assert!(!entry.peers[&2].client);
 }
+
+#[test]
+fn without_encryption_only_clients_have_sessions_and_a_handshake_moves_no_node() {
+    let (mut entry, mut stock) = entry();
+    let mut node = Peers::new(StaticSecret::random(), vec![LOCAL], 1280, 100);
+    node.install(1, entry.public, Some(addr(0)), vec![REMOTE]);
+    entry.install(2, node.public, Some(addr(2)), vec![LOCAL]);
+    entry.open(2);
+    assert!(tick(&mut entry).is_empty());
+    let init = tick(&mut node).pop().unwrap();
+    entry.start_turn();
+    assert!(entry.receive(addr(1), None, init).is_none());
+    assert_eq!(entry.neighbours[&addr(2)], 2);
+    let init = tick(&mut stock).pop().unwrap();
+    let confirm = confirmation(&mut stock, &mut entry, init);
+    entry.receive(addr(1), None, confirm).unwrap();
+    let message = entry.seal(CLIENT, plain(LOCAL, number(CLIENT))).unwrap();
+    assert!(arrives(&mut stock, message));
+}

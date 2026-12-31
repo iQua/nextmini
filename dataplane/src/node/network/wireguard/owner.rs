@@ -8,7 +8,7 @@ use bytes::{Buf, BytesMut};
 use futures_util::FutureExt;
 use gotatun_noise::TunnResult;
 use gotatun_packet::Packet;
-use nextmini_messages::{FIRST_TREE_PATH, RoutingTableEntry, TailnetClient, TunnelPeer};
+use nextmini_messages::{FIRST_TREE_PATH, Protocol, RoutingTableEntry, TailnetClient, TunnelPeer};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::task::AbortOnDropHandle;
@@ -16,7 +16,7 @@ use tracing::{debug, error, info, warn};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::{Endpoint, Peer, Peers, charge, ipv4, node_key, socket::Socket, well_formed};
-use crate::node::config::LocalConfig;
+use crate::node::config::{LocalConfig, WIREGUARD_QUEUE};
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::{Header, IPV4, WIREGUARD};
 use crate::node::home::Home;
@@ -139,9 +139,15 @@ impl Port {
 }
 
 pub(crate) fn bind(config: &LocalConfig) -> Result<Vec<UdpSocket>, String> {
-    let mut ports = vec![&config.public_network_port, &config.private_network_port];
+    let mut ports = vec![
+        config.public_network_port.clone(),
+        config.private_network_port.clone(),
+    ];
+    if let Some(port) = config.entry_port {
+        ports = vec![port.to_string()];
+    }
     ports.dedup();
-    let open = |port: &String| {
+    let open = |port: String| {
         UdpSocket::bind(format!("0.0.0.0:{port}"))
             .map_err(|e| format!("cannot open UDP port {port} for WireGuard: {e}"))
     };
@@ -153,7 +159,7 @@ pub(crate) fn bind(config: &LocalConfig) -> Result<Vec<UdpSocket>, String> {
 /// to core, and none of them would be busy enough to raise its clock.
 pub(crate) fn start(
     home: Home,
-    config: LocalConfig,
+    mut config: LocalConfig,
     secret: StaticSecret,
     sockets: Vec<UdpSocket>,
     processors: ProcessorHandle,
@@ -172,10 +178,14 @@ pub(crate) fn start(
         });
     }
     let local = vec![config.local_address, config.user_space_address];
-    let mut peers = Peers::new(secret, local, config.mtu().into(), 100);
-    peers.encrypted = config.wireguard_encryption;
+    let mtu = usize::from(config.mtu()).min(MAX_MTU);
+    let mut peers = Peers::new(secret, local, mtu, 100);
+    if config.protocol != Protocol::WireGuard {
+        // For the queue of the clients.
+        config.queue_capacity.get_or_insert(WIREGUARD_QUEUE);
+    }
     peers.config = config.clone();
-    if !peers.encrypted {
+    if !config.wireguard_encryption {
         warn!(
             node_id = config.node_id,
             "WireGuard links run without encryption. Anyone on the way can read, change and forge \
@@ -225,7 +235,7 @@ struct Owner {
 impl Owner {
     async fn run(mut self) {
         // The queue of all clients has the entry's own number, so an idle client needs no task.
-        if self.config.entry == Some(self.config.node_id) {
+        if self.config.is_entry() {
             self.link(self.config.node_id).await;
         }
         loop {
@@ -348,6 +358,9 @@ impl Owner {
         let hint = neighbour.map(|address| (0, address));
         let known = self.peers.peers.get(&id).is_some_and(|p| p.hint.is_some());
         let fresh = self.peers.install(id, key, hint, allowed);
+        if !self.config.wireguard_encryption {
+            self.peers.open(id);
+        }
         if neighbour.is_none() {
             self.hops.remove(id).await;
         } else if fresh || !known {
@@ -366,11 +379,12 @@ impl Owner {
 
     /// Anybody can send these bytes. A relay reads only the outer header, and checks that it
     /// comes from a neighbour. Everything else needs a tag from the peer's session. Without
-    /// encryption, the neighbour's address is the only check.
+    /// encryption, the neighbour's address is the only check. Clients are always encrypted, and
+    /// the first byte tells their messages from the packets of a neighbour.
     fn accept(&mut self, from: Endpoint, mut message: Packet) -> Result<(), &'static str> {
         let mut source = None;
-        let encrypted = self.peers.encrypted;
-        if !encrypted || message.first() == Some(&5) {
+        let encrypted = self.config.wireguard_encryption;
+        if message.first() == Some(&5) || !encrypted && !self.config.is_entry() {
             let kind = if encrypted { WIREGUARD } else { IPV4 };
             let header = Header::parse(&message)
                 .filter(|h| h.kind == kind && h.hops > 0)
@@ -476,7 +490,8 @@ impl Owner {
             return Err("packet larger than the MTU");
         }
         let account = Some((packet.flow_id, hop, bytes));
-        if !self.peers.encrypted {
+        // Only packets for clients have path 0.
+        if !self.config.wireguard_encryption && header.path != 0 {
             let message = Packet::from_bytes(packet.into_buffer());
             return self.post(hop, Some(header), message, account);
         }

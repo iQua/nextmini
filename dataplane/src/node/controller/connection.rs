@@ -83,8 +83,8 @@ pub(super) async fn start(
     tokio::spawn(connection.run(socket));
     // Only the connection task needs the proof for reconnects.
     config.invite = None;
-    // Other links have no use for the secret, so it ends here.
-    let secret = (config.protocol == Protocol::WireGuard).then_some(secret);
+    // Only WireGuard links and Tailscale clients need the secret. Otherwise it ends here.
+    let secret = (config.protocol == Protocol::WireGuard || config.is_entry()).then_some(secret);
     Ok((config, events, secret))
 }
 
@@ -164,6 +164,7 @@ pub(super) fn changed_setting(config: &LocalConfig, reply: &ControllerToDataplan
             "wireguard_encryption"
         }
         StartUp { entry, .. } if *entry != config.entry => "entry",
+        StartUp { entry_port, .. } if *entry_port != config.entry_port => "entry_port",
         StartUp { transfer_port, .. } if transfer_port.unwrap_or(0) != config.transfer_port => {
             "transfer_port"
         }

@@ -22,6 +22,10 @@ use nextmini_messages::{
 use crate::node::scheduler::drop::DropStrategy;
 use crate::node::{FlowId, FlowIdExt, MAX_MTU, NodeId, NodeIdExt};
 
+/// A WireGuard link has no send buffer or stream behind its queue, so the bursts of all flows must
+/// fit into the queue.
+pub(crate) const WIREGUARD_QUEUE: usize = 4000;
+
 /// The choice of congestion control algorithm in QUIC. Only BBR and CUBIC are supported by s2n-quic.
 #[derive(Clone, Default, Debug, PartialEq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -205,6 +209,11 @@ pub struct LocalConfig {
     #[arg(skip)]
     #[serde(skip)]
     pub entry: Option<NodeId>,
+
+    /// The entry's UDP port for clients, if they do not use the port of the links.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub entry_port: Option<u16>,
 
     #[default(0)]
     #[arg(long)]
@@ -537,11 +546,9 @@ impl LocalConfig {
         }
     }
 
-    /// A WireGuard link has no send buffer or stream behind its queue, so the bursts of all
-    /// flows must fit into the queue.
     pub fn queue_capacity(&self) -> usize {
         self.queue_capacity.unwrap_or(match self.protocol {
-            Protocol::WireGuard => 4000,
+            Protocol::WireGuard => WIREGUARD_QUEUE,
             _ => 1000,
         })
     }
@@ -562,6 +569,11 @@ impl LocalConfig {
         self.fanout_pending_capacity
             .unwrap_or(self.channel_capacity)
             .max(1)
+    }
+
+    /// Whether Tailscale clients reach the network through this node.
+    pub(crate) fn is_entry(&self) -> bool {
+        self.entry == Some(self.node_id)
     }
 
     /// The number of the Tailscale client with this address, on a network with an entry node.
@@ -849,6 +861,7 @@ impl LocalConfig {
                         transfer_port,
                         wireguard_encryption,
                         entry,
+                        entry_port,
                         ..
                     } => {
                         let wireguard_encryption = wireguard_encryption.unwrap_or(true);
@@ -882,6 +895,18 @@ impl LocalConfig {
                                 return Err("wireguard_encryption = false needs the same private_network_port and public_network_port.".into());
                             }
                         }
+                        for (name, port) in [
+                            ("private_network_port", &self.private_network_port),
+                            ("public_network_port", &self.public_network_port),
+                        ] {
+                            if protocol == Protocol::Quic
+                                && entry_port.is_some_and(|p| port.parse() == Ok(p))
+                            {
+                                return Err(format!(
+                                    "{name} and the controller's tailnet.entry_port are both {port}. Use two different ports."
+                                ));
+                            }
+                        }
                         self.node_id = node_id;
                         self.protocol = protocol;
                         self.local_netmask = net_mask;
@@ -896,6 +921,7 @@ impl LocalConfig {
                         self.transfer_port = transfer_port.unwrap_or(0);
                         self.wireguard_encryption = wireguard_encryption;
                         self.entry = entry;
+                        self.entry_port = entry_port;
                         self.scheduler_type = scheduler_type;
                         self.operating_mode = node_spec.operating_mode;
                         self.split_tcp = node_spec.split_tcp;
@@ -1205,6 +1231,7 @@ mod tests {
             transfer_port: Some(8082),
             wireguard_encryption: Some(config.wireguard_encryption),
             entry: config.entry,
+            entry_port: config.entry_port,
         };
         let reply = Message::binary(rmp_serde::to_vec(&reply).unwrap());
         config.update(Ok(reply))?;
@@ -1256,6 +1283,22 @@ mod tests {
         two_ports.wireguard_encryption = false; // The controller sends the same value.
         let error = start_with(two_ports, Protocol::WireGuard, normal).unwrap_err();
         assert!(error.contains("the same private_network_port"), "{error}");
+        // On QUIC links the clients of the entry need a third port.
+        let mut entry = LocalConfig::parse_file("public_network_port = '1'").unwrap();
+        entry.entry = Some(1);
+        for (port, name) in [
+            (9, None),
+            (8080, Some("private_network_port")),
+            (1, Some("public_network_port")),
+        ] {
+            entry.entry_port = Some(port);
+            start_with(entry.clone(), Protocol::Tcp, normal).unwrap();
+            let error = start_with(entry.clone(), Protocol::Quic, normal).err();
+            let expected = name.map(|name| {
+                format!("{name} and the controller's tailnet.entry_port are both {port}. Use two different ports.")
+            });
+            assert_eq!(error, expected);
+        }
     }
 
     #[test]

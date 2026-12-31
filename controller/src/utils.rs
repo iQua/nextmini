@@ -40,6 +40,7 @@ pub struct StartupResponseParams {
     pub transfer_port: u16,
     pub wireguard_encryption: bool,
     pub entry: Option<usize>,
+    pub entry_port: Option<u16>,
 }
 
 /// Builds a startup message for the dataplane, which includes basic information about the node.
@@ -58,6 +59,7 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         transfer_port,
         wireguard_encryption,
         entry,
+        entry_port,
     } = params;
 
     // Set default node specification if None
@@ -85,6 +87,7 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         wireguard_encryption: (!wireguard_encryption || entry.is_some())
             .then_some(wireguard_encryption),
         entry,
+        entry_port,
     }
 }
 
@@ -600,6 +603,7 @@ mod tests {
             transfer_port: 0,
             wireguard_encryption: true,
             entry: Some(7),
+            entry_port: Some(9),
             node_spec: None,
         };
 
@@ -640,6 +644,7 @@ mod tests {
             transfer_port: 0,
             wireguard_encryption: true,
             entry: None,
+            entry_port: None,
             node_spec: Some(NodeSpec {
                 node_id: 5,
                 operating_mode: OperatingMode::Max,
