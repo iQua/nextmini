@@ -292,7 +292,8 @@ impl Upstream {
         Self {
             node,
             bytes: 0,
-            limit: if opts.quic { open.flight() } else { u64::MAX },
+            // The smallest that a parent can use. Its reports suit a longer path too.
+            limit: if opts.quic { open.flight(1) } else { u64::MAX },
             ticks,
             answers,
             writer,
@@ -304,7 +305,7 @@ impl Upstream {
     /// until the parent has them and ends the stream. Without a Done, stop at once.
     async fn end(mut self, read: impl AsyncRead + Unpin, silence: Duration) {
         drop(self.answers);
-        let mut read = tokio::io::AsyncReadExt::take(read, self.limit);
+        tokio::pin!(read);
         let mut sink = tokio::io::sink();
         let rest = timeout(silence, tokio::io::copy(&mut read, &mut sink));
         tokio::pin!(rest);

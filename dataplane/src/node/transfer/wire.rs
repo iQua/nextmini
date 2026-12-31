@@ -91,8 +91,11 @@ impl Opening {
         self.block_size.div_ceil(self.k())
     }
 
-    pub fn flight(self) -> u64 {
-        super::flight(self.record_size()).min((4 << 20) / u64::from(self.trees))
+    /// A tree's share of the bytes in flight. The receiver counts a larger
+    /// record in shares of scale 1. A sender that does not stop at a multiple
+    /// of those waits for a report that never comes.
+    pub fn flight(self, scale: u64) -> u64 {
+        scale * super::flight(self.record_size()).min((4 << 20) / u64::from(self.trees))
     }
 
     pub fn check(self) -> io::Result<()> {
