@@ -77,7 +77,9 @@ impl ControllerInterfaceHandle {
         let links = match secret {
             Some(secret) => {
                 let sockets = owner::bind(&config)?;
-                quic::check_side_ports(&config)?;
+                if config.protocol == Protocol::WireGuard {
+                    quic::check_side_ports(&config)?;
+                }
                 let (config, processors) = (config.clone(), processors.clone());
                 // macOS carried a quarter more on the node's workers than on one thread.
                 let home = if cfg!(target_os = "linux") {
@@ -159,7 +161,8 @@ struct ControllerToDataplaneReceiver {
     group_routes: HashMap<usize, (usize, Vec<GroupRoutingTableEntry>)>,
     replayed_groups: HashSet<usize>,
     neighbor_addrs: HashMap<usize, String>,
-    /// The task with the WireGuard links. Other links are dialed from here.
+    /// The task with the WireGuard links, and on the entry with the Tailscale clients. Other
+    /// links are dialed from here.
     tunnel: Option<Tunnel>,
     connected: HashSet<usize>,
     routes_installed: bool,
@@ -255,7 +258,7 @@ impl ControllerToDataplaneReceiver {
                 remote_addr,
                 tunnel,
             } => {
-                if self.tunnel.is_some() {
+                if self.config.protocol == Protocol::WireGuard {
                     let address = Some(remote_addr.as_str());
                     self.set_tunnel_peer(remote_node_id, tunnel, address).await;
                     if self.config.uses_quic() {
@@ -272,14 +275,14 @@ impl ControllerToDataplaneReceiver {
                 remote_node_id,
                 remote_addr,
                 tunnel,
-            } => match self.tunnel {
-                Some(_) => self.set_tunnel_peer(remote_node_id, tunnel, None).await,
-                None => self.set_node_address(remote_node_id, remote_addr).await,
+            } => match self.config.protocol {
+                Protocol::WireGuard => self.set_tunnel_peer(remote_node_id, tunnel, None).await,
+                _ => self.set_node_address(remote_node_id, remote_addr).await,
             },
 
             ControllerToDataplane::SetClients { clients } => match &self.tunnel {
                 Some(tunnel) => tunnel.update(Update::Clients(clients)).await,
-                None => error!("Ignored Tailscale clients, because the links are not WireGuard"),
+                None => error!("Ignored Tailscale clients, because this node is not the entry"),
             },
 
             ControllerToDataplane::SetLinkRate { node_id, spec } => {

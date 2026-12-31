@@ -1,7 +1,7 @@
 //! The registry orders joins and peer announcements. Only the connection task owns its socket.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -254,7 +254,7 @@ impl Registry {
             return;
         };
         let entry = self.active.get(&link.entry).filter(|peer| peer.ready);
-        let current = entry.and_then(|peer| entry_node(&peer.node));
+        let current = entry.and_then(|peer| entry_node(&peer.node, link.port));
         link.node.send_if_modified(|last| {
             let away = |last: &EntryNode| EntryNode {
                 online: false,
@@ -388,7 +388,7 @@ impl Registry {
         );
         if self.clients.as_ref().is_some_and(|link| link.entry == id) {
             self.send_clients()?;
-            if entry_node(&self.active[&id].node).is_none() {
+            if entry_node(&self.active[&id].node, None).is_none() {
                 warn!(
                     node_id = id,
                     "Tailscale clients cannot dial the entry node. Set its public_network_addr to an IP address"
@@ -496,11 +496,13 @@ impl Registry {
 }
 
 /// The entry as clients dial it. They need a numeric address.
-fn entry_node(node: &Node) -> Option<EntryNode> {
-    let public = node.public_network_addr.parse();
+fn entry_node(node: &Node, port: Option<u16>) -> Option<EntryNode> {
+    let public = node.public_network_addr.parse::<SocketAddr>();
+    let mut endpoint = public.or_else(|_| node.private_network_addr.parse()).ok()?;
+    endpoint.set_port(port.unwrap_or(endpoint.port()));
     Some(EntryNode {
         key: node.node_key?,
-        endpoint: public.or_else(|_| node.private_network_addr.parse()).ok()?,
+        endpoint,
         online: true,
     })
 }
@@ -687,6 +689,7 @@ mod tests {
             user: "alice".into(),
             base_addr: config.base_addr,
             net_mask: config.net_mask,
+            port: None,
             others: vec![2],
         });
         let mut nodes = Registry::new(&config);
@@ -736,7 +739,7 @@ mod tests {
         let away = tailnet.node.borrow().clone().unwrap();
         assert!(away.key == seen.key && !away.online);
 
-        // Without a public address, clients dial the private one.
+        // Without a public address, clients dial the private one. They use `entry_port` if set.
         let mut private = keyed(1, 3);
         private.public_network_addr = "".into();
         let session = nodes.register(private).unwrap();
@@ -744,6 +747,10 @@ mod tests {
         nodes.publish_entry();
         let endpoint = tailnet.node.borrow().clone().unwrap().endpoint;
         assert_eq!(endpoint.to_string(), "192.0.2.1:1");
+        nodes.clients.as_mut().unwrap().port = Some(9);
+        nodes.publish_entry();
+        let endpoint = tailnet.node.borrow().clone().unwrap().endpoint;
+        assert_eq!(endpoint.to_string(), "192.0.2.1:9");
     }
 
     #[test]

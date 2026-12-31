@@ -728,6 +728,7 @@ mod tests {
             user: "alice".into(),
             base_addr: [100, 96, 0, 0].into(),
             net_mask: [255, 255, 255, 240].into(),
+            port: None,
             others: vec![],
         });
         assert!(!store::has_user(&pool, "alice").await?);

@@ -552,6 +552,10 @@ pub enum ControllerToDataplane {
         /// `first_client` on belongs to a client. Whoever sends one must send both fields above.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entry: Option<usize>,
+        /// The UDP port for Tailscale clients. Only the entry gets it. Without one, clients use
+        /// the number of the link port. Whoever sends one must send all three fields above.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_port: Option<u16>,
     },
     AddNode {
         remote_node_id: usize,
@@ -710,12 +714,13 @@ mod tests {
     #[test]
     fn a_startup_reply_with_encryption_and_no_transfer_port_looks_as_before() {
         use super::*;
-        for (transfer_port, wireguard_encryption, entry, extra) in [
-            (None, None, None, 0),
-            (Some(8082), None, None, 1),
-            (Some(0), Some(false), None, 2),
-            (Some(8082), Some(false), None, 2),
-            (Some(0), Some(true), Some(7), 3),
+        for (transfer_port, wireguard_encryption, entry, entry_port, extra) in [
+            (None, None, None, None, 0),
+            (Some(8082), None, None, None, 1),
+            (Some(0), Some(false), None, None, 2),
+            (Some(8082), Some(false), None, None, 2),
+            (Some(0), Some(true), Some(7), None, 3),
+            (Some(0), Some(true), Some(7), Some(8083), 4),
         ] {
             let startup = ControllerToDataplane::StartUp {
                 node_id: 1,
@@ -735,6 +740,7 @@ mod tests {
                 transfer_port,
                 wireguard_encryption,
                 entry,
+                entry_port,
             };
             let bytes = rmp_serde::to_vec(&startup).unwrap();
             // The type and ten fields, as before the new ones.

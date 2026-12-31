@@ -68,6 +68,9 @@ fn well_formed(message: &[u8], mtu: usize) -> bool {
 struct Peer {
     key: [u8; 32],
     allowed: Vec<Ipv4Addr>,
+    /// A node on links without encryption. Nobody proves its address, so only the one that the
+    /// controller gave counts, and it has no session.
+    plain: bool,
     hint: Option<Endpoint>,
     learned: Option<Endpoint>,
     tunnel: Option<Box<Tunn>>,
@@ -103,8 +106,6 @@ struct Peers {
     public: PublicKey,
     local: Vec<Ipv4Addr>,
     mtu: usize,
-    /// Without it nobody proves an address, so only the one that the controller gave counts.
-    encrypted: bool,
     mac: Blake2sMac<U16>,
     limiter: Arc<RateLimiter>,
     table: IndexTable,
@@ -131,7 +132,6 @@ impl Peers {
             public,
             local,
             mtu,
-            encrypted: true,
             mac: Blake2sMac::new(&key),
             limiter: Arc::new(RateLimiter::new(&public, limit)),
             table: IndexTable::from_os_rng(),
@@ -211,11 +211,17 @@ impl Peers {
         peer.hint = hint;
         peer.allowed = allowed;
         peer.retry = None;
-        if !self.encrypted {
-            peer.confirmed = true;
-            self.learn(id, hint);
-        }
         fresh
+    }
+
+    /// Makes an installed node a neighbour without encryption.
+    fn open(&mut self, id: NodeId) {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return;
+        };
+        (peer.plain, peer.confirmed) = (true, true);
+        let hint = peer.hint;
+        self.learn(id, hint);
     }
 
     /// Takes the new list of Tailscale clients. A client that is missing loses its session.
@@ -299,7 +305,7 @@ impl Peers {
         while left > 0 {
             let id = self.order[0];
             let p = self.peers.get_mut(&id).unwrap();
-            let idle = !self.encrypted
+            let idle = p.plain
                 || (p.client || p.hint.is_none()) && p.tunnel.is_none()
                 || p.retry.is_some_and(|t| t > now);
             if !idle && self.local_budget == 0 {
@@ -398,7 +404,8 @@ impl Peers {
             }
             (id, packet)
         };
-        let direct = |p: &Peer| p.client || p.hint.is_some();
+        // A handshake with a plain node would move its address.
+        let direct = |p: &Peer| !p.plain && (p.client || p.hint.is_some());
         if source.map_or(!direct(&self.peers[&id]), |s| s != id) {
             return None;
         }

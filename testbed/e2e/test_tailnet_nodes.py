@@ -4,6 +4,7 @@ import re
 import socket
 import time
 from contextlib import contextmanager
+from functools import partial
 
 import pytest
 
@@ -11,9 +12,19 @@ from testbed import tailscale
 from testbed.control import Nextmini
 from testbed.lab import Lab, until
 
+from testbed.e2e.test_split_tcp import connect, exchange
 from testbed.e2e.test_tailnet import host, move_key_deadline, start_resolver
 
 ENTRY, RELAY, FAR = 1, 2, 3
+# On QUIC links the clients need a port of their own.
+LINKS = {
+    "wireguard": 'protocol = "wireguard"',
+    "wireguard-clear": 'protocol = "wireguard"\nwireguard_encryption = false',
+    "tcp": 'protocol = "tcp"',
+    "quic": 'protocol = "quic"',
+    # Nodes 2 and 3 are in max mode. The entry can't be.
+    "max": 'protocol = "tcp"',
+}
 
 
 def node_ip(number):
@@ -26,15 +37,24 @@ def client_ip(client):
 
 
 class WithEntry(Nextmini):
-    network_settings = """base_addr = "100.96.0.0"
-protocol = "wireguard"
+    def __init__(self, endpoint, links):
+        super().__init__(endpoint)
+        mode = 'split_tcp = "proxy"'
+        nodes = [] if links == "tcp" else [FAR]
+        if links == "max":
+            mode, nodes = 'operating_mode = "max"', [RELAY, FAR]
+        nodes = "\n".join(f"[[nodes]]\nnode_id = {i}\n{mode}" for i in nodes)
+        self.network_settings = f"""base_addr = "100.96.0.0"
+{LINKS[links]}
 [topology]
 n_nodes = 3
 edges = [[1, 2], [2, 3]]
 [routing]
 protocol = "shortest_path"
+{nodes}
 """
-    tailnet_settings = 'entry = 1\nentry_user = "testbed"'
+        port = "entry_port = 5000" if links == "quic" else ""
+        self.tailnet_settings = f'entry = 1\nentry_user = "testbed"\n{port}'
 
     def start(self, relay):
         first = not self.port
@@ -50,9 +70,12 @@ protocol = "shortest_path"
 class Network:
     """Nodes 1 - 2 - 3 in a line. Only node 1 can talk to the clients, and only through node 2."""
 
-    def __init__(self, lab):
+    max_port = 8081
+
+    def __init__(self, lab, links):
+        self.links = links
         self.lan = lab.segment("lan")
-        self.net = tailscale.Tailnet(lab, self.lan, server=WithEntry)
+        self.net = tailscale.Tailnet(lab, self.lan, server=partial(WithEntry, links=links))
         self.control = self.net.control
         self.hosts = {}
         self.nodes = {}
@@ -100,10 +123,10 @@ tun_interface_name = "nm0"
         return client
 
 
-@pytest.fixture(scope="module")
-def network():
+@pytest.fixture(scope="module", params=LINKS)
+def network(request):
     with Lab() as lab:
-        yield Network(lab)
+        yield Network(lab, request.param)
 
 
 @pytest.fixture(scope="module")
@@ -157,6 +180,9 @@ def test_ping_tcp_and_names_work_in_both_directions(network, client):
         assert client.host.ping(node_ip(i)) and machine.ping(own)
         assert transfer(client.host, machine, node_ip(i)) == own
         assert transfer(machine, client.host, own) == node_ip(i)
+    if network.links == "tcp":
+        for i, listens in ((ENTRY, True), (RELAY, False), (FAR, False)):
+            assert bool(network.hosts[i].run("ss", "-Hlnu")) == listens
     (peer,) = client.status()["Peer"].values()
     assert peer["DNSName"] == "nextmini-1.tailnet.internal."
     assert peer["TailscaleIPs"] == [node_ip(ENTRY)] and peer["Online"]
@@ -250,3 +276,38 @@ def test_a_removed_or_expired_client_loses_access(network, client, away):
     assert not reaches()
     for ended_client in clients:
         ended_client.stop()
+
+
+def test_the_split_tcp_proxy_reaches_nodes_beside_the_clients(network, client):
+    if network.links in ("tcp", "max"):
+        pytest.skip("split TCP needs QUIC or WireGuard links")
+    entry, far = network.hosts[ENTRY], network.hosts[FAR]
+    with entry.bind(node_ip(ENTRY)) as server, far.bind("127.0.0.1") as sender:
+        server.listen()
+        assert connect(network, sender, server.getsockname()) == 0
+        with server.accept()[0] as accepted:
+            exchange(sender, accepted)
+    # SOCKS5 answers 2 for a destination that is not allowed.
+    with far.bind("127.0.0.1") as sender:
+        assert connect(network, sender, (client_ip(client), 9)) == 2
+    assert client.host.ping(node_ip(FAR))
+
+
+@pytest.mark.parametrize("links", LINKS)
+def test_a_client_on_the_same_machine_reaches_namespaces(links):
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=partial(WithEntry, links=links))
+        machine = net.control.host
+        config = lab.path / "nodes.toml"
+        config.write_text(f"""n_nodes = 3
+controller_addr = "127.0.0.1:{net.control.port}"
+private_network_name = "ns"
+tun_interface_name = "nm0"
+""")
+        machine.start("launcher", "nextmini", "--config-path", config)
+        log = net.control.server.log
+        until(lambda: "Broadcasting topology-ready" in log.read_text(), "nodes", timeout=30)
+        client = net.client(machine, "node1", locked=False)
+        client.wait_ready()
+        for i in (ENTRY, FAR):
+            until(lambda: machine.ping(node_ip(i)), f"node {i}")
