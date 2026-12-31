@@ -207,7 +207,7 @@ enable_local_interface = true
 tun_interface_name = "nm0"
 {admission}{self.extra_node_config}""")
         child = host.start(f"node{i + 1}", "nextmini", "--config-path", cfg)
-        # A UDP handshake sent before the previous node binds its socket is lost.
+        # The next node dials this one, so wait until its socket is open.
         child.wait_for(
             lambda: host.run("ss", "-Hlnt" if tcp else "-Hlnu", "sport", "=", f":{port}"),
             f"{self.protocol} listener",

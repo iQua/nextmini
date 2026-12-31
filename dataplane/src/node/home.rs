@@ -174,8 +174,6 @@ mod tests {
     async fn linux_quic_moves_workers_without_a_reorder_buffer_in_both_deployments() {
         let mut config = LocalConfig::default();
         assert!(channel(&config).is_none());
-        config.protocol = Protocol::Udp;
-        assert!(channel(&config).is_none());
         config.protocol = Protocol::Quic;
         assert_eq!(channel(&config).is_some(), cfg!(target_os = "linux"));
         config.n_nodes = 2;

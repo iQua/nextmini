@@ -18,7 +18,6 @@ use super::listener::MAX_PENDING_HANDSHAKES;
 use super::quic::{self, QuicServer};
 use super::tcp::TcpServer;
 use super::tcp_max::TcpMaxServer;
-use super::udp::UdpServer;
 use crate::node::config::{LocalConfig, test_identity, test_signer};
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
@@ -631,12 +630,6 @@ impl Node {
                 let server = TcpServer::new(config.clone(), processors.clone(), reporter());
                 (addr, Box::pin(async move { server.serve(listener).await }))
             }
-            Protocol::Udp => {
-                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let addr = socket.local_addr().unwrap();
-                let server = UdpServer::new(config.clone(), processors.clone(), reporter());
-                (addr, Box::pin(async move { server.serve(socket).await }))
-            }
             // Beside WireGuard links, the same server takes transfers only.
             Protocol::Quic | Protocol::WireGuard => {
                 let ca = test_signer();
@@ -738,11 +731,6 @@ async fn nodes_that_dial_each_other_over_tcp_deliver_both_ways() {
 }
 
 #[tokio::test]
-async fn nodes_that_dial_each_other_over_udp_deliver_both_ways() {
-    simultaneous_dials_deliver_both_ways(Protocol::Udp).await;
-}
-
-#[tokio::test]
 async fn nodes_that_dial_each_other_over_quic_deliver_both_ways() {
     simultaneous_dials_deliver_both_ways(Protocol::Quic).await;
 }
@@ -841,11 +829,6 @@ async fn occupied_listener_reports_its_address_and_fails_the_node() {
                     .await
             }
             "max" => TcpMaxServer::new(processors).start_listening(addr).await,
-            "udp" => {
-                UdpServer::new(cfg, processors, reporter())
-                    .start_listening(addr)
-                    .await
-            }
             "quic" => {
                 QuicServer::new(cfg, processors, reporter())
                     .start_listening(addr)
@@ -858,7 +841,7 @@ async fn occupied_listener_reports_its_address_and_fails_the_node() {
 
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    for kind in ["tcp", "max", "udp", "quic"] {
+    for kind in ["tcp", "max", "quic"] {
         let addr = if matches!(kind, "tcp" | "max") {
             tcp.local_addr().unwrap()
         } else {
@@ -910,23 +893,6 @@ const VERSION_TWO: &[u8] = &[7, 2, 0, 0, 0, 0, 0, 3];
 const VERSION_TWO_TREE: &[u8] = &[7, 2, 0, 1, 0, 0, 0, 3];
 const OLD_HELLOS: [&[u8]; 4] = [OLD_HELLO, VERSION_ONE, VERSION_TWO, VERSION_TWO_TREE];
 const ADVICE: &str = "Run the same Nextmini release on both sides";
-
-#[tokio::test]
-async fn bad_udp_hellos_share_one_warning_before_a_valid_hello() {
-    let (_guard, mut lines) = capture_logs();
-    let (mut node, serve) = Node::bind(1, Protocol::Udp).await;
-    let _server = AbortOnDropHandle::new(tokio::spawn(serve));
-    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    for _ in 0..10 {
-        peer.send_to(VERSION_ONE, node.addr).await.unwrap();
-    }
-    let hello = hello::encode(3);
-    peer.send_to(&hello, node.addr).await.unwrap();
-    expect_join(&mut node.messages, 3).await;
-    let log = read_log(&mut lines);
-    assert_eq!(log.matches("WARN").count(), 1, "{log}");
-    assert!(log.contains(ADVICE), "{log}");
-}
 
 fn capture_logs() -> (
     tracing::subscriber::DefaultGuard,
@@ -1276,12 +1242,7 @@ async fn an_old_lossless_packet_is_dropped_and_the_largest_ip_packet_after_it_ar
     use crate::node::header::{Header, TEST_HEADER};
     use crate::node::processor::ProcessorPacket;
 
-    for protocol in [Protocol::Tcp, Protocol::Quic, Protocol::Udp] {
-        let size = if matches!(protocol, Protocol::Udp) {
-            9_000
-        } else {
-            65_535
-        };
+    for protocol in [Protocol::Tcp, Protocol::Quic] {
         let (mut a, _) = Node::bind(1, protocol.clone()).await;
         let (mut b, server) = Node::bind(2, protocol).await;
         let _server = AbortOnDropHandle::new(tokio::spawn(server));
@@ -1303,7 +1264,7 @@ async fn an_old_lossless_packet_is_dropped_and_the_largest_ip_packet_after_it_ar
         b.processors.sync_workers().await;
 
         let packet =
-            Packet::build_ipv4_tcp_packet(b.address(), 1, a.address(), 2, &vec![42; size - 40]);
+            Packet::build_ipv4_tcp_packet(b.address(), 1, a.address(), 2, &vec![42; 65_535 - 40]);
         // Its bytes are those of the good packet, so only the kind can tell them apart.
         let mut old = packet.clone();
         old.envelope.header = Some(Header {

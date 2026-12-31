@@ -509,14 +509,13 @@ impl LocalConfig {
         match self.protocol {
             Protocol::Quic => true,
             Protocol::WireGuard => self.transfer_port != 0 || self.max_server_port != 0,
-            Protocol::Tcp | Protocol::Udp => false,
+            Protocol::Tcp => false,
         }
     }
 
     /// Says what is missing if this network can't carry lossless transfers.
     pub fn check_transfers(&self) -> Result<(), String> {
         match self.protocol {
-            Protocol::Udp => Err("Lossless transfers need TCP or QUIC links, not UDP".into()),
             Protocol::WireGuard if self.transfer_port == 0 => Err(
                 "Lossless transfers beside WireGuard links need `transfer_port` in the controller's configuration".into(),
             ),
@@ -1197,7 +1196,7 @@ mod tests {
 
         let normal = toml::from_str("node_id = 1").unwrap();
         let max = toml::from_str("node_id = 1\noperating_mode = 'max'").unwrap();
-        for protocol in [Protocol::Udp, Protocol::Quic, Protocol::WireGuard] {
+        for protocol in [Protocol::Quic, Protocol::WireGuard] {
             start(protocol.clone(), normal).unwrap();
             let error = start(protocol, max).unwrap_err();
             assert!(error.contains("protocol = \"tcp\""), "{error}");
@@ -1226,7 +1225,7 @@ mod tests {
             ("mtu = 9001", "9000"),
             ("channel_backpressure = true", "channel_backpressure"),
         ] {
-            start(settings, Protocol::Udp).unwrap();
+            start(settings, Protocol::Quic).unwrap();
             let error = start(settings, Protocol::WireGuard).unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
@@ -1243,10 +1242,8 @@ mod tests {
         use super::*;
 
         let proxy = toml::from_str("node_id = 1\nsplit_tcp = 'proxy'").unwrap();
-        for protocol in [Protocol::Tcp, Protocol::Udp] {
-            let error = start(protocol, proxy).unwrap_err();
-            assert!(error.contains("protocol = \"quic\""), "{error}");
-        }
+        let error = start(Protocol::Tcp, proxy).unwrap_err();
+        assert!(error.contains("protocol = \"quic\""), "{error}");
         for protocol in [Protocol::Quic, Protocol::WireGuard] {
             let config = start(protocol, proxy).unwrap();
             assert_eq!(config.split_tcp, SplitTcp::Proxy);

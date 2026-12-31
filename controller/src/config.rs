@@ -215,6 +215,14 @@ const MAX_WIREGUARD_NODES: usize = 512;
 pub fn get_config(filename: &str) -> Result<Config> {
     let content = fs::read_to_string(filename)
         .with_context(|| format!("Cannot read configuration file {filename}"))?;
+    // The typed parse below would only list the protocols that exist.
+    if toml::from_str::<toml::Table>(&content)
+        .is_ok_and(|table| table.get("protocol").and_then(|value| value.as_str()) == Some("udp"))
+    {
+        bail!(
+            "{filename}: protocol = \"udp\" was removed. Use \"wireguard\", with wireguard_encryption = false for packets that are readable on the wire."
+        );
+    }
     let mut config: Config = toml::from_str(&content).map_err(|error: toml::de::Error| {
         let detail = config_diagnostic(&content, error.span(), error.message());
         anyhow!("{filename}: {detail}")
@@ -296,7 +304,7 @@ pub fn get_config(filename: &str) -> Result<Config> {
     }
     let keep_port = match config.protocol {
         Protocol::Quic | Protocol::WireGuard => split_node.is_some(),
-        Protocol::Tcp | Protocol::Udp => max_node.is_some() || config.uses_proxy(),
+        Protocol::Tcp => max_node.is_some() || config.uses_proxy(),
     };
     if !keep_port {
         config.max_server_port = 0;
@@ -329,7 +337,7 @@ impl Config {
         match self.protocol {
             Protocol::Quic => true,
             Protocol::WireGuard => self.transfer_port != 0 || self.max_server_port != 0,
-            Protocol::Tcp | Protocol::Udp => false,
+            Protocol::Tcp => false,
         }
     }
 
@@ -443,9 +451,20 @@ mod tests {
     }
 
     #[test]
+    fn refuses_plain_udp_links_and_says_what_to_use() {
+        let error = load("removed", "protocol = 'udp'").unwrap_err().to_string();
+        let reason = ": protocol = \"udp\" was removed. Use \"wireguard\", with \
+                      wireguard_encryption = false for packets that are readable on the wire.";
+        assert!(
+            error.contains("nextmini-removed-") && error.ends_with(reason),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn refuses_max_mode_with_links_other_than_tcp() {
         const NODES: &str = "[[nodes]]\nnode_id = 7\noperating_mode = 'max'";
-        for protocol in ["udp", "quic"] {
+        for protocol in ["wireguard", "quic"] {
             let error = load("protocol", &format!("protocol = '{protocol}'\n{NODES}"))
                 .unwrap_err()
                 .to_string();
@@ -493,7 +512,7 @@ mod tests {
     fn only_wireguard_links_take_the_encryption_setting() {
         for value in [true, false] {
             let settings = format!("wireguard_encryption = {value}\n[topology]\nn_nodes = 2");
-            for protocol in ["tcp", "udp", "quic"] {
+            for protocol in ["tcp", "quic"] {
                 let settings = format!("protocol = '{protocol}'\n{settings}");
                 let error = load("encryption", &settings).unwrap_err().to_string();
                 assert!(error.contains("wireguard_encryption works only"), "{error}");
@@ -530,7 +549,7 @@ mod tests {
         );
         let error = error.unwrap_err().to_string();
         assert!(error.contains("transfer_port and max_server_port are both 8081"));
-        for (protocol, quic) in [("tcp", false), ("udp", false), ("quic", true)] {
+        for (protocol, quic) in [("tcp", false), ("quic", true)] {
             assert_eq!(ports(protocol, LOSSLESS).unwrap(), (0, 0, quic));
         }
     }
@@ -554,16 +573,13 @@ mod tests {
     }
 
     #[test]
-    fn refuses_split_tcp_on_tcp_and_udp_links() {
-        for protocol in ["tcp", "udp"] {
-            let settings =
-                format!("protocol = '{protocol}'\n[[nodes]]\nnode_id = 7\nsplit_tcp = 'proxy'");
-            let error = load("split-protocol", &settings).unwrap_err().to_string();
-            assert!(
-                error.contains("node 7") && error.contains("protocol = \"quic\""),
-                "{error}"
-            );
-        }
+    fn refuses_split_tcp_on_tcp_links() {
+        let settings = "protocol = 'tcp'\n[[nodes]]\nnode_id = 7\nsplit_tcp = 'proxy'";
+        let error = load("split-protocol", settings).unwrap_err().to_string();
+        assert!(
+            error.contains("node 7") && error.contains("protocol = \"quic\""),
+            "{error}"
+        );
     }
 
     #[test]

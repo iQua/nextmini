@@ -13,7 +13,7 @@ import pytest
 from testbed.adapters import Nextmini
 from testbed.lab import until
 
-PROTOCOLS = ("tcp", "max", "udp", "quic", "quic-split", "wireguard", "wireguard-clear")
+PROTOCOLS = ("tcp", "max", "quic", "quic-split", "wireguard", "wireguard-clear")
 CASES = [(protocol, size) for protocol in PROTOCOLS for size in (2, 3)]
 
 
@@ -161,7 +161,7 @@ def test_quic_relay_mixes_tcp_ping_and_fragmented_udp(split):
         tcp.result()
 
 
-@pytest.mark.parametrize("protocol", ["udp", "wireguard", "wireguard-clear"])
+@pytest.mark.parametrize("protocol", ["wireguard", "wireguard-clear"])
 def test_only_relays_of_encrypted_wireguard_links_cannot_read_what_they_forward(protocol):
     record = """
 import socket, sys
@@ -191,7 +191,7 @@ while out.write(wire.recv(65535)):
         for process in (net.controller, *net.nodes):
             warned = b"links run without encryption" in process.log.read_bytes()
             assert warned == (protocol == "wireguard-clear"), process.logs()
-        assert f" mtu {1400 if protocol == 'udp' else 1280} " in net.hosts[0].run("ip", "link", "show", "nm0")
+        assert " mtu 1280 " in net.hosts[0].run("ip", "link", "show", "nm0")
 
 
 @pytest.mark.parametrize("protocol", ["wireguard", "wireguard-clear"])

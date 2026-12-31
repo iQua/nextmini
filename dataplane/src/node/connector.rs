@@ -273,7 +273,6 @@ impl Connector {
                     let pair = match stream {
                         NetworkStream::Tcp(stream) => transfer::tcp(stream),
                         NetworkStream::Quic(stream) => transfer::quic(stream, None, runtime),
-                        _ => return,
                     };
                     let next = transfer::dial(next, opts);
                     let local = here.then_some(actor);

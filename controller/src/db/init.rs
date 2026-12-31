@@ -162,7 +162,7 @@ mod tests {
             sqlx::query("INSERT INTO probe_requests (from_node_id, to_node_id) VALUES (2, 1)")
                 .execute(&pool)
         };
-        for protocol in ["udp", "quic", "tcp"] {
+        for protocol in ["wireguard", "quic", "tcp"] {
             let config = toml::from_str(&format!("protocol = '{protocol}'"))?;
             initialize(&pool, &config, false).await?;
             if protocol != "tcp" {

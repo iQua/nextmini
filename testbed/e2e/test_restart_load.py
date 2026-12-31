@@ -25,14 +25,13 @@ def received_sizes(receiver, lossless):
     return sorted(map(int, re.findall(r"Lossless transfer received .*?total_bytes=(\d+)", log)))
 
 
-def test_udp_refuses_lossless_flows_and_different_weights_warn_once():
-    with Nextmini("udp", flow_transport="lossless_unicast") as net:
+def test_lossless_flows_with_different_weights_warn_once():
+    with Nextmini("tcp", flow_transport="lossless_unicast") as net:
         net.query("INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes, flow_weight) "
                   "VALUES (1,2,'bytes',100,1), (1,2,'bytes',100,2), (1,2,'bytes',100,3)")
-        src = net.nodes[0]
-        src.wait_for(lambda: src.logs().count("Lossless transfers need TCP or QUIC links") == 3, "three UDP errors")
+        finished = "SELECT count(*) FROM flows WHERE is_finished"
+        net.controller.wait_for(lambda: net.query(finished) == "3", "three finishes")
         assert net.controller.logs().count("Lossless transfers ignore different flow weights") == 1
-        assert net.query("SELECT count(*) FROM flows WHERE is_finished OR finish_time IS NOT NULL") == "0"
 
 
 def exercise_flows(net):
@@ -94,7 +93,7 @@ def exercise_flows(net):
 
 @pytest.mark.parametrize(
     ("protocol", "flow_transport"),
-    [(link, "tcp") for link in ("tcp", "max", "udp", "quic", "wireguard")]
+    [(link, "tcp") for link in ("tcp", "max", "quic", "wireguard")]
     + [(link, "lossless_unicast") for link in ("tcp", "wireguard")],
 )
 def test_controller_restart_under_load(protocol, flow_transport, monkeypatch):
