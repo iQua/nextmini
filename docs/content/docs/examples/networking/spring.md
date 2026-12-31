@@ -96,7 +96,7 @@ The tests need neither Docker nor a commercial solver. The plot command reads th
 | Section V F, Figure 6 | `data/fig6-wan-settings.csv`, `inventory.example.toml` | Wide-area pruning and relay counts. |
 | Section V F, Figure 7 | `data/fig7-wan-delivery.csv`, `wan.py` | Fixed topologies, Cloudcast and delivery of a policy version. |
 
-`test_results.py` checks the paper's numbers. `plot.py` draws each measured figure from its matching CSV. Empty cells indicate an inapplicable or unrecorded quantity. Throughput is the file size in bits divided by the longest worker payload interval, from the first accepted symbol to reconstruction of all blocks. Setup and SHA-256 verification fall outside that interval.
+`test_results.py` checks the paper's numbers. `plot.py` draws each measured figure from its matching CSV. Empty cells indicate an inapplicable or unrecorded quantity. Throughput is the file size in bits divided by the longest worker payload interval, from the first accepted symbol to reconstruction of all blocks. Setup and SHA-256 verification fall outside that interval. The demo and the replays time each worker's output file instead, from its first complete block to its last, and don't count that first block.
 
 ### Planner study
 
