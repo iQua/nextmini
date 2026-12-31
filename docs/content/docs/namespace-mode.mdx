@@ -195,7 +195,7 @@ The [end-to-end tests](/docs/devel/testbed) run each of these in namespace mode.
 | [Max mode](/docs/design/dataplane#max-mode) | Set `operating_mode = "max"` for the source nodes in the controller file, with TCP links. |
 | [Split TCP](/docs/design/dataplane#split-tcp) | Set `split_tcp = "proxy"` for a node in the controller file, with QUIC or WireGuard links. The SOCKS5 proxy listens on `127.0.0.1:8081` inside that node's namespace. |
 | Lossless transfers from the controller | Set [`flow_transport = "lossless_unicast"`](/docs/config/lossless), with TCP or QUIC links, in max mode, or with WireGuard links and [`transfer_port`](/docs/config/transport#transfers-and-split-tcp-beside-wireguard). |
-| Lossless transfers over several trees | See the [lossless example](/docs/examples/networking/ns-lossless), over TCP or QUIC links. For WireGuard links, add `transfer_port` to the controller file and remove `channel_backpressure` from the node file. |
+| Lossless transfers over several trees | See the [lossless example](/docs/examples/networking/ns-lossless), over TCP links. For other links, change `protocol` in `examples/ns-lossless/generate.py`, because each run writes the configuration files again. WireGuard links also need `transfer_port` below that line, and no `channel_backpressure` further down. |
 | Python programs | One [`nextmini_py`](/docs/python-api) node per namespace, also for lossless transfers, over TCP or QUIC links, or WireGuard links with `transfer_port`. |
 | Restarting the controller | The nodes reconnect, and traffic continues. |
 

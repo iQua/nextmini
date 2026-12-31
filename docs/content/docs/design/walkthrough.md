@@ -313,7 +313,7 @@ let local_interface: LocalInterfaceHandle = LocalInterfaceHandle::new(
 processors.connect_local_interface(local_interface.clone());
 ```
 
-All link and flow listeners bind to `0.0.0.0`. The SOCKS5 proxy for split TCP binds to `127.0.0.1`. With TCP and UDP links, the conductor starts one listener if the public and private ports are equal and two otherwise. QUIC links follow the same rule. With them, the conductor also listens for [split TCP](/docs/design/dataplane#split-tcp) flow streams when the controller sent a max port. Port 0 turns the max port off. If a listener returns, the conductor shuts the local interface down.
+All link and flow listeners bind to `0.0.0.0`. The SOCKS5 proxy for split TCP binds to `127.0.0.1`. With TCP and UDP links, the conductor starts one listener if the public and private ports are equal and two otherwise. QUIC links follow the same rule. With them, the conductor also listens for [split TCP](/docs/design/dataplane#split-tcp) flow streams when the controller sent a max port. Port 0 turns the max port off. WireGuard links have their sockets in the task that owns the sessions. Next to them, the conductor starts a QUIC listener for transfers on `transfer_port` and the one for split TCP, each only if its port is not 0. If a listener returns, the conductor shuts the local interface down.
 
 Python programs use the same `Conductor`. They fetch handles to the processors and the controller interface from it.
 

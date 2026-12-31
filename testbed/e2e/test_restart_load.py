@@ -94,7 +94,7 @@ def exercise_flows(net):
 
 @pytest.mark.parametrize(
     ("protocol", "flow_transport"),
-    [(link, "tcp") for link in ("tcp", "max", "udp", "quic", "wireguard")] 
+    [(link, "tcp") for link in ("tcp", "max", "udp", "quic", "wireguard")]
     + [(link, "lossless_unicast") for link in ("tcp", "wireguard")],
 )
 def test_controller_restart_under_load(protocol, flow_transport, monkeypatch):
