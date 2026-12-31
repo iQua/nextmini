@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use gotatun_packet::Packet;
 use nextmini_messages::{DataplaneToController, RouteForwardingMode, RoutingTableEntry};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use super::owner::{Update, bind, start};
+use super::owner::{Tunnel, Update, bind, start};
 use crate::node::controller::{
     interface::ControllerInterfaceHandle, reporter::ControllerReporterHandle,
 };
@@ -32,7 +32,7 @@ struct Node {
     id: NodeId,
     key: [u8; 32],
     socket: SocketAddr,
-    updates: mpsc::Sender<Update>,
+    updates: Tunnel,
     processors: ProcessorHandle,
     delivered: mpsc::Receiver<LocalInterfaceMessage>,
     reports: mpsc::UnboundedReceiver<DataplaneToController>,
@@ -63,10 +63,7 @@ impl Node {
         let reporter = ControllerReporterHandle::new(controller, 1);
         let (updates, _task) = start(config, secret, udp, processors.clone(), reporter).unwrap();
         processors.update_routing_table(routes.to_vec()).await;
-        let (done, installed) = oneshot::channel();
-        let update = Update::Routes(routes.to_vec(), done);
-        updates.send(update).await.ok().unwrap();
-        installed.await.unwrap();
+        updates.update(Update::Routes(routes.to_vec())).await;
         processors.sync_workers().await;
         Self {
             id,
@@ -88,19 +85,7 @@ impl Node {
             allowed,
             neighbour,
         };
-        self.updates.send(update).await.ok().unwrap();
-        // A route update is confirmed, and updates keep their order.
-        self.settle().await;
-    }
-
-    /// Waits until the owner and the processors have taken all earlier updates.
-    async fn settle(&self) {
-        while self.updates.capacity() < self.updates.max_capacity() {
-            tokio::task::yield_now().await;
-        }
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
+        self.updates.update(update).await;
         self.processors.sync_workers().await;
     }
 
@@ -310,7 +295,7 @@ async fn a_restarted_neighbour_replaces_its_old_key_at_the_same_address() {
     a.know(3, new.key, Some(moved.ends[0])).await;
     new.send(text(2, 1, TEXT)).await;
     a.send(text(1, 2, TEXT)).await;
-    a.settle().await;
+    a.updates.update(Update::Routes(direct(1))).await;
     assert!(a.delivered.try_recv().is_err() && new.delivered.try_recv().is_err());
 }
 
@@ -351,7 +336,6 @@ async fn relayed_messages_need_a_neighbour_and_an_installed_path_that_ends_here(
     let mut a = super::Peers::new(StaticSecret::random(), vec![address(1)], 1280, 100);
     b.know(1, a.public.to_bytes(), None).await;
     a.install(3, b.key.into(), None, vec![address(3)]);
-    b.settle().await;
 
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let answers = async |a: &mut super::Peers, tap: &mut Tap, path, hops, neighbour: bool| {

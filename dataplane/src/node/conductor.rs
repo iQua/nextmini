@@ -1,6 +1,7 @@
 /// The conductor actor is a 'mastermind' who is reponsible for overseeing the entire operation of
 /// the dataplane node, including the controller interface actor, the processors actor, and the local
 /// interface actor. Optionally, from the Python interface, it also manages the controller interface actor.
+use tokio_util::task::AbortOnDropHandle;
 use tracing::info;
 
 use nextmini_messages::Protocol;
@@ -17,6 +18,7 @@ use crate::node::network::quic::QuicServer;
 use crate::node::network::tcp::TcpServer;
 use crate::node::network::tcp_max::TcpMaxServer;
 use crate::node::network::udp::UdpServer;
+use crate::node::network::wireguard::owner::Tunnel;
 use crate::node::processor::ProcessorHandle;
 #[cfg(feature = "python-extension")]
 use crate::node::python::interface::PythonInterfaceHandle;
@@ -33,6 +35,9 @@ pub struct Conductor {
     /// the reporter that allows the dataplane node to communicate with the controller
     reporter: ControllerReporterHandle,
     flowstats: FlowStatsReporterHandle,
+
+    /// the WireGuard links, which end with the conductor
+    links: Option<(Tunnel, AbortOnDropHandle<()>)>,
 
     /// the controller interface for sending messages upstream to the controller
     #[cfg(feature = "python-extension")]
@@ -72,7 +77,7 @@ impl Conductor {
 
     pub async fn new(config: LocalConfig) -> Result<Self, String> {
         // connects the processors with its downstream local interface writers to send packets out
-        let (controller_interface, reporter, flowstats_reporter) =
+        let (controller_interface, reporter, flowstats_reporter, links) =
             ControllerInterfaceHandle::new(config.clone()).await?;
 
         let config = controller_interface.config.clone();
@@ -102,6 +107,7 @@ impl Conductor {
             processors,
             reporter,
             flowstats: flowstats_reporter,
+            links,
             #[cfg(feature = "python-extension")]
             controller: controller_interface,
         })
@@ -197,6 +203,11 @@ impl Conductor {
                     _ = links(public_port) => {},
                     _ = links(private_port), if public_port != private_port => {},
                     _ = flows, if max_server_port != 0 => {},
+                }
+            }
+            Protocol::WireGuard => {
+                if let Some((tunnel, _)) = &self.links {
+                    tunnel.closed().await;
                 }
             }
             Protocol::Udp => {

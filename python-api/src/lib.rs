@@ -32,7 +32,7 @@ use nextmini::node::python::interface::{
 use nextmini::node::python::transfer::{self, Receipt, Transfer};
 use nextmini::node::{NodeId, NodeIdExt};
 #[cfg(feature = "python-extension")]
-use nextmini_messages::{DataplaneToController, GroupCall};
+use nextmini_messages::{DataplaneToController, GroupCall, Protocol};
 
 pub use crate::buffer::{PacketBuilder, PacketView};
 
@@ -861,7 +861,7 @@ impl Dataplane {
         Py::new(py, PacketReceiver::new(rx))
     }
 
-    /// Send one IPv4/TCP payload of at most 65,495 bytes.
+    /// Send one IPv4/TCP payload of at most 65,495 bytes, or the MTU minus 40 on WireGuard links.
     #[pyo3(signature = (dst_node_id, frozen, src_port=None, dst_port=None))]
     fn send_to_node(
         &self,
@@ -877,7 +877,11 @@ impl Dataplane {
             (dst_node_id as NodeId).ip_addr(node.cfg.user_space_base_addr, node.cfg.local_netmask);
         let sp = src_port.unwrap_or(node.cfg.user_space_client_port);
         let dp = dst_port.unwrap_or(node.cfg.user_space_server_port);
-        let packet = unicast_packet(src_ip, sp, dst_ip, dp, &frozen.inner)?;
+        let limit = match node.cfg.protocol {
+            Protocol::WireGuard => node.cfg.mtu(),
+            _ => u16::MAX,
+        };
+        let packet = unicast_packet(src_ip, sp, dst_ip, dp, &frozen.inner, limit)?;
         node.block_on(py, node.processor.process_packet(packet))?;
         Ok(next_py_message_id())
     }
@@ -1096,11 +1100,12 @@ fn unicast_packet(
     dst_ip: Ipv4Addr,
     dst_port: u16,
     body: &[u8],
+    max_packet: u16,
 ) -> PyResult<Packet> {
-    const MAX_PAYLOAD: usize = u16::MAX as usize - 20 - 20;
-    if body.len() > MAX_PAYLOAD {
+    let max_payload = usize::from(max_packet).saturating_sub(20 + 20);
+    if body.len() > max_payload {
         return Err(PyRuntimeError::new_err(format!(
-            "payload of {} bytes exceeds the {MAX_PAYLOAD}-byte IPv4/TCP limit",
+            "payload of {} bytes exceeds the {max_payload}-byte IPv4/TCP limit",
             body.len()
         )));
     }
@@ -1510,11 +1515,13 @@ mod tests {
 
     #[test]
     fn python_payload_rejects_an_oversize_ipv4_packet_before_submission() {
-        let build = |size| {
+        let build = |size, limit| {
             let ip = Ipv4Addr::LOCALHOST;
-            unicast_packet(ip, 0, ip, 0, &vec![0; size])
+            unicast_packet(ip, 0, ip, 0, &vec![0; size], limit)
         };
-        assert!(build(65_495).is_ok());
-        assert!(build(65_496).is_err());
+        for (largest, limit) in [(65_495, u16::MAX), (1240, 1280)] {
+            assert!(build(largest, limit).is_ok());
+            assert!(build(largest + 1, limit).is_err());
+        }
     }
 }

@@ -262,13 +262,11 @@ impl RoutingTable {
         Ok(Packet::lossless_flow_id(src, dst, header.label))
     }
 
-    #[cfg(test)]
     pub(crate) fn installed(&self, header: Header) -> bool {
         self.lookup(header).is_ok()
     }
 
     /// Whether a sealed packet came along an installed path that ends at this node.
-    #[cfg(test)]
     pub(crate) fn ends_here(&self, header: Header) -> bool {
         self.lookup(header).is_ok_and(|path| {
             path.key == RouteKey::Unicast(header.source as usize, self.local_id)
@@ -278,7 +276,6 @@ impl RoutingTable {
 
     /// A path for handshakes and keepalives to a node behind a relay. Their label is zero, so
     /// every node follows the first branch.
-    #[cfg(test)]
     pub(crate) fn control_path(
         &self,
         to: NodeId,

@@ -16,18 +16,18 @@ fn capture(expected: Option<u64>) -> (Capture, mpsc::Receiver<(Bytes, Duration)>
 }
 
 #[test]
-fn udp_refuses_every_mode() {
-    let mut cfg = LocalConfig {
-        protocol: Protocol::Udp,
-        ..Default::default()
-    };
+fn udp_and_wireguard_refuse_every_mode() {
+    let mut cfg = LocalConfig::default();
     for mode in [
         LosslessRuntimeSessionMode::Plain,
         LosslessRuntimeSessionMode::Fec,
         LosslessRuntimeSessionMode::Cloudcast,
     ] {
         cfg.lossless_runtime_config.session_mode = mode;
-        assert!(check_transport(&cfg).unwrap_err().contains("UDP"));
+        for (protocol, name) in [(Protocol::Udp, "UDP"), (Protocol::WireGuard, "WireGuard")] {
+            cfg.protocol = protocol;
+            assert!(check_transport(&cfg).unwrap_err().contains(name));
+        }
     }
 }
 

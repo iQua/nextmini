@@ -16,7 +16,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::node::header::{Header, WIREGUARD};
 use crate::node::{NodeId, packet::Packet as IpPacket};
 
-mod owner;
+pub(crate) mod owner;
 #[cfg(test)]
 mod owner_tests;
 mod socket;

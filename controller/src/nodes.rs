@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use nextmini_messages::{ControllerToDataplane, TokenBucketSpec, TunnelPeer};
+use nextmini_messages::{ControllerToDataplane, Protocol, TokenBucketSpec, TunnelPeer};
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -141,6 +141,8 @@ struct Registry {
     bases: [Ipv4Addr; 2],
     net_mask: Ipv4Addr,
     all_peers: bool,
+    /// WireGuard needs the keys of all nodes, and both ends of a link open it.
+    wireguard: bool,
     expected: Option<usize>,
     first_registration: Option<Instant>,
     registration_logged: bool,
@@ -157,12 +159,14 @@ impl Registry {
             .iter()
             .map(|&(a, b)| (a.min(b) as usize, a.max(b) as usize))
             .collect();
+        let wireguard = config.protocol == Protocol::WireGuard;
         Self {
             active: BTreeMap::new(),
             neighbors,
             bases: [config.base_addr, config.user_space_base_addr],
             net_mask: config.net_mask,
-            all_peers: config.max_server_port != 0,
+            all_peers: config.max_server_port != 0 || wireguard,
+            wireguard,
             expected: config.topology.n_nodes,
             first_registration: None,
             registration_logged: false,
@@ -223,6 +227,19 @@ impl Registry {
         if self.active.contains_key(&(id as usize)) || pending.contains_key(&id) {
             return Some(format!("node ID {id} is already in use"));
         }
+        if self.wireguard {
+            if node.node_key.is_none() {
+                return Some(format!(
+                    "node {id} sent no WireGuard key. Run the same Nextmini release everywhere"
+                ));
+            }
+            let count = self.active.len() + pending.len();
+            if let Some(expected) = self.expected.filter(|expected| count >= *expected) {
+                return Some(format!(
+                    "all {expected} nodes of the topology are connected"
+                ));
+            }
+        }
         // An older node sends no key and gets no tunnel.
         let key = node.node_key?;
         let Some(allowed) = self.allowed_ips(id) else {
@@ -275,7 +292,7 @@ impl Registry {
         let mut peers = Vec::new();
         let mut evicted = Vec::new();
         let tunnel = self.tunnel(&node);
-        // Only the later join dials. The other end learns its address in the same turn.
+        // Only the later join dials, except with WireGuard. The other end learns its address in the same turn.
         for (&peer_id, peer) in &self.active {
             let neighbor = self.neighbors.contains(&(id.min(peer_id), id.max(peer_id)));
             if !neighbor && !self.all_peers {
@@ -292,29 +309,15 @@ impl Registry {
                     node.public_network_addr.clone()
                 }
             };
-            if !peer.send(encode(&ControllerToDataplane::AddNodeAddress {
-                remote_node_id: id,
-                remote_addr: address(&node),
-                tunnel: tunnel.clone().filter(|_| peer.node.node_key.is_some()),
-            })?) {
+            let theirs = tunnel.clone().filter(|_| peer.node.node_key.is_some());
+            let both_open = neighbor && self.wireguard;
+            if !peer.send(encode(&announce(both_open, id, address(&node), theirs))?) {
                 evicted.push(peer_id);
                 continue;
             }
             let remote_addr = address(&peer.node);
             let tunnel = self.tunnel(&peer.node).filter(|_| tunnel.is_some());
-            peers.push(if neighbor {
-                ControllerToDataplane::AddNode {
-                    remote_node_id: peer_id,
-                    remote_addr,
-                    tunnel,
-                }
-            } else {
-                ControllerToDataplane::AddNodeAddress {
-                    remote_node_id: peer_id,
-                    remote_addr,
-                    tunnel,
-                }
-            });
+            peers.push(announce(neighbor, peer_id, remote_addr, tunnel));
         }
         for peer in evicted {
             self.active.remove(&peer);
@@ -432,6 +435,27 @@ impl Registry {
     }
 }
 
+fn announce(
+    dial: bool,
+    remote_node_id: usize,
+    remote_addr: String,
+    tunnel: Option<TunnelPeer>,
+) -> ControllerToDataplane {
+    if dial {
+        ControllerToDataplane::AddNode {
+            remote_node_id,
+            remote_addr,
+            tunnel,
+        }
+    } else {
+        ControllerToDataplane::AddNodeAddress {
+            remote_node_id,
+            remote_addr,
+            tunnel,
+        }
+    }
+}
+
 async fn save_address(pool: &PgPool, mut join: Join) -> (Join, Result<()>) {
     let node = &join.node;
     let save = sqlx::query(
@@ -533,6 +557,55 @@ mod tests {
             assert_eq!(queued(&mut third), known(node));
             nodes.leave(&second.key);
         }
+    }
+
+    #[test]
+    fn wireguard_tells_every_node_of_all_others_and_both_ends_of_a_link_open_it() {
+        let mut config = Config {
+            protocol: Protocol::WireGuard,
+            max_server_port: 0,
+            ..Config::default()
+        };
+        config.topology.edges = vec![(1, 2), (2, 3)];
+        config.topology.n_nodes = Some(3);
+        let mut nodes = Registry::new(&config);
+        let mut first = nodes.register(keyed(1, 1)).unwrap();
+        let mut second = nodes.register(keyed(2, 2)).unwrap();
+        let pending = HashMap::new();
+        assert!(nodes.conflict(&node(3), &pending).unwrap().contains("key"));
+        let full = HashMap::from([(9, None)]);
+        assert_eq!(nodes.conflict(&keyed(3, 3), &pending), None);
+        assert!(
+            nodes
+                .conflict(&keyed(3, 3), &full)
+                .unwrap()
+                .contains("all 3 nodes")
+        );
+
+        let third = nodes.register(keyed(3, 3)).unwrap();
+        let links = |messages: &[ControllerToDataplane]| {
+            let link = |m: &ControllerToDataplane| match m {
+                ControllerToDataplane::AddNode { remote_node_id, .. } => (true, *remote_node_id),
+                ControllerToDataplane::AddNodeAddress { remote_node_id, .. } => {
+                    (false, *remote_node_id)
+                }
+                _ => panic!(),
+            };
+            messages.iter().map(link).collect::<Vec<_>>()
+        };
+        assert_eq!(links(&third.peers), [(false, 1), (true, 2)]);
+        assert_eq!(links(&second.peers), [(true, 1)]);
+        let heard = [queued(&mut first), queued(&mut first)];
+        assert_eq!(links(&heard), [(true, 2), (false, 3)]);
+        assert_eq!(links(&[queued(&mut second)]), [(true, 3)]);
+        assert!(
+            nodes
+                .conflict(&keyed(4, 4), &pending)
+                .unwrap()
+                .contains("all 3 nodes")
+        );
+        nodes.leave(&first.key);
+        assert_eq!(nodes.conflict(&keyed(4, 4), &pending), None);
     }
 
     #[test]

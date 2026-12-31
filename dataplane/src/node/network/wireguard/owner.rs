@@ -7,7 +7,7 @@ use bytes::{Buf, BytesMut};
 use futures_util::FutureExt;
 use gotatun_noise::TunnResult;
 use gotatun_packet::Packet;
-use nextmini_messages::{FIRST_TREE_PATH, RoutingTableEntry};
+use nextmini_messages::{FIRST_TREE_PATH, RoutingTableEntry, TunnelPeer};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::task::AbortOnDropHandle;
@@ -38,7 +38,37 @@ pub(crate) enum Update {
         /// Only a neighbour has an address. Relays reach the other nodes.
         neighbour: Option<SocketAddr>,
     },
-    Routes(Vec<RoutingTableEntry>, oneshot::Sender<()>),
+    Routes(Vec<RoutingTableEntry>),
+}
+
+impl Update {
+    pub(crate) fn peer(id: NodeId, peer: TunnelPeer, address: Option<&str>) -> Option<Self> {
+        let mut key = [0; 32];
+        hex::decode_to_slice(peer.node_key.strip_prefix("nodekey:")?, &mut key).ok()?;
+        Some(Self::Peer {
+            id,
+            key,
+            allowed: vec![peer.virtual_addr, peer.user_space_addr],
+            neighbour: address.map(str::parse).transpose().ok()?,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Tunnel(mpsc::Sender<(Update, oneshot::Sender<()>)>);
+
+impl Tunnel {
+    /// Returns when the links and the processors use what the update brought.
+    pub(crate) async fn update(&self, update: Update) {
+        let (done, wait) = oneshot::channel();
+        if self.0.send((update, done)).await.is_ok() {
+            let _ = wait.await;
+        }
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.0.closed().await;
+    }
 }
 
 /// The flow, next hop and bytes that a sent message counts for. Handshakes count for nothing.
@@ -119,7 +149,7 @@ pub(crate) fn start(
     sockets: Vec<UdpSocket>,
     processors: ProcessorHandle,
     reporter: ControllerReporterHandle,
-) -> Result<(mpsc::Sender<Update>, AbortOnDropHandle<()>), String> {
+) -> Result<(Tunnel, AbortOnDropHandle<()>), String> {
     let (sender, updates) = mpsc::channel(64);
     let mut ports = Vec::new();
     for socket in sockets {
@@ -149,13 +179,16 @@ pub(crate) fn start(
         processors,
         reporter,
     };
-    Ok((sender, AbortOnDropHandle::new(tokio::spawn(owner.run()))))
+    Ok((
+        Tunnel(sender),
+        AbortOnDropHandle::new(tokio::spawn(owner.run())),
+    ))
 }
 
 struct Owner {
     config: LocalConfig,
     ports: Vec<Port>,
-    updates: mpsc::Receiver<Update>,
+    updates: mpsc::Receiver<(Update, oneshot::Sender<()>)>,
     peers: Peers,
     /// Handshakes, answers and keepalives need a route, but no processor sees them.
     routes: RoutingTable,
@@ -195,8 +228,9 @@ impl Owner {
                     _ = sleep_until(self.next_tick) => {}
                 }
             }
-            if let Some(update) = update {
+            if let Some((update, done)) = update {
                 self.update(update).await;
+                let _ = done.send(());
             }
             for port in 0..self.ports.len() {
                 let mut received = std::mem::take(&mut self.ports[port].received);
@@ -252,11 +286,10 @@ impl Owner {
                 allowed,
                 neighbour,
             } => (id, PublicKey::from(key), allowed, neighbour),
-            Update::Routes(routes, done) => {
+            Update::Routes(routes) => {
                 self.routes.install_routes(routes);
                 let routes = &self.routes;
                 self.peers.keep_waiting(|header| routes.installed(header));
-                let _ = done.send(());
                 return;
             }
         };

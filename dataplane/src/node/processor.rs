@@ -441,7 +441,6 @@ impl ProcessorHandle {
     }
 
     /// Processes packets that arrived together, in their order.
-    #[cfg(any(target_os = "linux", test))]
     pub async fn process_packets(&mut self, packets: Vec<Packet>) {
         for run in Run::split(packets) {
             self.process_run(run).await;

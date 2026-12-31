@@ -38,10 +38,11 @@ pub struct SenderRequest {
 }
 
 pub fn check_transport(cfg: &LocalConfig) -> Result<(), String> {
-    if cfg.protocol == Protocol::Udp {
-        return Err("lossless transfers are unavailable on UDP".into());
+    match cfg.protocol {
+        Protocol::Udp => Err("lossless transfers are unavailable on UDP".into()),
+        Protocol::WireGuard => Err("lossless transfers are not available on WireGuard links yet. Use protocol = \"tcp\" or \"quic\"".into()),
+        Protocol::Tcp | Protocol::Quic => Ok(()),
     }
-    Ok(())
 }
 
 #[derive(Clone, Default)]

@@ -231,7 +231,6 @@ impl Packet {
     }
 
     /// The bytes of the packet in a buffer that can grow, copied only if others share them.
-    #[cfg(test)]
     pub(crate) fn into_buffer(self) -> BytesMut {
         let mut bytes = match self.buffer {
             PacketData::Buffer(buf) => buf.0,

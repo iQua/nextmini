@@ -38,22 +38,25 @@ struct PublicKeys {
     node: String,
 }
 
-/// No link uses the secret yet, so it ends here. It comes straight from the kernel: namespace
-/// children are forked and could otherwise repeat the random state of their parent.
-fn node_key() -> String {
-    let public = PublicKey::from(&StaticSecret::random());
-    format!("nodekey:{}", hex::encode(public))
-}
-
 pub(super) async fn start(
     mut config: LocalConfig,
     outgoing: mpsc::UnboundedReceiver<DataplaneToController>,
-) -> Result<(LocalConfig, mpsc::UnboundedReceiver<Event>), String> {
+) -> Result<
+    (
+        LocalConfig,
+        mpsc::UnboundedReceiver<Event>,
+        Option<StaticSecret>,
+    ),
+    String,
+> {
     // The controller selects the link protocol in its reply.
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
+    // Straight from the kernel. Namespace children are forked, and could otherwise repeat the
+    // random state of their parent.
+    let secret = StaticSecret::random();
     let keys = PublicKeys {
         tls: key.public_key_raw().to_vec(),
-        node: node_key(),
+        node: format!("nodekey:{}", hex::encode(PublicKey::from(&secret))),
     };
     let (socket, frame) = connect(&config, &keys, None).await?;
     let (original, chain) = startup_reply(&frame)?;
@@ -80,7 +83,9 @@ pub(super) async fn start(
     tokio::spawn(connection.run(socket));
     // Only the connection task needs the proof for reconnects.
     config.invite = None;
-    Ok((config, events))
+    // Other links have no use for the secret, so it ends here.
+    let secret = (config.protocol == Protocol::WireGuard).then_some(secret);
+    Ok((config, events, secret))
 }
 
 fn startup_reply(

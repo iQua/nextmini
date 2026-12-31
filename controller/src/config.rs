@@ -203,6 +203,9 @@ impl Default for DBConfig {
     }
 }
 
+/// The notices about the other nodes fill at most half of a node's queue in the registry.
+const MAX_WIREGUARD_NODES: usize = 512;
+
 pub fn get_config(filename: &str) -> Result<Config> {
     let content = fs::read_to_string(filename)
         .with_context(|| format!("Cannot read configuration file {filename}"))?;
@@ -260,9 +263,25 @@ pub fn get_config(filename: &str) -> Result<Config> {
             node.node_id
         );
     }
+    if config.protocol == Protocol::WireGuard {
+        if config.flow_transport == FlowTransport::LosslessUnicast {
+            bail!(
+                "{filename}: flow_transport = \"lossless_unicast\" is not available on WireGuard links yet. Use protocol = \"tcp\" or \"quic\"."
+            );
+        }
+        // Every node learns the key of every other node.
+        match config.topology.n_nodes {
+            None => bail!("{filename}: Set `topology.n_nodes` for WireGuard."),
+            Some(count) if count > MAX_WIREGUARD_NODES => bail!(
+                "{filename}: WireGuard supports at most {MAX_WIREGUARD_NODES} nodes. Use TCP or QUIC for a larger network."
+            ),
+            Some(_) => {}
+        }
+    }
     let keep_port = match config.protocol {
         Protocol::Quic => split_node.is_some(),
         Protocol::Tcp | Protocol::Udp => max_node.is_some() || config.uses_proxy(),
+        Protocol::WireGuard => false,
     };
     if !keep_port {
         config.max_server_port = 0;
@@ -397,6 +416,34 @@ mod tests {
             );
         }
         load("protocol", NODES).unwrap();
+    }
+
+    #[test]
+    fn wireguard_needs_a_node_count_of_at_most_512_and_no_transfers() {
+        let wireguard = |settings: &str| {
+            let settings = format!("protocol = 'wireguard'\n{settings}");
+            load("wireguard", &settings).map_err(|e| e.to_string())
+        };
+        for (settings, reason) in [
+            ("", "Set `topology.n_nodes` for WireGuard."),
+            (
+                "[topology]\nn_nodes = 513",
+                "WireGuard supports at most 512 nodes. Use TCP or QUIC for a larger network.",
+            ),
+            (
+                "flow_transport = 'lossless_unicast'\n[topology]\nn_nodes = 2",
+                "lossless_unicast",
+            ),
+        ] {
+            let error = wireguard(settings).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        for count in [511, 512] {
+            wireguard(&format!("[topology]\nn_nodes = {count}")).unwrap();
+        }
+        let ring = "[topology]\ntype = 'ring'\nring_config = { n_nodes = 3 }";
+        assert_eq!(wireguard(ring).unwrap().max_server_port, 0);
+        load("wireguard", "[topology]\nn_nodes = 513").unwrap();
     }
 
     #[test]

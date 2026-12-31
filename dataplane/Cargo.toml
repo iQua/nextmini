@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 ahash = "0.8.17"
+blake2.workspace = true
 byteorder = "1.5.1"
 bytes.workspace = true
 clap.workspace = true
@@ -19,8 +20,11 @@ clap-serde-derive = "1.0.0"
 crossbeam-queue = "0.3.14"
 flume = "0.12.0"
 futures-util.workspace = true
+gotatun-noise.workspace = true
+gotatun-packet.workspace = true
 hex = "0.4.3"
 jumphash = "0.1.10"
+libc = "0.2.192"
 network-interface = "2.0.5"
 nextmini-messages.workspace = true
 nextmini-tcp.workspace = true
@@ -55,11 +59,8 @@ s2n-quic-platform = "=0.94.0"
 tokio-splice = "0.2.1"
 
 [dev-dependencies]
-blake2.workspace = true
 data-encoding.workspace = true
 gotatun-noise = { workspace = true, features = ["mock_instant"] }
-gotatun-packet.workspace = true
-libc = "0.2.192"
 mock_instant = "=0.6.1"
 tokio = { workspace = true, features = ["test-util"] }
 

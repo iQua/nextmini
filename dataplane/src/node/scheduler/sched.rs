@@ -152,7 +152,6 @@ impl SchedulerHandle {
     }
 
     /// The worker behind these channels ends by itself, once its link is gone.
-    #[cfg(test)]
     pub(super) fn from_channels(
         reader_sender: mpsc::Sender<SchedulerReaderMessage>,
         writer_sender: mpsc::UnboundedSender<SchedulerWriterMessage>,

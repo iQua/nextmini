@@ -615,6 +615,7 @@ impl Node {
                 let server = UdpServer::new(config.clone(), processors.clone(), reporter());
                 (addr, Box::pin(async move { server.serve(socket).await }))
             }
+            Protocol::WireGuard => unreachable!("its links have no server"),
             Protocol::Quic => {
                 let ca = test_signer();
                 let endpoint =
