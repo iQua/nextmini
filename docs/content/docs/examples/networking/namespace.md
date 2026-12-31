@@ -5,7 +5,7 @@ description: "Start a ring of nodes on one Linux host with one script and record
 
 This example starts hundreds of nodes on one Linux host in [namespace mode](/docs/namespace-mode) and measures how long they take to register and how much memory they use. The nodes form a ring over TCP links. TUN is off, and there are no routes, so the nodes carry no application traffic.
 
-Use a Linux machine for tests, with Rust, Docker Compose, `sudo`, `tmux`, `nc` and `free`. The controller listens on port `3000` of the host, so use a trusted network. PostgreSQL is reachable only from the controller.
+Use a Linux machine for tests, with Rust, Docker Compose, `sudo`, `iproute2`, `iptables`, `tmux`, `nc` and `free`. The controller listens on port `3000` of the host, so use a trusted network. PostgreSQL is reachable only from the controller.
 
 ## Run
 
