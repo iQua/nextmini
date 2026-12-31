@@ -157,7 +157,13 @@ pub(super) fn changed_setting(config: &LocalConfig, reply: &ControllerToDataplan
         StartUp {
             max_server_port, ..
         } if *max_server_port != config.max_server_port => "max_server_port",
-        StartUp { transfer_port, .. } if *transfer_port != config.transfer_port => "transfer_port",
+        StartUp {
+            wireguard_encryption,
+            ..
+        } if *wireguard_encryption != config.wireguard_encryption => "wireguard_encryption",
+        StartUp { transfer_port, .. } if transfer_port.unwrap_or(0) != config.transfer_port => {
+            "transfer_port"
+        }
         StartUp { protocol, .. } if *protocol != config.protocol => "protocol",
         StartUp { quic, .. }
             if quic.as_ref().map(|q| &q.signer)

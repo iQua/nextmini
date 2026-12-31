@@ -9,8 +9,12 @@ use serde::{Deserialize, Serialize};
 
 mod ip_ser;
 
-fn is_zero(port: &u16) -> bool {
-    *port == 0
+fn yes() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Report a TOML error without printing a source line, which can contain credentials.
@@ -538,10 +542,14 @@ pub enum ControllerToDataplane {
         scheduler_type: SchedulingDiscipline,
         node_spec: NodeSpec,
         quic: Option<QuicCertificates>,
-        /// The port for lossless transfers beside WireGuard links. With 0, nodes do not listen
-        /// for them. Older nodes refuse the extra field.
-        #[serde(default, skip_serializing_if = "is_zero")]
-        transfer_port: u16,
+        /// The port for lossless transfers beside WireGuard links. Without one, nodes do not
+        /// listen for them. Older nodes refuse the extra field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transfer_port: Option<u16>,
+        /// Older nodes refuse the extra field, so they can't join with encryption by mistake.
+        /// Fields travel by position. Whoever sends `false` must send a `transfer_port`, even 0.
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        wireguard_encryption: bool,
     },
     AddNode {
         remote_node_id: usize,
@@ -683,9 +691,14 @@ mod tests {
     }
 
     #[test]
-    fn a_startup_reply_without_a_transfer_port_looks_as_before() {
+    fn a_startup_reply_with_encryption_and_no_transfer_port_looks_as_before() {
         use super::*;
-        for transfer_port in [0, 8082] {
+        for (transfer_port, wireguard_encryption, extra) in [
+            (None, true, 0),
+            (Some(8082), true, 1),
+            (Some(0), false, 2),
+            (Some(8082), false, 2),
+        ] {
             let startup = ControllerToDataplane::StartUp {
                 node_id: 1,
                 net_mask: Ipv4Addr::new(255, 255, 0, 0),
@@ -702,10 +715,11 @@ mod tests {
                 },
                 quic: None,
                 transfer_port,
+                wireguard_encryption,
             };
             let bytes = rmp_serde::to_vec(&startup).unwrap();
-            // The type and ten fields, as before the new one.
-            assert_eq!(bytes[0], 0x9b + u8::from(transfer_port != 0));
+            // The type and ten fields, as before the new ones.
+            assert_eq!(bytes[0], 0x9b + extra);
             let decoded: ControllerToDataplane = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(decoded, startup);
         }

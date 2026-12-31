@@ -380,6 +380,7 @@ async fn send_initial_state(
         node_spec,
         quic,
         transfer_port: config.transfer_port,
+        wireguard_encryption: config.wireguard_encryption.unwrap_or(true),
     });
     // Registration precedes these writes. Concurrent updates stay queued until
     // the node has received StartUp and its initial state, in that order.

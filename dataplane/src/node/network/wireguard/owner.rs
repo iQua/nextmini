@@ -15,10 +15,10 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use super::{Endpoint, Peer, Peers, charge, socket::Socket, well_formed};
+use super::{Endpoint, Peer, Peers, charge, ipv4, socket::Socket, well_formed};
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
-use crate::node::header::{Header, WIREGUARD};
+use crate::node::header::{Header, IPV4, WIREGUARD};
 use crate::node::home::Home;
 use crate::node::network::framing::Drops;
 use crate::node::packet::{Envelope, Packet as IpPacket, PacketBuf};
@@ -173,9 +173,17 @@ pub(crate) fn start(
         });
     }
     let local = vec![config.local_address, config.user_space_address];
-    let mtu = config.mtu().into();
+    let mut peers = Peers::new(secret, local, config.mtu().into(), 100);
+    peers.encrypted = config.wireguard_encryption;
+    if !peers.encrypted {
+        warn!(
+            node_id = config.node_id,
+            "WireGuard links run without encryption. Anyone on the way can read, change and forge \
+             the packets"
+        );
+    }
     let owner = Owner {
-        peers: Peers::new(secret, local, mtu, 100),
+        peers,
         routes: RoutingTable::new(config.clone()),
         // This key never leaves the node, so nobody can guess a flow from its label.
         labels: Blake2sMac::new_from_slice(StaticSecret::random().as_bytes()).unwrap(),
@@ -344,18 +352,31 @@ impl Owner {
     }
 
     /// Anybody can send these bytes. A relay reads only the outer header, and checks that it
-    /// comes from a neighbour. Everything else needs a tag from the peer's session.
+    /// comes from a neighbour. Everything else needs a tag from the peer's session. Without
+    /// encryption, the neighbour's address is the only check.
     fn accept(&mut self, from: Endpoint, mut message: Packet) -> Result<(), &'static str> {
         let mut source = None;
-        if message.first() == Some(&5) {
+        let encrypted = self.peers.encrypted;
+        if !encrypted || message.first() == Some(&5) {
+            let kind = if encrypted { WIREGUARD } else { IPV4 };
             let header = Header::parse(&message)
-                .filter(|h| h.kind == WIREGUARD && h.hops > 0)
+                .filter(|h| h.kind == kind && h.hops > 0)
                 .filter(|h| (h.path as usize) < FIRST_TREE_PATH)
-                .ok_or("invalid header around a WireGuard message")?;
+                .ok_or("invalid header, or not the same wireguard_encryption everywhere")?;
             if !self.peers.neighbours.contains_key(&from) {
-                return Err("relayed message from an unknown neighbour");
+                return Err("message from an unknown neighbour");
             }
             message.buf_mut().advance(Header::LEN);
+            if !encrypted {
+                let len = ipv4(&message).map(|ip| usize::from(ip.header.total_len.get()));
+                if len != Some(message.len()) || message.len() > self.peers.mtu {
+                    return Err("malformed or oversized packet");
+                }
+                // The processors check the path and its two ends, as on QUIC links.
+                let bytes = std::mem::take(message.buf_mut()).freeze();
+                self.arrived.push(IpPacket::from_link(header, bytes));
+                return Ok(());
+            }
             if !well_formed(&message, MAX_MTU) {
                 return Err("malformed WireGuard message");
             }
@@ -438,6 +459,11 @@ impl Owner {
         if bytes > self.peers.mtu {
             return Err("packet larger than the MTU");
         }
+        let account = Some((packet.flow_id, hop, bytes));
+        if !self.peers.encrypted {
+            let message = Packet::from_bytes(packet.into_buffer());
+            return self.post(hop, Some(header), message, account);
+        }
         let to = header.destination as NodeId;
         let peer = self.peers.peers.get_mut(&to).ok_or("unknown destination")?;
         if !peer.confirmed {
@@ -451,7 +477,6 @@ impl Owner {
             }
             return Ok(());
         }
-        let account = Some((packet.flow_id, hop, bytes));
         let outer = (hop != to).then(|| Header {
             kind: WIREGUARD,
             label: self.label(packet.flow_id),

@@ -13,6 +13,7 @@ use super::owner::{Tunnel, Update, bind, start};
 use crate::node::controller::{
     interface::ControllerInterfaceHandle, reporter::ControllerReporterHandle,
 };
+use crate::node::header::{Header, IPV4, TEST_HEADER, WIREGUARD};
 use crate::node::home::Home;
 use crate::node::local::interface::{LocalInterfaceHandle, LocalInterfaceMessage};
 use crate::node::{NodeId, config::LocalConfig, packet, processor::ProcessorHandle};
@@ -41,10 +42,10 @@ struct Node {
 impl Node {
     /// Shares the test's thread, and with it a clock that the test can move.
     async fn new(id: NodeId, routes: &[RoutingTableEntry]) -> Self {
-        Self::on(Home::workers(), id, routes).await
+        Self::on(Home::workers(), id, routes, true).await
     }
 
-    async fn on(home: Home, id: NodeId, routes: &[RoutingTableEntry]) -> Self {
+    async fn on(home: Home, id: NodeId, routes: &[RoutingTableEntry], encrypted: bool) -> Self {
         let config = LocalConfig {
             node_id: id,
             local_address: address(id),
@@ -53,6 +54,7 @@ impl Node {
             num_packet_processors: 1,
             public_network_port: "0".into(),
             private_network_port: "0".into(),
+            wireguard_encryption: encrypted,
             ..Default::default()
         };
         let secret = StaticSecret::random();
@@ -204,9 +206,15 @@ fn hides_the_text(messages: &[Vec<u8>]) -> bool {
 }
 
 #[tokio::test]
-async fn two_nodes_exchange_packets_up_to_the_mtu_that_the_wire_does_not_show() {
-    let mut a = Node::new(1, &direct(1)).await;
-    let mut b = Node::new(2, &direct(2)).await;
+async fn only_without_encryption_does_the_wire_show_packets_up_to_the_mtu() {
+    for (encrypted, short, long) in [(true, 80 + 32, 1280 + 32), (false, 28 + 78, 28 + 1280)] {
+        exchange(encrypted, short, long).await;
+    }
+}
+
+async fn exchange(encrypted: bool, short: usize, long: usize) {
+    let mut a = Node::on(Home::workers(), 1, &direct(1), encrypted).await;
+    let mut b = Node::on(Home::workers(), 2, &direct(2), encrypted).await;
     let mut tap = Tap::link(&a, &b).await;
     a.send(text(1, 2, TEXT)).await;
     assert_eq!(b.next().await, text(1, 2, TEXT).bytes());
@@ -216,14 +224,21 @@ async fn two_nodes_exchange_packets_up_to_the_mtu_that_the_wire_does_not_show() 
     assert_eq!(a.metric().await, (2, 78, sent.flow_id as u64));
 
     let messages = tap.take();
-    assert!(messages.iter().any(|m| m.len() == 80 + 32) && hides_the_text(&messages));
-    assert!(messages.iter().all(|m| m[0] < 5));
+    assert!(messages.iter().any(|m| m.len() == short));
+    assert_eq!(hides_the_text(&messages), encrypted);
+    let clear = |m: &Vec<u8>| m[..4] == [5, 0x40, 8, 0];
+    let bare = |m: &Vec<u8>| m[0] < 5;
+    assert!(
+        messages
+            .iter()
+            .all(|m| bare(m) == encrypted && clear(m) != encrypted)
+    );
 
     a.send(text(1, 2, &[1; 1241])).await;
     a.send(text(1, 2, &[2; 1240])).await;
     assert_eq!(b.next().await, text(1, 2, &[2; 1240]).bytes());
     let longest = tap.take().iter().map(Vec::len).max();
-    assert_eq!(longest, Some(1280 + 32));
+    assert_eq!(longest, Some(long));
 }
 
 fn chain(node: NodeId) -> Vec<RoutingTableEntry> {
@@ -239,15 +254,17 @@ fn chain(node: NodeId) -> Vec<RoutingTableEntry> {
 }
 
 /// Nodes 1 and 3 with node 2 as their relay.
-async fn line() -> ([Node; 3], [Tap; 2]) {
-    let mut a = Node::new(1, &chain(1)).await;
-    let relay = Node::new(2, &chain(2)).await;
-    let mut b = Node::new(3, &chain(3)).await;
+async fn line(encrypted: bool) -> ([Node; 3], [Tap; 2]) {
+    let mut a = Node::on(Home::workers(), 1, &chain(1), encrypted).await;
+    let relay = Node::on(Home::workers(), 2, &chain(2), encrypted).await;
+    let mut b = Node::on(Home::workers(), 3, &chain(3), encrypted).await;
     let mut first = Tap::link(&a, &relay).await;
     a.know(3, b.key, None).await;
-    a.send(text(1, 3, b"on the old route")).await;
-    // Its handshake with node 3 goes to the relay, so the packet waits by now.
-    while first.seen.recv().await.unwrap()[0] != 5 {}
+    if encrypted {
+        a.send(text(1, 3, b"on the old route")).await;
+        // Its handshake with node 3 goes to the relay, so the packet waits by now.
+        while first.seen.recv().await.unwrap()[0] != 5 {}
+    }
     a.updates.update(Update::Routes(chain(1))).await;
     b.know(1, a.key, None).await;
     let second = Tap::link(&relay, &b).await;
@@ -258,7 +275,7 @@ async fn line() -> ([Node; 3], [Tap; 2]) {
 
 #[tokio::test]
 async fn a_relay_forwards_packets_that_it_cannot_read() {
-    let ([mut a, mut relay, mut b], [mut first, mut second]) = line().await;
+    let ([mut a, mut relay, mut b], [mut first, mut second]) = line(true).await;
     a.send(text(1, 3, TEXT)).await;
     assert_eq!(b.next().await, text(1, 3, TEXT).bytes());
 
@@ -283,7 +300,7 @@ async fn a_relay_forwards_packets_that_it_cannot_read() {
     let labels: Vec<_> = messages.iter().filter(sealed).map(|m| &m[20..28]).collect();
     assert_eq!(labels.len(), 4);
     // A label must not come from the flow alone, or a relay could test guesses.
-    let ([mut a, _relay, mut b], [mut first, _second]) = line().await;
+    let ([mut a, _relay, mut b], [mut first, _second]) = line(true).await;
     a.send(text(1, 3, TEXT)).await;
     b.next().await;
     let again = first.take();
@@ -296,18 +313,123 @@ async fn a_relay_forwards_packets_that_it_cannot_read() {
     assert!(hides_the_text(&messages));
 }
 
+/// A message as nodes without encryption send it.
+fn clear(path: u32, ends: [u32; 2], packet: &packet::Packet) -> Vec<u8> {
+    let [source, destination] = ends;
+    let header = Header {
+        path,
+        source,
+        destination,
+        ..TEST_HEADER
+    };
+    [&header.to_bytes()[..], packet.bytes()].concat()
+}
+
+#[tokio::test]
+async fn neither_mode_takes_or_forwards_messages_of_the_other() {
+    for encrypted in [true, false] {
+        let ([mut a, mut relay, mut b], [mut first, mut second]) = line(encrypted).await;
+        a.send(text(1, 3, TEXT)).await;
+        b.next().await;
+        let forged = text(1, 3, b"forged");
+        let mut foreign = vec![];
+        if encrypted {
+            foreign.push(clear(7, [1, 3], &forged));
+            foreign.push(clear(7, [1, 2], &text(1, 2, b"forged")));
+            foreign.push(forged.bytes().to_vec());
+        } else {
+            // With encryption, node 3 would answer this request.
+            let mut peer = super::Peers::new(StaticSecret::random(), vec![], 1280, 100);
+            b.know(1, peer.public.to_bytes(), None).await;
+            peer.install(3, b.key.into(), None, vec![]);
+            let request = peer.tunnel(3).format_handshake_initiation(true);
+            let request: Packet = request.unwrap().into();
+            for message in [&request[..], &[4, 0, 0, 0].repeat(24)] {
+                let mut wrapped = [&clear(7, [1, 3], &forged)[..Header::LEN], message].concat();
+                wrapped[2..4].copy_from_slice(&WIREGUARD.to_be_bytes());
+                foreign.extend([message.to_vec(), wrapped]);
+            }
+        }
+        let _ = (first.take(), second.take());
+        // They come from the address of the neighbour that the session belongs to.
+        for message in &foreign {
+            first.right.send_to(message, relay.socket).await.unwrap();
+            second.right.send_to(message, b.socket).await.unwrap();
+        }
+        a.send(text(1, 3, b"behind them")).await;
+        assert_eq!(b.next().await, text(1, 3, b"behind them").bytes());
+        assert!(b.delivered.try_recv().is_err() && relay.delivered.try_recv().is_err());
+        // Nobody answered or passed them on, and nobody changed the mode.
+        let sent = [first.take(), second.take()].concat();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let kind = if encrypted { WIREGUARD } else { IPV4 }.to_be_bytes();
+        assert!(sent.iter().all(|m| m[..2] == [5, 0x40] && m[2..4] == kind));
+    }
+}
+
+#[tokio::test]
+async fn without_encryption_a_relay_reports_the_exact_flow_and_size() {
+    let (mut nodes, _taps) = line(false).await;
+    let flow = text(3, 1, TEXT).flow_id as u64;
+    assert_eq!(nodes[1].metric().await, (1, 78, flow));
+}
+
+#[tokio::test]
+async fn without_encryption_only_whole_packets_from_a_neighbour_on_its_path_arrive() {
+    let a = Node::on(Home::workers(), 1, &direct(1), false).await;
+    let mut b = Node::on(Home::workers(), 2, &direct(2), false).await;
+    let tap = Tap::link(&a, &b).await;
+    let bad = clear(1, [1, 2], &text(1, 2, b"bad"));
+    let mut messages: Vec<_> = [0, 1, 27, 28, 47, bad.len() - 1]
+        .map(|len| bad[..len].to_vec())
+        .into();
+    messages.push([&bad[..], &[0]].concat());
+    // Version, critical option, hops, inner version, header length, total length.
+    for (index, value) in [(0, 0x45), (8, 0), (12, 0), (28, 0x65), (28, 0x44), (31, 99)] {
+        let mut message = bad.clone();
+        message[index] = value;
+        messages.push(message);
+    }
+    messages.push(clear(99, [1, 2], &text(1, 2, b"bad")));
+    messages.push(clear(1 << 23, [1, 2], &text(1, 2, b"bad")));
+    messages.push(clear(1, [3, 2], &text(1, 2, b"bad")));
+    messages.push(clear(1, [1, 2], &text(3, 2, b"bad")));
+    messages.push(clear(1, [1, 2], &text(1, 2, &[0; 1241])));
+    for message in messages {
+        tap.right.send_to(&message, b.socket).await.unwrap();
+    }
+    let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    stranger.send_to(&bad, b.socket).await.unwrap();
+    let good = text(1, 2, TEXT);
+    let message = clear(1, [1, 2], &good);
+    tap.right.send_to(&message, b.socket).await.unwrap();
+    assert_eq!(b.next().await, good.bytes());
+    assert!(b.delivered.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn a_restarted_neighbour_replaces_its_old_key_at_the_same_address() {
-    let mut a = Node::new(1, &direct(1)).await;
-    let old = Node::new(2, &direct(2)).await;
+    for encrypted in [true, false] {
+        restart(encrypted).await;
+    }
+}
+
+async fn restart(encrypted: bool) {
+    let mut a = Node::on(Home::workers(), 1, &direct(1), encrypted).await;
+    let old = Node::on(Home::workers(), 2, &direct(2), encrypted).await;
     let tap = Tap::link(&a, &old).await;
-    let mut new = Node::new(2, &direct(2)).await;
+    let mut new = Node::on(Home::workers(), 2, &direct(2), encrypted).await;
     let moved = Tap::new(a.socket, new.socket).await;
     new.know(1, a.key, Some(moved.ends[1])).await;
     a.know(2, new.key, Some(moved.ends[0])).await;
     drop((tap, old));
     a.send(text(1, 2, TEXT)).await;
     assert_eq!(new.next().await, text(1, 2, TEXT).bytes());
+    new.send(text(2, 1, TEXT)).await;
+    assert_eq!(a.next().await, text(2, 1, TEXT).bytes());
+    if !encrypted {
+        return; // Nothing proves which node sends from an address.
+    }
     // Node 2 left, and its key registered again under a free ID.
     a.know(3, new.key, Some(moved.ends[0])).await;
     new.send(text(2, 1, TEXT)).await;
@@ -344,7 +466,6 @@ async fn unusable_keys_and_a_silent_neighbour_leave_the_other_link_alone() {
 
 #[tokio::test]
 async fn relayed_messages_need_a_neighbour_and_an_installed_path_that_ends_here() {
-    use crate::node::header::{Header, WIREGUARD};
     let mut routes = chain(3);
     routes.push(path(9, [1, 3], 2)); // Not for this node.
     let b = Node::new(3, &routes).await;
@@ -397,7 +518,7 @@ async fn relayed_messages_need_a_neighbour_and_an_installed_path_that_ends_here(
 
 #[tokio::test]
 async fn a_link_with_only_relayed_packets_renews_its_session_in_time() {
-    let ([mut a, _relay, mut b], _taps) = line().await;
+    let ([mut a, _relay, mut b], _taps) = line(true).await;
     a.send(text(1, 3, TEXT)).await;
     b.next().await;
     tokio::time::pause();
@@ -502,7 +623,7 @@ fn the_owner_has_its_own_thread_and_frees_its_port_with_the_node() {
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let from = udp.local_addr().unwrap();
     let (hub, request) = runtime.block_on(async {
-        let hub = Node::on(own_thread(), 1, &direct(1)).await;
+        let hub = Node::on(own_thread(), 1, &direct(1), true).await;
         let request = request(&hub, 2, from).await;
         (hub, request)
     });
@@ -522,7 +643,7 @@ async fn the_thread_ends_with_its_owner() {
     for aborted in [true, false] {
         let home = own_thread();
         let thread = home.runtime.clone();
-        let hub = Node::on(home, 1, &direct(1)).await;
+        let hub = Node::on(home, 1, &direct(1), true).await;
         if aborted {
             drop(hub.task);
         } else {
