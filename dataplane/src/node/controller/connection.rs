@@ -160,7 +160,10 @@ pub(super) fn changed_setting(config: &LocalConfig, reply: &ControllerToDataplan
         StartUp {
             wireguard_encryption,
             ..
-        } if *wireguard_encryption != config.wireguard_encryption => "wireguard_encryption",
+        } if wireguard_encryption.unwrap_or(true) != config.wireguard_encryption => {
+            "wireguard_encryption"
+        }
+        StartUp { entry, .. } if *entry != config.entry => "entry",
         StartUp { transfer_port, .. } if transfer_port.unwrap_or(0) != config.transfer_port => {
             "transfer_port"
         }

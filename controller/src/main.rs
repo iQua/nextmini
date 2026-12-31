@@ -68,8 +68,13 @@ struct ConnectionContext {
 }
 
 impl ConnectionContext {
-    fn new(db_pool: Arc<Pool<Postgres>>, config: Config, signer: Option<Signer>) -> Self {
-        let nodes = Nodes::start(db_pool.clone(), &config);
+    fn new(
+        db_pool: Arc<Pool<Postgres>>,
+        config: Config,
+        signer: Option<Signer>,
+        clients: Option<tailnet::entry::Clients>,
+    ) -> Self {
+        let nodes = Nodes::start(db_pool.clone(), &config, clients);
         let (events, receiver) = mpsc::channel(256);
         spawn_db_sync(
             db_pool.clone(),
@@ -160,15 +165,16 @@ async fn run(args: Vec<std::ffi::OsString>) -> AnyResult<()> {
         Err(e) => anyhow::bail!("Failed to bind controller port {}: {e}", config.port),
     };
     let db_pool = Arc::new(init_db(&config, reset).await?);
+    let (clients, entry) = config.entry().map(tailnet::entry::channels).unzip();
     if let Some(server) = tailnet_server {
-        server.start(db_pool.as_ref().clone()).await?;
+        server.start(db_pool.as_ref().clone(), entry).await?;
     }
     info!(
         "The controller is now listening on port {} (backlog requested: {}).",
         config.port, listen_backlog
     );
 
-    let context = ConnectionContext::new(db_pool.clone(), config, signer);
+    let context = ConnectionContext::new(db_pool.clone(), config, signer, clients);
     setup_notifications(&db_pool, context.events.clone()).await;
 
     loop {
@@ -381,6 +387,7 @@ async fn send_initial_state(
         quic,
         transfer_port: config.transfer_port,
         wireguard_encryption: config.wireguard_encryption.unwrap_or(true),
+        entry: config.tailnet.as_ref().and_then(|tailnet| tailnet.entry),
     });
     // Registration precedes these writes. Concurrent updates stay queued until
     // the node has received StartUp and its initial state, in that order.
@@ -959,7 +966,7 @@ mod tests {
     use super::*;
 
     fn context(db_pool: Pool<Postgres>) -> ConnectionContext {
-        ConnectionContext::new(Arc::new(db_pool), Config::default(), None)
+        ConnectionContext::new(Arc::new(db_pool), Config::default(), None, None)
     }
 
     #[test]
@@ -1059,6 +1066,7 @@ mod tests {
             Arc::new(PgPoolOptions::new().connect_lazy_with(options)),
             toml::from_str("require_invite = true")?,
             Some(signer),
+            None,
         );
         let wrong = Signer::generate()?.proof();
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
@@ -1278,8 +1286,12 @@ mod tests {
             protocol: nextmini_messages::Protocol::Quic,
             ..Config::default()
         };
-        let context =
-            ConnectionContext::new(Arc::new(db_pool.clone()), config, Some(Signer::generate()?));
+        let context = ConnectionContext::new(
+            Arc::new(db_pool.clone()),
+            config,
+            Some(Signer::generate()?),
+            None,
+        );
         let mut first = join(&context, 3, "192.0.2.3:1").await;
         let reply = first.next().await.unwrap()?.into_data();
         assert!(matches!(
@@ -1317,7 +1329,7 @@ mod tests {
             .await?;
         let mut config = Config::default();
         config.topology.edges = vec![(1, 2)];
-        let context = ConnectionContext::new(Arc::new(db_pool), config, None);
+        let context = ConnectionContext::new(Arc::new(db_pool), config, None, None);
         let (mut first, mut second) = tokio::join!(
             join(&context, 1, "192.0.2.1:1"),
             join(&context, 2, "192.0.2.2:2"),
@@ -1407,7 +1419,7 @@ mod tests {
         let mut config = Config::default();
         // Nodes 1 and 3 are not neighbors.
         config.topology.edges = vec![(1, 2), (2, 3)];
-        let context = ConnectionContext::new(Arc::new(db_pool), config, None);
+        let context = ConnectionContext::new(Arc::new(db_pool), config, None, None);
         assert_ne!(context.config.max_server_port, 0);
 
         let mut first = join(&context, 1, "192.0.2.1:8080").await;
@@ -1487,7 +1499,7 @@ mod tests {
                 bucket_size: 500,
             });
         }
-        let context = ConnectionContext::new(Arc::new(pool.clone()), config, None);
+        let context = ConnectionContext::new(Arc::new(pool.clone()), config, None, None);
         let mut one = join(&context, 1, "192.0.2.1:1").await;
         let mut two = join(&context, 2, "192.0.2.2:2").await;
         for (node_id, socket) in [(1, &mut one), (2, &mut two)] {

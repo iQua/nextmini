@@ -26,7 +26,7 @@ use crate::node::connector::ConnectorMessage;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::{UserSpaceSender, UserSpaceServer};
-use crate::node::header::Header;
+use crate::node::header::{Header, IPV4};
 use crate::node::home::{self, Changes, Homes};
 use crate::node::local::interface::LocalInterfaceHandle;
 use crate::node::network::framing::Drops;
@@ -1484,6 +1484,19 @@ impl Processor {
                     local_interface.write_packet(packet);
                 } else {
                     error!("The local interface has not yet been connected.");
+                }
+            } else if let Some(client) = self.config.client(packet.flow_id.dst_ip()) {
+                let local = self.routing_table.local_id;
+                packet.envelope.header = Some(Header {
+                    kind: IPV4,
+                    path: 0,
+                    hops: 1,
+                    source: local as u32,
+                    destination: client as u32,
+                    label: 0,
+                });
+                if let Some(scheduler) = self.schedulers.get_mut(&local) {
+                    scheduler.send(packet).await;
                 }
             } else {
                 #[cfg(feature = "python-extension")]

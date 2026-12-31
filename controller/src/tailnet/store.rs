@@ -183,6 +183,33 @@ pub struct LoginAttempt {
     pub(super) hash: Option<[u8; 32]>,
 }
 
+/// Whether anybody has ever issued a join key for this user, or it has a machine.
+pub(super) async fn has_user(pool: &PgPool, user: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM tailnet_auth_keys WHERE user_name = $1)
+             OR EXISTS (SELECT FROM tailnet_nodes WHERE user_name = $1)",
+    )
+    .bind(user)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether another row gets the same client number, and how many other rows there are.
+pub(super) async fn same_number(
+    db: &mut PgConnection,
+    id: i64,
+    numbers: i64,
+) -> sqlx::Result<(bool, i64)> {
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE (id - $1) % $2 = 0) > 0, count(*)
+         FROM tailnet_nodes WHERE id <> $1",
+    )
+    .bind(id)
+    .bind(numbers)
+    .fetch_one(db)
+    .await
+}
+
 async fn new_login(
     db: &mut PgConnection,
     network: IpAddr,
@@ -467,6 +494,8 @@ pub enum Registration {
     /// The machine keeps its row and gets a new key.
     Approved(Device),
     Expired,
+    /// Every number for a client of the entry node is in use.
+    Full,
     Link(String),
     Waiting(String),
     LoggedOut(i64),
@@ -1073,7 +1102,7 @@ mod postgres_tests {
         map.disco_key = DiscoKey([8; 32]);
         map.hostinfo.as_mut().unwrap().hostname = "stale".into();
         map.endpoints.clear();
-        let actor = Tailnet::start(pool.clone(), Default::default(), None, None).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, None, None).await?;
         let Answer::Stream(mut stream) = actor.map(second.machine_key, 149, map).await else {
             panic!("stream refused")
         };
@@ -1144,7 +1173,7 @@ mod postgres_tests {
             sqlx::query_scalar::<_, String>("SELECT xmin::text FROM tailnet_nodes").fetch_one(&pool)
         };
         let before = revision().await?;
-        let actor = Tailnet::start(pool.clone(), Default::default(), None, None).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, None, None).await?;
         assert!(matches!(
             actor.map(node.machine_key, 148, report).await,
             Answer::Reported

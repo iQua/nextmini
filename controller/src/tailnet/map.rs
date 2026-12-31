@@ -4,13 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
+use nextmini_messages::TailnetClient;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use super::address::user_id;
+use super::entry::Entry;
 use super::keys::{MachineKey, NodeKey};
-use super::messages::{DerpMap, DnsConfig, FilterRule, MapDebug, MapResponse, Node, UserProfile};
+use super::messages::{
+    DerpMap, DnsConfig, DnsRecord, FilterRule, MapDebug, MapResponse, Node, UserProfile,
+};
 use super::policy::Policy;
 use super::state::Tailnet;
 use super::store::Device;
@@ -19,6 +23,12 @@ const DOMAIN: &str = "tailnet.internal";
 pub(super) const HISTORY: usize = 256;
 const BATCH: Duration = Duration::from_millis(25);
 const EPHEMERAL: Duration = Duration::from_mins(30);
+/// The entry node has no row. Its ID as a peer lies above those of all rows.
+const ENTRY: i64 = 1 << 40;
+
+fn node_name(number: usize) -> String {
+    format!("nextmini-{number}.{DOMAIN}")
+}
 
 #[derive(Clone)]
 pub(super) struct StreamKey(i64, mpsc::WeakSender<()>);
@@ -98,6 +108,7 @@ pub(super) struct Maps {
     relays: DerpMap,
     policy: Option<Policy>,
     pub key_days: Option<i32>,
+    pub entry: Option<Entry>,
 }
 
 impl Maps {
@@ -118,11 +129,79 @@ impl Maps {
             relays,
             policy,
             key_days: None,
+            entry: None,
         };
         for node in nodes {
             maps.insert(node);
         }
         maps
+    }
+
+    pub fn connect(&mut self, entry: Entry) {
+        self.entry = Some(entry);
+        self.publish_clients();
+    }
+
+    /// The registry knows a new key, address or state of the entry node.
+    pub fn entry_changed(&mut self) {
+        self.changed(ENTRY, None);
+    }
+
+    fn publish_clients(&self) {
+        let Some(Entry {
+            network, clients, ..
+        }) = &self.entry
+        else {
+            return;
+        };
+        let mut list = BTreeMap::new();
+        for node in self.nodes.values().filter(|n| n.user_name == network.user) {
+            let report = &node.reported;
+            let number = network.number(node.id);
+            // Rows from before the entry existed can share a number. The oldest keeps it.
+            list.entry(number).or_insert_with(|| TailnetClient {
+                number,
+                node_key: node.node_key.to_string(),
+                disco_key: report.disco_key.map(|key| key.to_string()),
+                endpoint: report
+                    .endpoints
+                    .iter()
+                    .find(|e| e.is_ipv4())
+                    .map(|e| e.to_string()),
+            });
+        }
+        clients.send_if_modified(|old| {
+            let new: Vec<_> = list.into_values().collect();
+            let modified = *old != new;
+            *old = new;
+            modified
+        });
+    }
+
+    /// The entry node as a peer of this machine.
+    fn entry_peer(&self, me: &Device) -> Option<Node> {
+        let Entry { network, node, .. } = self.entry.as_ref()?;
+        let node = node
+            .borrow()
+            .clone()
+            .filter(|_| me.user_name == network.user)?;
+        let entry = format!("{}/32", network.address(network.entry));
+        Some(Node {
+            id: ENTRY,
+            stable_id: format!("n{ENTRY}"),
+            name: format!("{}.", node_name(network.entry)),
+            user: user_id(&me.user_name),
+            key: node.key,
+            machine: MachineKey(node.key.0),
+            // Clients take routes only if they are told to, but every address of a peer.
+            addresses: vec![entry, network.nodes()],
+            endpoints: vec![node.endpoint],
+            online: Some(node.online),
+            machine_authorized: true,
+            wireguard_only: true,
+            masquerade: Some(network.address(network.number(me.id))),
+            ..Default::default()
+        })
     }
 
     pub fn find(&self, key: NodeKey) -> Option<&Device> {
@@ -280,6 +359,7 @@ impl Maps {
             policy.membership_changed();
         }
         self.history.push_back((id, previous));
+        self.publish_clients();
         for (&peer, wake) in &self.online {
             if peer != id {
                 let _ = wake.try_send(());
@@ -338,6 +418,7 @@ impl Maps {
                 cap: report.cap,
                 online: Some(self.online.contains_key(&device.id)),
                 machine_authorized: true,
+                ..Default::default()
             }
         };
         let mut map = MapResponse::default();
@@ -353,6 +434,10 @@ impl Maps {
                 previous.insert(*peer, owner.as_deref());
             }
             for (peer, before) in previous {
+                if peer == ENTRY {
+                    map.peers_changed.extend(self.entry_peer(me));
+                    continue;
+                }
                 let current = self.nodes.get(&peer);
                 let after = current.map(|node| node.user_name.as_str());
                 if peer == id {
@@ -376,6 +461,7 @@ impl Maps {
                 .values()
                 .filter(|peer| peer.id != id && is_peer(&peer.user_name))
                 .map(describe)
+                .chain(self.entry_peer(me))
                 .collect();
             map.domain = DOMAIN.into();
             // Headscale 0.29.7 routes reverse DNS for 100.64/10 and fd7a:115c:a1e0::/48
@@ -384,10 +470,20 @@ impl Maps {
                 .map(|i| (format!("{i}.100.in-addr.arpa"), []))
                 .collect();
             routes.insert("0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".into(), []);
+            let network = self.entry.as_ref().map(|entry| &entry.network);
+            let records = network.filter(|n| n.user == me.user_name).map(|network| {
+                let nodes = network.others.iter();
+                let record = |&node| DnsRecord {
+                    name: node_name(node),
+                    value: network.address(node),
+                };
+                nodes.map(record).collect()
+            });
             map.dns_config = Some(DnsConfig {
                 proxied: true,
                 domains: vec![DOMAIN.into()],
                 routes,
+                extra_records: records.unwrap_or_default(),
             });
             map.derp_map = Some(self.relays.clone());
             map.debug = Some(MapDebug {
@@ -418,6 +514,8 @@ impl Default for Maps {
 mod tests {
     use serde_json::json;
 
+    use super::super::entry::{EntryNode, Network, channels};
+    use super::super::keys::DiscoKey;
     use super::*;
 
     fn with_grants(grants: serde_json::Value) -> Maps {
@@ -437,6 +535,113 @@ mod tests {
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             key_limit: None,
             reported: Default::default(),
+        }
+    }
+
+    fn network() -> Network {
+        Network {
+            entry: 2,
+            user: "alice".into(),
+            base_addr: [100, 96, 0, 0].into(),
+            net_mask: [255, 255, 0, 0].into(),
+            others: vec![1, 3],
+        }
+    }
+
+    #[test]
+    fn only_the_entry_user_sees_the_entry_and_the_entry_hears_only_of_its_machines() {
+        let (registry, entry) = channels(network());
+        let mut maps = Maps::default();
+        for (id, user) in [(1, "alice"), (2, "bob")] {
+            maps.insert(device(id, user));
+        }
+        maps.connect(entry);
+        let list = || registry.list.borrow().clone();
+        assert_eq!(
+            list().iter().map(|c| c.number).collect::<Vec<_>>(),
+            [32_769]
+        );
+        let mut streams = [1, 2].map(|id| maps.open(id, oneshot::channel().0));
+        let mut fetch = |maps: &mut Maps| {
+            streams.each_mut().map(|stream| {
+                let (version, map) = maps.changes(stream.key.clone(), stream.revision).unwrap();
+                stream.revision = Some(version);
+                serde_json::to_value(map).unwrap()
+            })
+        };
+        let [alice, bob] = fetch(&mut maps);
+        assert!(alice["Peers"].is_null());
+        let records = json!([
+            {"Name":"nextmini-1.tailnet.internal", "Value":"100.96.0.1"},
+            {"Name":"nextmini-3.tailnet.internal", "Value":"100.96.0.3"},
+        ]);
+        assert_eq!(alice["DNSConfig"]["ExtraRecords"], records);
+        assert!(bob["DNSConfig"]["ExtraRecords"].is_null());
+
+        let mut node = EntryNode {
+            key: NodeKey([9; 32]),
+            endpoint: "192.0.2.2:7".parse().unwrap(),
+            online: true,
+        };
+        registry.node.send_replace(Some(node.clone()));
+        maps.entry_changed();
+        let [alice, bob] = fetch(&mut maps);
+        assert_eq!(bob, json!({}));
+        let peer = &alice["PeersChanged"][0];
+        assert_eq!(peer["Name"], "nextmini-2.tailnet.internal.");
+        assert_eq!(peer["Addresses"], json!(["100.96.0.2/32", "100.96.0.0/17"]));
+        assert_eq!(peer["Endpoints"], json!(["192.0.2.2:7"]));
+        assert_eq!(peer["SelfNodeV4MasqAddrForThisPeer"], "100.96.128.1");
+        assert_eq!(
+            (&peer["IsWireGuardOnly"], &peer["Online"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(peer["User"], user_id("alice"));
+
+        // It stays while it is away. The clients' packets don't need the controller.
+        node.online = false;
+        registry.node.send_replace(Some(node));
+        maps.entry_changed();
+        assert_eq!(fetch(&mut maps)[0]["PeersChanged"][0]["Online"], false);
+        let mut full = maps.open(1, oneshot::channel().0);
+        let (_, map) = maps
+            .changes(full.key.clone(), full.revision.take())
+            .unwrap();
+        assert_eq!(map.peers.len(), 1);
+    }
+
+    #[test]
+    fn the_client_list_follows_reports_expiry_and_removal() {
+        let (mut registry, entry) = channels(network());
+        let mut maps = Maps::default();
+        maps.connect(entry);
+        maps.insert(device(1, "alice"));
+        maps.insert(device(2, "alice"));
+        assert_eq!(registry.list.borrow_and_update().len(), 2);
+        maps.insert(device(3, "bob"));
+        assert!(!registry.list.has_changed().unwrap());
+        let mut known = device(1, "alice");
+        known.reported.disco_key = Some(DiscoKey([5; 32]));
+        known.reported.endpoints = ["[2001:db8::1]:1", "192.0.2.9:2", "192.0.2.9:3"]
+            .map(|e| e.parse().unwrap())
+            .to_vec();
+        maps.insert(known.clone());
+        let list = registry.list.borrow_and_update().clone();
+        assert_eq!(list[0].endpoint.as_deref(), Some("192.0.2.9:2"));
+        assert_eq!(list[0].disco_key, Some(DiscoKey([5; 32]).to_string()));
+        assert_eq!(list[0].node_key, NodeKey([1; 32]).to_string());
+        maps.lapse(known);
+        assert_eq!(registry.list.borrow_and_update().len(), 1);
+        maps.remove(2);
+        assert!(registry.list.borrow_and_update().is_empty());
+    }
+
+    #[test]
+    fn client_numbers_stay_in_the_upper_half_and_return_only_after_all_others() {
+        let network = network();
+        assert_eq!(network.capacity(), 32_766);
+        for (id, number) in [(1, 32_769), (32_766, 65_534), (32_767, 32_769)] {
+            assert_eq!(network.number(id), number);
         }
     }
 

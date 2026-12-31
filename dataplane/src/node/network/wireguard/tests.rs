@@ -735,3 +735,187 @@ async fn oversize_in_the_middle_drops_only_one_datagram() -> std::io::Result<()>
     assert_eq!(seen, [0, 2]);
     Ok(())
 }
+
+const CLIENT: NodeId = 40_000;
+
+fn on_network(peers: &mut Peers, node_id: NodeId) {
+    peers.config = LocalConfig {
+        node_id,
+        entry: Some(1),
+        virtual_base_addr: Ipv4Addr::new(10, 0, 0, 0),
+        local_netmask: Ipv4Addr::new(255, 255, 0, 0),
+        ..Default::default()
+    };
+}
+
+fn client(peers: &Peers, disco_key: &str, endpoint: Option<Endpoint>) -> TailnetClient {
+    TailnetClient {
+        number: CLIENT,
+        node_key: format!("nodekey:{}", hex::encode(peers.public.as_bytes())),
+        disco_key: Some(disco_key.into()),
+        endpoint: endpoint.map(|(_, address)| address.to_string()),
+    }
+}
+
+/// Node 1 as the entry of its network, and a stock client that knows it by its address.
+fn entry() -> (Peers, Peers) {
+    let mut entry = Peers::new(StaticSecret::random(), vec![REMOTE], 1280, 100);
+    on_network(&mut entry, 1);
+    let mut stock = Peers::new(StaticSecret::random(), vec![number(CLIENT)], 1280, 100);
+    let nodes = [REMOTE, LOCAL, number(CLIENT + 1)];
+    stock.install(1, entry.public, Some(addr(0)), nodes.to_vec());
+    entry.set_clients(vec![client(&stock, "a", Some(addr(0)))]);
+    (entry, stock)
+}
+
+fn number(id: NodeId) -> Ipv4Addr {
+    Ipv4Addr::from_bits(Ipv4Addr::new(10, 0, 0, 0).to_bits() + id as u32)
+}
+
+fn plain(from: Ipv4Addr, to: Ipv4Addr) -> Packet {
+    let packet = IpPacket::build_ipv4_tcp_packet(from, 1, to, 2, b"x");
+    Packet::copy_from(packet.bytes())
+}
+
+fn arrives(to: &mut Peers, message: Packet) -> bool {
+    to.start_turn();
+    matches!(to.receive(addr(1), None, message), Some((_, TunnResult::WriteToTunnel(ip))) if !ip.is_empty())
+}
+
+#[test]
+fn a_client_sends_only_as_itself_and_only_to_nodes() {
+    let (mut entry, mut stock) = entry();
+    let init = tick(&mut stock).pop().unwrap();
+    let confirm = confirmation(&mut stock, &mut entry, init);
+    entry.receive(addr(1), None, confirm).unwrap();
+    let own = number(CLIENT);
+    for (from, to, allowed) in [
+        (own, REMOTE, true),
+        (own, LOCAL, true),
+        (own, number(32_767), true),
+        (LOCAL, REMOTE, false),
+        (number(CLIENT + 1), LOCAL, false),
+        (own, number(0), false),
+        (own, number(32_768), false),
+        (own, number(CLIENT + 1), false),
+        (own, [192, 168, 0, 1].into(), false),
+        (own, [10, 1, 0, 1].into(), false),
+        (own, [224, 0, 0, 1].into(), false),
+    ] {
+        let message = stock.seal(1, plain(from, to)).unwrap();
+        assert_eq!(arrives(&mut entry, message), allowed, "{from} to {to}");
+    }
+    // Only nodes may hand over messages for others.
+    assert!(entry.neighbours.is_empty());
+    let message = entry.seal(CLIENT, plain(LOCAL, own)).unwrap();
+    assert!(arrives(&mut stock, message));
+}
+
+#[test]
+fn only_the_entry_carries_packets_from_and_to_clients() {
+    for (node, other, allowed) in [
+        (1, 2, [false, true]),
+        (2, 1, [true, false]),
+        (2, 3, [false; 2]),
+    ] {
+        let mut here = Peers::new(StaticSecret::random(), vec![number(node)], 1280, 100);
+        let mut there = Peers::new(StaticSecret::random(), vec![number(other)], 1280, 100);
+        on_network(&mut here, node);
+        here.install(other, there.public, Some(addr(0)), vec![number(other)]);
+        there.install(node, here.public, Some(addr(0)), vec![number(node)]);
+        let init = tick(&mut there).pop().unwrap();
+        let confirm = confirmation(&mut there, &mut here, init);
+        here.receive(addr(1), None, confirm).unwrap();
+        let ways = [
+            (number(CLIENT), number(node)),
+            (number(other), number(CLIENT)),
+        ];
+        for ((from, to), allowed) in ways.into_iter().zip(allowed) {
+            let message = there.seal(node, plain(from, to)).unwrap();
+            assert_eq!(
+                arrives(&mut here, message),
+                allowed,
+                "{from} to {to} at {node}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_client_without_an_address_can_connect_and_a_missing_one_loses_its_session() {
+    let (mut entry, mut stock) = entry();
+    entry.set_clients(vec![client(&stock, "a", None)]);
+    let init = tick(&mut stock).pop().unwrap();
+    let confirm = confirmation(&mut stock, &mut entry, init);
+    entry.receive(addr(1), None, confirm).unwrap();
+    // An unchanged list and a new report of the client's address leave the session alone.
+    entry.set_clients(vec![client(&stock, "a", Some(addr(0)))]);
+    let own = number(CLIENT);
+    let message = stock.seal(1, plain(own, REMOTE)).unwrap();
+    assert!(arrives(&mut entry, message));
+    entry.set_clients(vec![]);
+    let message = stock.seal(1, plain(own, REMOTE)).unwrap();
+    assert!(!arrives(&mut entry, message));
+    MockClock::advance(Duration::from_secs(6));
+    stock.start_turn();
+    let init = stock.initiate(1).unwrap();
+    assert!(entry.receive(addr(1), None, init).is_none());
+    assert!(entry.peers.is_empty() && entry.indices.is_empty());
+}
+
+#[test]
+fn an_unused_client_gets_no_handshake_and_a_restarted_one_gets_it_at_once() {
+    let (mut entry, mut stock) = entry();
+    assert!(tick(&mut entry).is_empty());
+    let init = tick(&mut stock).pop().unwrap();
+    let confirm = confirmation(&mut stock, &mut entry, init);
+    entry.receive(addr(1), None, confirm).unwrap();
+    assert!(tick(&mut entry).is_empty());
+    // The restarted client has the same key and no session.
+    let mut again = Peers::new(stock.secret.clone(), vec![number(CLIENT)], 1280, 100);
+    again.install(1, entry.public, Some(addr(0)), vec![REMOTE]);
+    // It reports its new disco key before it knows its addresses.
+    entry.set_clients(vec![client(&again, "b", None)]);
+    MockClock::advance(Duration::from_millis(100));
+    assert!(tick(&mut entry).is_empty());
+    entry.set_clients(vec![client(&again, "b", Some(addr(0)))]);
+    let init = tick(&mut entry).pop().expect("no handshake");
+    assert!(entry.peers[&CLIENT].confirmed);
+    let confirm = confirmation(&mut entry, &mut again, init);
+    again.receive(addr(1), None, confirm).unwrap();
+    let message = entry.seal(CLIENT, plain(REMOTE, number(CLIENT))).unwrap();
+    assert!(arrives(&mut again, message));
+    assert!(tick(&mut entry).is_empty());
+    // One that stays away is forgotten until somebody sends to it.
+    MockClock::advance(Duration::from_secs(1000));
+    for _ in 0..3 {
+        tick(&mut entry);
+    }
+    assert!(entry.peers[&CLIENT].tunnel.is_none());
+    assert!(tick(&mut entry).is_empty());
+}
+
+#[test]
+fn a_client_that_reports_a_new_address_is_followed_unless_a_nat_hides_it() {
+    let at = |port| (0, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    for (learned, kept) in [(at(1), false), (at(9), true)] {
+        let (mut entry, stock) = entry();
+        entry.set_clients(vec![client(&stock, "a", Some(at(1)))]);
+        entry.learn(CLIENT, Some(learned));
+        entry.set_clients(vec![client(&stock, "a", Some(at(2)))]);
+        let expected = if kept { learned } else { at(2) };
+        assert_eq!(entry.peers[&CLIENT].endpoint(), Some(expected));
+    }
+}
+
+#[test]
+fn a_client_cannot_take_the_key_or_the_number_of_a_node() {
+    let (mut entry, stock) = entry();
+    let node = Peers::new(StaticSecret::random(), vec![LOCAL], 1280, 100);
+    entry.install(2, node.public, Some(addr(0)), vec![LOCAL]);
+    let mut low = client(&stock, "a", None);
+    low.number = 3;
+    entry.set_clients(vec![client(&node, "a", None), low]);
+    assert_eq!(entry.peers.keys().collect::<Vec<_>>(), [&2]);
+    assert!(!entry.peers[&2].client);
+}

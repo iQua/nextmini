@@ -30,7 +30,7 @@ async fn listen_with_login(
     let addr = listener.local_addr().unwrap();
     let key = Arc::new(ServerKey::generate().unwrap());
     let public = key.public();
-    let state = Tailnet::start(pool.clone(), Default::default(), None, None)
+    let state = Tailnet::start(pool.clone(), Default::default(), None, None, None)
         .await
         .unwrap();
     tokio::spawn(
