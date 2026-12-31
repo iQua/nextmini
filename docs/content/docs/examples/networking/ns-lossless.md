@@ -82,7 +82,9 @@ Run both sweeps, 110 transfers in all. The first uses 1 to 10 trees with 20 rece
 grep -c "VERIFICATION PASSED" sweep.txt
 ```
 
-The count is `110`. If the count is lower, the last lines of the output name the case that failed. The sweep stops there. On a busy machine a case can miss its time limit of 30 seconds, so let nothing else run. Leave out one of the two options to run only the other sweep.
+The count is `110`. A sweep stops at the first case that fails, and the last lines of the output name it. This happens now and then. One known cause is that a receiver can read the file with the group's number before the source has finished writing it. In our runs, 2 of 4 sweeps over the receivers reached the end. If the count is lower than 110, run the command again.
+
+Leave out one of the two options to run only the other sweep.
 
 Don't use `--no-build` after `cargo build --release`. That builds Nextmini without the feature `python-extension`, which this example needs, and each case then waits until it times out. Run once without the option to repair it.
 
