@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{error, info, warn};
 
+use super::entry::Entry;
 use super::keys::{MachineKey, NodeKey};
 use super::map::{Deadline, Maps, StreamKey, Subscription};
 use super::messages::{DerpMap, MapRequest, MapResponse, RegisterRequest};
@@ -39,6 +40,7 @@ pub(super) enum Answer {
     Link(String),
     LoggedOut,
     Expired,
+    Full,
     Stream(Subscription),
     Reported,
     MissingKey,
@@ -110,6 +112,7 @@ impl Job {
             }
             Refused => return self.answer(Answer::Refused),
             Expired => return self.answer(Answer::Expired),
+            Full => return self.answer(Answer::Full),
             WrongMachine => return self.answer(Answer::NotFound),
             Known(node) | Renewed(node) => node,
             Approved(node) => {
@@ -158,12 +161,16 @@ impl Tailnet {
         relays: DerpMap,
         policy: Option<Policy>,
         key_days: Option<i32>,
+        entry: Option<Entry>,
     ) -> Result<Self, StoreError> {
         // Listen before reading so a removal cannot slip between the two.
         let listener = subscribe(&pool).await?;
         let nodes = store::load_nodes(&pool).await?;
         let mut maps = Maps::new(nodes, relays, policy);
         maps.key_days = key_days;
+        if let Some(entry) = entry {
+            maps.connect(entry);
+        }
         Ok(Self::spawn(pool, maps, Some(listener)).0)
     }
 
@@ -294,12 +301,25 @@ async fn save(
     pool: &PgPool,
     job: &Job,
     key_days: Option<i32>,
+    client_numbers: Option<i64>,
 ) -> Result<Option<Registration>, StoreError> {
     use Registration::*;
     let (mut result, mut tx) = match &job.op {
-        Operation::Register(req, login) => {
-            store::prepare_registration(pool, job.machine, job.cap, req, *login).await?
-        }
+        Operation::Register(req, login) => loop {
+            let (result, mut tx) =
+                store::prepare_registration(pool, job.machine, job.cap, req, *login).await?;
+            if let (Created(node, _), Some(numbers)) = (&result, client_numbers) {
+                let (shared, others) = store::same_number(&mut tx, node.id, numbers).await?;
+                if others >= numbers {
+                    return Ok(Some(Full));
+                }
+                // The next attempt gets the next row ID. IDs never come back.
+                if shared && !job.cancelled() {
+                    continue;
+                }
+            }
+            break (result, tx);
+        },
         Operation::Logout(key) => {
             let mut tx = pool.begin().await?;
             let id = store::delete_node(&mut *tx, job.machine, *key).await?;
@@ -354,6 +374,7 @@ async fn run(
     let mut database_offline = false;
     let mut snapshot = std::pin::pin!(reload_nodes(&pool));
     let mut changes = std::pin::pin!(next_change(&pool, listener));
+    let mut entry = maps.entry.as_ref().map(|entry| entry.node.clone());
     loop {
         let command = tokio::select! {
             (listener, approval) = &mut changes, if listen && !closed => {
@@ -400,6 +421,10 @@ async fn run(
             }
             Some(key) = ended.next(), if !closed => {
                 maps.close(key);
+                continue;
+            }
+            Some(()) = async { entry.as_mut()?.changed().await.ok() }, if !closed => {
+                maps.entry_changed();
                 continue;
             }
             (kind, node) = maps.expired((!reload && busy.len() < 64).then_some(&busy)), if !closed => {
@@ -536,8 +561,9 @@ async fn run(
         }
         logins += login;
         let (pool, key_days) = (&pool, maps.key_days);
+        let numbers = maps.entry.as_ref().map(|entry| entry.network.capacity());
         writes.push(async move {
-            let result = save(pool, &job, key_days).await;
+            let result = save(pool, &job, key_days, numbers).await;
             (job, result, login)
         });
     }
@@ -546,6 +572,7 @@ async fn run(
 
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests {
+    use super::super::entry::{Network, channels};
     use super::super::keys::NodeKey;
     use super::super::store::KeyOptions;
     use super::*;
@@ -563,7 +590,7 @@ mod tests {
         pool: PgPool,
     ) -> anyhow::Result<()> {
         store::create_tables(&pool).await?;
-        let actor = Tailnet::start(pool.clone(), Default::default(), None, None).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, None, None).await?;
         let owner = MachineKey([1; 32]);
         let other = MachineKey([2; 32]);
         let key = store::create_key(&pool, KeyOptions::new("alice"))
@@ -622,7 +649,7 @@ mod tests {
 
     async fn members(pool: &PgPool, total: u8) -> anyhow::Result<Tailnet> {
         store::create_tables(pool).await?;
-        let actor = Tailnet::start(pool.clone(), Default::default(), None, None).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, None, None).await?;
         let mut options = KeyOptions::new("alice");
         options.reusable = true;
         let key = store::create_key(pool, options).await?.into_string();
@@ -687,6 +714,53 @@ mod tests {
         let new = open(&actor, 2).await.fetch(&actor).await.unwrap();
         assert_eq!(new.peers.len(), 1);
         assert_eq!(new.peers[0].id, 3);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn a_client_number_is_never_shared_and_a_full_network_says_so(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        store::create_tables(&pool).await?;
+        // Room for the numbers 9 to 14.
+        let (registry, entry) = channels(Network {
+            entry: 1,
+            user: "alice".into(),
+            base_addr: [100, 96, 0, 0].into(),
+            net_mask: [255, 255, 255, 240].into(),
+            others: vec![],
+        });
+        assert!(!store::has_user(&pool, "alice").await?);
+        let mut options = KeyOptions::new("alice");
+        options.reusable = true;
+        let key = store::create_key(&pool, options).await?.into_string();
+        assert!(store::has_user(&pool, "alice").await?);
+        let actor =
+            Tailnet::start(pool.clone(), Default::default(), None, None, Some(entry)).await?;
+        let join = async |n: u8| {
+            let request = request(n, &key, None);
+            actor.register(MachineKey([n; 32]), 148, request).await
+        };
+        let numbers = || {
+            let list = registry.list.borrow();
+            list.iter().map(|c| c.number).collect::<Vec<_>>()
+        };
+        for n in 1..=6 {
+            assert!(matches!(join(n).await, Answer::Registered(_)));
+        }
+        assert_eq!(numbers(), [9, 10, 11, 12, 13, 14]);
+        assert!(matches!(join(7).await, Answer::Full));
+        logout(&actor, 3).await;
+        assert_eq!(numbers(), [9, 10, 12, 13, 14]);
+        // Rows 7 and 8 would share the numbers of rows 1 and 2.
+        assert!(matches!(join(7).await, Answer::Registered(_)));
+        let mut all = numbers();
+        all.sort();
+        assert_eq!(all, [9, 10, 11, 12, 13, 14]);
+        assert_eq!(store::load_nodes(&pool).await?.last().unwrap().id % 6, 3);
+        assert!(matches!(join(8).await, Answer::Full));
+        // The machines that have a number are not affected.
+        assert!(matches!(join(7).await, Answer::Registered(_)));
         Ok(())
     }
 
@@ -821,7 +895,7 @@ mod tests {
         drop((observer, actor));
         tokio::time::resume();
 
-        let actor = Tailnet::start(pool.clone(), Default::default(), None, None).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, None, None).await?;
         let mut observer = open(&actor, 1).await;
         assert_eq!(
             observer.fetch(&actor).await.unwrap().peers[0].online,
@@ -849,7 +923,7 @@ mod tests {
         )
         .execute(&pool)
         .await?;
-        let actor = Tailnet::start(pool.clone(), Default::default(), None, Some(90)).await?;
+        let actor = Tailnet::start(pool.clone(), Default::default(), None, Some(90), None).await?;
         let mut observer = open(&actor, 1).await;
         let mut stream = open(&actor, 3).await;
         let map = observer.fetch(&actor).await.unwrap();

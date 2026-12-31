@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 
 use nextmini_messages::{
     ControllerToDataplane, INVALID, InviteProof, OperatingMode, Protocol, SchedulingDiscipline,
-    SplitTcp, TokenBucketSpec, config_diagnostic,
+    SplitTcp, TokenBucketSpec, config_diagnostic, first_client,
 };
 
 use crate::node::scheduler::drop::DropStrategy;
@@ -200,6 +200,11 @@ pub struct LocalConfig {
     #[arg(skip)]
     #[serde(skip)]
     pub wireguard_encryption: bool,
+
+    /// The node through which Tailscale clients reach the others.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub entry: Option<NodeId>,
 
     #[default(0)]
     #[arg(long)]
@@ -559,8 +564,20 @@ impl LocalConfig {
             .max(1)
     }
 
+    /// The number of the Tailscale client with this address, on a network with an entry node.
+    pub fn client(&self, ip: Ipv4Addr) -> Option<NodeId> {
+        self.entry?;
+        let first = first_client(self.local_netmask);
+        let number = ip.to_bits().checked_sub(self.virtual_base_addr.to_bits())? as NodeId;
+        (first..2 * first).contains(&number).then_some(number)
+    }
+
     /// Converts IP address to node ID, supporting both TUN and user space networks.
+    /// Packets for a Tailscale client go to the entry node.
     pub fn ip_to_node_id(&self, ip: Ipv4Addr) -> NodeId {
+        if let (Some(entry), Some(_)) = (self.entry, self.client(ip)) {
+            return entry;
+        }
         let ip_addr = u32::from(ip);
         let netmask = u32::from(self.local_netmask);
 
@@ -831,8 +848,10 @@ impl LocalConfig {
                         node_spec,
                         transfer_port,
                         wireguard_encryption,
+                        entry,
                         ..
                     } => {
+                        let wireguard_encryption = wireguard_encryption.unwrap_or(true);
                         if node_spec.operating_mode == OperatingMode::Max
                             && protocol != Protocol::Tcp
                         {
@@ -876,6 +895,7 @@ impl LocalConfig {
                         self.max_server_port = max_server_port;
                         self.transfer_port = transfer_port.unwrap_or(0);
                         self.wireguard_encryption = wireguard_encryption;
+                        self.entry = entry;
                         self.scheduler_type = scheduler_type;
                         self.operating_mode = node_spec.operating_mode;
                         self.split_tcp = node_spec.split_tcp;
@@ -1183,7 +1203,8 @@ mod tests {
             node_spec,
             quic: None,
             transfer_port: Some(8082),
-            wireguard_encryption: config.wireguard_encryption,
+            wireguard_encryption: Some(config.wireguard_encryption),
+            entry: config.entry,
         };
         let reply = Message::binary(rmp_serde::to_vec(&reply).unwrap());
         config.update(Ok(reply))?;
@@ -1637,6 +1658,28 @@ mod tests {
         let cfg = LocalConfig::default();
         let ip = Ipv4Addr::new(172, 16, 8, 2); // below default external_base_addr (172.16.8.3)
         assert_eq!(cfg.ip_to_node_id(ip), nextmini_messages::INVALID);
+    }
+
+    #[test]
+    fn client_addresses_lead_to_the_entry_node_only_on_a_network_that_has_one() {
+        let normal = toml::from_str("node_id = 1").unwrap();
+        for entry in [None, Some(3)] {
+            let config = LocalConfig {
+                entry,
+                ..Default::default()
+            };
+            let config = start_with(config, super::Protocol::WireGuard, normal).unwrap();
+            for number in [2, 32_767, 32_768, 65_534] {
+                let ip = Ipv4Addr::from_bits(config.virtual_base_addr.to_bits() + number);
+                let number = number as usize;
+                let client = entry.is_some() && number >= 32_768;
+                assert_eq!(config.client(ip), client.then_some(number));
+                assert_eq!(config.ip_to_node_id(ip), if client { 3 } else { number });
+            }
+            let outside = Ipv4Addr::from_bits(config.virtual_base_addr.to_bits() + 65_536);
+            assert_eq!(config.client(outside), None);
+            assert_eq!(config.client([192, 168, 200, 1].into()), None);
+        }
     }
 
     #[test]

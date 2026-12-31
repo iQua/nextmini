@@ -11,6 +11,7 @@
 //! authenticated record before acting on `Handshake::machine`.
 
 pub mod address;
+pub mod entry;
 pub mod frame;
 pub mod keys;
 mod map;

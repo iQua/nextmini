@@ -11,11 +11,13 @@ use gotatun_noise::errors::WireGuardError;
 use gotatun_noise::handshake::parse_handshake_anon;
 use gotatun_noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter};
 use gotatun_packet::{Decoder, Ipv4, Ipv4Decoder, Ipv4Options, Packet, WgKind};
+use nextmini_messages::{TailnetClient, first_client};
 use tokio::time::Instant;
+use tracing::warn;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::node::header::WIREGUARD;
-use crate::node::{NodeId, packet::Packet as IpPacket};
+use crate::node::{NodeId, config::LocalConfig, packet::Packet as IpPacket};
 
 pub(crate) mod owner;
 #[cfg(test)]
@@ -76,6 +78,11 @@ struct Peer {
     /// Packets for this node that a relay will carry, each with its next hop. One relay serves
     /// several nodes, so they cannot wait in its queue until this session is ready.
     waiting: Vec<(NodeId, IpPacket)>,
+    /// A Tailscale client. It may be off for days, so only packets start a handshake with it.
+    client: bool,
+    disco_key: Option<String>,
+    /// The client has restarted and lost its keys.
+    renew: bool,
 }
 
 impl Peer {
@@ -84,7 +91,14 @@ impl Peer {
     }
 }
 
+fn node_key(text: &str) -> Option<[u8; 32]> {
+    let mut key = [0; 32];
+    hex::decode_to_slice(text.strip_prefix("nodekey:")?, &mut key).ok()?;
+    Some(key)
+}
+
 struct Peers {
+    config: LocalConfig,
     secret: StaticSecret,
     public: PublicKey,
     local: Vec<Ipv4Addr>,
@@ -112,6 +126,7 @@ impl Peers {
             .chain_update(public.as_bytes())
             .finalize();
         Self {
+            config: LocalConfig::default(),
             secret,
             public,
             local,
@@ -161,7 +176,9 @@ impl Peers {
         {
             self.neighbours.remove(&old);
         }
-        if let Some(new) = endpoint {
+        if let Some(new) = endpoint
+            && !peer.client
+        {
             self.neighbours.insert(new, id);
         }
     }
@@ -201,6 +218,56 @@ impl Peers {
         fresh
     }
 
+    /// Takes the new list of Tailscale clients. A client that is missing loses its session.
+    fn set_clients(&mut self, clients: Vec<TailnetClient>) {
+        let keyed = |c: TailnetClient| Some((c.number, (node_key(&c.node_key)?, c)));
+        let clients: AHashMap<_, _> = clients.into_iter().filter_map(keyed).collect();
+        let stays = |id, p: &Peer| clients.get(id).is_some_and(|(key, _)| *key == p.key);
+        let peers = self.peers.iter();
+        let gone = peers.filter_map(|(id, p)| (p.client && !stays(id, p)).then_some(*id));
+        for id in gone.collect::<Vec<_>>() {
+            self.remove(id);
+        }
+        for (id, (key, client)) in clients {
+            let hint = client.endpoint.and_then(|e| Some((0, e.parse().ok()?)));
+            if let Some(peer) = self.peers.get_mut(&id).filter(|p| p.client) {
+                peer.renew |= peer.disco_key != client.disco_key && peer.tunnel.is_some();
+                peer.disco_key = client.disco_key;
+                // An address that differs from the reported one belongs to a NAT, and may last.
+                let direct = peer.learned.map(|e| e.1) == peer.hint.map(|e| e.1);
+                if std::mem::replace(&mut peer.hint, hint) != hint && direct {
+                    self.learn(id, None);
+                }
+                continue;
+            }
+            let base = self.config.virtual_base_addr.to_bits();
+            let address = Ipv4Addr::from_bits(base.wrapping_add(id as u32));
+            let taken = self.config.client(address) != Some(id) || self.holder(&key).is_some();
+            if taken || !self.usable(&key.into()) {
+                warn!(client = id, "Ignored a client with a bad number or key");
+                continue;
+            }
+            self.install(id, key.into(), hint, vec![address]);
+            let peer = self.peers.get_mut(&id).unwrap();
+            (peer.client, peer.disco_key) = (true, client.disco_key);
+        }
+    }
+
+    /// Clients reach nodes, but not each other, and nothing behind the entry node.
+    fn permits(&self, id: NodeId, from: Ipv4Addr, to: Ipv4Addr) -> bool {
+        let (config, peer) = (&self.config, &self.peers[&id]);
+        if peer.client {
+            let number = to
+                .to_bits()
+                .wrapping_sub(config.virtual_base_addr.to_bits());
+            let node = (1..first_client(config.local_netmask)).contains(&(number as usize));
+            return node && peer.allowed.contains(&from);
+        }
+        let through = |entry, ip| config.entry == Some(entry) && config.client(ip).is_some();
+        (peer.allowed.contains(&from) || through(id, from))
+            && (self.local.contains(&to) || through(config.node_id, to))
+    }
+
     fn tunnel(&mut self, id: NodeId) -> &mut Tunn {
         let p = self.peers.get_mut(&id).unwrap();
         p.tunnel.get_or_insert_with(|| {
@@ -233,7 +300,7 @@ impl Peers {
             let id = self.order[0];
             let p = self.peers.get_mut(&id).unwrap();
             let idle = !self.encrypted
-                || p.hint.is_none() && p.tunnel.is_none()
+                || (p.client || p.hint.is_none()) && p.tunnel.is_none()
                 || p.retry.is_some_and(|t| t > now);
             if !idle && self.local_budget == 0 {
                 break;
@@ -244,14 +311,15 @@ impl Peers {
                 continue;
             }
             p.retry = None;
+            let renew = std::mem::take(&mut p.renew);
             // The answers to crossed requests may all get lost. Then nobody has a session to use.
             let limit = Duration::from_secs(if p.confirmed { 165 } else { 5 });
             let tunnel = self.tunnel(id);
             let mut result = tunnel.update_timers();
             let age = tunnel.time_since_last_handshake();
             // The library renews only sessions with data. A link may carry just relayed messages.
-            if matches!(result, Ok(None)) && age >= Some(limit) {
-                result = Ok(tunnel.format_handshake_initiation(false).map(Into::into));
+            if renew || matches!(result, Ok(None)) && age >= Some(limit) {
+                result = Ok(tunnel.format_handshake_initiation(renew).map(Into::into));
             }
             let active = age.is_some();
             let p = self.peers.get_mut(&id).unwrap();
@@ -265,7 +333,7 @@ impl Peers {
                 Ok(Some(packet)) if p.confirmed => send(id, packet.into()),
                 Err(WireGuardError::ConnectionExpired) => {
                     self.expired += p.waiting.drain(..).count();
-                    if p.hint.is_some() {
+                    if p.hint.is_some() && !p.client {
                         p.retry = Some(now + Duration::from_secs(30));
                         self.tunnel(id).reset();
                     } else {
@@ -330,7 +398,8 @@ impl Peers {
             }
             (id, packet)
         };
-        if source.map_or(self.peers[&id].hint.is_none(), |s| s != id) {
+        let direct = |p: &Peer| p.client || p.hint.is_some();
+        if source.map_or(!direct(&self.peers[&id]), |s| s != id) {
             return None;
         }
         let verified = match self.limiter.verify_packet(from.1, packet) {
@@ -374,8 +443,7 @@ impl Peers {
             let plain = ipv4(ip)?;
             let len = usize::from(plain.header.total_len.get());
             if ip.len() > len + 15
-                || !self.peers[&id].allowed.contains(&plain.header.source())
-                || !self.local.contains(&plain.header.destination())
+                || !self.permits(id, plain.header.source(), plain.header.destination())
             {
                 return None;
             }

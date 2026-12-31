@@ -1,4 +1,5 @@
-use std::{collections::BTreeMap, fmt, net::SocketAddr, ops::Not};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::{collections::BTreeMap, fmt, ops::Not};
 
 use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -213,6 +214,15 @@ pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
     pub machine_authorized: bool,
+    /// The peer speaks WireGuard without Tailscale's own messages.
+    #[serde(rename = "IsWireGuardOnly", skip_serializing_if = "Not::not")]
+    pub wireguard_only: bool,
+    /// The receiver sends to this peer from this address.
+    #[serde(
+        rename = "SelfNodeV4MasqAddrForThisPeer",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub masquerade: Option<Ipv4Addr>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -351,6 +361,15 @@ pub struct DnsConfig {
     pub domains: Vec<String>,
     // An empty resolver list keeps reverse lookups inside the client.
     pub routes: BTreeMap<String, [(); 0]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_records: Vec<DnsRecord>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DnsRecord {
+    pub name: String,
+    pub value: Ipv4Addr,
 }
 
 #[derive(Serialize)]
