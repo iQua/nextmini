@@ -57,9 +57,11 @@ services:
         condition: service_started
     volumes:
       - ../../:/workspace:cached
+      - build:/build
       - ./artifacts:/artifacts
     working_dir: /workspace
     environment:
+      CARGO_TARGET_DIR: "/build"
       RUST_LOG: "${RUST_LOG:-info}"
       SKIP_BUILD: "${SKIP_BUILD:-0}"
       NEXTMINI_PY_WHEEL: "/workspace/target/wheels/nextmini_py-0.1.0-cp313-abi3-manylinux_2_38_x86_64.whl"
@@ -90,9 +92,11 @@ services:
         condition: service_started
     volumes:
       - ../../:/workspace:cached
+      - build:/build
       - ./artifacts:/artifacts
     working_dir: /workspace
     environment:
+      CARGO_TARGET_DIR: "/build"
       RUST_LOG: "${RUST_LOG:-info}"
       SKIP_BUILD: "${SKIP_BUILD:-0}"
       NEXTMINI_PY_WHEEL: "/workspace/target/wheels/nextmini_py-0.1.0-cp313-abi3-manylinux_2_38_x86_64.whl"
@@ -123,9 +127,11 @@ services:
         condition: service_started
     volumes:
       - ../../:/workspace:cached
+      - build:/build
       - ./artifacts:/artifacts
     working_dir: /workspace
     environment:
+      CARGO_TARGET_DIR: "/build"
       RUST_LOG: "${RUST_LOG:-info}"
       SKIP_BUILD: "${SKIP_BUILD:-0}"
       NEXTMINI_PY_WHEEL: "/workspace/target/wheels/nextmini_py-0.1.0-cp313-abi3-manylinux_2_38_x86_64.whl"
@@ -156,8 +162,10 @@ services:
         condition: service_started
     volumes:
       - ../../:/workspace:cached
+      - build:/build
     working_dir: /workspace
     environment:
+      CARGO_TARGET_DIR: "/build"
       RUST_LOG: "${RUST_LOG:-info}"
       SKIP_BUILD: "${SKIP_BUILD:-0}"
       NEXTMINI_PY_WHEEL: "/workspace/target/wheels/nextmini_py-0.1.0-cp313-abi3-manylinux_2_38_x86_64.whl"
@@ -184,8 +192,10 @@ services:
         condition: service_started
     volumes:
       - ../../:/workspace:cached
+      - build:/build
     working_dir: /workspace
     environment:
+      CARGO_TARGET_DIR: "/build"
       RUST_LOG: "${RUST_LOG:-info}"
       SKIP_BUILD: "${SKIP_BUILD:-0}"
       NEXTMINI_PY_WHEEL: "/workspace/target/wheels/nextmini_py-0.1.0-cp313-abi3-manylinux_2_38_x86_64.whl"
@@ -199,6 +209,10 @@ services:
     networks:
       multicast:
         ipv4_address: 172.31.1.14
+
+# The nodes compile the bindings as root. Their files must not end up in the checkout's target directory.
+volumes:
+  build:
 
 networks:
   multicast:

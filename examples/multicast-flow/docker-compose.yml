@@ -1,0 +1,44 @@
+# Six nodes for the multicast walkthrough. Nodes 1, 3 and 6 run source.py and receiver.py by hand.
+name: nextmini-multicast-flow
+
+x-python: &python
+  image: nextmini_lp_toy_python
+  depends_on: [controller]
+  volumes: ["./:/example:ro"]
+  working_dir: /example
+  environment: {RUST_LOG: warn}
+  init: true
+  command: sleep infinity
+
+x-node: &node
+  image: nextmini_datapath
+  depends_on: [controller]
+  cap_add: [NET_ADMIN]
+  devices: [/dev/net/tun]
+  init: true
+
+services:
+  postgres:
+    image: postgres:alpine
+    environment: {POSTGRES_USER: pgusr, POSTGRES_PASSWORD: pgpwrd, POSTGRES_DB: nextmini}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pgusr", "-d", "nextmini"]
+      interval: 2s
+      retries: 30
+  controller:
+    image: nextmini_controller
+    build: {context: ../.., dockerfile: controller/Dockerfile}
+    depends_on: {postgres: {condition: service_healthy}}
+    volumes: ["./controller-config.toml:/var/nextmini/config.toml:ro"]
+    command: /var/nextmini/controller
+  node1:
+    <<: *python
+    build: {context: ../.., dockerfile: examples/lp/toy/Dockerfile}
+  node3: {<<: *python}
+  node6: {<<: *python}
+  node2:
+    <<: *node
+    build: {context: ../.., dockerfile: dataplane/Dockerfile}
+    command: /var/nextmini/nextmini --node-id 2 ws://controller:3000
+  node4: {<<: *node, command: /var/nextmini/nextmini --node-id 4 ws://controller:3000}
+  node5: {<<: *node, command: /var/nextmini/nextmini --node-id 5 ws://controller:3000}

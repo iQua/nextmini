@@ -593,7 +593,7 @@ run_case() {
   compose_cmd=""
   compose_cmd+="echo \"=== $(date -u +\"%Y-%m-%dT%H:%M:%SZ\") src=node${src} dst=node${dst} hops=${hops} n_nodes=${required_max} ===\"; "
   if [[ "$PRE_CLEAN" == "true" ]]; then
-    compose_cmd+="docker compose down; "
+    compose_cmd+="docker compose down --volumes; "
   fi
   compose_cmd+="docker compose up -d --build ${services}; docker compose ps"
 
@@ -618,7 +618,7 @@ run_case() {
 
   tmux wait-for "$event"
   tmux send-keys -t "$DST_PANE" C-c
-  tmux send-keys -t "$COMPOSE_PANE" "docker compose down; tmux wait-for -S \"$down_event\"" C-m
+  tmux send-keys -t "$COMPOSE_PANE" "docker compose down --volumes; tmux wait-for -S \"$down_event\"" C-m
   tmux wait-for "$down_event"
 }
 

@@ -34,6 +34,10 @@ impl fmt::Display for NetworkError {
 
 impl std::error::Error for NetworkError {}
 
+fn cannot_run(program: &str) -> impl Fn(std::io::Error) -> NetworkError {
+    move |e| NetworkError::OperationError(format!("Cannot run {program}: {e}"))
+}
+
 // Implementing From<T> for NetworkError allows you to use '?' in functions that return Result<T, NetworkError>
 impl From<rtnetlink::Error> for NetworkError {
     fn from(err: rtnetlink::Error) -> Self {
@@ -300,7 +304,8 @@ impl RunNetwork {
             .args(["-w", "2", "-t", table, "-C", chain])
             .args(args)
             .stderr(Stdio::null())
-            .status()?;
+            .status()
+            .map_err(cannot_run("iptables"))?;
         if status.success() {
             return Ok(());
         }
@@ -342,7 +347,7 @@ impl RunNetwork {
         let Some(outbound) = outbound else {
             warn!(
                 bridge,
-                "No default IPv4 route, forwarding only within the bridge"
+                "No default IPv4 route, forwarding only between the nodes"
             );
             return Ok(());
         };
@@ -363,6 +368,25 @@ impl RunNetwork {
                 "state",
                 "--state",
                 "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT",
+            ],
+        )
+    }
+
+    // The run's links share a group, so one rule covers every pair of its bridges.
+    pub(super) fn add_bridge_forward_rule(&mut self) -> Result<(), NetworkError> {
+        let group = self.group.to_string();
+        self.add_rule(
+            "filter",
+            "FORWARD",
+            &[
+                "-m",
+                "devgroup",
+                "--src-group",
+                &group,
+                "--dst-group",
+                &group,
                 "-j",
                 "ACCEPT",
             ],
@@ -403,7 +427,8 @@ impl RunNetwork {
 pub(super) fn outbound_interface() -> Result<Option<String>, NetworkError> {
     let output = Command::new("ip")
         .args(["-4", "route", "show", "default"])
-        .output()?;
+        .output()
+        .map_err(cannot_run("ip"))?;
     if !output.status.success() {
         return Err(NetworkError::OperationError(
             "Could not query the default IPv4 route".into(),

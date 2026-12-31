@@ -41,6 +41,7 @@ def generate_node_service(node_id):
                 ipv4_address: 172.16.8.{ip_last_octet}
         stdin_open: true
         privileged: true
+        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -72,6 +73,10 @@ def main():
             node1_found = True
             break
         content_before_nodes.append(line)
+
+    # Each generated service starts with an empty line.
+    while content_before_nodes and not content_before_nodes[-1].strip():
+        content_before_nodes.pop()
 
     if not node1_found:
         print("Warning: 'node1:' service not found in the original docker-compose.yml. The script will append nodes to the end.")

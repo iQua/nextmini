@@ -152,7 +152,7 @@ def write_case(
 def build_images() -> None:
     for name, recipe in [
         ("controller", "controller/Dockerfile"),
-        ("node", "examples/fec/Dockerfile"),
+        ("node", "examples/spring/Dockerfile"),
     ]:
         image = f"{PROJECT}-{name}:local"
         if (
@@ -277,7 +277,7 @@ def wait_for_transfer(
             check_exit = time.monotonic() + 15
         source_log = logs.get(net.source, "")
         if slow_mbps and not changed:
-            if started is None and "froze the active session quorum" in source_log:
+            if started is None and "SPRING SEND" in source_log:
                 started = time.monotonic()
             if started is not None and time.monotonic() - started >= 5:
                 # Feed 1→3. Change the existing class without restarting TCP.

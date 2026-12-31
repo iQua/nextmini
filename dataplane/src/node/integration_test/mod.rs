@@ -381,6 +381,14 @@ fn parse_group_info(contents: &str) -> Result<(usize, Ipv4Addr, usize), String> 
     }
 }
 
+/// Writes a file that another process polls for and reads, so that it never sees a part of it.
+fn write_polled_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let unfinished = path.with_file_name(format!(".{name}.tmp"));
+    fs::write(&unfinished, contents)?;
+    fs::rename(unfinished, path)
+}
+
 fn write_group_info(
     cfg: &IntegrationTestConfig,
     group_id: usize,
@@ -390,7 +398,7 @@ fn write_group_info(
     let path = group_info_path(cfg);
     let payload =
         format!("group_id={group_id}\ngroup_ip={group_ip}\nsource_node_id={source_node_id}\n");
-    fs::write(&path, payload)
+    write_polled_file(&path, &payload)
         .map_err(|err| format!("failed to write group info {}: {err}", path.display()))
 }
 
@@ -405,7 +413,7 @@ fn write_status(
     role: IntegrationNodeRole,
     status: &str,
 ) -> Result<(), String> {
-    fs::write(status_path(cfg, node_id, role), format!("{status}\n"))
+    write_polled_file(&status_path(cfg, node_id, role), &format!("{status}\n"))
         .map_err(|err| format!("failed to write status for node {node_id}: {err}"))
 }
 
@@ -508,4 +516,30 @@ fn multicast_session_id(group_id: u64, source_node_id: usize) -> u64 {
     source_node_id.hash(&mut hasher);
     let raw = hasher.finish() & 0x7FFF_FFFF_FFFF_FFFF;
     raw | 0x8000_0000_0000_0000
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    #[test]
+    fn replaces_a_polled_file_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("nextmini-polled-file-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("receiver-2.status");
+        write_polled_file(&path, "first\n").unwrap();
+
+        // A reader that opened the file before the second write still gets all of the first.
+        let mut reader = fs::File::open(&path).unwrap();
+        write_polled_file(&path, "second\n").unwrap();
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+
+        assert_eq!(seen, "first\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

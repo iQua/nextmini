@@ -1,7 +1,0 @@
-# Change to the real ip controller_addr.
-controller_addr = "ws://192.0.2.9:3000"
-num_tun_queues = 1
-num_packet_processors = 4
-channel_capacity = 4000
-queue_capacity = 3000
-feature = "concurrent"

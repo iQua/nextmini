@@ -1,5 +1,5 @@
 ---
-title: "Custom Routes Configuration Example"
+title: "Custom routes configuration example"
 description: "How Nextmini persists and distributes explicitly defined routes."
 ---
 

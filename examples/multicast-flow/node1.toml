@@ -1,0 +1,3 @@
+controller_addr = "ws://controller:3000"
+private_network_interface = "eth0"
+node_id = 1

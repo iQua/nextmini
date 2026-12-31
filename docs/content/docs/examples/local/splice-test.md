@@ -1,44 +1,97 @@
 ---
-title: "Splice Throughput Example"
+title: "Splice throughput"
 description: "Run a proxied client-server TCP stream through local Nextmini dataplane nodes and observe splice throughput."
 ---
 
-This example places an external client and external server on opposite sides of a three-node Nextmini dataplane path. The default route in `examples/splice-test/controller-config.toml` is `[1, 2, 3, 4, 5]`, where node `1` is the external client and node `5` is the external server.
+A client sends data as fast as it can to a server, over a path of three nodes. The first node is a SOCKS5 proxy for the client. On Linux the nodes pass the data on with `splice`, without copying it into the program. The route is `[1, 2, 3, 4, 5]`: 1 is the client, 2 to 4 are the nodes and 5 is the server.
 
-The client (`examples/splice-test/src/client.rs`) performs a SOCKS5 handshake to `172.16.8.5:8081`, then continuously sends data to the server at `172.16.8.8:8080`. The server (`examples/splice-test/src/server.rs`) reports receive throughput.
+## What you need
 
-From the repository root:
+The [steps before you start](/docs/examples#before-you-start). TCP port 8080 must be free too. The images of the nodes are the same as in the [first example](/docs/examples/local/simple). When they are built, both runs on this page take 4 minutes.
 
-```bash
-cd examples/splice-test
-docker compose build
-docker compose up
+## Run it
+
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/splice-test
+   docker compose build
+   ```
+
+2. Start everything and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `Throughput:`. The client waits about half a minute before it connects.
+
+3. In terminal 2, follow the client and the server.
+
+   ```bash
+   cd ~/nextmini/examples/splice-test
+   docker compose logs -f external_client external_server
+   ```
+
+   Wait until you see `Total sent:`. Press `Ctrl+C` in terminal 2 to leave the logs. The containers keep running.
+
+## Check the result
+
+The client reports that the proxy accepted it. Then both sides print a line per second with almost the same total:
+
+```text
+external_client  | SOCKS5 tunnel established successfully
+external_server  | Throughput: 34.01 Gbps, Total received: 69.87 GB.
+external_client  | Send Throughput: 34.21 Gbps, Total sent: 69.92 GB.
 ```
 
-In another terminal, watch client and server logs:
+The rate depends on your machine. The test has no end. Stop it when you have seen enough.
 
-```bash
-cd examples/splice-test
-docker compose logs -f external_client
-docker compose logs -f external_server
-```
+## Repeat it or change it
 
-Successful startup is indicated by lines such as `SOCKS5 tunnel established successfully` in `external_client` logs and `Throughput:` in `external_server` logs.
+To use five nodes, first remove the old containers and database. Otherwise the controller keeps the old route.
 
-To change the path length, save any results first. Remove the old project and its disposable database before regenerating the Compose file. Otherwise the controller keeps the old route.
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 1, remove the old run and write the files for five nodes.
 
-```bash
-cd examples/splice-test
-docker compose down --volumes
-python nodes.py -n 5
-rg "^route = " controller-config.toml
-rg "target_ip" src/client.rs
-docker compose build
-docker compose up
-```
+   ```bash
+   docker compose down --volumes
+   python3 nodes.py -n 5
+   ```
 
-Stop containers when finished:
+   This changes `docker-compose.yml`, `controller-config.toml` and `src/client.rs`.
 
-```bash
-docker compose down
-```
+3. Check the new route `[1, 2, 3, 4, 5, 6, 7]` and the new server address `172, 16, 8, 10`.
+
+   ```bash
+   grep "^route = " controller-config.toml
+   grep "let target_ip" src/client.rs
+   ```
+
+4. Build again, because the address is compiled into the client.
+
+   ```bash
+   docker compose build
+   ```
+
+5. Start it.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `Throughput:`.
+
+## Clean up
+
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network and the database, and restore the files that `nodes.py` changed:
+
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   git checkout -- .
+   git status --short .
+   ```
+
+   `ps` prints only the header line, and `git status` prints nothing.

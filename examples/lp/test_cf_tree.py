@@ -173,7 +173,7 @@ def test_with_controller_config():
     """Test with actual controller config if available."""
     # Try to find a controller config
     config_paths = [
-        Path(__file__).resolve().parents[2] / "examples/rl/configs-docker/controller-config.toml",
+        Path(__file__).resolve().parents[2] / "examples/lp/toy/controller-config.toml",
         Path(__file__).resolve().parents[2] / "examples/multicast-docker/controller-config.toml",
     ]
 

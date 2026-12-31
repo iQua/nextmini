@@ -12,7 +12,8 @@ protocol = "shortest_path"
 src_node_id = 1
 dst_node_id = 2
 rate = 100_000_000
-bucket_size = 9000
+# A bucket smaller than a few milliseconds of the rate keeps the link below that rate.
+bucket_size = 1_000_000
 
 [[flows]]
 src_node_id = 1

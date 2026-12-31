@@ -7,7 +7,13 @@ Tests the convert_to_multicast_trees() algorithm to ensure:
 4. Edge cases are handled properly
 """
 
-from tree_conversion import convert_to_multicast_trees, paths_to_edges
+import sys
+from pathlib import Path
+
+# Add the repository root to the path for direct script execution
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from examples.lp.tree_conversion import convert_to_multicast_trees, paths_to_edges
 
 
 def test_basic_tree_conversion():
@@ -336,6 +342,5 @@ def run_all_tests():
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(run_all_tests())
 

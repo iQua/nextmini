@@ -1,43 +1,81 @@
 ---
-title: "Simple Max Mode Example"
+title: "Max mode"
 description: "Run a three-node local path with a Max-mode ingress node and a controller-defined long flow."
 ---
 
-This example sets up a three-node dataplane on one host. In `examples/simple-max/controller-config.toml`, node 1 is configured with `operating_mode = "max"`, the route is pinned to `[1, 2, 3]`, and a 1 GB flow is defined from node 1 to node 3. Node 1 opens a TCP connection for each flow, and node 2 splices it to node 3. Nodes 2 and 3 are in normal mode, so replies return over the shared links. See [Max mode](/docs/design/dataplane#max-mode).
+In [max mode](/docs/design/dataplane#max-mode), a node opens a TCP connection for each flow, and the next nodes splice it. Here node 1 runs in max mode and sends 1 GB over node 2 to node 3. Nodes 2 and 3 run in normal mode.
 
-To repeat the experiment, save any results and run `docker compose down` from the example directory first. The next launch gets a fresh database. A controller restart keeps registered nodes and completed flows.
+## What you need
 
-From the repository root:
+The [steps before you start](/docs/examples#before-you-start) and nothing else. The images are the same as in the [first example](/docs/examples/local/simple). When they are built, the example takes 2 minutes.
 
-```bash
-cd examples/simple-max
-docker compose build
-docker compose up
+## Run it
+
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/simple-max
+   docker compose build
+   ```
+
+2. Start the network and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`. The controller then starts the flow.
+
+3. In terminal 2, look at the settings: node 1 has `operating_mode = "max"`, the route is `[1,2,3]` and the flow has 1,000,000,000 bytes.
+
+   ```bash
+   cd ~/nextmini/examples/simple-max
+   grep -nE "operating_mode|route =|flow_len" controller-config.toml
+   ```
+
+4. Check that all three nodes registered. The count is `3`.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
+   ```
+
+5. Ping node 3 from node 1.
+
+   ```bash
+   docker compose exec node1 ping -c 3 10.0.0.3
+   ```
+
+6. Look at the flow.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, flow_len_bytes, is_finished, finish_time - start_time AS milliseconds FROM flows;"
+   ```
+
+## Check the result
+
+The ping has 0% packet loss, and the flow is finished (`t`):
+
+```text
+ id | flow_len_bytes | is_finished | milliseconds
+----+----------------+-------------+--------------
+  1 |     1000000000 | t           |         1860
+(1 row)
 ```
 
-Confirm the topology is up:
+If it still says `f`, repeat step 6 after a few seconds. The time depends on your machine.
 
-```bash
-docker compose ps
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
-```
+## Repeat it or change it
 
-The expected node count is `3`.
+Clean up first, because the controller doesn't repeat a finished flow. To compare with normal mode, put `#` before the active `operating_mode` line in `controller-config.toml`, then begin again with step 2. `git checkout -- controller-config.toml` restores the file.
 
-Verify the path can carry traffic end to end:
+## Clean up
 
-```bash
-docker compose exec node1 ping -c 3 10.0.0.3
-```
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network and the database:
 
-If you want to confirm the active Max-mode setting directly from the example config:
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   ```
 
-```bash
-rg -n "operating_mode|route =|flow_len" controller-config.toml
-```
-
-Stop containers when finished:
-
-```bash
-docker compose down
-```
+   The last command prints only the header line.

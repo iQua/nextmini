@@ -31,10 +31,10 @@ From your shell, Compose passes on only `GROUP_LABEL`, `RECEIVER_IDS`, `SOURCE_N
 - `GROUP_TIMEOUT` (environment) → default wait timeout used for group creation, topology readiness, and receiver coordination. The Compose file sets 300 seconds for the source.
 - `RECEIVE_TIMEOUT_MS` (environment) → forwarded as `--receive-timeout-ms`. The Compose file sets 300,000 for the receivers.
 - `ARTIFACT_DIR` (environment) → forwarded as `--artifact-dir` (defaults to `/artifacts`).
-- `CLEAN_SHARED_DIRS` (environment, default `1`) → controls whether source clears `artifacts/` and shared tensors before each run.
+- `CLEAN_SHARED_DIRS` (environment, default `1`) → controls whether source clears `artifacts/` before each run.
 - `SKIP_BUILD` / `NEXTMINI_PY_WHEEL` (environment) → choose between compiling in-container and using a provided wheel. The wheel path in the Compose file is for x86_64.
 - `--chunk-size` (CLI) controls transfer chunk size.
-- `--tensor-path` (CLI), or implicit `--generate-tensor` on source (the default path is `/workspace/tensors/tensor-auto-1g.pt`).
+- `--tensor-path` (CLI), or implicit `--generate-tensor` on source (the default path is `tensor-auto-1g.pt` in the artifact directory).
 - `--sink-path` (CLI) overrides per-receiver payload output file.
 - `--fec` (CLI, also accepts `FEC` env: `off` / `on`) is a runtime hint only; dataplane behavior is controlled by controller/runtime config.
 - `--payload-count`, `--expected-bytes` (CLI) are optional reporting hints for logs and throughput calculations; receiver registration no longer depends on them.

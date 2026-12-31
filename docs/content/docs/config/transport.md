@@ -1,5 +1,5 @@
 ---
-title: "Transport Configuration"
+title: "Transport configuration"
 description: "Select the link protocol on the controller and tune QUIC congestion control on each node."
 ---
 

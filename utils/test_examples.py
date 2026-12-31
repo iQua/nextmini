@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 import unittest
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
@@ -37,7 +37,7 @@ class ExampleSafety(unittest.TestCase):
     @unittest.skipUnless(has_compose(), "Docker Compose reads the files")
     def test_compose_files_are_valid(self):
         files = subprocess.check_output(
-            ["git", "ls-files", "*compose*.yml", "*swarm*.yml"], cwd=ROOT, text=True
+            ["git", "ls-files", "*compose*.yml"], cwd=ROOT, text=True
         ).split()
         environment = os.environ | {"CONTROLLER_IP": "192.0.2.1"}
         for name in files:
@@ -48,15 +48,11 @@ class ExampleSafety(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_the_rl_example_saves_its_model_in_a_mounted_folder(self):
-        rl = EXAMPLES / "rl"
-        trainer = (rl / "src/trainer.py").read_text()
-        saved = re.search(r'save_pretrained\("(output/[^"]+)"\)', trainer)[1]
-        compose = (rl / "docker-compose.yml").read_text()
-        service = compose.split("\n  trainer:\n")[1].split("\n  worker_0:\n")[0]
-        working_dir = re.search(r"working_dir: (\S+)", service)[1]
-        mounted = re.search(r"- \./output:(\S+)", service)[1]
-        self.assertTrue(PurePosixPath(working_dir, saved).is_relative_to(mounted))
+    def test_every_example_has_a_page_and_pages_name_only_examples_that_exist(self):
+        files = subprocess.check_output(["git", "ls-files", "examples"], cwd=ROOT, text=True)
+        folders = {name.split("/")[1] for name in files.split()}
+        text = "\n".join(page.read_text() for page in PAGES.rglob("*.md"))
+        self.assertEqual(folders, set(re.findall(r"(?<!docs/)\bexamples/([\w-]+)", text)))
 
     def test_cleanup_does_not_target_host_resources_by_pattern(self):
         # Do not run cleanup commands, even on a test host.

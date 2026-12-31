@@ -1,6 +1,6 @@
 """Multicast tree helpers for Nextmini.
 
-Design goal: be importable from other examples (notably `examples/rl`) without requiring DB access.
+Other programs can import these helpers. They need no access to the database.
 """
 
 from __future__ import annotations

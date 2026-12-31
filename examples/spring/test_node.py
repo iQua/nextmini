@@ -4,6 +4,8 @@ import hashlib
 import json
 import sys
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ from unittest.mock import Mock, patch
 
 with patch.dict(sys.modules, nextmini_py=SimpleNamespace(PacketView=bytes)):
     import node
+from demo import read_result
 
 
 class TransferTests(unittest.TestCase):
@@ -85,6 +88,28 @@ class TransferTests(unittest.TestCase):
         self.dp.join_group.assert_called_once_with(7)
         self.dp.wait_for_local_membership.assert_called_once()
         self.dp.receive_data_to_file.assert_called_once_with(7, 1, self.case["output"])
+
+    def test_demo_reads_the_lines_that_nodes_print(self) -> None:
+        logs = {}
+        for i in (1, 2, 3):
+            self.dp.node_id = i
+            payload = b"ready" if i == 1 else json.dumps([7, self.digest]).encode()
+            self.inbox.recv.return_value.payload = payload
+            with redirect_stdout(StringIO()) as out:
+                node.transfer(self.dp, self.case)
+            logs[i] = out.getvalue()
+        self.assertIn("SPRING SEND", logs[1])
+        self.assertGreaterEqual(read_result(logs, 1, (2, 3)), 0)
+
+    def test_rate_leaves_out_the_first_block(self) -> None:
+        sizes = [(1.0, 1_000_000), (1.5, 2_000_000), (3.0, 3_000_000)]
+        self.assertAlmostEqual(node.file_mbps(sizes), 8)
+        self.assertEqual(node.file_mbps(sizes[:1]), 0)
+
+    def test_timer_notes_the_whole_file_after_the_transfer(self) -> None:
+        timer = node.FileTimer(str(self.path))
+        timer.stop()
+        self.assertEqual(timer.sizes[-1][1], len(b"example"))
 
     def test_receiver_never_signals_ready_if_routes_are_missing(self) -> None:
         self.dp.node_id = 2

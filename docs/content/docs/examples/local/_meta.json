@@ -1,5 +1,5 @@
 {
-  "title": "Local and Core",
+  "title": "Local and core",
   "pages": [
     "simple",
     "simple-flow",
@@ -7,6 +7,7 @@
     "smoltcp-test",
     "splice-test",
     "curl",
-    "routes"
+    "routes",
+    "multi-nodes"
   ]
 }

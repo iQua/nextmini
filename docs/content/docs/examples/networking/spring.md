@@ -7,17 +7,47 @@ Spring sends one file from a trainer to many workers. Every tree reaches every w
 
 The design of *Spring* is presented in full detail in the paper co-authored by Xindan Zhang and Baochun Li, titled [Spring: Fountain-Coded Multicast as a Service](https://iqua.ece.toronto.edu/papers/xzhang-icnp26.pdf), published in the 34th IEEE International Conference on Network Protocols (ICNP 2026). The [example folder](https://github.com/iQua/nextmini/tree/main/examples/spring) contains its single-session version, a transfer driver and the measurements behind Figures 3 through 7.
 
+## What you need
+
+The [steps before you start](/docs/examples#before-you-start) and [`uv`](https://docs.astral.sh/uv/getting-started/installation/), which also fetches Python 3.13, NumPy and SciPy. The demo limits each link with Linux's traffic shaper HTB (Hierarchical Token Bucket). Figures 4 and 5a also use the virtual interface `ifb`. Linux loads both kernel modules when they are needed. If a run reports that one is missing, load them with `sudo modprobe -a sch_htb ifb`.
+
+The first run takes longer, because it builds two images of about 0.5 GB each. When they are built, the demo takes about 2 minutes. The table under [Reproduce the figures](#reproduce-the-figures) gives the time of each figure.
+
 ## Try two workers
 
-Use `uv` and Python 3.13. Run the first command from the repository root and the rest from `examples/spring`.
+1. In terminal 1, plan the trees for the small network in `network.json`.
 
-```sh
-cd examples/spring
-uv run plan.py network.json
-uv run demo.py network.json plan.json
+   ```bash
+   cd ~/nextmini/examples/spring
+   uv run plan.py network.json
+   ```
+
+   It writes `plan.json` and prints a rate of 8 Mbps with two trees.
+
+2. Send a file of 8 MiB with four methods, one after the other. The command returns when all four are done.
+
+   ```bash
+   uv run demo.py network.json plan.json
+   ```
+
+### Check the result
+
+```text
+Planned rate 8 Mbps
+  Tree 0  5 Mbps  T→A, A→B
+  Tree 1  3 Mbps  T→B, B→A
+Star 3 Mbps  |  Best single tree 5 Mbps (no hop cap)
+...
+Method        Planned Mbps  Measured Mbps  SHA-256  Drops
+Spring                8.00           7.34  match    0
+Star                  3.00           2.88  match    0
+Single tree           5.00           4.77  match    0
+Cloudcast             8.00           7.65  match    0
 ```
 
-Planning requires NumPy and SciPy. The demo needs Docker Compose on Linux with HTB (Hierarchical Token Bucket), the traffic shaper that limits each link's rate. Each node container needs `NET_ADMIN`, the permission to configure its own network interfaces. The first run builds the controller and node images and uses `postgres:17` directly. Allow a few minutes for the build and about two minutes for four transfers with cached images.
+The planned rates are always 8, 3, 5 and 8, and every method shows `match`. The measured rates lie a little below the planned ones because of headers and start-up. `Drops` counts packets that the shaper dropped. An unavailable counter appears as `n/a`. Any mismatch makes the command fail.
+
+### Why these rates
 
 The trainer T can send to A at 5 Mbps and B at 3 Mbps. A can forward to B at 5 Mbps and B can forward to A at 3 Mbps.
 
@@ -30,20 +60,48 @@ The trainer T can send to A at 5 Mbps and B at 3 Mbps. A can forward to B at 5 M
 
 The star finishes at the pace of the slower direct link. Using both chains can fill both links. Fixed striping can work well while the rates stay steady. Try Figure 5b below to see what happens when one feed slows down.
 
-The demo prints the plan first. It creates an isolated Compose network, starts a controller and nodes, shapes each directed link and transfers the same 8 MiB file four ways. Pass `--file PATH` to send a nonempty file of your own. The final table shows planned and measured Mbps, SHA-256 agreement and packet drops reported by Linux traffic control. An unavailable counter appears as `n/a`. Any mismatch fails the run.
+### Repeat it or change it
 
-Only one demo or replay can use the `spring-example` project at a time. It publishes no ports. Normal exit, Ctrl-C and SIGTERM remove the containers, temporary files, network and disposable database volume. Images stay cached. To rebuild after a code change, run `docker image rm spring-example-node:local spring-example-controller:local`.
+Run the same two commands again. Nothing has to be removed first: when the demo ends, also after `Ctrl+C`, it removes its containers, network, database and temporary files. It publishes no ports. Only one demo or replay can run at a time, because all use the project name `spring-example`. To send a file of your own, add `--file PATH`. After a change in the code, remove the images so that the next run builds them again:
+
+```bash
+docker image rm spring-example-node:local spring-example-controller:local
+```
 
 ## Plan your own network
 
-Copy `network.json`. Give each node a unique name and a role. Use one `trainer`, at least one `worker` or `receiver`, and any number of `relay` nodes. A worker receives and may forward. A receiver is a leaf. A relay only forwards. IDs start at 1 in file order.
+1. In terminal 1, copy the network of the demo.
 
-Each entry in `links_mbps` is a directed triple such as `["T", "A", 5]`. Measure both directions if both can carry data. Omit absent links. Links into the trainer and links out of leaf receivers are ineligible. If a worker has no direct trainer link, the demo skips the star.
+   ```bash
+   cd ~/nextmini/examples/spring
+   cp network.json my-network.json
+   ```
 
-```sh
-uv run plan.py my-network.json --output my-plan.json
-uv run demo.py my-network.json my-plan.json
-```
+2. Edit `my-network.json`, or keep it as it is for a first try. Give each node a unique name and a role. Use one `trainer`, at least one `worker` or `receiver`, and any number of `relay` nodes. A worker receives and may forward. A receiver is a leaf. A relay only forwards. IDs start at 1 in file order.
+
+   Each entry in `links_mbps` is a directed triple such as `["T", "A", 5]`. Measure both directions if both can carry data. Omit absent links. Links into the trainer and links out of leaf receivers are ineligible. If a worker has no direct trainer link, the demo skips the star.
+
+3. Plan and send.
+
+   ```bash
+   uv run plan.py my-network.json --output my-plan.json
+   uv run demo.py my-network.json my-plan.json
+   ```
+
+4. Try the two options of the planner that are explained below.
+
+   ```bash
+   uv run plan.py my-network.json --max-hops 2 --output my-plan.json
+   uv run plan.py my-network.json --prune-mbps 5 --output my-plan.json
+   ```
+
+5. Remove your files.
+
+   ```bash
+   rm my-network.json my-plan.json
+   ```
+
+### How the planner works
 
 The planner first maximizes the common rate `rho_cf`. Each worker has a conceptual flow from the trainer. On a shared edge, the same transmitted data can serve several workers, so the largest conceptual flow sets the required capacity. This gives an upper bound.
 
@@ -74,16 +132,60 @@ The system builds on conceptual flows, fractional tree packing, Steiner pricing,
 
 ## Reproduce the figures
 
-```sh
-uv run python -m unittest discover
-uv run --extra plots plot.py
-uv run replay.py planner --jobs 8
-uv run replay.py fig4 --buffers 1 16 256 --repeats 1
-uv run replay.py fig5a
-uv run replay.py fig5b
-```
+Run each command in terminal 1 from the same folder. The times are from a machine with 4 arm64 cores.
 
-The tests need neither Docker nor a commercial solver. The plot command reads the published measurements from `data/` and writes five SVGs to `figures/`. It needs no running controller. Replays print fresh results and leave the measurement files intact. The following paths are relative to `examples/spring/` unless marked otherwise.
+| Command | What it does | Time |
+| --- | --- | ---: |
+| `python -m unittest discover` | 46 tests of the planner, the workers and the published numbers | seconds |
+| `plot.py` | five SVG files in `figures/`, drawn from the measurements in `data/` | seconds |
+| `replay.py planner` | solves the 200 networks of Figure 3 | 2 minutes |
+| `replay.py fig4` | Figure 4 with three buffer sizes, 18 transfers | 6 minutes |
+| `replay.py fig5a` | Figure 5a, 9 relay counts with 3 transfers each | 8 to 14 minutes |
+| `replay.py fig5b` | Figure 5b, 4 rates and 2 methods with 3 transfers each | 37 minutes |
+
+1. Run the tests. The last line is `OK`.
+
+   ```bash
+   cd ~/nextmini/examples/spring
+   uv run python -m unittest discover
+   ```
+
+2. Draw the published figures.
+
+   ```bash
+   uv run --extra plots plot.py
+   ls figures
+   ```
+
+3. Replay the planner study. It ends with a table of the solve times and fails if one of the 200 rates differs.
+
+   ```bash
+   uv run replay.py planner --jobs 8
+   ```
+
+4. Replay Figure 4 with three of its nine buffer sizes and one transfer each. Without the two options it runs all 162 transfers.
+
+   ```bash
+   uv run replay.py fig4 --buffers 1 16 256 --repeats 1
+   ```
+
+5. Replay Figure 5a.
+
+   ```bash
+   uv run replay.py fig5a
+   ```
+
+6. Replay Figure 5b.
+
+   ```bash
+   uv run replay.py fig5b
+   ```
+
+Each transfer prints its rate, `SHA-256 match` and its drops. The checksums must match. The rates depend on the machine, so use a quiet one when you compare them with the published values.
+
+The replays print to the terminal and change no file. To keep a result, add `| tee result.txt`. `git status --short .` shows what you have left in the folder.
+
+The tests need neither Docker nor a commercial solver. The following paths are relative to `examples/spring/` unless marked otherwise.
 
 | Paper | Files | What to look for |
 | --- | --- | --- |
@@ -96,7 +198,7 @@ The tests need neither Docker nor a commercial solver. The plot command reads th
 | Section V F, Figure 6 | `data/fig6-wan-settings.csv`, `inventory.example.toml` | Wide-area pruning and relay counts. |
 | Section V F, Figure 7 | `data/fig7-wan-delivery.csv`, `wan.py` | Fixed topologies, Cloudcast and delivery of a policy version. |
 
-`test_results.py` checks the paper's numbers. `plot.py` draws each measured figure from its matching CSV. Empty cells indicate an inapplicable or unrecorded quantity. Throughput is the file size in bits divided by the longest worker payload interval, from the first accepted symbol to reconstruction of all blocks. Setup and SHA-256 verification fall outside that interval.
+`test_results.py` checks the paper's numbers. `plot.py` draws each measured figure from its matching CSV. Empty cells indicate an inapplicable or unrecorded quantity. Throughput is the file size in bits divided by the longest worker payload interval, from the first accepted symbol to reconstruction of all blocks. Setup and SHA-256 verification fall outside that interval. The demo and the replays time each worker's output file instead, from its first complete block to its last, and don't count that first block.
 
 ### Planner study
 
@@ -149,6 +251,19 @@ The table shows the published means of three transfers per method in Figure 5b. 
 
 The extra-symbol ratio divides the extra symbols accepted for sending by 64,000 source symbols. It bounds the wire overhead because a session can finish before all queued symbols leave. The count comes from one detailed transfer per setting. In Figure 4 at the 5 Mbps threshold, the ratio grew from 3.1% at C = 1 to 110.4% at C = 256. It stayed below 0.7% in Figure 5b. Separate counter audits at 10 Mbps found zero drops for both methods. Fresh runs report throughput, checksums and readable drop counters. They do not estimate extra-symbol counts.
 
+## Clean up
+
+The demo and the replays remove everything except the images. In terminal 1, check that, and remove what the commands left in the folder:
+
+```bash
+docker ps --all --filter "name=spring-example"
+rm -rf plan.json figures
+git status --short .
+docker image rm spring-example-node:local spring-example-controller:local
+```
+
+`ps` prints only the header line, and `git status` prints nothing. The last command is optional. It frees disk space, and the next run builds the images again.
+
 ## Run on real machines
 
 A single host cannot reproduce the paths and competing traffic in Figures 6 and 7. The paper placed the trainer and up to five relays together in Victoria and spread seven workers across five regions. Each worker could forward. Each comparison used the same placements and object within that campaign. Compare methods within a panel because conditions changed between campaigns.
@@ -160,7 +275,7 @@ Use one Linux host per dataplane node and a controller reachable by all of them.
 Build the node image on each node from the repository root. Build the controller image on its host.
 
 ```sh
-docker build -t spring-example-node:local -f examples/fec/Dockerfile .
+docker build -t spring-example-node:local -f examples/spring/Dockerfile .
 docker build -t spring-example-controller:local -f controller/Dockerfile .
 ```
 

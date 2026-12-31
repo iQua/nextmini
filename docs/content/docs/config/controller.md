@@ -1,5 +1,5 @@
 ---
-title: "Controller Configuration"
+title: "Controller configuration"
 description: "Reference for controller settings, topology, routing, flows, and database fields."
 ---
 
@@ -7,7 +7,7 @@ The controller requires a readable `./config.toml` in its working directory. Exa
 
 Invalid TOML, unknown keys, incorrect types and invalid presets stop startup before the controller connects to PostgreSQL. Check the file, line and field named in the diagnostic.
 
-## Server Settings
+## Server settings
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -37,7 +37,7 @@ The first part of the line identifies the controller certificate. The second pro
 
 The controller derives the line from the signer. It never expires and survives restarts and `--reset-db`. There is no individual revocation. If the line leaks, stop the controller and nodes, replace `signer.pem` by running `controller invite` after removing the old file, distribute the new line to every node and restart everything. If you lose the signer, restore a private backup or follow the same steps. Restarting alone leaves nodes with the old line.
 
-## Network Address Configuration
+## Network address configuration
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -46,14 +46,14 @@ The controller derives the line from the signer. It never expires and survives r
 | `user_space_base_addr` | `Ipv4Addr` | `192.168.0.0` | Base IPv4 address for user-space TCP flows. |
 | `external_base_addr` | `Ipv4Addr` | `172.16.8.3` | Base address for external network traffic. |
 
-## Multicast Configuration
+## Multicast configuration
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `multicast_pool_base` | `Ipv4Addr` | `239.255.0.0` | Base address for multicast group IP allocation. |
 | `multicast_pool_mask` | `Ipv4Addr` | `255.255.0.0` | Netmask for the multicast pool. Path numbers allow at most 32,767 groups. |
 
-## Protocol Settings
+## Protocol settings
 
 Set these fields at the top of the controller file, before any TOML table. The controller sends `protocol` and `scheduler_type` to each node in its `StartUp` message.
 
@@ -82,7 +82,7 @@ volumes:
   state:
 ```
 
-## Topology Configuration
+## Topology configuration
 
 Choose a preset with `type` (legacy alias `topology`) and supply its matching configuration in the same `[topology]` table. A missing or mismatched preset block stops startup.
 
@@ -90,7 +90,7 @@ The controller starts an experiment when all nodes in the topology have reported
 
 For a preset, the controller counts distinct nodes across generated and custom edges. A one-node full mesh counts as one node even though it has no links. If you also set `topology.n_nodes`, it must equal this count.
 
-### Full Mesh
+### Full mesh
 
 ```toml
 [topology]
@@ -106,7 +106,7 @@ type = "ring"
 ring_config = { n_nodes = 4 }
 ```
 
-### Fat Tree
+### Fat tree
 
 ```toml
 [topology]
@@ -126,7 +126,7 @@ torus_config = { dim = 2, n = 4 }  # 2D torus with 4 nodes per dimension = 16 no
 
 Supports 1D, 2D, and 3D torus topologies. Total nodes = `n^dim`.
 
-### Custom Edges
+### Custom edges
 
 ```toml
 [topology]
@@ -136,7 +136,7 @@ n_nodes = 5  # Four linked nodes and one node without links
 
 With custom edges alone, omit `n_nodes` to count distinct endpoints. Set a positive count to include unlinked nodes or to specify the size of a topology without edges. The count cannot be smaller than the number of distinct endpoints.
 
-## Routing Configuration
+## Routing configuration
 
 ```toml
 [routing]
@@ -145,7 +145,7 @@ protocol = "shortest_path"
 
 The controller generates shortest paths between reachable pairs and skips disconnected pairs. If two paths have the same number of hops, the choice can differ each time the controller fills an empty database. Use explicit routes if an experiment depends on one of them. Omit `[routing]` to use only explicit `[[routes]]` entries.
 
-## Custom Routes
+## Custom routes
 
 Routes can be defined as simple paths or DAGs:
 
@@ -161,7 +161,7 @@ route = [[1, 2], [2, 4], [1, 3], [3, 4]]
 
 A route needs exactly one node where it starts and one where it ends. The controller refuses other routes at startup. Add one route for each pair, or use a [multicast group](/docs/design/dataplane#processor-route-resolution) to reach several receivers.
 
-## Link Rate Configuration
+## Link rate configuration
 
 ```toml
 [[link_rates]]
@@ -171,9 +171,9 @@ rate = 100_000_000         # bytes per second
 bucket_size = 312_000_000  # token bucket size in bytes
 ```
 
-Each directed link has separate allowances for ordinary scheduled traffic and for [lossless transfer streams](/docs/design/dataplane#lossless-transfer-streams). Each can use the full configured rate, so together they can reach **twice the link rate**. In this example the two can carry 200,000,000 bytes per second in total if the network permits it. Each bucket can also allow a short burst.
+Each directed link has separate allowances for ordinary scheduled traffic and for [lossless transfer streams](/docs/design/dataplane#lossless-transfer-streams). Each can use the full configured rate, so together they can reach **twice the link rate**. In this example the two can carry 200,000,000 bytes per second in total if the network permits it. Each bucket can also allow a short burst. Set `bucket_size` to at least 10 milliseconds of the rate, for example 1,000,000 bytes at 100,000,000 bytes per second. A sender waits at least a millisecond when its bucket is empty and discards what the bucket cannot hold, so with a small bucket the link stays far below its rate.
 
-## Flow Configuration
+## Flow configuration
 
 Set `flow_transport` at the top of the controller file for all configured flows. The default `tcp` uses Netstack3. The separate `protocol` setting selects the link transport between nodes. The controller assigns IDs and routes. It rejects `controller_id`, `route_id` and `flow_spec.transport` in `[[flows]]`. Run separate experiments to compare `tcp` and `lossless_unicast`.
 
@@ -188,15 +188,15 @@ dst_node_id = 2
 flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_weight = 1 }
 ```
 
-### FlowSpec Fields
+### FlowSpec fields
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `flow_len` | `FlowLen` | `{ Bytes = n }` or `{ Duration = seconds }` |
-| `flow_rate` | `Option<usize>` | Rate in bytes per second (required for Duration flows with lossless_unicast). |
+| `flow_rate` | `Option<usize>` | Rate in bytes per second (required for Duration flows with lossless_unicast). A lossless flow may send up to two seconds of this rate at once. |
 | `flow_weight` | `Option<usize>` | Weight for weighted round-robin scheduling. Lossless transfer streams ignore weights. The controller warns once when it sees different weights. |
 
-## Node Specifications
+## Node specifications
 
 For [max mode](/docs/design/dataplane#max-mode), use `protocol = "tcp"` and select the source nodes that need a TCP connection per flow.
 
@@ -220,7 +220,7 @@ Set the application's SOCKS5 proxy to `127.0.0.1:8081` if you kept the default p
 
 The controller rejects max mode on non-TCP links and split TCP on non-QUIC links. Upgrade the controller and all nodes together. The `StartUp` messages carry the node’s public keys, an optional invite proof and, for QUIC, certificates. Even a node without an invite sends the new message format.
 
-## Database Configuration
+## Database configuration
 
 The controller logs flow reports at `INFO` and failures to store a report at `ERROR`. It doesn't log successful metrics inserts.
 

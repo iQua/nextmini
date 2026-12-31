@@ -10,7 +10,6 @@ target/
 .multidc_cache/
 examples/multicast-docker/artifacts/
 output/
-examples/rl/output/
 tensors/
 
 # Python

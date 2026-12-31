@@ -308,9 +308,7 @@ def generate_tensor_if_needed(args: argparse.Namespace) -> None:
     import torch
 
     if args.tensor_path is None:
-        tensor_dir = Path("/workspace/tensors")
-        tensor_dir.mkdir(parents=True, exist_ok=True)
-        args.tensor_path = tensor_dir / "tensor-auto-1g.pt"
+        args.tensor_path = args.artifact_dir / "tensor-auto-1g.pt"
 
     log(f"Generating ~1GB tensor at {args.tensor_path}...", args.quiet)
     torch.manual_seed(42)

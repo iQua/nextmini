@@ -15,7 +15,7 @@ if command -v tmux >/dev/null && tmux has-session -t "=$session_name" 2>/dev/nul
 fi
 
 if docker compose version >/dev/null 2>&1; then
-  docker compose down
+  docker compose down --volumes
 else
-  docker-compose down
+  docker-compose down --volumes
 fi

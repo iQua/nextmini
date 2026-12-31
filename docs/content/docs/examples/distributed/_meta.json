@@ -1,9 +1,0 @@
-{
-  "title": "Swarm and Distributed",
-  "pages": [
-    "simple-swarm",
-    "multi-nodes",
-    "multi-dc",
-    "pytorch"
-  ]
-}
