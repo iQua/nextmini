@@ -9,6 +9,8 @@ use gotatun_packet::Packet;
 use tokio::io::{Interest, unix::AsyncFd};
 use tracing::warn;
 
+use crate::node::network::raise_receive_buffer;
+
 type Datagram = (SocketAddr, Packet);
 const SLOTS: usize = 8;
 const MAX: usize = u16::MAX as usize;
@@ -28,10 +30,8 @@ impl Socket {
 
     pub(super) fn with_buffer_size(udp: UdpSocket, size: usize) -> io::Result<Self> {
         udp.set_nonblocking(true)?;
+        raise_receive_buffer(&udp, size)?;
         let sock = socket2::SockRef::from(&udp);
-        if let Err(error) = sock.set_recv_buffer_size(size) {
-            warn!(size, %error, "Failed to set WireGuard receive buffer size");
-        }
         if let Err(error) = sock.set_send_buffer_size(size) {
             warn!(size, %error, "Failed to set WireGuard send buffer size");
         }
