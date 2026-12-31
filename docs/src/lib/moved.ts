@@ -20,7 +20,7 @@ export const movedPages = new Map([
 	['config/environment', 'reference/environment'],
 	['config/examples', 'reference/example-configurations'],
 	['examples/local/simple', 'first-run'],
-	['examples/local/simple-flow', 'traffic/flows'],
+	['examples/local/simple-flow', 'traffic/lossless-transfers'],
 	['examples/local/simple-max', 'links/max-mode'],
 	['examples/local/smoltcp-test', 'traffic/weighted-flows'],
 	['examples/local/splice-test', 'links/splice'],
@@ -30,8 +30,8 @@ export const movedPages = new Map([
 	['examples/networking/namespace', 'run/namespace-ring'],
 	['examples/networking/ns-flow', 'run/namespace-flows'],
 	['examples/networking/ns-lossless', 'run/namespace-lossless'],
-	['examples/networking/multicast-flow', 'traffic/multicast-group'],
-	['examples/networking/multicast-docker', 'traffic/multicast-file'],
+	['examples/networking/multicast-flow', 'traffic/multicast-groups'],
+	['examples/networking/multicast-docker', 'traffic/error-correction'],
 	['examples/networking/spring', 'studies/spring'],
 	['examples/networking/public-network', 'run/several-machines'],
 	['examples/workloads/pytorch', 'traffic/pytorch'],
@@ -41,6 +41,8 @@ export const movedPages = new Map([
 	['network/topology-and-routes', 'network/topologies'],
 	['network/custom-routes', 'network/routes'],
 	['links/transport', 'reference/transport'],
+	['traffic/multicast-group', 'traffic/multicast-groups'],
+	['traffic/multicast-file', 'traffic/error-correction'],
 ]);
 
 /**

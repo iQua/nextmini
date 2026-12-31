@@ -14,11 +14,11 @@ Prepare your machine once with [Install](/docs/install#before-you-start). If you
 | [Topologies](/docs/network/topologies) | a full mesh, a ring and the routes that the controller computes | Docker | 3 minutes |
 | [Max mode](/docs/links/max-mode) | each flow gets a TCP connection of its own | Docker | 2 minutes |
 | [Splice throughput](/docs/links/splice) | how fast such a connection passes through three nodes | Docker | 4 minutes |
-| [curl over several hops](/docs/traffic/curl) | an ordinary download of 50 GB over five nodes | Docker | 5 minutes |
-| [Flows from the controller](/docs/traffic/flows) | three flows of an exact size and rate | Docker | 2 minutes |
+| [A download through a proxy](/docs/traffic/curl) | an ordinary download of 50 GB over five nodes | Docker | 5 minutes |
+| [Three lossless flows](/docs/traffic/lossless-transfers#three-transfers-at-a-rate) | three flows of an exact size and rate | Docker | 2 minutes |
 | [Weighted flows](/docs/traffic/weighted-flows) | two flows share a link one to two | Docker | 2 minutes |
-| [A multicast group by hand](/docs/traffic/multicast-group) | one message to two receivers, each step visible | Docker | 2 minutes |
-| [A file to two receivers](/docs/traffic/multicast-file) | 1 GB over two trees at once | Docker | 5 minutes |
+| [A multicast group by hand](/docs/traffic/multicast-groups) | one message to two receivers, each step visible | Docker | 2 minutes |
+| [A file to two receivers](/docs/traffic/error-correction) | 1 GB over two trees at once, also when a relay fails | Docker | 10 minutes |
 | [PyTorch training](/docs/traffic/pytorch) | four nodes train a model, with a view of the traffic | Docker | 10 minutes |
 | [100 nodes](/docs/run/many-containers) | one container for each node | Docker | 3 minutes |
 | [A ring of namespace nodes](/docs/run/namespace-ring) | 8 to 10,000 nodes without containers | Linux with `sudo` | 7 seconds for 200 nodes, 39 for 1,000 |

@@ -1,0 +1,211 @@
+---
+title: "Lossless transfers"
+description: "One line changes how a flow travels. Compare it with an ordinary one on a slow link."
+---
+
+You bring a file to another node, and every byte must arrive. TCP can do that. Why is there a second way?
+
+Because TCP learns how fast the path is by losing packets. A **lossless transfer** never gets that far. A node takes a block only when it has a place for it, so nothing is dropped and nothing is sent twice. [How it works](/docs/how-it-works/lossless) is a page of its own. Here you use it.
+
+## The same flow twice
+
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 5 minutes. The link from node 2 to node 4 carries 10 MB per second, and a [flow](/docs/traffic/flows) of 50 MB has to cross it:
+
+```bash
+cd ~/nextmini/examples
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+cat > controller-config.toml <<'TOML'
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+
+[[link_rates]]
+src_node_id = 2
+dst_node_id = 4
+rate = 10_000_000
+bucket_size = 100_000
+
+[[flows]]
+src_node_id = 1
+dst_node_id = 4
+flow_spec = { flow_len = { Bytes = 50_000_000 } }
+TOML
+docker compose up --build --wait --wait-timeout 90
+```
+
+Wait fifteen seconds. Then look at the time, and at the bytes that each node gave to the next one:
+
+```bash
+cat > result.sh <<'SH'
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT is_finished AS done, finish_time - start_time AS milliseconds FROM flows;"
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT local_node_id AS from_node, remote_node_id AS to_node, sum(bytes) AS bytes
+   FROM metrics GROUP BY 1, 2 HAVING sum(bytes) > 10000000 ORDER BY 1;"
+SH
+bash result.sh
+```
+
+```text
+ done | milliseconds
+------+--------------
+ t    |         5188
+(1 row)
+
+ from_node | to_node |  bytes
+-----------+---------+----------
+         1 |       2 | 51928948
+         2 |       4 | 51928948
+(2 rows)
+```
+
+This was TCP. Now one more line at the top of the file:
+
+```bash
+{ echo 'flow_transport = "lossless_unicast"'; cat controller-config.toml; } > new.toml
+mv new.toml controller-config.toml
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+```
+
+Wait fifteen seconds and look again:
+
+```bash
+bash result.sh
+```
+
+```text
+ done | milliseconds
+------+--------------
+ t    |         4989
+(1 row)
+
+ from_node | to_node |  bytes
+-----------+---------+----------
+         1 |       2 | 50000000
+         2 |       4 | 50000000
+(2 rows)
+```
+
+**50 MB at 10 MB per second are 5 seconds**, and that is what it took. The numbers of the TCP flow are 4% larger, because each packet carries its own headers.
+
+On this quiet path, the difference is small. It grows when queues overflow, when many flows share a link, and above all when the same data goes to several nodes.
+
+## When it fails
+
+"Lossless" doesn't mean "always arrives". Start again, and stop node 2 in the middle:
+
+```bash
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+sleep 1
+docker compose kill node2
+sleep 10
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT is_finished, finish_time FROM flows;"
+docker compose logs --no-log-prefix node1 | grep -a "Lossless transfer failed"
+```
+
+```text
+ is_finished | finish_time
+-------------+-------------
+ f           |
+(1 row)
+
+Lossless transfer failed flow_id=… dst=4 failure=Ok(Outcome { done: {}, lost: {4} })
+```
+
+The row stays unfinished, and the source names the node that didn't get everything. A transfer that ends with success has been confirmed by the receiver. There is nothing in between.
+
+To survive a broken relay, a transfer needs a second way. This is the subject of [Error correction over several trees](/docs/traffic/error-correction).
+
+Remove this network before you go on:
+
+```bash
+docker compose down --volumes
+cd ..
+rm -r my-network
+```
+
+## Which one should you take?
+
+- **Take lossless transfers** to move files and models, to use a slow link fully, or to reach several nodes at once.
+- **Take TCP** if TCP is what you study, or if real programs send the data.
+- They have separate buckets at a limited link and separate places in the node. So don't let both compete on [one limited link](/docs/network/link-rates#two-buckets-on-one-link) and compare them.
+- `flow_transport` holds for all flows of the file. Compare the two in separate runs, as you just did.
+- They need TCP or QUIC links. With WireGuard links, they travel [beside them](/docs/links/wireguard#transfers-travel-beside-the-links).
+
+The sizes of blocks and queues have good defaults. [Lossless session configuration](/docs/reference/lossless) lists them.
+
+## Three transfers at a rate
+
+The folder `simple-flow` has a ready example. It sends three lossless flows from node 1 to node 2 in a network of four nodes, each at 10 MB per second. You need nothing else, and it takes 2 minutes.
+
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/simple-flow
+   docker compose build
+   ```
+
+2. Start the network and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`. The controller then starts the flows.
+
+3. In terminal 2, check that all four nodes registered.
+
+   ```bash
+   cd ~/nextmini/examples/simple-flow
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
+   ```
+
+   The count is `4`.
+
+4. Look at the flows. The longest takes about 2 seconds, so run the command again if one is not finished yet.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, flow_len_bytes, is_finished, finish_time - start_time AS milliseconds FROM flows ORDER BY id;"
+   ```
+
+### Check the result
+
+All three flows are finished (`t`):
+
+```text
+ id | flow_len_bytes | is_finished | milliseconds
+----+----------------+-------------+--------------
+  1 |       10000000 | t           |          951
+  2 |       20000000 | t           |         1951
+  3 |       10000000 | t           |          951
+(3 rows)
+```
+
+The milliseconds differ a little from run to run. At a `flow_rate` of 10,000,000 bytes per second, each takes 50 milliseconds less than its size divided by the rate, because a lossless flow may send that much of the rate at once.
+
+### Repeat it or change it
+
+Clean up first, because the controller doesn't repeat finished flows. Each `[[flows]]` entry in `controller-config.toml` has a source, a destination and a `flow_spec`. Set `flow_len` to more bytes, for example `{ Bytes = 100_000_000 }`, to see the limit of 10 MB/s. `git checkout -- controller-config.toml` restores the file.
+
+### Clean up
+
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network and the database:
+
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   ```
+
+   The last command prints only the header line.

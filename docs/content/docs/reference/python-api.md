@@ -3,7 +3,7 @@ title: "Python API"
 description: "User-facing nextmini_py documentation for Python applications."
 ---
 
-`nextmini_py` is the Python surface for running the Rust dataplane inside the same process. It is meant for applications that want direct packet send/receive, multicast control, and optional lossless sessions without managing a separate TUN workflow.
+`nextmini_py` is the Python surface for running the Rust dataplane inside the same process. It is meant for applications that want direct packet send/receive, multicast control, and optional lossless sessions without managing a separate TUN workflow. If you write your first program, begin with [A Python program as a node](/docs/traffic/python-node).
 
 ## Build and install
 

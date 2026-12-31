@@ -97,7 +97,7 @@ A node appears under more than one address in the results.
 | --- | --- | --- |
 | `10.0.` | your programs, through `utun` | `base_addr`, `net_mask` |
 | `192.168.0.` | [flows of the controller](/docs/traffic/flows), which run inside the node | `user_space_base_addr` |
-| `239.255.` | [groups](/docs/traffic/multicast-group), one address for all members | `multicast_pool_base` |
+| `239.255.` | [groups](/docs/traffic/multicast-groups), one address for all members | `multicast_pool_base` |
 
 Flows of the controller don't use the operating system, so they have an address of their own in the same node. Node 4 is `10.0.0.4` for `ping` and `192.168.0.4` for such a flow. The [settings](/docs/reference/controller#network-address-configuration) list the limits.
 

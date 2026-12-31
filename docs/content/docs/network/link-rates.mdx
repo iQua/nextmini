@@ -130,7 +130,7 @@ Can it be too small? A node that waits often sleeps a few milliseconds longer th
 
 ## Two buckets on one link
 
-Ordinary packets and [lossless transfers](/docs/how-it-works/lossless) each have a bucket of their own. If both use a link at the same time, each gets the full rate, and together they reach up to **twice the rate**. So don't let a lossless transfer compete with `iperf3` on one limited link and expect them to share it.
+Ordinary packets and [lossless transfers](/docs/traffic/lossless-transfers) each have a bucket of their own. If both use a link at the same time, each gets the full rate, and together they reach up to **twice the rate**. So don't let a lossless transfer compete with `iperf3` on one limited link and expect them to share it.
 
 ## Add a delay
 

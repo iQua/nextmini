@@ -1,9 +1,28 @@
 ---
-title: "Multicast flow lifecycle"
-description: "Walks through multicast flow setup, routing, and data delivery with one source and member nodes."
+title: "Multicast groups"
+description: "One address for many receivers. Create a group by hand, let two nodes join, and send them one hello."
 ---
 
-Six linked nodes run in Docker. Node 1 creates a multicast group and sends `hello` to nodes 3 and 6 with the [Python API](/docs/reference/python-api). You start each program by hand and can look at the controller's tables between the steps.
+Node 1 has a message for nodes 3 and 6. It could send it twice. With a hundred receivers, it would send it a hundred times, and it would need a list of all of them. Can it send once, to one address, and leave the rest to the network?
+
+That is what a **multicast group** is for. A group has a number and an address of its own, such as `239.255.0.0`. Nodes join it and leave it. The source sends to the address, and the nodes on the way make the copies.
+
+A group needs three things before it can carry data:
+
+- **a source.** The node that creates the group is the only one that can send to it.
+- **a tree.** It says over which links the data goes and [where it branches](/docs/how-it-works/trees#one-tree-send-once-copy-late). The source chooses it. Nextmini doesn't guess.
+- **members**, the nodes that want the data.
+
+<Figure
+  name="group-steps"
+  width={772}
+  height={354}
+  alt="Node 1 asks the controller to create the group job-42. The controller answers with number 1 and the address 239.255.0.0. Node 1 sends the tree. Nodes 3 and 6 join and get their part of the tree. Then node 1 sends hello to both."
+>
+  Read from top to bottom. The first five steps go through the controller. The data itself, in step 6, doesn't.
+</Figure>
+
+On this page you do each step by hand. Six linked nodes run in Docker. You start each program with the [Python module](/docs/traffic/python-node) and look at the controller's tables between the steps.
 
 ## What you need
 
@@ -61,7 +80,7 @@ The [steps before you start](/docs/install#before-you-start) and nothing else. W
 
 ## Check the result
 
-The members are nodes 3 and 6, and the tree has the edges `[[1, 3], [1, 6]]`. After step 7, terminal 1 shows the nodes that confirmed the delivery, and terminals 2 and 3 show the message:
+The members are nodes 3 and 6, and the tree has the edges `[[1, 3], [1, 6]]`. It branches right at the source, because all six nodes are linked with each other. After step 7, terminal 1 shows the nodes that confirmed the delivery, and terminals 2 and 3 show the message:
 
 ```text
 Delivered: True [3, 6]
@@ -94,7 +113,9 @@ docker compose ps --all
 
 The last command prints only the header line.
 
-## What happens in between
+## The messages in detail
+
+You can stop here. This part is for you if you want to read the log of the controller or write a program of your own that computes trees.
 
 The nodes and the controller exchange these messages. The numbers belong to a group `7`, the seventh group of a controller.
 
@@ -214,4 +235,4 @@ cargo test --locked -p controller build_routes_for_node_multicast_entries
 cargo test --locked -p nextmini returns_multicast_next_hops_from_group_routes
 ```
 
-Each test command reports `1 passed`. See [multicast in Docker](/docs/traffic/multicast-file) for a larger transfer and [multicast groups](/docs/extend/multicast-groups#operational-notes) for operating notes.
+Each test command reports `1 passed`. See [the next page but one](/docs/traffic/error-correction) for a larger transfer and [multicast groups](/docs/extend/multicast-groups#operational-notes) for operating notes.

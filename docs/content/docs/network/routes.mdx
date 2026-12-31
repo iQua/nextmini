@@ -54,7 +54,7 @@ docker compose exec postgres psql -U pgusr -d nextmini -c \
 
 Five nodes have 20 such pairs, so there are 20 routes, and every node can reach every other. This is the quickest way to a network in which everything works.
 
-But look at the route to node 4. Why over node 3? Both ways have two links, and the controller took one of them. **In another run, it can take the other.** If your experiment depends on the way, write it yourself.
+But look at the route to node 4. Why over node 3? Both ways have two links, so both are shortest. With the same list of links, the controller always chooses the same one. But nothing in the file says which one it will be. **If your experiment depends on the way, write it yourself.**
 
 ## Write the way yourself
 
@@ -186,7 +186,7 @@ A branching route can't have a circle, and it has exactly one beginning and one 
 Error: config.toml: routes[0].route: a route needs exactly one source and one destination, found sources [1] and destinations [4, 5]
 ```
 
-To bring the same data to several nodes, use a [multicast group](/docs/traffic/multicast-group).
+To bring the same data to several nodes, use a [multicast group](/docs/traffic/multicast-groups).
 
 ## When a route doesn't work
 
@@ -214,6 +214,6 @@ rm -r my-network
 
 ## What to remember
 
-- `[routing]` finds a shortest way for every pair. Between equally short ways, it doesn't promise which.
+- `[routing]` finds a shortest way for every pair. If two are equally short, your file doesn't say which one it takes.
 - With several routes for one pair, each flow takes one of them and stays on it.
 - Routes are rows in the database. Change a row, and the running network follows.

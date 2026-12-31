@@ -1,9 +1,15 @@
 ---
-title: "HTTP throughput with curl"
-description: "Runs an HTTP download from a client to a server through a multi-hop Nextmini dataplane."
+title: "A download through a proxy"
+description: "curl downloads 50 GB over five nodes, although neither curl nor the web server is a node."
 ---
 
-`curl` downloads a file of 50 GB over a path of five nodes. The first node is a SOCKS5 proxy for the client. The route is `[1, 2, 3, 4, 5, 6, 7]`: 1 is the client, 2 to 6 are the nodes and 7 is the server.
+Your client and your server run on machines of their own. You don't want to make nodes of them, but their traffic should cross your network. How does it get in?
+
+Through a **proxy**. The client connects to the first node and says: "please connect me to this server". The last node makes the connection to the server. In between, the data takes your route. `curl`, web browsers and many other programs can use such a proxy. The protocol is called SOCKS5.
+
+Here `curl` downloads a file of 50 GB over a path of five nodes. The route is `[1, 2, 3, 4, 5, 6, 7]`: 1 is the client, 2 to 6 are the nodes and 7 is the server. Because the ends of this route aren't nodes, the first node opens the proxy at port 8081.
+
+The nodes join the connections with [splice](/docs/links/splice), as in max mode. So they are fast, but rates and queues don't apply. This works only with TCP links.
 
 ## What you need
 
