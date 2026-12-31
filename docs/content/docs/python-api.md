@@ -128,11 +128,22 @@ Use this pattern for source-side orchestration:
 3. optionally set group routes
 4. wait until routes are visible locally
 
-Receivers use `join_group(group_id)` to become members after the source has created the group, register a payload receiver with `register_receiver_for_group`, and can confirm membership with `wait_for_local_membership(group_id, timeout_ms=None)`. A member stops receiving after `leave_group(group_id)`. Joining a group that does not exist yet fails with an error in the controller log, and the Python call does not raise. The programs must therefore exchange the group ID first, for example with `send_to_node` as `examples/lp/toy/toy_demo.py` does.
+Receivers use `join_group(group_id)` to become members after the source has created the group, register a payload receiver with `register_receiver_for_group`, and can confirm membership with `wait_for_local_membership(group_id, timeout_ms=None)`. A member stops receiving after `leave_group(group_id)`. The controller refuses to join a node to a group that does not exist yet. The programs must therefore exchange the group ID first, for example with `send_to_node` as `examples/lp/toy/toy_demo.py` does.
 
-The node that creates a group is its only source. The controller ignores route changes from any other node. To install several trees, call `set_group_routes_multi(group_id, [(tree_id, edges), ...])` and pass the number of trees as `min_routes` when waiting.
+The node that creates a group is its only source. The controller refuses route changes from any other node, and trees that repeat a tree ID or use one above 255. To install several trees, call `set_group_routes_multi(group_id, [(tree_id, edges), ...])` and pass the number of trees as `min_routes` when waiting.
 
-**Each label works once per database.** Creating a group with a label that already exists fails with an error in the controller log. The Python call does not raise. `group_is_ready` then returns `None` at its timeout, or waits forever without one. There is no call to delete a group. Use a new label for each run, or [reset the database](/docs/config/controller#restarts-and-new-experiments).
+**Each label works once per database.** The controller refuses a label that already exists. There is no call to delete a group. Use a new label for each run, or [reset the database](/docs/config/controller#restarts-and-new-experiments).
+
+**A refused call raises in the wait that follows it.** `create_group`, `join_group`, `leave_group` and the two route calls return before the controller answers. If it refuses, the matching wait raises `RuntimeError` with the call and the reason, also when the refusal arrived before the wait began.
+
+| Refused call | Raises in |
+| --- | --- |
+| `create_group` | `group_is_ready` |
+| `join_group` | `wait_for_local_membership` for the same group |
+| `set_group_routes`, `set_group_routes_multi` | `wait_for_group_routes` for the same group |
+| `leave_group` | No wait. The node logs a warning, as it does for every refusal. |
+
+`group_is_ready` returns or raises once for each `create_group`, in the order of the calls. Repeating a join or a route call for a group discards the refusals of earlier ones that have already arrived. The controller sends refusals only to nodes that can read them. For an older node they stay in the controller log.
 
 `wait_for_topology_ready(timeout_ms=None)` gates control-plane readiness before traffic start.
 
