@@ -74,7 +74,7 @@ All dataplane nodes have connected. It takes 1.22 seconds since the first node a
 Broadcasting topology-ready signal to 8 dataplane nodes.
 ```
 
-Wait for the second line before you send traffic. Then run commands inside a node from a third terminal. The namespaces have no names, so this shell function finds the process of a node and enters its network.
+Wait for the second line before you send traffic. Then run commands inside a node from a third terminal. The namespaces have no names, so this shell function finds the process of a node and enters its network. It counts processes, as the `tc` command [below](#add-a-delay-or-a-rate-limit) does. Use both with only one run on the machine, and only while all its nodes are alive.
 
 ```bash
 node() { sudo nsenter -t "$(pgrep -x nextmini | sed -n "$(($1 + 2))p")" -n "${@:2}"; }
@@ -309,13 +309,9 @@ Earlier runs of the [ring example](/docs/examples/networking/namespace) on a tes
 | Nodes | Time | Memory before | Memory after | Per node | Neighbor table |
 | ---: | ---: | ---: | ---: | ---: | --- |
 | 100 | 5.87 s | 1.5 GB | 1.8 GB | about 3 MB | |
-| 200 | 11.20 s | 1.5 GB | 2.0 GB | about 2.5 MB | |
-| 300 | 47.22 s | 1.5 GB | 2.2 GB | about 2.3 MB | |
 | 400 | 77.63 s | 1.5 GB | 2.5 GB | about 2.5 MB | |
 | 500 | 165.30 s | 1.6 GB | 2.7 GB | about 2.2 MB | Default limits |
 | 500 | 32.64 s | 1.5 GB | 2.8 GB | about 2.6 MB | Raised limits |
-| 600 | 42.52 s | 1.5 GB | 2.9 GB | about 2.3 MB | Raised limits |
-| 700 | 48.85 s | 1.5 GB | 3.1 GB | about 2.3 MB | Raised limits |
 | 800 | 55.40 s | 1.6 GB | 3.3 GB | about 2.1 MB | Raised limits |
 
 ## Stop and clean up
@@ -333,7 +329,7 @@ A run removes only what it created. It never changes or deletes an interface or 
 
 ### After SIGKILL
 
-If the launcher and the supervisor are both killed with `SIGKILL`, nothing cleans up. The nodes die with the supervisor, and the kernel removes their namespaces and veth pairs. These parts can remain:
+If the supervisor is killed with `SIGKILL`, nothing cleans up. The nodes die with the supervisor, and the kernel removes their namespaces and veth pairs. These parts can remain:
 
 - the bridges
 - the `iptables` rules and IPv4 forwarding
@@ -372,7 +368,7 @@ Runs with more than 1,020 nodes also have `-br1` and so on. If forwarding was of
 | `Invalid /22 gateway` | `bridge_ip` is the first or last address of its `/22` network. |
 | `is a node option. With --, set it in the configuration file.` | Move the option into the node file. |
 
-If the network of a node can't be set up, the supervisor stops the whole run and removes what it created.
+If the network of a node can't be set up, the supervisor stops the whole run and removes what it created. The last line is then always `namespace supervisor exited unsuccessfully`. The reason is in the line above it.
 
 ## Limits
 
@@ -380,7 +376,7 @@ If the network of a node can't be set up, the supervisor stops the whole run and
 - **Linux only.** On other systems, `n_nodes` above 1 is an error.
 - **Root.** The launcher creates namespaces, interfaces and firewall rules. The nodes and your programs also run as root and see the files of the host. Run only programs that you trust.
 - **Shared kernel.** The nodes share its limits and its CPUs, so a busy node slows down the others.
-- **Several runs at once** each need a controller and a `bridge_ip` in a `/22` network of its own. With the default `bridge_name`, their interfaces have different names.
+- **Several runs at once** each need a controller with its own port and [database](/docs/config/controller#database-configuration), and a `bridge_ip` in a `/22` network of its own. With the default `bridge_name`, their interfaces have different names.
 
 ### Run from a Mac
 
