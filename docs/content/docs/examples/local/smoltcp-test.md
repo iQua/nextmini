@@ -67,7 +67,7 @@ The first row is the ping. The last row is about twice the row before it, and to
 
 ## Repeat it or change it
 
-Clean up first, because the controller doesn't repeat finished flows. The weights, the length and the link rate are in `controller-config.toml`. If you raise `rate`, raise `bucket_size` too: a bucket smaller than a few milliseconds of the rate keeps the link below it. `git checkout -- controller-config.toml` restores the file.
+Clean up first, because the controller doesn't repeat finished flows. The weights, the length and the link rate are in `controller-config.toml`. `git checkout -- controller-config.toml` restores the file.
 
 ## Clean up
 

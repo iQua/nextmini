@@ -50,7 +50,7 @@ def test_basic_tree_conversion():
 
 
 def test_highest_throughput_first():
-    """Test that highest throughput paths are processed first."""
+    """Test that a tree starts from the fastest path that is left, whatever order they come in."""
     variables = {
         'x': 0,
         'p_1_2': 1,      # 5 Mbps
@@ -62,10 +62,13 @@ def test_highest_throughput_first():
     sources, session_trees = convert_to_multicast_trees(variables, sol)
     trees = session_trees[0]
     
-    # Trees should be ordered by throughput descending
-    assert trees[0][1] == 15.0, f"First tree should have 15.0 Mbps, got {trees[0][1]}"
-    assert trees[1][1] == 10.0, f"Second tree should have 10.0 Mbps, got {trees[1][1]}"
-    assert trees[2][1] == 5.0, f"Third tree should have 5.0 Mbps, got {trees[2][1]}"
+    # All three share the first tree, at the 5 Mbps of the slowest. 1->4 then has 10 Mbps
+    # left and 1->3 has 5, so both share the second tree at 5. The last 5 are for 1->4 alone.
+    assert trees == [
+        ([[1, 4], [1, 3], [1, 2]], 5.0),
+        ([[1, 4], [1, 3]], 5.0),
+        ([[1, 4]], 5.0),
+    ], trees
     
     print("✅ test_highest_throughput_first passed")
 
@@ -143,9 +146,7 @@ def test_throughput_pruning():
     
     # First tree: both paths at 10 Mbps (limited by lower throughput)
     # Second tree: remaining 5 Mbps from p_1_2_3
-    assert len(trees) == 2, f"Expected 2 trees after pruning, got {len(trees)}"
-    assert trees[0][1] == 15.0, f"First tree should be 15.0 Mbps, got {trees[0][1]}"
-    assert trees[1][1] == 10.0, f"Second tree should be 10.0 Mbps, got {trees[1][1]}"
+    assert trees == [([[1, 2, 3], [1, 2, 4]], 10.0), ([[1, 2, 3]], 5.0)], trees
     
     print("✅ test_throughput_pruning passed")
 

@@ -7,7 +7,7 @@ Controller flows with `flow_transport = "lossless_unicast"` use one [transfer st
 
 TCP opens a new connection for each transfer, tree and hop. This costs one more round trip than QUIC, and a large transfer also waits while the window of the new connection grows. Use `protocol = "quic"` between distant sites. With a round trip of 50 ms, 10 MB took 1.4 seconds over TCP and 0.2 seconds over QUIC in our test.
 
-These flows use `default_block_size`, `queue_records`, `ready_grace_ms` and `data_bucket`. An explicit `flow_rate` replaces `data_bucket` with a per-flow bucket that starts with two seconds of credit. The other session settings have no effect on controller-managed flows.
+These flows use `default_block_size`, `queue_records`, `ready_grace_ms` and `data_bucket`. An explicit `flow_rate` replaces `data_bucket` with a per-flow bucket that starts with 50 milliseconds of credit, or one block where that is more. A block is at most 100 milliseconds of the rate. The other session settings have no effect on controller-managed flows.
 
 Python and the namespace example open one stream per tree and hop for up to 1,024 named receivers. Plain transfers follow the lowest installed tree ID. Lossless transfers require TCP or QUIC.
 

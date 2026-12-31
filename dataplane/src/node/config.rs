@@ -473,6 +473,10 @@ impl LocalConfig {
             config.controller_url()?;
         }
         config.check_mtu()?;
+        #[cfg(not(feature = "python-extension"))]
+        if config.integration_test.enabled {
+            return Err("[integration_test] enabled = true needs a binary with the test harness. Build it with `cargo build --release -p nextmini --features python-extension`.".into());
+        }
         Ok(config)
     }
 
@@ -1400,6 +1404,14 @@ mod tests {
             lossless.default_block_size,
             LosslessConfig::default().default_block_size
         );
+    }
+
+    #[cfg(not(feature = "python-extension"))]
+    #[test]
+    fn refuses_the_integration_test_without_its_harness() {
+        let error = LocalConfig::parse_file("[integration_test]\nenabled = true").unwrap_err();
+        assert!(error.contains("--features python-extension"), "{error}");
+        assert!(LocalConfig::parse_file("[integration_test]\nenabled = false").is_ok());
     }
 
     #[cfg(feature = "python-extension")]

@@ -16,9 +16,15 @@ pub struct TokenBucket {
 }
 
 impl TokenBucket {
-    pub fn new(spec: TokenBucketSpec) -> Self {
+    pub fn new(mut spec: TokenBucketSpec) -> Self {
+        let tokens = spec.bucket_size;
+        // A sleep ends up to a few milliseconds late. What the rate gives meanwhile has to fit on
+        // top of the burst, or it is lost.
+        if spec.bucket_size > 0 {
+            spec.bucket_size = spec.bucket_size.saturating_add(spec.rate / 200);
+        }
         TokenBucket {
-            tokens: spec.bucket_size,
+            tokens,
             spec,
             last_update: AsyncInstant::now(),
         }
@@ -241,6 +247,25 @@ mod tests {
         assert_eq!(
             bucket.tokens, 300,
             "Token count should remain unchanged if no time has advanced"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bucket_smaller_than_a_timer_step_still_reaches_its_rate() {
+        // 100 MB/s gives 100,000 bytes in the millisecond that a sleep takes at least.
+        let mut bucket = TokenBucket::new(TokenBucketSpec {
+            rate: 100_000_000,
+            bucket_size: 9_000,
+        });
+        let start = AsyncInstant::now();
+        for _ in 0..1_000 {
+            bucket.wait_for_bytes(9_000).await;
+        }
+        // Nine million bytes take 90 ms at this rate.
+        let elapsed = start.elapsed();
+        assert!(
+            (Duration::from_millis(88)..Duration::from_millis(100)).contains(&elapsed),
+            "{elapsed:?}"
         );
     }
 

@@ -41,7 +41,6 @@ def generate_node_service(node_id):
                 ipv4_address: 172.16.8.{ip_last_octet}
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:

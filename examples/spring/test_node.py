@@ -97,19 +97,10 @@ class TransferTests(unittest.TestCase):
             self.inbox.recv.return_value.payload = payload
             with redirect_stdout(StringIO()) as out:
                 node.transfer(self.dp, self.case)
-            logs[i] = out.getvalue()
+            # Nextmini itself logs each worker's rate.
+            logs[i] = out.getvalue() + ("" if i == 1 else f"receiver_mbps={i}.5\n")
         self.assertIn("SPRING SEND", logs[1])
-        self.assertGreaterEqual(read_result(logs, 1, (2, 3)), 0)
-
-    def test_rate_leaves_out_the_first_block(self) -> None:
-        sizes = [(1.0, 1_000_000), (1.5, 2_000_000), (3.0, 3_000_000)]
-        self.assertAlmostEqual(node.file_mbps(sizes), 8)
-        self.assertEqual(node.file_mbps(sizes[:1]), 0)
-
-    def test_timer_notes_the_whole_file_after_the_transfer(self) -> None:
-        timer = node.FileTimer(str(self.path))
-        timer.stop()
-        self.assertEqual(timer.sizes[-1][1], len(b"example"))
+        self.assertEqual(read_result(logs, 1, (2, 3)), 2.5)
 
     def test_receiver_never_signals_ready_if_routes_are_missing(self) -> None:
         self.dp.node_id = 2

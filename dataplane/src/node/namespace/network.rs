@@ -271,11 +271,13 @@ impl RunNetwork {
         // The kernel normally removes a veth when its peer's namespace exits.
         match request.execute().try_next().await {
             Ok(Some(current)) if self.owns(&current) => {
-                self.handle
-                    .link()
-                    .del(current.header.index)
-                    .execute()
-                    .await?;
+                let delete = self.handle.link().del(current.header.index);
+                match delete.execute().await {
+                    // It vanished with its namespace after the lookup.
+                    Err(rtnetlink::Error::NetlinkError(e))
+                        if e.to_io().raw_os_error() == Some(nix::libc::ENODEV) => {}
+                    result => result?,
+                }
             }
             Ok(_) => {}
             Err(rtnetlink::Error::NetlinkError(e))
