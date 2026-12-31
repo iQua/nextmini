@@ -89,7 +89,7 @@ backlog_tolerance = 0
 [lossless_runtime_config]
 default_block_size = 8500
 ready_grace_ms = 15000
-fec_enabled = false
+session_mode = "plain"
 fec_default_symbols_per_block = 32
 fec_default_tree_ids = [0]
 ```

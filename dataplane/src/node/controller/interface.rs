@@ -18,7 +18,6 @@ use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::UserSpaceFlows;
 use crate::node::header::{CONTROL, Header, PROBE};
 use crate::node::network::interface::NetworkInterfaceHandle;
-use crate::node::network::scope::TransportScope;
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
@@ -128,7 +127,7 @@ struct ControllerToDataplaneReceiver {
     group_routes: HashMap<usize, (usize, Vec<GroupRoutingTableEntry>)>,
     replayed_groups: HashSet<usize>,
     neighbor_addrs: HashMap<usize, String>,
-    connected_scopes: HashSet<(usize, TransportScope)>,
+    connected: HashSet<usize>,
     routes_installed: bool,
     group_directory_installed: bool,
     local_topology_ready_sent: bool,
@@ -174,7 +173,7 @@ impl ControllerToDataplaneReceiver {
             group_routes: HashMap::new(),
             replayed_groups: HashSet::new(),
             neighbor_addrs: HashMap::new(),
-            connected_scopes: HashSet::new(),
+            connected: HashSet::new(),
             routes_installed: false,
             group_directory_installed: false,
             local_topology_ready_sent: false,
@@ -209,9 +208,7 @@ impl ControllerToDataplaneReceiver {
         // Once ready, the peer may have dialed us. An address learned *during* this
         // registration does not prove a link exists, even if it precedes AddNode.
         if self.topology_ready {
-            let known = self.neighbor_addrs.keys();
-            self.connected_scopes
-                .extend(known.map(|&id| (id, TransportScope::Default)));
+            self.connected.extend(self.neighbor_addrs.keys());
         }
         self.replayed_groups = self.group_routes.keys().copied().collect();
     }
@@ -225,8 +222,7 @@ impl ControllerToDataplaneReceiver {
             } => {
                 self.set_node_address(remote_node_id, remote_addr.clone())
                     .await;
-                self.ensure_scope_connection(remote_node_id, remote_addr, TransportScope::Default)
-                    .await;
+                self.ensure_connection(remote_node_id, remote_addr).await;
             }
 
             ControllerToDataplane::AddNodeAddress {
@@ -394,8 +390,6 @@ impl ControllerToDataplaneReceiver {
                         .get(&group_id)
                         .is_some_and(|(src, prior)| *src == src_node_id && prior == &routes)
                 {
-                    // The previous installation may have preceded a peer's address.
-                    self.ensure_tree_scope_connections(&routes).await;
                     return;
                 }
                 self.deactivate_lossless_topology();
@@ -407,20 +401,6 @@ impl ControllerToDataplaneReceiver {
                     routes.len()
                 );
 
-                info!(
-                    node_id = self.config.node_id,
-                    group_id,
-                    src_node_id,
-                    route_count = routes.len(),
-                    "Preparing scoped transports before multicast route install"
-                );
-                self.ensure_tree_scope_connections(&routes).await;
-                info!(
-                    node_id = self.config.node_id,
-                    group_id,
-                    src_node_id,
-                    "Finished preparing scoped transports before multicast route install"
-                );
                 info!(
                     node_id = self.config.node_id,
                     group_id,
@@ -564,8 +544,7 @@ impl ControllerToDataplaneReceiver {
     async fn set_node_address(&mut self, remote_node_id: usize, remote_addr: String) {
         if let Some(previous) = self.neighbor_addrs.get(&remote_node_id) {
             if previous != &remote_addr {
-                self.connected_scopes
-                    .retain(|(peer, _)| *peer != remote_node_id);
+                self.connected.remove(&remote_node_id);
                 self.group_routes.clear();
             } else if self.config.protocol != nextmini_messages::Protocol::Quic {
                 return;
@@ -581,13 +560,8 @@ impl ControllerToDataplaneReceiver {
         self.neighbor_addrs.insert(remote_node_id, remote_addr);
     }
 
-    async fn ensure_scope_connection(
-        &mut self,
-        remote_node_id: usize,
-        remote_addr: String,
-        scope: TransportScope,
-    ) {
-        if !self.connected_scopes.insert((remote_node_id, scope)) {
+    async fn ensure_connection(&mut self, remote_node_id: usize, remote_addr: String) {
+        if !self.connected.insert(remote_node_id) {
             return;
         }
 
@@ -595,7 +569,6 @@ impl ControllerToDataplaneReceiver {
             self.config.clone(),
             remote_node_id,
             remote_addr.clone(),
-            scope,
             self.processors.clone(),
             self.reporter.clone(),
         )
@@ -603,42 +576,12 @@ impl ControllerToDataplaneReceiver {
 
         match link {
             Ok(scheduler) => {
-                let _ = self.processors.add_node(remote_node_id, scope, scheduler);
+                let _ = self.processors.add_node(remote_node_id, scheduler);
             }
             Err(error) => {
-                self.connected_scopes.remove(&(remote_node_id, scope));
-                error!(remote_node_id, %remote_addr, ?scope, %error, "QUIC link failed to start");
+                self.connected.remove(&remote_node_id);
+                error!(remote_node_id, %remote_addr, %error, "QUIC link failed to start");
             }
-        }
-    }
-
-    async fn ensure_tree_scope_connections(&mut self, routes: &[GroupRoutingTableEntry]) {
-        let mut pending = Vec::new();
-        let mut seen = HashSet::new();
-
-        for route in routes {
-            let scope = TransportScope::Tree(route.tree_id);
-            for &next_hop_id in &route.next_hops {
-                if next_hop_id == self.config.node_id {
-                    continue;
-                }
-                if seen.insert((next_hop_id, scope)) {
-                    if let Some(remote_addr) = self.neighbor_addrs.get(&next_hop_id).cloned() {
-                        pending.push((next_hop_id, remote_addr, scope));
-                    } else {
-                        warn!(
-                            next_hop_id,
-                            ?scope,
-                            "Missing remote address while preparing scoped transport"
-                        );
-                    }
-                }
-            }
-        }
-
-        for (next_hop_id, remote_addr, scope) in pending {
-            self.ensure_scope_connection(next_hop_id, remote_addr, scope)
-                .await;
         }
     }
 
@@ -866,7 +809,6 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::node::network::scope::TransportScope;
     use crate::node::packet::Packet;
     use crate::node::scheduler::sched::SchedulerHandle;
 
@@ -1029,11 +971,7 @@ mod tests {
         for id in [2, 3] {
             let (tx, rx) = mpsc::channel(4);
             processors
-                .add_node(
-                    id,
-                    TransportScope::Default,
-                    SchedulerHandle::new_for_test(tx, true),
-                )
+                .add_node(id, SchedulerHandle::new_for_test(tx, true))
                 .unwrap();
             hops.push(rx);
             routes.push(RoutingTableEntry {
@@ -1125,22 +1063,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_equal_live_update_dials_a_tree_when_the_address_arrives_late() {
+    async fn a_group_with_two_trees_keeps_one_link_to_a_neighbor() {
+        use crate::node::processor::ProcessorMessage;
+
         let mut receiver = state();
+        let mut messages = receiver.processors.broadcast_sender().subscribe();
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        receiver.process_control_msg(group_update(2)).await;
+        let addr = peer.local_addr().unwrap();
+        let routes = [0, 1].map(|tree_id| GroupRoutingTableEntry {
+            group_id: 1,
+            route_id: 9_000_001 + usize::from(tree_id),
+            tree_id,
+            src_node_id: 1,
+            next_hops: vec![2],
+        });
+        let trees = || ControllerToDataplane::InstallGroupRoutes {
+            group_id: 1,
+            src_node_id: 1,
+            routes: routes.to_vec(),
+        };
         receiver
-            .process_control_msg(ControllerToDataplane::AddNodeAddress {
+            .process_control_msg(ControllerToDataplane::AddNode {
                 remote_node_id: 2,
-                remote_addr: peer.local_addr().unwrap().to_string(),
+                remote_addr: addr.to_string(),
                 tunnel: None,
             })
             .await;
-        receiver.process_control_msg(group_update(2)).await;
-        timeout(Duration::from_secs(2), peer.accept())
-            .await
-            .expect("missing tree link")
-            .unwrap();
+        receiver.process_control_msg(trees()).await;
+        // The controller sends the same routes again after a reconnect.
+        receiver.new_connection();
+        receiver.process_control_msg(trees()).await;
+
+        let mut links = 0;
+        while let Ok(message) = messages.try_recv() {
+            links += usize::from(matches!(message, ProcessorMessage::AddNode { .. }));
+        }
+        assert_eq!(links, 1, "links at the dialer");
+        // A listener accepts in order, so this connection follows every link.
+        let last = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (_link, _) = peer.accept().await.unwrap();
+        let (_, next) = peer.accept().await.unwrap();
+        assert_eq!(next, last.local_addr().unwrap(), "links at the listener");
     }
 
     #[tokio::test]
@@ -1284,19 +1247,11 @@ mod tests {
                 .await
                 .is_err()
         );
-        receiver
-            .connected_scopes
-            .insert((2, TransportScope::Tree(1)));
         receiver.process_control_msg(add(&second)).await;
         let _replacement = timeout(Duration::from_secs(1), second.accept())
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            !receiver
-                .connected_scopes
-                .contains(&(2, TransportScope::Tree(1)))
-        );
     }
 
     #[cfg(feature = "python-extension")]
@@ -1355,7 +1310,6 @@ mod tests {
         processors
             .add_node(
                 RECEIVER_NODE_ID,
-                TransportScope::Default,
                 SchedulerHandle::new_for_test(scheduler_sender, true),
             )
             .expect("install test scheduler");
@@ -1543,7 +1497,6 @@ mod tests {
             ] {
                 receiver.process_control_msg(message).await;
             }
-            // Links for multicast trees open later, at this address.
             assert_eq!(receiver.neighbor_addrs[&2], link_addr);
 
             let (src, dst) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
@@ -1647,14 +1600,12 @@ mod tests {
         };
         let (processors, mut delivered) =
             ProcessorHandle::new_sequential_stub_for_test(config.clone());
-        let scope = TransportScope::Default;
         let _receiver = NetworkInterfaceHandle::new(
             config,
             NetworkStream::Tcp(peer),
             processors,
             ControllerReporterHandle::new(remote, 60),
             LinkPeer::Accepted(1),
-            scope,
         )
         .await;
         let sender = NetworkInterfaceHandle::new(
@@ -1663,16 +1614,11 @@ mod tests {
             source.processors.clone(),
             source.reporter.clone(),
             LinkPeer::Accepted(2),
-            scope,
         )
         .await;
         source
             .processors
-            .add_node(
-                2,
-                scope,
-                SchedulerHandle::new(source.config.clone(), sender),
-            )
+            .add_node(2, SchedulerHandle::new(source.config.clone(), sender))
             .unwrap();
         source
             .processors
@@ -1713,19 +1659,17 @@ mod tests {
             .await
             .unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
-        let scope = TransportScope::Default;
         let link = NetworkInterfaceHandle::new(
             source.config.clone(),
             NetworkStream::Tcp(stream),
             source.processors.clone(),
             source.reporter.clone(),
             LinkPeer::Accepted(2),
-            scope,
         )
         .await;
         source
             .processors
-            .add_node(2, scope, SchedulerHandle::new(source.config.clone(), link))
+            .add_node(2, SchedulerHandle::new(source.config.clone(), link))
             .unwrap();
         source.processors.sync_workers().await;
         source.send_probe(2, 123, 10);

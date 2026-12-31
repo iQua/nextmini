@@ -15,9 +15,9 @@ use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::Header;
 use crate::node::network::framing::{self, Drops};
+use crate::node::network::hello;
 use crate::node::network::interface::{LinkPeer, NetworkInterfaceHandle, NetworkStream};
 use crate::node::network::listener::startup_failed;
-use crate::node::network::scope::TransportScope;
 use crate::node::packet::{Packet, PacketBuf};
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
@@ -120,9 +120,11 @@ impl UdpServer {
             }
 
             if let Ok(handshake) = datagram.as_ref().try_into() {
-                let Some((remote_node_id, scope)) = TransportScope::decode_handshake(handshake)
-                else {
-                    drops.record("invalid UDP hello", None);
+                let Some(remote_node_id) = hello::decode(handshake) else {
+                    drops.record(
+                        "invalid UDP hello. Run the same Nextmini release on both sides",
+                        None,
+                    );
                     continue;
                 };
                 if peers.contains_key(&addr) {
@@ -140,11 +142,10 @@ impl UdpServer {
                     self.processors.clone(),
                     self.reporter.clone(),
                     LinkPeer::Accepted(remote_node_id),
-                    scope,
                 )
                 .await;
                 let scheduler = SchedulerHandle::new(self.config.clone(), interface);
-                if let Err(e) = self.processors.add_node(remote_node_id, scope, scheduler) {
+                if let Err(e) = self.processors.add_node(remote_node_id, scheduler) {
                     error!("Failed to add UDP peer {remote_node_id} (addr {addr}): {e}");
                     continue;
                 }
@@ -156,7 +157,7 @@ impl UdpServer {
                         waiting: VecDeque::new(),
                     },
                 );
-                info!("UDP {scope:?} connection established with node {remote_node_id} at {addr}.");
+                info!("UDP connection established with node {remote_node_id} at {addr}.");
                 continue;
             }
 
@@ -185,12 +186,7 @@ pub struct UdpClient {
 }
 
 impl UdpClient {
-    pub async fn connect(
-        &self,
-        remote_node_id: usize,
-        remote_addr: &str,
-        scope: TransportScope,
-    ) -> UdpStream {
+    pub async fn connect(&self, remote_node_id: usize, remote_addr: &str) -> UdpStream {
         let socket = Arc::new(
             UdpSocket::bind("0.0.0.0:0")
                 .await
@@ -207,7 +203,7 @@ impl UdpClient {
             .expect("Failed to connect UDP socket");
 
         socket
-            .send(&scope.encode_handshake(self.config.node_id))
+            .send(&hello::encode(self.config.node_id))
             .await
             .expect("Failed to send UDP handshake");
 
@@ -223,7 +219,7 @@ impl UdpClient {
                             continue;
                         }
 
-                        if datagram.len() == TransportScope::ENCODED_LEN {
+                        if datagram.len() == hello::LEN {
                             continue;
                         }
 
@@ -272,19 +268,13 @@ impl UdpStream {
 
 /// Reads packets for a specific UDP peer from an in-memory queue.
 pub struct UdpReader {
-    scope: TransportScope,
     receiver: mpsc::Receiver<PacketBuf>,
     processors: ProcessorHandle,
 }
 
 impl UdpReader {
-    pub fn new(
-        receiver: mpsc::Receiver<PacketBuf>,
-        processors: ProcessorHandle,
-        scope: TransportScope,
-    ) -> Self {
+    pub fn new(receiver: mpsc::Receiver<PacketBuf>, processors: ProcessorHandle) -> Self {
         Self {
-            scope,
             receiver,
             processors,
         }
@@ -300,8 +290,7 @@ impl UdpReader {
             if !framing::accept_payload(header, &buf[Header::LEN..], false, &mut drops) {
                 continue;
             }
-            let packet =
-                Packet::from_link(header, self.scope, buf.into_bytes().slice(Header::LEN..));
+            let packet = Packet::from_link(header, buf.into_bytes().slice(Header::LEN..));
             self.processors.process_input(packet).await;
         }
     }
@@ -418,7 +407,7 @@ mod tests {
         let addr = socket.local_addr().unwrap();
         let task = tokio::spawn(async move { server.serve(socket).await });
 
-        let handshake = TransportScope::Tree(1).encode_handshake(3);
+        let handshake = hello::encode(3);
         let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let packet = Packet::build_ipv4_tcp_packet(
@@ -434,15 +423,14 @@ mod tests {
         for (i, peer) in [&first, &second].into_iter().enumerate() {
             peer.send_to(&handshake, addr).await.unwrap();
             let ProcessorMessage::AddNode {
-                scoped_node,
+                node_id,
                 mut scheduler,
                 ..
             } = timeout(WAIT, joins.recv()).await.unwrap().unwrap()
             else {
                 panic!()
             };
-            assert_eq!(scoped_node.remote_node_id, 3);
-            assert_eq!(scoped_node.scope, TransportScope::Tree(1));
+            assert_eq!(node_id, 3);
             if i == 1 {
                 // Fill the last slot too before draining the original peer's queue.
                 buf[29] = 5;
@@ -466,7 +454,6 @@ mod tests {
                 panic!()
             };
             assert_eq!(received.bytes(), packet.bytes());
-            assert_eq!(received.envelope.scope, TransportScope::Tree(1));
             assert!(joins.is_empty());
             scheduler.send(received).await;
             let (n, src) = timeout(WAIT, peer.recv_from(&mut buf))
@@ -501,14 +488,14 @@ mod tests {
             config: LocalConfig::default(),
         };
         let addr = peer.local_addr().unwrap().to_string();
-        let mut stream = client.connect(3, &addr, TransportScope::Tree(1)).await;
+        let mut stream = client.connect(3, &addr).await;
         let mut handshake = [0; 64];
         let (n, client_addr) = timeout(WAIT, peer.recv_from(&mut handshake))
             .await
             .unwrap()
             .unwrap();
 
-        assert_eq!(&handshake[..n], &[7, 2, 0, 2, 0, 0, 0, 0]);
+        assert_eq!(&handshake[..n], &[7, 3, 0, 0, 0, 0, 0, 0]);
 
         for (round, size) in SIZES.repeat(8).into_iter().enumerate() {
             let sent = payload(round, size);
@@ -526,11 +513,7 @@ mod tests {
             config: LocalConfig::default(),
         };
         let stream = client
-            .connect(
-                2,
-                &peer.local_addr().unwrap().to_string(),
-                TransportScope::Default,
-            )
+            .connect(2, &peer.local_addr().unwrap().to_string())
             .await;
         let socket = Arc::downgrade(&stream.socket);
         drop(stream);

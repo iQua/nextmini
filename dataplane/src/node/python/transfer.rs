@@ -11,7 +11,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
-use crate::node::config::LocalConfig;
+use crate::node::config::{LocalConfig, LosslessRuntimeSessionMode};
 use crate::node::connector::ConnectorMessage;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
@@ -112,8 +112,8 @@ pub async fn send(
     {
         return Err("invalid lossless receiver list".into());
     }
-    let cloud = cfg.session_mode.is_cloudcast();
-    let coded = cfg.fec_enabled && !cloud;
+    let cloud = cfg.session_mode == LosslessRuntimeSessionMode::Cloudcast;
+    let coded = cfg.session_mode == LosslessRuntimeSessionMode::Fec;
     let size = if coded || cloud {
         req.block_size
     } else {

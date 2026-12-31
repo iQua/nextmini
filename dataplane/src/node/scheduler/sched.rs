@@ -234,7 +234,6 @@ mod tests {
     use crate::node::controller::reporter::ControllerReporterHandle;
     use crate::node::network::framing;
     use crate::node::network::interface::{LinkPeer, NetworkStream};
-    use crate::node::network::scope::TransportScope;
     use crate::node::processor::ProcessorHandle;
 
     async fn connected_interface(
@@ -253,7 +252,6 @@ mod tests {
             processors.clone(),
             ControllerReporterHandle::new(controller, 60),
             LinkPeer::Accepted(2),
-            TransportScope::Default,
         )
         .await;
         (interface, peer.unwrap())
@@ -317,14 +315,10 @@ mod tests {
         let (first, mut old_peer) = connected_scheduler(&processors).await;
         let packets = first.reader_sender.clone();
         let control = first.writer_sender.clone();
-        processors
-            .add_node(2, TransportScope::Default, first)
-            .unwrap();
+        processors.add_node(2, first).unwrap();
         processors.sync_workers().await;
         let (second, mut new_peer) = connected_scheduler(&processors).await;
-        processors
-            .add_node(2, TransportScope::Default, second)
-            .unwrap();
+        processors.add_node(2, second).unwrap();
         processors.sync_workers().await;
         timeout(Duration::from_secs(2), async {
             packets.closed().await;
@@ -347,11 +341,7 @@ mod tests {
             .unwrap();
         let received = timeout(
             Duration::from_secs(2),
-            framing::read_record(
-                &mut new_peer,
-                TransportScope::Default,
-                &mut framing::RecordReader::default(),
-            ),
+            framing::read_record(&mut new_peer, &mut framing::RecordReader::default()),
         )
         .await
         .expect("the replaced link stopped receiving")

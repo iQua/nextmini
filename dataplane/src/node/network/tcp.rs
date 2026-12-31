@@ -13,9 +13,9 @@ use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::{CONTROL, Header};
 use crate::node::network::framing;
+use crate::node::network::hello;
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::listener::{IncomingLinks, serve_tcp, startup_failed};
-use crate::node::network::scope::TransportScope;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 
@@ -52,12 +52,7 @@ pub struct TcpClient {
 }
 
 impl TcpClient {
-    pub async fn connect(
-        &self,
-        remote_node_id: usize,
-        remote_addr: &str,
-        scope: TransportScope,
-    ) -> TcpStream {
+    pub async fn connect(&self, remote_node_id: usize, remote_addr: &str) -> TcpStream {
         let mut retry_count = 0;
         const MAX_RETRY: usize = 10;
         let mut delay = Duration::from_secs(1);
@@ -72,11 +67,11 @@ impl TcpClient {
                     }
 
                     stream
-                        .write_all(&scope.encode_handshake(self.config.node_id))
+                        .write_all(&hello::encode(self.config.node_id))
                         .await
-                        .expect("Failed to send scoped transport handshake to the node.");
+                        .expect("Failed to send the link hello to the node.");
 
-                    info!("Connected to node {} with TCP {:?}.", remote_node_id, scope);
+                    info!("Connected to node {} with TCP.", remote_node_id);
                     return stream;
                 }
                 Ok(Err(e)) => {
@@ -117,7 +112,6 @@ pub struct TcpReader {
     processors: ProcessorHandle,
     local_node_id: usize,
     reporter: Option<ControllerReporterHandle>,
-    scope: TransportScope,
     active_probes: AHashMap<u64, ProbeState>,
 }
 
@@ -133,14 +127,12 @@ impl TcpReader {
         processors: ProcessorHandle,
         local_node_id: usize,
         reporter: Option<ControllerReporterHandle>,
-        scope: TransportScope,
     ) -> Self {
         Self {
             stream: BufReader::with_capacity(32 * 1024, stream),
             processors,
             local_node_id,
             reporter,
-            scope,
             active_probes: AHashMap::new(),
         }
     }
@@ -153,7 +145,7 @@ impl TcpReader {
             for _ in 0..2 {
                 tokio::task::consume_budget().await;
             }
-            match framing::read_record(&mut self.stream, self.scope, &mut records).await {
+            match framing::read_record(&mut self.stream, &mut records).await {
                 Ok(packet) => {
                     if packet.envelope.header.is_some_and(|h| h.kind == CONTROL) {
                         self.handle_probe(packet);
@@ -268,13 +260,7 @@ mod tests {
         client.shutdown().await.expect("close test client");
 
         let (reader, _writer) = tokio::io::split(server);
-        let reader = TcpReader::new(
-            reader,
-            ProcessorHandle::new(Default::default()),
-            1,
-            None,
-            TransportScope::Default,
-        );
+        let reader = TcpReader::new(reader, ProcessorHandle::new(Default::default()), 1, None);
 
         timeout(Duration::from_secs(1), reader.run())
             .await
@@ -293,9 +279,7 @@ mod tests {
         let (reader, _writer) = tokio::io::split(server);
         let (processors, mut output) =
             ProcessorHandle::new_sequential_stub_for_test(Default::default());
-        let task = tokio::spawn(
-            TcpReader::new(reader, processors, 1, None, TransportScope::Default).run(),
-        );
+        let task = tokio::spawn(TcpReader::new(reader, processors, 1, None).run());
 
         let packet = |data: &[u8]| {
             let mut packet = Packet::build_ipv4_tcp_packet(

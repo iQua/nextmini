@@ -47,7 +47,7 @@ impl Block {
             self.complete = Some(parts.into_values().take(k as usize).collect());
         } else {
             let decoder =
-                Decoder::from_block(BlockParams::new(k as usize, open.record_size() as usize, 0));
+                Decoder::from_block(BlockParams::new(k as usize, open.record_size() as usize));
             let parts = self
                 .parts
                 .iter()

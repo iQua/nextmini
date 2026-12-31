@@ -21,8 +21,12 @@ fn udp_refuses_every_mode() {
         protocol: Protocol::Udp,
         ..Default::default()
     };
-    for fec in [false, true] {
-        cfg.lossless_runtime_config.fec_enabled = fec;
+    for mode in [
+        LosslessRuntimeSessionMode::Plain,
+        LosslessRuntimeSessionMode::Fec,
+        LosslessRuntimeSessionMode::Cloudcast,
+    ] {
+        cfg.lossless_runtime_config.session_mode = mode;
         assert!(check_transport(&cfg).unwrap_err().contains("UDP"));
     }
 }
@@ -138,7 +142,7 @@ async fn sends_refuse_unsupported_symbol_counts_and_sizes_before_they_start() {
             num_packet_processors: 1,
             ..Default::default()
         };
-        cfg.lossless_runtime_config.fec_enabled = true;
+        cfg.lossless_runtime_config.session_mode = LosslessRuntimeSessionMode::Fec;
         cfg.lossless_runtime_config.fec_default_symbols_per_block = symbols;
         let processors = ProcessorHandle::new(cfg);
         processors
@@ -165,5 +169,51 @@ async fn sends_refuse_unsupported_symbol_counts_and_sizes_before_they_start() {
             error.contains(reason),
             "{symbols} and {block_size}: {error}"
         );
+    }
+}
+
+#[tokio::test]
+async fn the_session_mode_alone_decides_whether_a_sender_codes() {
+    use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
+    use tokio::net::TcpListener;
+
+    for (mode, symbols) in [("", 1), ("plain", 1), ("fec", 2), ("cloudcast", 1)] {
+        let mut settings = "fec_default_symbols_per_block = 2\n".to_string();
+        if !mode.is_empty() {
+            settings += &format!("session_mode = '{mode}'");
+        }
+        let processors = ProcessorHandle::new(LocalConfig {
+            node_id: 1,
+            num_packet_processors: 1,
+            lossless_runtime_config: toml::from_str(&settings).unwrap(),
+            ..Default::default()
+        });
+        processors
+            .update_routing_table(vec![RoutingTableEntry {
+                route_id: 1,
+                src_node_id: 1,
+                dst_node_id: 2,
+                next_hops: vec![2],
+                forward_mode: RouteForwardingMode::Unicast,
+            }])
+            .await;
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap().to_string();
+        processors.add_node_address(2, String::new(), addr).await;
+        let request = SenderRequest {
+            session_id: 1,
+            block_size: 4096,
+            src_ip: [192, 168, 0, 1].into(),
+            dst_ip: [192, 168, 0, 2].into(),
+            pacing: None,
+            receiver_ids: vec![2],
+            total_bytes: 1 << 20,
+            source_buffer: Bytes::new(),
+        };
+        let _sender = send(&processors, request, None).await.unwrap();
+        let wait = Duration::from_secs(2);
+        let (mut stream, _) = timeout(wait, peer.accept()).await.unwrap().unwrap();
+        let open = transfer::Opening::read(&mut stream, wait).await.unwrap();
+        assert_eq!(open.symbols, symbols, "mode {mode:?}");
     }
 }

@@ -7,7 +7,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::warn;
 
 use crate::node::header::{CONTROL, Header, IPV4, PROBE};
-use crate::node::network::scope::TransportScope;
 use crate::node::packet::{MAX_FRAMED_PACKET_SIZE, Packet, PacketBuf};
 use crate::node::run::Run;
 
@@ -121,21 +120,13 @@ pub(super) fn accept_payload(header: Header, inner: &[u8], tcp: bool, drops: &mu
 }
 
 /// Only a record that lies across two chunks needs reassembly.
+#[derive(Default)]
 pub struct RunFinder {
     partial: BytesMut,
-    scope: TransportScope,
     reader: RecordReader,
 }
 
 impl RunFinder {
-    pub fn new(scope: TransportScope) -> Self {
-        Self {
-            partial: BytesMut::new(),
-            scope,
-            reader: RecordReader::default(),
-        }
-    }
-
     /// Preserve complete runs before a framing error.
     pub fn add(&mut self, mut chunk: Bytes, runs: &mut Vec<Run>) -> Result<()> {
         while !self.partial.is_empty() {
@@ -154,7 +145,7 @@ impl RunFinder {
                 let data = self.partial.split().freeze();
                 let mut body = data.as_ref();
                 if let Some(header) = self.reader.accept(body.get_u32(), body, false)? {
-                    runs.push(Run::framed(header, self.scope, data, 1));
+                    runs.push(Run::framed(header, data, 1));
                 }
             }
         }
@@ -190,7 +181,7 @@ impl RunFinder {
             if count < MIN_SHARED_PACKETS {
                 data = Bytes::copy_from_slice(&data);
             }
-            runs.push(Run::framed(header, self.scope, data, count));
+            runs.push(Run::framed(header, data, count));
         }
         self.partial.extend_from_slice(&chunk);
         Ok(())
@@ -199,7 +190,6 @@ impl RunFinder {
 
 pub(crate) async fn read_record(
     reader: &mut (impl AsyncRead + Unpin),
-    scope: TransportScope,
     state: &mut RecordReader,
 ) -> Result<Packet> {
     loop {
@@ -212,7 +202,7 @@ pub(crate) async fn read_record(
             if prefix & REUSE_HEADER == 0 {
                 buf.advance(Header::LEN);
             }
-            return Ok(Packet::from_link(header, scope, buf.freeze()));
+            return Ok(Packet::from_link(header, buf.freeze()));
         }
         tokio::task::consume_budget().await;
     }
@@ -392,7 +382,7 @@ mod tests {
     }
 
     fn found(chunks: &[&[u8]]) -> (Vec<Vec<u8>>, Vec<usize>, Result<()>) {
-        let (mut finder, mut runs) = (RunFinder::new(TransportScope::Default), Vec::new());
+        let (mut finder, mut runs) = (RunFinder::default(), Vec::new());
         let result = chunks
             .iter()
             .try_for_each(|chunk| finder.add(Bytes::copy_from_slice(chunk), &mut runs));
@@ -471,7 +461,7 @@ mod tests {
         let chunk = Bytes::from(stream);
         let frame_size = FRAME_LEN_BYTES + packets[0].len();
         for first in [0, 1] {
-            let mut finder = RunFinder::new(TransportScope::Default);
+            let mut finder = RunFinder::default();
             let mut runs = Vec::new();
             let mut rest = chunk.clone();
             if first == 1 {
@@ -649,8 +639,7 @@ mod tests {
                 std::task::Poll::Ready(Ok(()))
             }
         }
-        let scope = packets[0].envelope.scope;
-        let mut finder = RunFinder::new(scope);
+        let mut finder = RunFinder::default();
         let mut runs = Vec::new();
         for chunk in &chunks {
             finder
@@ -661,7 +650,7 @@ mod tests {
         let mut tcp = Chunks(chunks.into());
         let mut reader = RecordReader::default();
         for expected in packets {
-            let packet = read_record(&mut tcp, scope, &mut reader).await.unwrap();
+            let packet = read_record(&mut tcp, &mut reader).await.unwrap();
             for got in [packet, quic.next().unwrap()] {
                 assert_eq!(got.bytes(), expected.bytes());
                 assert_eq!(got.envelope, expected.envelope);
@@ -716,12 +705,11 @@ mod tests {
             let mut stream = first.map(|h| record(h, &[0; 20])).unwrap_or_default();
             stream.extend((0x8000_0000 | length).to_be_bytes());
             let mut tcp = stream.as_slice();
-            let scope = TransportScope::Default;
             let mut reader = RecordReader::default();
             if first.is_some() {
-                read_record(&mut tcp, scope, &mut reader).await.unwrap();
+                read_record(&mut tcp, &mut reader).await.unwrap();
             }
-            let error = read_record(&mut tcp, scope, &mut reader).await.unwrap_err();
+            let error = read_record(&mut tcp, &mut reader).await.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData);
             for cut in stream.len() - 4..=stream.len() {
                 let (packets, _, result) = found(&[&stream[..cut], &stream[cut..]]);
@@ -883,14 +871,12 @@ mod tests {
         stream.extend(record([0; 28], ip.bytes()));
         let mut input = stream.as_slice();
         let mut reader = RecordReader::default();
-        let scope = TransportScope::Tree(17);
-        let packet = read_record(&mut input, scope, &mut reader).await.unwrap();
+        let packet = read_record(&mut input, &mut reader).await.unwrap();
         assert_eq!(reader.drops.count, 6);
         assert_eq!(packet.bytes(), ip.bytes());
-        assert_eq!(packet.envelope.scope, scope);
         assert_eq!(packet.envelope.header.unwrap().to_bytes(), WIRE);
         assert_eq!(
-            read_record(&mut input, scope, &mut reader)
+            read_record(&mut input, &mut reader)
                 .await
                 .unwrap_err()
                 .kind(),

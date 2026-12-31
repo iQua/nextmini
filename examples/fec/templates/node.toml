@@ -11,6 +11,6 @@ channel_backpressure = true
 
 [lossless_runtime_config]
 default_block_size = $block_size
-fec_enabled = $fec_enabled
+session_mode = "$session_mode"
 fec_default_tree_ids = [$tree_ids]
 fec_default_symbols_per_block = $symbols_per_block

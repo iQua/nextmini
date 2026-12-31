@@ -82,7 +82,6 @@ queue_capacity = {buffer}
 [lossless_runtime_config]
 session_mode = "{mode}"
 default_block_size = {block_size(mode)}
-fec_enabled = {str(mode == "fec").lower()}
 fec_default_tree_ids = {list(range(len(weights)))}
 fec_default_symbols_per_block = 16
 """

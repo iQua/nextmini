@@ -151,6 +151,7 @@ rx = rx_dp.register_receiver_for_group(
 )
 payload = rx.recv(timeout_ms=2_000)
 rx_dp.leave_group(group_id)
+# Nothing confirms the leave. Keep rx_dp for a moment, because a node that stops discards unsent messages.
 ```
 
 
