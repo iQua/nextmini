@@ -1530,7 +1530,7 @@ mod tests {
 
     use super::*;
     use crate::node::header::{Header, MAX_HOPS, TEST_HEADER};
-    use crate::node::scheduler::sched::SchedulerReaderMessage;
+    use crate::node::scheduler::sched::SchedulerMessage;
 
     fn base_config(operating_mode: OperatingMode) -> LocalConfig {
         LocalConfig {
@@ -1558,8 +1558,8 @@ mod tests {
             .expect("forwarded packet should carry its sequence")[0]
     }
 
-    async fn recv_scheduler_sequence(receiver: &mut mpsc::Receiver<SchedulerReaderMessage>) -> u8 {
-        let SchedulerReaderMessage::InboundPacket(packet) = receiver
+    async fn recv_scheduler_sequence(receiver: &mut mpsc::Receiver<SchedulerMessage>) -> u8 {
+        let SchedulerMessage::InboundPacket(packet) = receiver
             .recv()
             .await
             .expect("scheduler channel closed before packet arrived")
@@ -1882,7 +1882,7 @@ mod tests {
         let healthy_sequences = timeout(COMPLETION_BOUND, async {
             let mut sequences = Vec::with_capacity(PACKET_COUNT);
             while sequences.len() < PACKET_COUNT {
-                let SchedulerReaderMessage::InboundPacket(packet) = healthy_receiver
+                let SchedulerMessage::InboundPacket(packet) = healthy_receiver
                     .recv()
                     .await
                     .expect("healthy child scheduler channel closed")
@@ -1927,7 +1927,7 @@ mod tests {
         let dst_ip = Ipv4Addr::new(10, 0, 0, 3);
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(1);
         scheduler_sender
-            .try_send(SchedulerReaderMessage::InboundPacket(make_numbered_packet(
+            .try_send(SchedulerMessage::InboundPacket(make_numbered_packet(
                 dst_ip, SENTINEL,
             )))
             .expect("failed to prefill scheduler channel");
@@ -2016,8 +2016,7 @@ mod tests {
             processor.send_packet(packet, next_hop).await;
             assert_eq!(scheduler_receiver.len(), 1);
         }
-        let SchedulerReaderMessage::InboundPacket(packet) = scheduler_receiver.try_recv().unwrap()
-        else {
+        let SchedulerMessage::InboundPacket(packet) = scheduler_receiver.try_recv().unwrap() else {
             panic!("expected a single packet");
         };
         assert_eq!(packet.flow_id.src_port(), 4000);
@@ -2116,7 +2115,7 @@ mod tests {
         let mut runs = Vec::new();
         for _ in 0..3 {
             let message = timeout(Duration::from_secs(1), scheduler_receiver.recv()).await;
-            let Ok(Some(SchedulerReaderMessage::InboundRun(Some(run)))) = message else {
+            let Ok(Some(SchedulerMessage::InboundRun(Some(run)))) = message else {
                 panic!("expected a run");
             };
             let payload = |packet: Packet| packet.tcp_payload().unwrap()[0] as char;
@@ -2139,7 +2138,7 @@ mod tests {
         let dst_ip = Ipv4Addr::new(10, 0, 0, 3);
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(config.channel_capacity);
         scheduler_sender
-            .try_send(SchedulerReaderMessage::InboundPacket(make_numbered_packet(
+            .try_send(SchedulerMessage::InboundPacket(make_numbered_packet(
                 dst_ip, SENTINEL,
             )))
             .expect("failed to prefill scheduler channel");
@@ -2451,7 +2450,7 @@ mod tests {
         worker
     }
 
-    fn link(worker: &mut Processor, node: NodeId) -> mpsc::Receiver<SchedulerReaderMessage> {
+    fn link(worker: &mut Processor, node: NodeId) -> mpsc::Receiver<SchedulerMessage> {
         let (tx, rx) = mpsc::channel(16);
         worker
             .schedulers
@@ -2459,9 +2458,8 @@ mod tests {
         rx
     }
 
-    fn take(rx: &mut mpsc::Receiver<SchedulerReaderMessage>) -> Packet {
-        let SchedulerReaderMessage::InboundPacket(packet) = rx.try_recv().expect("missing packet")
-        else {
+    fn take(rx: &mut mpsc::Receiver<SchedulerMessage>) -> Packet {
+        let SchedulerMessage::InboundPacket(packet) = rx.try_recv().expect("missing packet") else {
             panic!("expected one packet");
         };
         packet
@@ -2555,8 +2553,7 @@ mod tests {
             let loose = Run::split(packets).next().unwrap();
             for run in [loose, runs.pop().unwrap()] {
                 relay.process_run(run).await;
-                let SchedulerReaderMessage::InboundRun(Some(run)) = output.try_recv().unwrap()
-                else {
+                let SchedulerMessage::InboundRun(Some(run)) = output.try_recv().unwrap() else {
                     panic!("missing run")
                 };
                 assert_eq!(run.count(), 9);
@@ -2574,7 +2571,7 @@ mod tests {
                 // The nine packets reserved two slots in the queue.
                 assert!(matches!(
                     output.try_recv(),
-                    Ok(SchedulerReaderMessage::InboundRun(None))
+                    Ok(SchedulerMessage::InboundRun(None))
                 ));
             }
         }
@@ -2857,8 +2854,8 @@ mod tests {
                 let mut count = 0;
                 while let Ok(message) = link.try_recv() {
                     count += match message {
-                        SchedulerReaderMessage::InboundPacket(_) => 1,
-                        SchedulerReaderMessage::InboundRun(run) => run.map_or(0, |r| r.count()),
+                        SchedulerMessage::InboundPacket(_) => 1,
+                        SchedulerMessage::InboundRun(run) => run.map_or(0, |r| r.count()),
                     };
                 }
                 count

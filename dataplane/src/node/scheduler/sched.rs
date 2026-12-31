@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
-use tokio_util::task::AbortOnDropHandle;
+use tokio::sync::{mpsc, oneshot};
 use tracing::error;
 
-use nextmini_messages::{SchedulingDiscipline, TokenBucketSpec};
+use nextmini_messages::TokenBucketSpec;
 
 use crate::node::FlowId;
 use crate::node::config::LocalConfig;
@@ -12,23 +11,30 @@ use crate::node::network::framing::Drops;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::packet::Packet;
 use crate::node::run::Run;
-use crate::node::scheduler::drop::{CapacityUnit, DropStrategy, PacketDrop, Red, TailDrop};
-use crate::node::scheduler::fifo::FifoQueue;
-use crate::node::scheduler::queue::SchedulerQueue;
-use crate::node::scheduler::reader::{FifoReserve, SchedulerReader};
-use crate::node::scheduler::writer::SchedulerWriter;
-use crate::node::scheduler::wrr::WrrQueue;
+use crate::node::scheduler::link::LinkScheduler;
 
 /// The types of messages sent to the scheduler.
 #[derive(Debug)]
-pub enum SchedulerReaderMessage {
+pub enum SchedulerMessage {
     InboundPacket(Packet),
     /// Only the first reserved slot carries the run.
     InboundRun(Option<Run>),
 }
 
+impl SchedulerMessage {
+    pub(super) fn packets(self) -> impl Iterator<Item = Packet> {
+        let (packet, run) = match self {
+            Self::InboundPacket(packet) => (Some(packet), None),
+            Self::InboundRun(run) => (None, run),
+        };
+        packet
+            .into_iter()
+            .chain(run.into_iter().flat_map(Run::into_packets))
+    }
+}
+
 /// The rate limit is to be sent by the processor, and in the unit of bytes per second.
-pub enum SchedulerWriterMessage {
+pub enum SchedulerUpdate {
     RateLimit(TokenBucketSpec),
     SetFlowWeight(FlowId, usize),
     /// Link-probe packets sent directly to the network interface.
@@ -38,8 +44,8 @@ pub enum SchedulerWriterMessage {
 /// The handle for the scheduler actor, which is between the processors and the network interface.
 #[derive(Clone, Debug)]
 pub struct SchedulerHandle {
-    pub(super) reader_sender: mpsc::Sender<SchedulerReaderMessage>,
-    writer_sender: mpsc::UnboundedSender<SchedulerWriterMessage>,
+    pub(super) packets: mpsc::Sender<SchedulerMessage>,
+    updates: mpsc::UnboundedSender<SchedulerUpdate>,
     backpressure: bool,
     drops: Drops,
     // Dropping the last handle must also interrupt a blocked socket write or a rate-limit wait.
@@ -49,61 +55,18 @@ pub struct SchedulerHandle {
 impl SchedulerHandle {
     const DROP_REASON: &str = "scheduler channel full or closed";
 
-    pub fn new(config: LocalConfig, mut net_interface: NetworkInterfaceHandle) -> Self {
-        let (reader_sender, reader_receiver) = mpsc::channel(config.channel_capacity);
-        let (writer_sender, writer_receiver) = mpsc::unbounded_channel();
+    pub fn new(config: LocalConfig, mut link: NetworkInterfaceHandle) -> Self {
+        let (packets, input) = mpsc::channel(config.channel_capacity);
+        let (updates, update_receiver) = mpsc::unbounded_channel();
         let backpressure = config.channel_backpressure;
 
-        let capacity = config.queue_capacity();
-        let capacity_unit = CapacityUnit::Packets;
-
-        let packet_drop: Box<dyn PacketDrop + Send + Sync> = match config.scheduler_drop_strategy {
-            DropStrategy::TailDrop => Box::new(TailDrop::new(capacity, capacity_unit)),
-            DropStrategy::Red => Box::new(Red::new(capacity, capacity_unit, 0.7, 0.9, 0.8)),
-        };
-
-        let (fifo_capacity, reserve) = FifoReserve::for_config(&config);
-        let queue_strategy: Arc<dyn SchedulerQueue + Send + Sync> = match config.scheduler_type {
-            SchedulingDiscipline::Fifo => Arc::new(FifoQueue::new(fifo_capacity)),
-            SchedulingDiscipline::Wrr => Arc::new(WrrQueue::new(capacity)),
-        };
-
-        let queues_not_empty = Arc::new(Notify::new());
-
-        // When channel backpressure is enabled, also apply it to the scheduler queue so we block
-        // instead of dropping when the queue reaches capacity.
-        let capacity_semaphore = if config.channel_backpressure && capacity > 0 {
-            Some(Arc::new(Semaphore::new(capacity)))
-        } else {
-            None
-        };
-
-        let mut reader = SchedulerReader::new(
-            queue_strategy.clone(),
-            packet_drop,
-            queues_not_empty.clone(),
-            capacity,
-            capacity_semaphore.clone(),
-            reader_receiver,
-            config.scheduler_type,
-        );
-        reader.reserve = reserve;
-
-        let mut network_reader = net_interface.take_reader_task();
-        let mut writer = SchedulerWriter::new(
-            queue_strategy,
-            net_interface,
-            queues_not_empty,
-            capacity_semaphore,
-            writer_receiver,
-        );
-
-        let queue_reader = AbortOnDropHandle::new(tokio::spawn(async move { reader.run().await }));
+        let mut network_reader = link.take_reader_task();
+        let mut scheduler = LinkScheduler::new(&config, link, input, update_receiver);
         let (in_use, replaced) = oneshot::channel::<()>();
         let node_id = config.node_id;
         tokio::spawn(async move {
-            // The network reader can finish while the others are blocked. Dropping
-            // the writer then releases the socket.
+            // The network reader can finish while a send is blocked. Dropping the
+            // scheduler then releases the socket.
             tokio::select! {
                 result = &mut network_reader => {
                     if let Err(error) = result && error.is_panic() {
@@ -111,17 +74,13 @@ impl SchedulerHandle {
                     }
                     return;
                 }
-                result = queue_reader => if let Err(error) = result {
-                    error!(node_id, %error, "Queue reader failed, closing the link");
-                    return;
-                },
-                _ = writer.run() => {},
+                _ = scheduler.run() => {},
                 _ = replaced => {},
             }
             // Two nodes that dial each other can each replace the link that the
             // other one sends on. Free the queue, but keep both halves of the
             // socket open and receive until the peer closes it.
-            let _interface = writer.into_interface();
+            let _interface = scheduler.into_link();
             if let Err(error) = network_reader.await
                 && error.is_panic()
             {
@@ -130,8 +89,8 @@ impl SchedulerHandle {
         });
 
         Self {
-            reader_sender,
-            writer_sender,
+            packets,
+            updates,
             backpressure,
             drops: Drops::default(),
             _in_use: Arc::new(in_use),
@@ -140,25 +99,25 @@ impl SchedulerHandle {
 
     #[cfg(test)]
     pub(crate) fn new_for_test(
-        reader_sender: mpsc::Sender<SchedulerReaderMessage>,
+        packets: mpsc::Sender<SchedulerMessage>,
         backpressure: bool,
     ) -> Self {
-        let (writer_sender, mut writer_receiver) = mpsc::unbounded_channel();
-        tokio::spawn(async move { while writer_receiver.recv().await.is_some() {} });
+        let (updates, mut update_receiver) = mpsc::unbounded_channel();
+        tokio::spawn(async move { while update_receiver.recv().await.is_some() {} });
         Self {
             backpressure,
-            ..Self::from_channels(reader_sender, writer_sender)
+            ..Self::from_channels(packets, updates)
         }
     }
 
     /// The worker behind these channels ends by itself, once its link is gone.
     pub(super) fn from_channels(
-        reader_sender: mpsc::Sender<SchedulerReaderMessage>,
-        writer_sender: mpsc::UnboundedSender<SchedulerWriterMessage>,
+        packets: mpsc::Sender<SchedulerMessage>,
+        updates: mpsc::UnboundedSender<SchedulerUpdate>,
     ) -> Self {
         Self {
-            reader_sender,
-            writer_sender,
+            packets,
+            updates,
             backpressure: false,
             drops: Drops::default(),
             _in_use: Arc::new(oneshot::channel().0),
@@ -168,11 +127,11 @@ impl SchedulerHandle {
     /// Sends a packet to the scheduler.
     pub async fn send(&mut self, packet: Packet) {
         let flow_id = packet.flow_id;
-        let msg = SchedulerReaderMessage::InboundPacket(packet);
+        let msg = SchedulerMessage::InboundPacket(packet);
         let dropped = if self.backpressure {
-            self.reader_sender.send(msg).await.is_err()
+            self.packets.send(msg).await.is_err()
         } else {
-            self.reader_sender.try_send(msg).is_err()
+            self.packets.try_send(msg).is_err()
         };
         if dropped {
             self.drops.add(1, Self::DROP_REASON, None, Some(flow_id));
@@ -183,9 +142,9 @@ impl SchedulerHandle {
     pub fn send_run(&mut self, run: Run) {
         let flow_id = run.flow_id;
         let dropped = run.try_send(
-            &self.reader_sender,
-            SchedulerReaderMessage::InboundRun,
-            SchedulerReaderMessage::InboundPacket,
+            &self.packets,
+            SchedulerMessage::InboundRun,
+            SchedulerMessage::InboundPacket,
         );
         if dropped > 0 {
             self.drops
@@ -195,10 +154,7 @@ impl SchedulerHandle {
 
     /// Limits the rate of sending packets the outbound network connection, in bytes/second.
     pub fn limit_rate(&self, spec: TokenBucketSpec) {
-        if let Err(e) = self
-            .writer_sender
-            .send(SchedulerWriterMessage::RateLimit(spec))
-        {
+        if let Err(e) = self.updates.send(SchedulerUpdate::RateLimit(spec)) {
             error!(
                 "SchedulerHandle: Error sending a rate limit to the scheduler: {}.",
                 e
@@ -209,15 +165,15 @@ impl SchedulerHandle {
     /// Sends link-probe packets directly to the network interface.
     pub fn send_link_probe_packets(&self, packets: Vec<Packet>) {
         let _ = self
-            .writer_sender
-            .send(SchedulerWriterMessage::LinkProbePackets(packets));
+            .updates
+            .send(SchedulerUpdate::LinkProbePackets(packets));
     }
 
     /// Sets the weight of a flow.
     pub fn set_flow_weight(&self, flow_id: FlowId, weight: usize) {
         if let Err(e) = self
-            .writer_sender
-            .send(SchedulerWriterMessage::SetFlowWeight(flow_id, weight))
+            .updates
+            .send(SchedulerUpdate::SetFlowWeight(flow_id, weight))
         {
             error!(
                 "SchedulerHandle: Error sending a flow weight to the scheduler: {}.",
@@ -228,10 +184,8 @@ impl SchedulerHandle {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::net::Ipv4Addr;
-    use std::pin::pin;
-    use std::task::{Context, Waker};
     use std::time::Duration;
 
     use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
@@ -247,7 +201,7 @@ mod tests {
     use crate::node::network::interface::{LinkPeer, NetworkStream};
     use crate::node::processor::ProcessorHandle;
 
-    async fn connected_interface(
+    pub(in crate::node::scheduler) async fn connected_interface(
         processors: &ProcessorHandle,
     ) -> (NetworkInterfaceHandle, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -277,31 +231,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_returns_when_the_control_channel_closes() {
-        let processors = ProcessorHandle::new(LocalConfig::default());
-        let (interface, _peer) = connected_interface(&processors).await;
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let mut writer = SchedulerWriter::new(
-            Arc::new(FifoQueue::new(1)),
-            interface,
-            Arc::new(Notify::new()),
-            None,
-            receiver,
-        );
-        drop(sender);
-        timeout(Duration::from_secs(1), writer.run())
-            .await
-            .expect("closed control channel must stop the writer");
-    }
-
-    #[tokio::test]
     async fn peer_eof_closes_both_scheduler_channels_and_the_socket() {
         let processors = ProcessorHandle::new(LocalConfig::default());
         let (scheduler, mut peer) = connected_scheduler(&processors).await;
         peer.shutdown().await.unwrap();
         timeout(Duration::from_secs(2), async {
-            scheduler.reader_sender.closed().await;
-            scheduler.writer_sender.closed().await;
+            scheduler.packets.closed().await;
+            scheduler.updates.closed().await;
             assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         })
         .await
@@ -324,8 +260,8 @@ mod tests {
             }])
             .await;
         let (first, mut old_peer) = connected_scheduler(&processors).await;
-        let packets = first.reader_sender.clone();
-        let control = first.writer_sender.clone();
+        let packets = first.packets.clone();
+        let control = first.updates.clone();
         processors.add_node(2, first).unwrap();
         processors.sync_workers().await;
         let (second, mut new_peer) = connected_scheduler(&processors).await;
@@ -368,52 +304,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writer_takes_256_packets_per_turn_without_a_rate_limit() {
-        assert_writer_round(256, None).await;
-    }
-
-    #[tokio::test]
-    async fn writer_takes_32_packets_per_turn_with_a_rate_limit() {
-        let limit = TokenBucketSpec {
-            rate: 100_000,
-            bucket_size: 100_000,
+    async fn a_replaced_link_frees_the_packets_of_a_blocked_send_and_of_a_full_queue() {
+        // Bytes::from_owner drops this with the last reference to its packet.
+        struct Payload(Vec<u8>, #[allow(dead_code)] mpsc::Sender<()>);
+        impl AsRef<[u8]> for Payload {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        let slow = TokenBucketSpec {
+            rate: 60_000,
+            bucket_size: 60_000,
         };
-        assert_writer_round(32, Some(limit)).await;
-    }
+        for rate in [None, Some(slow)] {
+            let processors = ProcessorHandle::new(LocalConfig::default());
+            let (mut scheduler, mut peer) = connected_scheduler(&processors).await;
+            if let Some(spec) = rate {
+                scheduler.limit_rate(spec);
+            }
+            let (alive, mut freed) = mpsc::channel::<()>(1);
+            // The first round is larger than the socket buffers. The rest fills the queue.
+            for _ in 0..3 {
+                for _ in 0..700 {
+                    let payload = Payload(vec![7; 60_000], alive.clone());
+                    let bytes = bytes::Bytes::from_owner(payload);
+                    let packet = Packet::from_link(crate::node::header::TEST_HEADER, bytes);
+                    scheduler.send(packet).await;
+                }
+                timeout(Duration::from_secs(2), async {
+                    while scheduler.packets.capacity() < scheduler.packets.max_capacity() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("packets piled up in the channel");
+            }
+            drop(alive);
+            assert!(freed.try_recv() == Err(mpsc::error::TryRecvError::Empty));
 
-    async fn assert_writer_round(packets: usize, limit: Option<TokenBucketSpec>) {
-        let processors = ProcessorHandle::new(LocalConfig::default());
-        let (interface, _peer) = connected_interface(&processors).await;
-        let queue = Arc::new(FifoQueue::new(packets + 1));
-        let mut packet = Packet::build_ipv4_tcp_packet(
-            Ipv4Addr::new(10, 0, 0, 1),
-            4000,
-            Ipv4Addr::new(10, 0, 0, 2),
-            5000,
-            b"waiting",
-        );
-        packet.envelope.header = Some(crate::node::header::TEST_HEADER);
-        for _ in 0..=packets {
-            assert!(queue.enqueue(packet.clone()).is_ok());
+            drop(scheduler);
+            timeout(Duration::from_secs(2), freed.recv())
+                .await
+                .expect("the replaced link kept its packets");
+            // Both halves of the socket stay open until the peer closes it.
+            let mut rest = Vec::new();
+            let open = timeout(Duration::from_millis(200), peer.read_to_end(&mut rest)).await;
+            assert!(open.is_err(), "the replaced link closed its socket");
+            peer.shutdown().await.unwrap();
+            let closed = timeout(Duration::from_secs(2), peer.read_to_end(&mut rest)).await;
+            assert!(
+                closed
+                    .expect("the replaced socket outlived its peer")
+                    .is_ok()
+            );
         }
-        let (sender, receiver) = mpsc::unbounded_channel();
-        if let Some(spec) = limit {
-            sender
-                .send(SchedulerWriterMessage::RateLimit(spec))
-                .unwrap();
-        }
-        let mut writer = SchedulerWriter::new(
-            queue.clone(),
-            interface,
-            Arc::new(Notify::new()),
-            None,
-            receiver,
-        );
-
-        // The writer takes one batch before yielding.
-        let mut context = Context::from_waker(Waker::noop());
-        assert!(pin!(writer.run()).poll(&mut context).is_pending());
-        assert_eq!(queue.queue_len(packet.flow_id), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -452,11 +396,9 @@ mod tests {
         };
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                SchedulerReaderMessage::InboundPacket(packet) => record(packet),
-                SchedulerReaderMessage::InboundRun(Some(run)) => {
-                    run.into_packets().for_each(&mut record)
-                }
-                SchedulerReaderMessage::InboundRun(None) => {}
+                SchedulerMessage::InboundPacket(packet) => record(packet),
+                SchedulerMessage::InboundRun(Some(run)) => run.into_packets().for_each(&mut record),
+                SchedulerMessage::InboundRun(None) => {}
             }
         }
         for received in ids {
@@ -472,7 +414,7 @@ mod tests {
         let packets = (0..17).map(|id| Packet::from_vec(vec![id])).collect();
         link.send_run(Run::split(packets).next().unwrap());
         for id in 0..2 {
-            let SchedulerReaderMessage::InboundPacket(packet) = rx.try_recv().unwrap() else {
+            let SchedulerMessage::InboundPacket(packet) = rx.try_recv().unwrap() else {
                 panic!("a partial send should not allocate one run per packet");
             };
             assert_eq!(packet.bytes(), &[id]);
@@ -482,11 +424,11 @@ mod tests {
 
     #[tokio::test]
     async fn scheduler_test_handle_keeps_writer_channel_open() {
-        let (reader_sender, _reader_receiver) = mpsc::channel(1);
-        let handle = SchedulerHandle::new_for_test(reader_sender, true);
+        let (packets, _input) = mpsc::channel(1);
+        let handle = SchedulerHandle::new_for_test(packets, true);
 
         tokio::task::yield_now().await;
 
-        assert!(!handle.writer_sender.is_closed());
+        assert!(!handle.updates.is_closed());
     }
 }

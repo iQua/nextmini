@@ -160,7 +160,7 @@ Behind the queue of a TCP or QUIC link, more packets can wait in the socket or t
 
 `Red` follows Random Early Detection. Each arrival moves an average of the queue length 1/512 of the way to the current length, in packets. Below 70% of `queue_capacity` the average drops nothing. From there the drop probability rises linearly to 80% at an average of 90%, and above that every arrival is dropped. A short burst can therefore fill the queue. The average only moves on arrivals and does not decay while the queue is idle. With weighted round-robin, the length is that of the arriving flow's queue and all flows share one average. An arrival is therefore never dropped early while its own queue is below 70%, so an old average or a busy flow does no harm to it. Drops are not spaced by counting packets, as the original algorithm does.
 
-A rate-limited writer takes up to 32 packets per turn. An unlimited writer takes up to 256. Packets in flight no longer count toward the queue limits.
+One task for each TCP or QUIC link owns its queue. It takes up to 256 packets per turn from the queue and sends them, or up to 32 on a link with a rate. While that send waits for the network or the rate, the task keeps moving packets from its channel into the queue, so the drop policy and the weights also decide on a stalled link. Packets in flight do not count toward the queue limits. With `channel_backpressure` they do: the task takes a packet from the channel only while fewer than `queue_capacity` packets are queued or in flight.
 
 ### Local delivery and max mode
 
