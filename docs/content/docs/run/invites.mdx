@@ -73,6 +73,21 @@ This continues the example with [several machines](/docs/run/several-machines). 
    docker compose -f node1-docker-compose.yml exec node1 ping -I utun -c 3 10.0.0.2
    ```
 
+And without the line? We started node 2 once without it. The container runs and tries again about every two seconds. Its log says why it doesn't get in:
+
+```text
+Cannot register with the controller, retrying node_id=2 reason=WebSocket protocol error: httparse error: invalid HTTP version. If the controller requires TLS, set invite in the node file
+```
+
+The controller writes down each attempt with the address it came from, and the table `nodes` holds only node 1:
+
+```text
+New connection from 192.0.2.3:51434.
+Control connection ended peer=192.0.2.3:51434 error=received corrupt message of type InvalidContentType
+```
+
+The two don't even speak the same language: the controller expects encryption, and a node without an invite doesn't use it. As soon as node 2 had the line, it joined.
+
 ## Clean up
 
 Clean up [as on the page before](/docs/run/several-machines#clean-up). The commands there also remove the invite from the files of the two nodes. On the controller machine, restore its configuration too:
