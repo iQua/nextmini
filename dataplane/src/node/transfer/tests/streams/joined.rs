@@ -330,34 +330,32 @@ async fn a_late_opening_joins_the_current_round_after_a_missing_reply() {
 
 #[tokio::test(start_paused = true)]
 async fn a_tree_that_opens_after_the_only_joined_one_died_completes_the_transfer() {
-    use transfer::actor::Input;
-
-    let open = coded();
+    let mut open = coded();
     let actor = Actor::new(2);
     let (sink, mut file) = duplex(13);
     let mut done = actor.register(open.key, open.total, sink).await.unwrap();
-    let (up, mut answers) = mpsc::channel(4);
-    let inbox = actor.join(open, &up, SECOND).await.unwrap();
-    assert_eq!(answers.recv().await, Some(Answer::Ready(2)));
-    let admitted = Input::Admitted(inbox.clone());
-    inbox.send(admitted).await.unwrap();
-    for record in [data(0, 0, b"abcd"), data(0, 1, b"efgh")] {
-        inbox.send(Input::Data(record)).await.unwrap();
+    for (last, records) in [
+        (false, [data(0, 0, b"abcd"), data(0, 1, b"efgh")]),
+        (true, [data(1, 0, b"ijkl"), data(1, 1, b"m\0\0\0")]),
+    ] {
+        let ((mut read, mut write), socket) = pipe(128);
+        tokio::spawn(actor.clone().receive(open, socket, Options::default()));
+        let ready = timeout(SECOND, Answer::read(&mut read, open)).await;
+        assert_eq!(ready.unwrap().unwrap(), Answer::Ready(2));
+        let list = data(u32::MAX, 0, b"\0\0\0\x02");
+        for record in std::iter::once(list).chain(records) {
+            record.write(&mut write).await.unwrap();
+        }
+        if last {
+            let answer = Answer::read(&mut read, open).await.unwrap();
+            assert_eq!(answer, Answer::Done(2));
+        } else {
+            drop(write);
+            // The paused clock moves only once this path has ended.
+            assert!(timeout(SECOND / 2, &mut done).await.is_err());
+        }
+        open.header.path += 1;
     }
-    drop((inbox, up));
-    // The paused clock moves only once the collector has seen its last path end.
-    assert!(timeout(SECOND / 2, &mut done).await.is_err());
-
-    let mut late = open;
-    late.header.path += 1;
-    let (up, mut answers) = mpsc::channel(4);
-    let inbox = actor.join(late, &up, SECOND).await.unwrap();
-    let ready = timeout(SECOND, answers.recv()).await.unwrap();
-    assert_eq!(ready, Some(Answer::Ready(2)));
-    for record in [data(1, 0, b"ijkl"), data(1, 1, b"m\0\0\0")] {
-        inbox.send(Input::Data(record)).await.unwrap();
-    }
-    assert_eq!(answers.recv().await, Some(Answer::Done(2)));
     assert_eq!(done.await.unwrap().unwrap(), open.header.label);
     let mut result = vec![];
     file.read_to_end(&mut result).await.unwrap();
