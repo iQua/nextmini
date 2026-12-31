@@ -1,0 +1,21 @@
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+
+[[link_rates]]
+src_node_id = 1
+dst_node_id = 2
+rate = 10_000_000
+bucket_size = 100_000
+
+[[flows]]
+src_node_id = 1
+dst_node_id = 4
+flow_spec = { flow_len = { Bytes = 50_000_000 } }
