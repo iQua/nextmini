@@ -153,6 +153,10 @@ pub(super) fn flush(
                 done(Err(error));
                 used += 1;
             }
+            Ok(0) => {
+                done(Err(ErrorKind::WriteZero.into()));
+                used += 1;
+            }
             Ok(n) => {
                 (0..n).for_each(|_| done(Ok(())));
                 used += n;

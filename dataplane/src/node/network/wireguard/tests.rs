@@ -226,6 +226,8 @@ fn partial_send_retries_only_the_suffix_and_isolates_a_bad_datagram() {
     assert_eq!(n, 4);
     assert_eq!(attempts, [(0, 5), (2, 3), (2, 1), (3, 2), (4, 1)]);
     assert_eq!(sent, [true, true, false, true]);
+    let n = socket::flush(&batch, |_| Ok(0), |r| assert!(r.is_err()));
+    assert_eq!(n, 5, "spins on a socket that takes nothing");
 }
 
 #[tokio::test]
