@@ -32,11 +32,7 @@ Each node makes a new X25519 key when it starts and keeps the secret in memory. 
 
 **Set [`require_invite = true`](/docs/config/controller#node-invites) unless everything runs on one trusted machine.** The keys are only as trustworthy as the controller connection that delivers them. Without invites, anyone who can reach the controller can claim a free node ID, and someone on the path can replace keys.
 
-A relay still sees:
-
-- the numbers of the two end nodes and the path
-- the size, count and timing of messages
-- a random-looking label per flow, which separates flows in its queues but does not tell their addresses or ports
+A relay still sees the numbers of the two end nodes and the path, and the size, count and timing of messages. It also sees a random-looking label per flow, which separates flows in its queues but does not tell their addresses or ports.
 
 In the `metrics` table, the source reports the exact flow and size of its packets. A relay reports the virtual addresses of the end nodes with both ports zero, and up to 15 bytes of padding per packet. With `wrr`, relays give all flows the same weight.
 
