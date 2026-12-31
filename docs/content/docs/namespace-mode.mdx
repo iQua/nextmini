@@ -281,7 +281,7 @@ Each node needs a process, threads, sockets and memory. For hundreds of nodes, c
 - **TUN.** Set `enable_local_interface = false` if no application needs it.
 - **Pauses.** With the defaults, each node adds at least 200 ms. Use `interval_between_spawn = 1` and `child_start_delay_ms = 0`, as above.
 - **Metrics.** Set `metrics_collection_interval = 3600` so that idle nodes wake up less often.
-- **Process and file limits.** Threads count as processes. The ring example uses `ulimit -u 20000` and `ulimit -n 200000`, and the account's hard limits must allow them. The controller needs one open file per node.
+- **Process and file limits.** Threads count as processes. The script of the ring example sets `ulimit -u 20000` and `ulimit -n 200000` for the nodes, and the account's hard limits must allow them. The controller needs one open file per node. In the ring example, its container may open 200,000. The script changes no kernel settings.
 - **Neighbor table.** All namespaces share the kernel's limit for ARP entries, `net.ipv4.neigh.default.gc_thresh3`, which is 1,024 by default. When it is full, connections stall. In the table below, 500 nodes took 165 s before the limits were raised and 33 s after. To raise them until the next restart of the machine, run the following on the host.
 
   ```bash
