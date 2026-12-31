@@ -125,6 +125,7 @@ class Nextmini(Control):
     tailnet_settings = ""
     port = 0
     network_settings = ""
+    arguments = ()
 
     def configure(self, relay):
         if self.db is None:
@@ -151,7 +152,7 @@ relays = "relays.json"
 
     def start(self, relay):
         self.configure(relay)
-        self.server = self.host.start("controller", "controller", NEXTMINI_TEST_SHORT_EPHEMERAL="1")
+        self.server = self.host.start("controller", "controller", *self.arguments, NEXTMINI_TEST_SHORT_EPHEMERAL="1")
         self.server.wait_for(
             lambda: "Listening for Tailscale clients" in self.server.logs(), "tailnet listener"
         )

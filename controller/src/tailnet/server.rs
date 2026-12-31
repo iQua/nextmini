@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use data_encoding::BASE64;
 use futures_util::stream::unfold;
@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use super::TailnetConfig;
 use super::address::user_id;
@@ -173,11 +173,11 @@ impl Server {
     pub async fn start(mut self, pool: PgPool, entry: Option<Entry>) -> Result<()> {
         if let Some(entry) = &entry {
             let user = &entry.network.user;
-            ensure!(
-                store::has_user(&pool, user).await?,
-                "Nobody has a join key for tailnet.entry_user {user:?}. Run `controller tailnet-key \
-                 --user NAME` with this name first, and start without --reset-db"
-            );
+            if !store::has_user(&pool, user).await? {
+                warn!(
+                    "Nobody can use the entry node yet. Run `controller tailnet-key --user {user:?}`"
+                );
+            }
         }
         let state = Tailnet::start(
             pool.clone(),

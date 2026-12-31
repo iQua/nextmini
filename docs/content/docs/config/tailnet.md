@@ -126,9 +126,12 @@ Replace both addresses with your own. Without a trusted network, use
    client shows an address and prints it with `tailscale ip` only if it lies
    in `100.64.0.0/10`. The default `10.0.0.0` also works, but these places stay
    empty. The machines' own addresses start at `100.64.0.1`, so use `100.96.0.0`.
+   With the default, also in an existing network that only adds `entry`, clients
+   send all of `10.0.0.0/17` to the entry, which can hide a home or office network.
 
-6. Issue a join key for `alice`, and then start the controller. The controller
-   refuses to start while nobody has a key for `entry_user`.
+6. Issue a join key for `alice`, and start the controller. It warns at the start
+   if nobody has a key for `entry_user`, for example after `--reset-db`. You can
+   issue the key while it runs.
 
    ```sh
    (umask 077; controller tailnet-key --user alice --expires 1d > alice.join)
@@ -181,6 +184,8 @@ from `100.96.128.1` on. They can also open connections to it.
 - Nodes use the numbers from 1 to 32767. The upper half of the subnet belongs to
   the machines of all users, 32766 at once. When all are taken, `tailscale up` prints
   an error until you [remove a machine](#list-and-remove-machines).
+- After a restart of a machine that sends nothing itself, nodes can need about
+  six seconds to reach it again.
 - A removed or expired machine loses access within seconds. If the entry has lost
   the controller, this happens when it reconnects. Until then, its connections continue.
 - After a restart of the controller, clients can lose the entry for a few

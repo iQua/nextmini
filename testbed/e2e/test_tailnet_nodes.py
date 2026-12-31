@@ -37,14 +37,14 @@ protocol = "shortest_path"
     tailnet_settings = 'entry = 1\nentry_user = "testbed"'
 
     def start(self, relay):
-        if not self.port:
+        first = not self.port
+        if first:
             self.port = self.host.port()
-            self.configure(relay)
-            # The join key makes the user known, even before the first start.
-            with pytest.raises(RuntimeError, match='entry_user "testbed"'):
-                self.host.run("controller", cwd=self.host.lab.path)
-            self.join_key("testbed")
+            self.arguments = ("--reset-db",)
         super().start(relay)
+        # After a reset nobody has a key. The controller runs and says how to issue one.
+        assert ("controller tailnet-key --user" in self.server.logs()) == first
+        self.arguments = ()
 
 
 class Network:
@@ -197,8 +197,9 @@ def test_a_restarted_or_moved_client_is_reached_without_sending_first(network, c
     machine, far = client.host, network.hosts[FAR]
     with silence(machine, node_ip(FAR), limit=3):
         client.restart()
-    # The entry learns of the restart from the new disco key. Otherwise this takes 15 s.
-    with silence(far, client_ip(client), limit=3):
+    # The entry learns of the restart from the new disco key. Otherwise this takes 15 s. Its
+    # first handshake can arrive before the client knows the entry. The next one follows after 5 s.
+    with silence(far, client_ip(client), limit=8):
         client.restart()
 
     def move(old, new):
