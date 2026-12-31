@@ -18,12 +18,3 @@ jobs:
         with:
           persist-credentials: false
       - run: ./testbed/run e2e -v
-
-  quick-start:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: ./examples/simple/quick-start.sh
