@@ -33,7 +33,7 @@ The controller accepts WebSocket connections from dataplane nodes, assigns start
 
 ### Dataplane (`nextmini`)
 
-Each dataplane node runs an async actor-style runtime that coordinates transport servers and clients (`tcp`, `udp`, `wireguard`, `quic`, and max-mode connection-on-demand), packet processing and scheduling, route table lookups with next-hop fan-out, optional Python delivery and lossless transfers. The runtime is assembled in `dataplane/src/node/conductor.rs`, uses protocol logic from `dataplane/src/node/network/*`, performs packet parsing and forwarding in `dataplane/src/node/processor.rs`, stores forwarding state in `dataplane/src/node/route.rs`, and runs controller-managed, Python and integration lossless transfers in `dataplane/src/node/transfer/*`. On Linux, `dataplane/src/node/namespace/*` can start many nodes on one host.
+Each dataplane node runs an async actor-style runtime that coordinates transport servers and clients (`tcp`, `wireguard`, `quic`, and max-mode connection-on-demand), packet processing and scheduling, route table lookups with next-hop fan-out, optional Python delivery and lossless transfers. The runtime is assembled in `dataplane/src/node/conductor.rs`, uses protocol logic from `dataplane/src/node/network/*`, performs packet parsing and forwarding in `dataplane/src/node/processor.rs`, stores forwarding state in `dataplane/src/node/route.rs`, and runs controller-managed, Python and integration lossless transfers in `dataplane/src/node/transfer/*`. On Linux, `dataplane/src/node/namespace/*` can start many nodes on one host.
 
 ### Shared protocol (`messages`)
 

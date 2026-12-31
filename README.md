@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/iQua/nextmini/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/iQua/nextmini/actions/workflows/ci.yml)
 
-Nextmini is a network emulator for experiments with real applications. A Rust controller distributes routes and collects results in PostgreSQL. Dataplane nodes give applications a virtual IP interface and carry traffic between nodes over TCP, UDP, WireGuard or QUIC. You can change the topology, routing and scheduling, or drive the dataplane from [Python](docs/content/docs/python-api.md).
+Nextmini is a network emulator for experiments with real applications. A Rust controller distributes routes and collects results in PostgreSQL. Dataplane nodes give applications a virtual IP interface and carry traffic between nodes over TCP, WireGuard or QUIC. You can change the topology, routing and scheduling, or drive the dataplane from [Python](docs/content/docs/python-api.md).
 
 ## Quick start
 
@@ -24,7 +24,7 @@ To keep the nodes running and try an application, follow the [interactive exampl
 | Docker on Linux or macOS | Run the quick start. Only the node containers need TUN and `NET_ADMIN`. The [end-to-end testbed](docs/content/docs/devel/testbed.md) uses a privileged Linux container. |
 | Linux hosts | Run [network namespace experiments](docs/content/docs/examples/networking/namespace.md), traffic control and host-network deployments. Linux supports zero-copy splice. Other platforms copy data. |
 
-Use an isolated lab network. The default TCP and UDP links carry application data in clear text.
+Use an isolated lab network. The default TCP links carry application data in clear text.
 
 The controller keeps the experiment across restarts. To apply new routes or flows, use a fresh database or run `controller --reset-db` once against a disposable database. A reset erases the controller tables, including results.
 

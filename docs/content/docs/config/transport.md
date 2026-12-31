@@ -12,9 +12,11 @@ protocol = "quic"
 scheduler_type = "fifo"
 ```
 
-The link protocol defaults to `tcp`. Use `udp` for datagrams, `wireguard` for [datagrams that are encrypted by default](#wireguard-links) or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
+The link protocol defaults to `tcp`. Use `wireguard` for [datagrams that are encrypted by default](#wireguard-links) or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
 
 [Max mode](/docs/design/dataplane#max-mode) and SOCKS5 for external clients and servers require `tcp`. With `quic` or `wireguard`, [split TCP](/docs/design/dataplane#split-tcp) offers a local SOCKS5 proxy for connections to nodes' virtual IPv4 addresses. Enable it with [`split_tcp = "proxy"`](/docs/config/controller#node-specifications). Each hop uses a separate QUIC connection on UDP `max_server_port` for these streams.
+
+Nextmini no longer has plain UDP links, and the controller refuses `protocol = "udp"`. Use `protocol = "wireguard"` in its place, with `wireguard_encryption = false` for packets that are readable on the wire. Unlike plain UDP links, [WireGuard links](#wireguard-links) allow at most 512 nodes and carry no ordinary multicast. TCP and QUIC links do both.
 
 ## WireGuard links
 
@@ -43,7 +45,7 @@ Limits:
 
 ### WireGuard links without encryption
 
-Set `wireguard_encryption = false` beside `protocol = "wireguard"` on the controller to see the packets in a capture, or to measure what encryption costs. The same packets then travel over the same UDP links, queues and routes, each behind the [28-byte header](/docs/design/dataplane#link-records) and readable.
+Set `wireguard_encryption = false` beside `protocol = "wireguard"` on the controller to see the packets in a capture, or to measure what encryption costs. The same packets then travel over the same links, queues and routes, each behind the [28-byte header](/docs/design/dataplane#link-records) and readable.
 
 **Anyone on the way can read, change and forge these packets.** Use this only for experiments on a trusted network. The controller and every node log a warning when they start. Transfers and split TCP beside the links stay encrypted between neighbors.
 
@@ -96,6 +98,6 @@ The dialer checks the next hop's number. On packet links, both peers also compar
 
 All invited nodes trust each other. An invite does not bind a node to a number. The controller refuses a second registration while the first is connected. A disconnect frees the number without revoking the certificate. Certificates are valid from 1970 to 4096 without renewal. If a credential leaks, replace the signer, distribute a new invite if enabled and restart all nodes.
 
-TCP, UDP, max mode and WireGuard links with `wireguard_encryption = false` have no link encryption or peer authentication. Protect the SOCKS5 ports and PostgreSQL separately.
+TCP, max mode and WireGuard links with `wireguard_encryption = false` have no link encryption or peer authentication. Protect the SOCKS5 ports and PostgreSQL separately.
 
 If a connection fails, check the dataplane logs for the peer address and TLS error. The client makes up to ten attempts for an ordinary link. For split TCP it tries once. A new flow can try again after a failed dial.

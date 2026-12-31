@@ -190,7 +190,7 @@ The [end-to-end tests](/docs/devel/testbed) run each of these in namespace mode.
 
 | Feature | How to use it |
 | --- | --- |
-| TCP, QUIC, UDP and [WireGuard](/docs/config/transport#wireguard-links) links | Set [`protocol`](/docs/config/controller#protocol-settings) in the controller file. |
+| TCP, QUIC and [WireGuard](/docs/config/transport#wireguard-links) links | Set [`protocol`](/docs/config/controller#protocol-settings) in the controller file. |
 | Applications over TUN | On by default. Start the application in the namespace of a node, as with `ping` above. |
 | [Max mode](/docs/design/dataplane#max-mode) | Set `operating_mode = "max"` for the source nodes in the controller file, with TCP links. |
 | [Split TCP](/docs/design/dataplane#split-tcp) | Set `split_tcp = "proxy"` for a node in the controller file, with QUIC or WireGuard links. The SOCKS5 proxy listens on `127.0.0.1:8081` inside that node's namespace. |
