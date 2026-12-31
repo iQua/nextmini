@@ -1,0 +1,11 @@
+{
+  "pages": [
+    "controller",
+    "node",
+    "lossless",
+    "values",
+    "environment",
+    "example-configurations",
+    "python-api"
+  ]
+}

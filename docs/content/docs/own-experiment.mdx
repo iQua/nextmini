@@ -1,0 +1,234 @@
+---
+title: "Your own experiment in five steps"
+description: "Build a network of five nodes from an empty folder: links, a route, a slower link, a flow and its result."
+---
+
+How long does it take to send 50 MB from node 1 to node 4 if the first link carries only 10 MB per second? You could guess: about five seconds. On this page you build the network that answers the question, one step at a time, and try it after each step.
+
+<Figure
+  name="own-experiment"
+  width={745}
+  height={310}
+  alt="A blue route leads from node 1 over node 2 to node 4. The link from node 1 to node 2 carries 10 MB per second. A flow of 50 MB goes from node 1 to node 4."
+>
+  The finished experiment. Nodes 3 and 5 are linked too, but no route leads over them yet.
+</Figure>
+
+You need [Docker and the code](/docs/install#before-you-start), on Linux or macOS. If you did [the first run](/docs/first-run), the programs are already built, and this page takes 10 minutes. All commands run in one terminal.
+
+## Prepare an empty folder
+
+Make a folder beside the other examples. One file is ready to copy: `docker-compose.yml` starts a database, the controller and five containers with one node each. It says nothing about the network between the nodes.
+
+```bash
+cd ~/nextmini/examples
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+```
+
+The other file is yours. The controller reads the whole experiment from it.
+
+## Step 1: nodes and links
+
+Three lines are enough for a network. The first names the container of the database. The others list the links, each as a pair of nodes.
+
+```bash
+cat > controller-config.toml <<'TOML'
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+TOML
+```
+
+Start it. The command returns when all nodes run.
+
+```bash
+docker compose up --build --wait --wait-timeout 90
+```
+
+Nodes 1 and 2 are neighbors now. Can they reach each other?
+
+```bash
+docker compose exec node1 ping -c 3 -w 5 10.0.0.2
+```
+
+```text
+5 packets transmitted, 0 received, 100% packet loss, time 4075ms
+```
+
+No. The log of node 1 says why:
+
+```bash
+docker compose logs node1 | grep "Dropped packet"
+```
+
+Every line has the reason `No route ids available for route key`. The link is there, but nobody told node 1 that it may use it. In Nextmini a packet needs a **route**, the list of nodes that it visits. Even neighbors need one.
+
+## Step 2: a route
+
+Add a route from node 1 over node 2 to node 4. The answers need a way back, so add the reverse route too.
+
+```bash
+cat >> controller-config.toml <<'TOML'
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+TOML
+```
+
+The controller read the first version of the file into its database and keeps what it finds there. So remove the old network with its database, then start again. You use these two commands after every change.
+
+```bash
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+```
+
+```bash
+docker compose exec node1 ping -c 3 -w 15 10.0.0.4
+```
+
+```text
+64 bytes from 10.0.0.4: icmp_seq=1 ttl=64 time=0.302 ms
+64 bytes from 10.0.0.4: icmp_seq=2 ttl=64 time=0.365 ms
+64 bytes from 10.0.0.4: icmp_seq=3 ttl=64 time=0.373 ms
+
+--- 10.0.0.4 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2076ms
+```
+
+Node 1 has no link to node 4, and still it gets an answer. Node 2 passed on the packets in both directions.
+
+How fast is this path? Start an `iperf3` server on node 4 and send to it for five seconds.
+
+```bash
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -t 5
+```
+
+```text
+[ ID] Interval           Transfer     Bitrate         Retr
+[  4]   0.00-5.00   sec  4.93 GBytes  8.47 Gbits/sec  527            sender
+[  4]   0.00-5.00   sec  4.93 GBytes  8.46 Gbits/sec                  receiver
+```
+
+It is as fast as your machine allows, here 8.5 Gbit/s. The links have no limit of their own.
+
+## Step 3: a slower link
+
+Limit the link from node 1 to node 2 to 10 MB per second. The number counts bytes, so this is 80 Mbit/s.
+
+```bash
+cat >> controller-config.toml <<'TOML'
+
+[[link_rates]]
+src_node_id = 1
+dst_node_id = 2
+rate = 10_000_000
+bucket_size = 100_000
+TOML
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+```
+
+`bucket_size` says how many bytes may pass at once after a pause. The limit holds in one direction only: from node 2 to node 1 the link stays fast. Measure again.
+
+```bash
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -t 5
+```
+
+```text
+[ ID] Interval           Transfer     Bitrate         Retr
+[  4]   0.00-5.00   sec  49.6 MBytes  83.2 Mbits/sec   52            sender
+[  4]   0.00-5.13   sec  47.1 MBytes  77.1 Mbits/sec                  receiver
+```
+
+The receiver got 77 Mbit/s. The rest of the 80 went into the headers of the packets.
+
+## Step 4: a flow
+
+`iperf3` runs for a given time. Your question was about a given amount. The controller can create such traffic itself: a **flow** of exactly 50 MB, without any program of yours.
+
+```bash
+cat >> controller-config.toml <<'TOML'
+
+[[flows]]
+src_node_id = 1
+dst_node_id = 4
+flow_spec = { flow_len = { Bytes = 50_000_000 } }
+TOML
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+```
+
+The flow starts as soon as all five nodes are linked. Give it a few seconds.
+
+## Step 5: the result
+
+The nodes report to the controller, and the controller writes everything into the database. Ask for the flow.
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT id, src_node_id, dst_node_id, flow_len_bytes, is_finished,
+          finish_time - start_time AS milliseconds FROM flows;"
+```
+
+```text
+ id | src_node_id | dst_node_id | flow_len_bytes | is_finished | milliseconds
+----+-------------+-------------+----------------+-------------+--------------
+  1 |           1 |           4 |       50000000 | t           |         5181
+(1 row)
+```
+
+There is your answer: 5.2 seconds. If `is_finished` still says `f`, repeat the command after a moment.
+
+What did each link carry? The nodes write that down every five seconds, so wait ten seconds after the start before you ask.
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT local_node_id, remote_node_id, sum(bytes) FROM metrics GROUP BY 1, 2 ORDER BY 1, 2;"
+```
+
+```text
+ local_node_id | remote_node_id |   sum
+---------------+----------------+----------
+             1 |              2 | 51928948
+             2 |              1 |   965336
+             2 |              4 | 51928948
+             4 |              2 |   965336
+(4 rows)
+```
+
+Read it as a story. Node 1 gave node 2 almost 52 MB: the 50 MB of the flow and the headers of its packets. Node 2 gave node 4 exactly the same number, so nothing was lost on the way. In the other direction came the acknowledgements, less than 1 MB.
+
+## Compare your folder
+
+You have written the example `examples/five-nodes` yourself. This command prints a line only if both folders are equal.
+
+```bash
+diff -r . ../five-nodes && echo "The folders are the same."
+```
+
+## Change it
+
+For each of these, edit `controller-config.toml` and use the two commands from step 2 again. Then ask for the flow as in step 5.
+
+- **Go over node 3.** Write `[1, 3, 4]` and `[4, 3, 1]` in place of the two routes. That path has no slow link. The same 50 MB took 0.05 seconds on our laptop.
+- **Encrypt the links.** Put `protocol = "quic"` at the very top of the file. With the route over node 2, the flow took the same 5.2 seconds, because the slow link decides and not the encryption.
+
+## Clean up
+
+Remove the network, then your folder. Keep the folder if you want to go on with it.
+
+```bash
+docker compose down --volumes
+cd ..
+rm -r my-network
+```
+
+Every chapter from here on works with these five nodes. [Chapter 1](/docs/how-it-works) looks inside: what did node 2 do with each of these packets?

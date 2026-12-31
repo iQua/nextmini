@@ -11,7 +11,7 @@
 
 ## Build, Test, and Development Commands
 
-- Use Rust 1.100 or newer and CPython 3.13. See `docs/content/docs/devel/index.md` for setup.
+- Use Rust 1.100 or newer and CPython 3.13. See `docs/content/docs/extend/build-and-test.md` for setup.
 - Use `cargo check --locked -p nextmini` while iterating and `cargo build --locked --workspace` for all five crates.
 - Before pushing, run `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --locked --workspace` and `cargo deny --locked check advisories licenses sources`. Before a pull request that changes code, also run `./testbed/run e2e`, because CI doesn't run the end-to-end tests.
 - On macOS, use `utils/linux-dev.sh` in place of `cargo` to check Linux code in a privileged Docker container. For example, run `utils/linux-dev.sh nextest run --locked -p nextmini`.
@@ -35,7 +35,7 @@
 ## Python Bindings & Tooling
 
 - In `examples/` and `tools/`, create Python environments with `uv venv` and install dependencies with `uv pip install`. Use `uv venv --python 3.13` where `pyproject.toml` pins CPython 3.13.
-- The `python-api/` crate exposes `nextmini_py.Dataplane`, `PacketReceiver`, and frozen buffer helpers. See `docs/content/docs/python-api.md`.
+- The `python-api/` crate exposes `nextmini_py.Dataplane`, `PacketReceiver`, and frozen buffer helpers. See `docs/content/docs/reference/python-api.md`.
 - With CPython 3.13 active, use `uv pip install maturin` and `maturin build --locked --release -m python-api/Cargo.toml`. Install the resulting `abi3-py313` wheel and run `python python-api/tests/smoke.py`. Use `maturin develop --locked --release -m python-api/Cargo.toml` for local iteration.
 - Most automation (`examples/pytorch`, `examples/multicast-*`, `tools/monitor`, routing utilities) dynamically imports the module and expects a valid node config path; keep those hooks intact when extending the scripts.
 - When writing new Python helpers, reuse the buffer adapters in `python-api/src/buffer.rs` and register flows via `Dataplane::register_receiver_*` instead of rolling bespoke socket glue—this keeps behavior aligned with the Rust dataplane.

@@ -1,0 +1,21 @@
+{
+  "pages": [
+    "---Start---",
+    "index",
+    "install",
+    "first-run",
+    "own-experiment",
+    "examples",
+    "---Chapters---",
+    "how-it-works",
+    "network",
+    "links",
+    "traffic",
+    "run",
+    "tailscale",
+    "studies",
+    "performance",
+    "extend",
+    "reference"
+  ]
+}

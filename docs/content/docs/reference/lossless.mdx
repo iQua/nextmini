@@ -1,0 +1,74 @@
+---
+title: "Lossless session configuration"
+description: "Configure block transfers, forward error correction and Cloudcast striping."
+---
+
+Controller flows with `flow_transport = "lossless_unicast"` use one [transfer stream](/docs/extend/node#lossless-transfer-streams) per hop over TCP or QUIC. With WireGuard links, set [`transfer_port`](/docs/links/transport#transfers-and-split-tcp-beside-wireguard) to run transfers over QUIC beside them. Relays can read what they forward, on every kind of link. Each flow has one receiver and one path. On TCP the sender, receiver and relays can each use normal or max mode.
+
+TCP opens a new connection for each transfer, tree and hop. This costs one more round trip than QUIC, and a large transfer also waits while the window of the new connection grows. Use `protocol = "quic"` between distant sites. With a round trip of 50 ms, 10 MB took 1.4 seconds over TCP and 0.2 seconds over QUIC in our test.
+
+These flows use `default_block_size`, `queue_records`, `ready_grace_ms` and `data_bucket`. An explicit `flow_rate` replaces `data_bucket` with a per-flow bucket that starts with 50 milliseconds of credit, or one block where that is more. A block is at most 100 milliseconds of the rate. The other session settings have no effect on controller-managed flows.
+
+Python and the namespace example open one stream per tree and hop for up to 1,024 named receivers. Plain transfers follow the lowest installed tree ID. Lossless transfers require TCP or QUIC links, or WireGuard links with `transfer_port`.
+
+Set these options in the dataplane's `[lossless_runtime_config]` table. Fields that you leave out, or the whole table, use the defaults below.
+
+## Fields
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `default_block_size` | `8500` | Block size in bytes for controller-managed transfers. |
+| `queue_records` | Omitted | Records queued per outgoing transfer stream at a source or relay. By default, each queue holds as many whole wire records as fit in 512 KiB, with a minimum of 2 and a maximum of 64. A record is one FEC symbol or one plain or striped block. For example, a queue holds 64 symbols of 8 KiB each or 2 plain blocks of 256 KiB each. An explicit value from 1 through 256 overrides this count. A full queue makes the producer wait. Without pacing or a rate limit, the writer can take a whole queue in one batch, so the producer runs ahead by at most twice the queue depth plus one record. Larger queues can use more memory and increase the number of extra FEC symbols. |
+| `session_mode` | `"plain"` | How this node sends. `"plain"` sends blocks on one tree. `"fec"` sends RaptorQ symbols on every tree in `fec_default_tree_ids`. `"cloudcast"` stripes plain blocks across those trees. Receivers and relays learn the mode from the sender. |
+| `data_bucket` | Omitted | Optional pacing table with `rate` in bytes per second and `bucket_size` in bytes. |
+| `ready_grace_ms` | `15000` | Maximum time in milliseconds to wait for configured receivers to send `Ready`. |
+| `fec_default_symbols_per_block` | `32` | Number of source symbols per FEC block, from 1 to 56,403. |
+| `fec_default_tree_ids` | `[0]` | Tree IDs for FEC and Cloudcast. Supply 1 to 255 unique IDs from 0 to 255 in ascending order. |
+| `fec_default_tree_weights` | `[]` | Relative weights for Cloudcast, in tree ID order. The runtime uses equal weights if the number of weights differs from the number of trees. |
+| `cloudcast_stripes` | `0` | Number of stripes for the weighted tree assignment. Zero uses the number of trees. |
+| `cloudcast_stripe_tree_ids` | `[]` | Explicit tree ID for each stripe. The runtime keeps IDs in `fec_default_tree_ids` and uses the weighted assignment if none remain. |
+
+## Settings from older versions
+
+A node does not start if this table contains `fec_enabled` or `peer_report_timeout_ms`.
+
+- Replace `fec_enabled = true` with `session_mode = "fec"`, also if the file sets `session_mode = "plain"`. If it sets `"cloudcast"`, keep that and just remove `fec_enabled`.
+- Remove `fec_enabled = false`. If the file also sets `session_mode = "fec"`, change that to `"plain"` to keep sending plain blocks.
+- Remove `peer_report_timeout_ms`. It had no effect.
+
+In older versions, `session_mode = "fec"` without `fec_enabled = true` sent plain blocks. It now sends coded symbols.
+
+## Block size limits
+
+On a transfer stream the block size is 1 byte through 4 MiB. The total is at most 1 TiB and must fit in 4,294,967,295 blocks. Plain and Cloudcast transfers send only the remaining bytes of a short final block.
+
+For a plain transfer on one tree, the sender raises smaller blocks to 256 KiB. When paced, it caps the result at the smaller of the bucket size and 100 ms of data, with a minimum of one byte. A rate-limited hop can send one block in several grants of that size. FEC and Cloudcast keep the requested block size.
+
+FEC divides a block into `fec_default_symbols_per_block` equal symbols, rounding the symbol size up to a whole byte. The sender pads the last symbol and any short final block with zeros. The receiver removes the padding. Each symbol must fit in 65,535 bytes, and a block must have at least as many bytes as source symbols. The sender checks the configured size even if the object is smaller.
+
+## Example
+
+To use FEC on a single tree, set the mode on the sender. This example paces the sender at 50 million bytes per second.
+
+```toml
+[lossless_runtime_config]
+default_block_size = 8500 # Explicit for compatibility with parsers that require this field.
+session_mode = "fec"
+fec_default_symbols_per_block = 32
+fec_default_tree_ids = [0]
+
+[lossless_runtime_config.data_bucket]
+rate = 50_000_000
+bucket_size = 200_000
+```
+
+For a multi-tree example, see [ns-lossless](/docs/run/namespace-lossless).
+
+## Session protocol
+
+1. Each receiver registers a file or buffer and replies `Ready` on its streams. The source names the receivers admitted to each branch before sending group data. A receiver that misses admission waits for the next transfer with the same key.
+2. A complete tree can start immediately. After `ready_grace_ms` the source excludes missing receivers and continues if anyone remains. Plain transfers send blocks in order on one tree.
+3. FEC sends the original symbols in block order. The source rotates among trees that have room and have lost the fewest receivers still reachable on any tree. FEC ignores tree weights.
+4. The source marks the end of each round on every active tree. The first mark prompts a receiver to report missing symbols per block on all its trees. A failed decode requests one more symbol. The sender can send a new repair symbol on any tree reaching a receiver that needs it, even while other replies are pending.
+5. Cloudcast assigns whole blocks to stripes using the configured shares. It sends no repairs. A receiver lost on any required tree fails.
+6. The receiver writes blocks in order and confirms delivery after flushing the sink. The source reports the names of confirmed and missing receivers. A Python sender succeeds only if every requested receiver confirmed.

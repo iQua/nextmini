@@ -1,0 +1,11 @@
+{
+  "pages": [
+    "many-containers",
+    "namespace-mode",
+    "namespace-ring",
+    "namespace-flows",
+    "namespace-lossless",
+    "several-machines",
+    "measure-a-link"
+  ]
+}

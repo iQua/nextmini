@@ -1,0 +1,115 @@
+---
+title: "Install"
+description: "What you need for the first pages, for namespace mode and for Python."
+---
+
+You don't install Nextmini itself. You get its source code, and Docker or Rust builds the two programs. What you need depends on where your nodes will run.
+
+| Your nodes run | You need | Where |
+| --- | --- | --- |
+| in Docker, as on the next two pages | Docker and the code | Linux or macOS |
+| [without containers](/docs/run/namespace-mode), up to thousands on one machine | Docker, the code and Rust | Linux, with `sudo` |
+| inside your [Python program](/docs/reference/python-api) | the code, Rust and Python 3.13 | Linux or macOS |
+
+Begin with Docker. You can come back for the rest.
+
+## Docker and the code [#before-you-start]
+
+Every example page assumes these four steps. You need them only once.
+
+1. **Choose a machine.** Have 30 GB of free disk space. We ran all examples on Debian 13 with 4 arm64 cores and 9 GB of memory. [A first run](/docs/first-run) and [Your own experiment](/docs/own-experiment) were also run on a Mac. For the other examples, use Linux. On a Mac that means a Linux virtual machine.
+
+   On Linux, look at what you have:
+
+   ```bash
+   uname -sm
+   nproc
+   free -h
+   df -h ~
+   ls /dev/net/tun
+   ```
+
+   The last command prints `/dev/net/tun`, the device that gives each node its network interface. If it is missing, run `sudo modprobe tun`.
+
+2. **Install the programs.** Every example needs `git` and Docker with Compose v2: [Docker Engine](https://docs.docker.com/engine/install/) on Linux, or an app such as Docker Desktop or OrbStack on a Mac. A page says so if it also needs [`uv`](https://docs.astral.sh/uv/getting-started/installation/), [Rust](https://rustup.rs) or another program.
+
+   ```bash
+   git --version
+   docker compose version
+   docker run --rm hello-world
+   ```
+
+   The last command prints `Hello from Docker!`. If it reports `permission denied`, add yourself to the `docker` group with `sudo usermod -aG docker "$USER"`, log out and log in again. Members of this group have the rights of root. The scripts of the examples call `docker` without `sudo`.
+
+   On Ubuntu, use Docker's own packages from the link. With the package `docker.io`, the first build of an example can end with `already exists`. The image is there by then, so run the command again.
+
+   On a Mac, check that Docker's virtual machine has the device for the network interfaces. This prints `/dev/net/tun`:
+
+   ```bash
+   docker run --rm --device /dev/net/tun alpine ls /dev/net/tun
+   ```
+
+3. **Get the code** into your home folder.
+
+   ```bash
+   cd ~
+   git clone https://github.com/iQua/nextmini.git
+   cd ~/nextmini
+   git rev-parse HEAD
+   ```
+
+   Write down the commit that the last command prints. To repeat a result later, run `git checkout COMMIT` with it before you build.
+
+4. **Check that nothing else uses the ports.** The next two pages open no ports, so you can skip this step for now. Most other examples need TCP ports 3000 and 5432, so only one can run at a time.
+
+   ```bash
+   docker ps --format "{{.Names}} {{.Ports}}"
+   ss -ltn | grep -E ":(3000|5432|8080) " || echo "The ports are free."
+   ```
+
+   The first command prints nothing if no container is running. If an example is still there, use the cleanup on its page. `sudo ss -ltnp` names the programs that listen.
+
+Now go on with [a first run](/docs/first-run).
+
+## Rust, for nodes without containers
+
+[Namespace mode](/docs/run/namespace-mode) starts the nodes directly on a Linux machine, so the programs are built there. You need [Rust](https://rustup.rs) 1.100 or newer, a C compiler and the OpenSSL headers. On Debian and Ubuntu:
+
+```bash
+sudo apt-get install -y build-essential pkg-config libssl-dev
+```
+
+Then build the controller and the node in the folder `~/nextmini`:
+
+```bash
+cargo build --locked --release -p controller -p nextmini
+```
+
+To change Nextmini and run its tests, you need a few more tools. The [build and test guide](/docs/extend/build-and-test) lists them.
+
+## Python, for nodes in your program
+
+The module `nextmini_py` turns a Python program into a node. It needs CPython 3.13, Rust and [`uv`](https://docs.astral.sh/uv/getting-started/installation/). In the folder `~/nextmini`:
+
+```bash
+uv venv --python 3.13
+source .venv/bin/activate
+uv pip install maturin
+maturin develop --locked --release -m python-api/Cargo.toml
+```
+
+The [Python API](/docs/reference/python-api#build-and-install) also shows how to build a wheel for another machine.
+
+## When a run doesn't start
+
+- `port is already allocated` or `Pool overlaps with other one on this address space`: another example or program is still running. See [step 4](#before-you-start).
+- A node restarts or has no `utun` interface: run `docker compose logs node1` in the folder of the example. Check that `/dev/net/tun` exists.
+
+## Remove everything
+
+Each page cleans up its containers, networks and databases, but keeps the images for the next run. When you are done with all examples, remove the images and Docker's build cache. The second command clears the cache of your other projects too. `docker image ls` shows what is left, such as `postgres`, `hello-world` and `namespace-controller`. Remove them with `docker image rm` if nothing else on your machine needs them.
+
+```bash
+docker image rm $(docker image ls --quiet "nextmini*")
+docker builder prune
+```

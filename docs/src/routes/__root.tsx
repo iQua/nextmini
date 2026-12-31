@@ -22,7 +22,11 @@ export const Route = createRootRoute({
 				title: "Nextmini",
 			},
 		],
-		links: [{ rel: "stylesheet", href: appCss }],
+		links: [
+			{ rel: "stylesheet", href: appCss },
+			// There is no icon. Without this line, every browser asks for one and logs an error.
+			{ rel: "icon", href: "data:," },
+		],
 	}),
 	component: RootComponent,
 });

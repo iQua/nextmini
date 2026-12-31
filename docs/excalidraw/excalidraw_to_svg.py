@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,7 +111,7 @@ def _svg_for_shape(el: dict, *, dx: float, dy: float) -> str | None:
         rx = 0.0
         roundness = el.get("roundness")
         if isinstance(roundness, dict) and roundness.get("type"):
-            rx = 22.0
+            rx = min(14.0, w / 4, h / 4)
         return (
             f'<rect x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" '
             f'rx="{rx:.2f}" fill="{fill}" stroke="{stroke}" stroke-width="{sw:.2f}"{dash}/>'
@@ -127,26 +128,42 @@ def _svg_for_shape(el: dict, *, dx: float, dy: float) -> str | None:
     return None
 
 
+def _head(end: tuple[float, float], before: tuple[float, float], stroke: str, sw: float) -> str:
+    """A slim filled arrow head with its tip at `end`."""
+    dx, dy = end[0] - before[0], end[1] - before[1]
+    length = math.hypot(dx, dy) or 1.0
+    ux, uy = dx / length, dy / length
+    long, half = 9 + 2.5 * sw, 2 + 1.4 * sw
+    bx, by = end[0] - long * ux, end[1] - long * uy
+    return (
+        f'<path d="M {end[0]:.2f} {end[1]:.2f} L {bx - half * uy:.2f} {by + half * ux:.2f} '
+        f'L {bx + half * uy:.2f} {by - half * ux:.2f} Z" fill="{stroke}" stroke="none"/>'
+    )
+
+
 def _svg_for_linear(el: dict, *, dx: float, dy: float) -> str | None:
-    t = el.get("type")
-    if t not in ("line", "arrow"):
+    if el.get("type") not in ("line", "arrow"):
         return None
 
-    pts = _iter_points(el)
+    pts = [(x - dx, y - dy) for x, y in _iter_points(el)]
     if len(pts) < 2:
         return None
 
     stroke = el.get("strokeColor", "#1e1e1e")
     sw = float(el.get("strokeWidth", 2))
-    stroke_style = el.get("strokeStyle", "solid")
-    dash = ' stroke-dasharray="10 7"' if stroke_style == "dashed" else ""
-    marker = ' marker-end="url(#arrow)"' if t == "arrow" else ""
+    dash = ' stroke-dasharray="7 6"' if el.get("strokeStyle", "solid") == "dashed" else ""
 
-    d = f"M {pts[0][0]-dx:.2f} {pts[0][1]-dy:.2f} "
-    for px, py in pts[1:]:
-        d += f"L {px-dx:.2f} {py-dy:.2f} "
+    # The line stops inside the head, so that it doesn't show at the tip.
+    heads, line = "", list(pts)
+    for arrowhead, end, before in (("endArrowhead", -1, -2), ("startArrowhead", 0, 1)):
+        if el.get(arrowhead):
+            (x, y), (px, py) = pts[end], pts[before]
+            heads += _head((x, y), (px, py), stroke, sw)
+            length = math.hypot(x - px, y - py) or 1.0
+            line[end] = (x - 8 * (x - px) / length, y - 8 * (y - py) / length)
 
-    return f'<path d="{d}" fill="none" stroke="{stroke}" stroke-width="{sw:.2f}"{dash}{marker}/>'
+    d = "M " + " L ".join(f"{x:.2f} {y:.2f}" for x, y in line)
+    return f'<path d="{d}" fill="none" stroke="{stroke}" stroke-width="{sw:.2f}"{dash}/>{heads}'
 
 
 def _svg_for_text(el: dict, *, dx: float, dy: float) -> str | None:
@@ -175,7 +192,7 @@ def _svg_for_text(el: dict, *, dx: float, dy: float) -> str | None:
 
     out: list[str] = []
     for idx, line in enumerate(lines):
-        ty = y + fs * (idx + 1) * line_height
+        ty = y + fs * line_height * (idx + 0.5) + fs * 0.35  # letters in the middle of their line
         out.append(
             f'<text x="{tx:.2f}" y="{ty:.2f}" font-size="{fs:.2f}" '
             f'fill="{color}" text-anchor="{anchor}" dominant-baseline="alphabetic">'
@@ -199,36 +216,15 @@ def excalidraw_to_svg(excalidraw_path: Path, svg_path: Path, *, padding: float =
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{bbox.width:.0f}" height="{bbox.height:.0f}" '
         f'viewBox="0 0 {bbox.width:.0f} {bbox.height:.0f}">'
     )
-    parts.append(
-        '<defs>'
-        '<marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" '
-        'markerUnits="strokeWidth">'
-        '<path d="M0,0 L10,5 L0,10 Z" fill="context-stroke"/></marker>'
-        "</defs>"
-    )
-    parts.append('<g font-family="Söhne, Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">')
+    parts.append('<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">')
 
-    # Draw order: shapes -> lines/arrows -> text
+    # In the order of the file, as in Excalidraw: later elements cover earlier ones.
     for el in elements:
         if el.get("isDeleted"):
             continue
-        frag = _svg_for_shape(el, dx=dx, dy=dy)
-        if frag:
-            parts.append(frag)
-
-    for el in elements:
-        if el.get("isDeleted"):
-            continue
-        frag = _svg_for_linear(el, dx=dx, dy=dy)
-        if frag:
-            parts.append(frag)
-
-    for el in elements:
-        if el.get("isDeleted"):
-            continue
-        frag = _svg_for_text(el, dx=dx, dy=dy)
-        if frag:
-            parts.append(frag)
+        for draw in (_svg_for_shape, _svg_for_linear, _svg_for_text):
+            if frag := draw(el, dx=dx, dy=dy):
+                parts.append(frag)
 
     parts.append("</g></svg>")
     svg_path.write_text("\n".join(parts) + "\n", encoding="utf-8")
