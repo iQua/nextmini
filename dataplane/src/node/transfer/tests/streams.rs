@@ -1305,7 +1305,8 @@ async fn a_long_path_carries_more_than_4_mib_before_the_first_report() {
 }
 
 /// Sends two blocks of 4 MiB to one receiver, each tree over a delayed link of its own.
-async fn send_large_blocks(trees: u16, delay: Duration) {
+/// A rate is per link, and the link grants a tenth of it at a time.
+async fn send_large_blocks(trees: u16, delay: Duration, rate: Option<usize>) {
     let opts = Options {
         quic: true,
         ..Default::default()
@@ -1330,7 +1331,13 @@ async fn send_large_blocks(trees: u16, delay: Duration) {
         );
         let mut open = open;
         open.header.path += u32::from(tree);
-        routes.push((open, vec![(peer(2), Link::Quic(dial))]));
+        let mut to = peer(2);
+        to.rate = rate.map(|rate| {
+            let bucket_size = rate;
+            let spec = nextmini_messages::TokenBucketSpec { rate, bucket_size };
+            super::super::Limiter::new(spec).grants
+        });
+        routes.push((open, vec![(to, Link::Quic(dial))]));
         let actor = actor.clone();
         readers.spawn(async move {
             let mut conn = server.accept().await.unwrap();
@@ -1347,20 +1354,33 @@ async fn send_large_blocks(trees: u16, delay: Duration) {
     let data = transfer::source::BlockSource::new(bytes, open.total);
     let send = transfer::striped::send(routes, &[2], opts, data, &stripes, None, never);
     let sent = timeout(20 * SECOND, send).await;
-    let sent = sent.unwrap_or_else(|_| panic!("{trees} trees, {delay:?}: stopped for good"));
+    let sent =
+        sent.unwrap_or_else(|_| panic!("{trees} trees, {delay:?}, {rate:?}: stopped for good"));
     assert_eq!(sent.unwrap(), outcome(&[2], &[]));
     done.await.unwrap().unwrap();
 }
 
+async fn large_blocks_arrive(cases: &[(u16, u64, Option<usize>)]) {
+    let mut sends = JoinSet::new();
+    for &(trees, ms, rate) in cases {
+        sends.spawn(send_large_blocks(trees, Duration::from_millis(ms), rate));
+    }
+    while let Some(sent) = sends.join_next().await {
+        sent.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blocks_larger_than_a_trees_share_cross_long_paths() {
-    let mut cases = JoinSet::new();
-    for (trees, ms) in [(3, 6), (4, 6), (8, 12), (17, 40)] {
-        cases.spawn(send_large_blocks(trees, Duration::from_millis(ms)));
-    }
-    while let Some(case) = cases.join_next().await {
-        case.unwrap();
-    }
+    large_blocks_arrive(&[(3, 6, None), (4, 6, None), (8, 12, None), (17, 40, None)]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_larger_than_a_trees_share_cross_links_with_any_rate() {
+    // With four trees the receiver counts 1 MiB at a time.
+    let rates = [3_000_000, 7_000_000, 10_485_750, 15_000_000].map(Some);
+    large_blocks_arrive(&rates.map(|rate| (4, 0, rate))).await;
+    large_blocks_arrive(&[(3, 12, Some(7_000_000)), (17, 40, Some(7_000_000))]).await;
 }
 
 #[tokio::test]

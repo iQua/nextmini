@@ -105,10 +105,10 @@ impl Hop {
                     Record::write_many(&[names], &mut write).await?;
                     write.flush().await?;
                 }
-                let limit = if opts.quic {
-                    open.flight(write.scale())
+                let (limit, step) = if opts.quic {
+                    (open.flight(write.scale()), open.flight(1) as usize)
                 } else {
-                    u64::MAX
+                    (u64::MAX, usize::MAX)
                 };
                 let owned = !open.striped() && open.block_size as usize >= PLAIN_BLOCK;
                 let mut read = 0;
@@ -138,6 +138,9 @@ impl Hop {
                     loop {
                         let mut n = (size - offset).min(limit as usize);
                         if let Some(rate) = &target.rate {
+                            // A part that crosses a step of the receiver could wait
+                            // for bytes that it has not counted yet.
+                            n = n.min(step - offset % step);
                             let (grant, ready) = oneshot::channel();
                             rate.send((n, grant))
                                 .await
