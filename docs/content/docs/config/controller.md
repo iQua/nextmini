@@ -26,6 +26,11 @@ The optional [tailnet listener](/docs/config/tailnet) runs on a separate port.
 It lets Tailscale clients join and reach one another directly or through
 your own relay. Leave out `[tailnet]` to keep it off.
 
+| Field in `[tailnet]` | Type | Default | Description |
+|-------|------|---------|-------------|
+| `entry` | `usize` | none | Number of the node through which clients [reach all nodes](/docs/config/tailnet#reach-nextmini-nodes). Needs encrypted WireGuard links. Node numbers must then stay in the lower half of the subnet. |
+| `entry_user` | `String` | none | The user whose machines can use the entry. Required with `entry`. Issue a join key for this user before the first start. |
+
 ## Node invites
 
 By default the controller uses plain WebSocket. Anyone who can reach the port can claim a free node number. Use this mode only on a trusted network.

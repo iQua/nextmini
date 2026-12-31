@@ -17,8 +17,8 @@ the same addresses.
 
 ## What does not work
 
-- Tailscale clients cannot reach Nextmini's own nodes, routes or virtual
-  addresses. The two networks share only the controller process and its database.
+- Tailscale clients reach Nextmini's own nodes only through
+  [one entry node](#reach-nextmini-nodes), and only with encrypted WireGuard links.
 - There is no sign-in with an outside account. A new machine needs a join
   key or [approval from the operator](#join-with-a-login-link).
 - A client can use only its own IPv4 and IPv6 addresses. The controller
@@ -28,6 +28,170 @@ the same addresses.
 - A machine cannot renew its key early, and nothing warns its user before
   [the key expires](#let-machine-keys-expire).
 - Client requests for other features receive HTTP 501.
+
+## Reach Nextmini nodes
+
+One Nextmini node, the entry, can let the machines of one user reach every
+node of the network. The machines run the standard Tailscale client and need
+no other settings. This example starts with two empty Debian 13 machines on
+a trusted network and ends with a `ping` from a Tailscale client.
+
+- `192.168.1.10` runs PostgreSQL, the controller, the relay and node 1, the entry.
+- `192.168.1.11` runs node 2. Clients never contact it directly.
+
+Replace both addresses with your own. Without a trusted network, use
+[HTTPS](#configure-the-controller) for the controller and
+[invites](/docs/config/controller#node-invites) for the nodes.
+
+1. On `192.168.1.10`, install the tools and build the programs.
+
+   ```sh
+   sudo apt-get update
+   sudo apt-get install -y build-essential curl git iproute2 iptables openssl postgresql
+   curl -fsSL https://sh.rustup.rs | sh -s -- -y
+   . "$HOME/.cargo/env"
+   git clone https://github.com/iQua/nextmini.git
+   cd nextmini
+   cargo build --release --locked -p controller -p nextmini
+   sudo install target/release/controller target/release/nextmini /usr/local/bin/
+   ```
+
+   For the relay, install [Go](https://go.dev/doc/install) 1.27 or later and
+   build `derper` in the version of your clients.
+
+   ```sh
+   go install tailscale.com/cmd/derper@v1.104.7
+   sudo install "$(go env GOPATH)/bin/derper" /usr/local/bin/
+   ```
+
+2. Create the database.
+
+   ```sh
+   sudo -u postgres psql -c "CREATE USER pgusr PASSWORD 'change-me'"
+   sudo -u postgres createdb -O pgusr nextmini
+   ```
+
+3. Start the relay in a new directory and leave it running. It writes its own
+   certificate there.
+
+   ```sh
+   mkdir ~/tailnet && cd ~/tailnet
+   derper -a 192.168.1.10:8444 -http-port -1 -stun-port 3478 -c derper.json \
+     -hostname 192.168.1.10 -certmode manual -certdir . \
+     -verify-client-url http://192.168.1.10:8443/verify -verify-client-url-fail-open=false
+   ```
+
+4. In a second terminal, write `relays.json` with the pin of that certificate.
+
+   ```sh
+   cd ~/tailnet
+   pin=$(openssl x509 -in 192.168.1.10.crt -outform der | sha256sum | cut -d' ' -f1)
+   cat > relays.json <<END
+   {"Regions": {"999": {"RegionID": 999, "RegionCode": "lab", "RegionName": "Lab", "Nodes": [{
+     "Name": "999a", "RegionID": 999, "HostName": "192.168.1.10", "IPv4": "192.168.1.10",
+     "DERPPort": 8444, "STUNPort": 3478, "CertName": "sha256-raw:$pin"}]}}}
+   END
+   ```
+
+5. Save this as `config.toml` in the same directory.
+
+   ```toml
+   protocol = "wireguard"
+   base_addr = "100.96.0.0"
+
+   [topology]
+   n_nodes = 2
+   edges = [[1, 2]]
+
+   [routing]
+   protocol = "shortest_path"
+
+   [db]
+   host = "127.0.0.1"
+   port = "5432"
+   database = "nextmini"
+   user = "pgusr"
+   password = "change-me"
+
+   [tailnet]
+   listen = "192.168.1.10:8443"
+   server_url = "http://192.168.1.10:8443"
+   key_file = "tailnet.key"
+   relays = "relays.json"
+   entry = 1
+   entry_user = "alice"
+   ```
+
+   The nodes get the addresses `100.96.0.1` and `100.96.0.2`. The Tailscale
+   client shows an address and prints it with `tailscale ip` only if it lies
+   in `100.64.0.0/10`. The default `10.0.0.0` also works, but these places stay
+   empty. The machines' own addresses start at `100.64.0.1`, so use `100.96.0.0`.
+
+6. Issue a join key for `alice`, and then start the controller. The controller
+   refuses to start while nobody has a key for `entry_user`.
+
+   ```sh
+   (umask 077; controller tailnet-key --user alice --expires 1d > alice.join)
+   controller
+   ```
+
+7. In a third terminal, save this as `node1.toml` in `~/tailnet` and start node 1.
+
+   ```toml
+   controller_addr = "ws://192.168.1.10:3000"
+   node_id = 1
+   private_network_addr = "192.168.1.10"
+   private_network_name = "lab"
+   private_network_port = "51820"
+   public_network_port = "51820"
+   enable_local_interface = true
+   ```
+
+   ```sh
+   cd ~/tailnet
+   sudo nextmini --config-path node1.toml
+   ```
+
+8. Copy `/usr/local/bin/nextmini` to the same place on `192.168.1.11`. Save
+   the file above there as `node2.toml` with `node_id = 2` and
+   `private_network_addr = "192.168.1.11"`. Start it.
+
+   ```sh
+   sudo nextmini --config-path node2.toml
+   ```
+
+9. [Install Tailscale](https://tailscale.com/download) on a third machine, copy
+   `alice.join` to it and join. This also signs the machine out of any other tailnet.
+
+   ```sh
+   sudo tailscale up --login-server=http://192.168.1.10:8443 --auth-key=file:alice.join
+   ping -c 3 100.96.0.1
+   ping -c 3 nextmini-2
+   ```
+
+**The entry can read all packets between clients and nodes.** It decrypts them
+and encrypts them again. Nodes behind it see each machine under its own address,
+from `100.96.128.1` on. They can also open connections to it.
+
+- Only machines of `entry_user` see the entry. They cannot reach each other
+  through it, nor other addresses on its network. All ports of all nodes are open to them.
+- `tailscale ping` needs `--icmp`. Without it, the command gets no answer.
+- The names are `nextmini-N` and `nextmini-N.tailnet.internal`. Do not give a
+  machine of the same user such a name.
+- Nodes use the numbers from 1 to 32767. The upper half of the subnet belongs to
+  the machines of all users, 32766 at once. When all are taken, `tailscale up` prints
+  an error until you [remove a machine](#list-and-remove-machines).
+- A removed or expired machine loses access within seconds. If the entry has lost
+  the controller, this happens when it reconnects. Until then, its connections continue.
+- After a restart of the controller, clients lose the entry for a few seconds,
+  until it has reconnected.
+- A node can reach a machine that has not sent anything only if no NAT is
+  between it and the entry. Clients need an IPv4 path to the entry's UDP port.
+  The entry has no relay yet.
+- The controller refuses `entry` together with `policy`, split TCP, TCP or QUIC
+  links, and `wireguard_encryption = false`.
+
+Only Linux clients with version 1.104.7 were tested.
 
 ## Configure the controller
 
@@ -459,5 +623,5 @@ The listener allows 10 seconds through the handshake, 8 KiB of headers,
 64 KiB per request body and 16 simultaneous HTTP/2 streams per connection.
 It pings idle connections every 30 seconds. Failed or cancelled registrations
 and map requests with an unknown or mismatched node key incur a one-second
-delay. A busy registry returns HTTP 503. It omits `Retry-After: 1` during
-login by link so that `tailscale up` keeps trying.
+delay. A busy registry returns HTTP 503. It omits `Retry-After: 1` for
+registrations, with a join key or a link, so that `tailscale up` keeps trying.

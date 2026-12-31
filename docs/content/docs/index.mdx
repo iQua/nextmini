@@ -63,7 +63,7 @@ The controller reads the topology from its configuration file and keeps routes, 
 - **Python.** [`nextmini_py`](/docs/python-api) runs a node inside a Python program for direct sends, multicast groups and lossless sessions.
 - **Many nodes on one host.** On Linux, [namespace mode](/docs/namespace-mode) starts each node in its own network namespace without containers.
 - **Protected control connection.** With [node invites](/docs/config/controller#node-invites), nodes register over TLS 1.3 and only with a valid invite. Without them, use a trusted network.
-- **Tailscale clients.** The controller can also act as a [control server for standard Tailscale clients](/docs/config/tailnet). They reach each other, not Nextmini's own nodes.
+- **Tailscale clients.** The controller can also act as a [control server for standard Tailscale clients](/docs/config/tailnet). They reach each other, and Nextmini's nodes through [one entry node](/docs/config/tailnet#reach-nextmini-nodes).
 
 ### Where to start
 
