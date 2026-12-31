@@ -356,6 +356,37 @@ signal.pause()
         assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
 
 
+def test_cleanup_runs_when_nobody_reads_the_log():
+    # As after Ctrl+C on `nextmini ... 2>&1 | tee log`, which ends tee too.
+    with Lab() as lab:
+        host = lab.host("launcher")
+        with host.bind() as sock:
+            controller = f"localhost:{sock.getsockname()[1]}"
+        before = host.run("ip", "-br", "link")
+        launcher = host.start("launcher", sys.executable, "-c", """
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+launcher = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+while len(pids := [p.read_text() for p in Path().glob("up-*") if p.stat().st_size]) < 3:
+    time.sleep(0.05)
+launcher.stdout.close()
+# The supervisor logs this death, with nowhere to write it.
+os.kill(int(pids[0]), signal.SIGKILL)
+while Path(f"/proc/{int(pids[0])}").exists():
+    time.sleep(0.05)
+launcher.send_signal(signal.SIGINT)
+sys.exit(launcher.wait(timeout=10))
+""", "nextmini", controller, "--n-nodes", "3", "--",
+            "sh", "-c", 'echo $$ > "up-$NEXTMINI_NODE_ID"; exec sleep 60')
+        assert launcher.process.wait(timeout=20) == 0, launcher.logs()
+        assert host.run("ip", "-br", "link") == before
+
+
 def test_wrapper_children_are_stopped():
     with Lab() as lab:
         launcher = start_program(lab, sys.executable, "-c", """

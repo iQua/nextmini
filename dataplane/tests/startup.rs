@@ -85,6 +85,17 @@ async fn node_fails_to_start_when_the_startup_reply_is_not_the_first_message() {
     assert!(log.contains("AddNodeAddress"), "{log}");
 }
 
+/// As after Ctrl+C on `nextmini ... 2>&1 | tee log`.
+#[tokio::test]
+async fn a_log_that_nobody_reads_does_not_end_the_node() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let errors = writer.try_clone().unwrap();
+    let (controller, node) = node("broken-pipe.toml", writer.into(), errors.into()).await;
+    let output = refuse_to_start(controller, node).await;
+    assert_eq!(output.status.code(), Some(1));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_stops_a_node_as_ctrl_c_does() {

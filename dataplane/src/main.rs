@@ -9,12 +9,34 @@ use std::future::Future;
 
 use tokio::runtime;
 use tokio::signal::unix::{SignalKind, signal};
-use tracing::{error, info};
+use tracing::{Level, error, info};
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use node::conductor::Conductor;
 use node::config::LocalConfig;
 #[cfg(target_os = "linux")]
 use node::namespace::manager::NamespaceManager;
+
+/// `tracing_subscriber::fmt::init()`, but silent once nobody reads the log. Its complaint about that
+/// panics if stderr is closed too, as after Ctrl+C on `... 2>&1 | tee log`, and a namespace
+/// supervisor would end before it has cleaned up.
+fn init_logging() {
+    let targets = match std::env::var("RUST_LOG") {
+        Ok(filter) => filter.parse().unwrap_or_else(|error| {
+            eprintln!("Ignoring `RUST_LOG={filter:?}`: {error}");
+            Targets::new()
+        }),
+        Err(_) => Targets::new().with_default(Level::INFO),
+    };
+    tracing_subscriber::fmt()
+        .with_max_level(Level::TRACE)
+        .log_internal_errors(false)
+        .finish()
+        .with(targets)
+        .init();
+}
 
 /// Ends with Ctrl+C or `SIGTERM`, which `docker stop` sends. A container's first process ignores
 /// both unless it listens for them. Listening starts with the call, not with the first poll.
@@ -31,7 +53,7 @@ fn stop_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    tracing_subscriber::fmt::init();
+    init_logging();
 
     let (config, program) = LocalConfig::from_cli();
 
