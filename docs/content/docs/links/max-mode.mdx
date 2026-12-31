@@ -83,7 +83,7 @@ The ping has 0% packet loss, and the flow is finished (`t`):
 
 If it still says `f`, repeat step 6 after a few seconds. The time depends on your machine.
 
-How do you know that node 2 didn't handle the packets? Ask what each node counted:
+How do you know that node 2 didn't handle the packets? The nodes report every five seconds what they have sent. Wait ten seconds, then ask what each node counted:
 
 ```bash
 docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT local_node_id AS from_node, remote_node_id AS to_node, encode(flow_id, 'hex') AS flow, sum(bytes) AS bytes FROM metrics GROUP BY 1, 2, 3 ORDER BY 1, 2;"
