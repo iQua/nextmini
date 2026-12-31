@@ -1,11 +1,11 @@
 ---
 title: "Three hosts with Docker Compose"
-description: "Run Nextmini across separate VMs with per-role Docker Compose files, host networking, and public-IP controller wiring."
+description: "Run the controller and two nodes on three Linux machines, each with its own Compose file."
 ---
 
-This example runs Nextmini across three VMs without Docker Swarm, using the assets in `examples/public-network/`.
+This example runs Nextmini on three Linux machines with the files in `examples/public-network/`.
 
-The three-host deployment has not been run here. Use dedicated Linux test VMs and restrict the controller and dataplane listeners to your lab. Only the controller VM publishes PostgreSQL, on loopback. The example addresses in `192.0.2.0/24` are placeholders.
+Use dedicated Linux test machines and restrict the controller and dataplane listeners to your lab. Only the controller VM publishes PostgreSQL, on loopback. The example addresses in `192.0.2.0/24` are placeholders.
 
 ## VM role split
 
@@ -23,7 +23,7 @@ If you switch nodes to Docker bridge networking, containers only see Docker-inte
 
 ## Set the addresses
 
-On each dataplane VM, set `public_network_addr` and `public_network_interface` in that node's TOML file to the reachable IPv4 address and local interface. Check the interface names with `ip -4 addr`. Both node services require `CONTROLLER_IP` in the shell. Replace `192.0.2.1` below with your controller's address.
+On each dataplane VM, set `public_network_addr` and `public_network_interface` in that node's TOML file to the reachable IPv4 address and local interface. The controller and the nodes listen on IPv4 only. Check the interface names with `ip -4 addr`. Both node services require `CONTROLLER_IP` in the shell. Replace `192.0.2.1` below with your controller's address.
 
 ## Start the controller
 

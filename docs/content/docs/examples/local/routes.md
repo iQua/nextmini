@@ -6,13 +6,14 @@ description: "Shows how to encode topology and route definitions in controller c
 
 The example in `examples/routes` shows how the network topology and routes can be defined in the controller's configuration file.
 
-To build and run this example in the `examples/routes` directory:
+To build and run this example, from the repository root:
 
 ```bash
+cd examples/routes
 docker compose build; docker compose up
 ```
 
-To start, run an `iperf3` server in `node4`:
+Leave it running. In a second terminal in the same directory, run an `iperf3` server in `node4`:
 
 ```bash
 docker compose exec node4 /bin/bash
@@ -22,7 +23,7 @@ docker compose exec node4 /bin/bash
 node4:/var/nextmini# iperf3 -s
 ```
 
-Similarly, run the `iperf3` client in `node1` to connect to `node4`, with its Nextmini IP address `10.0.0.4`:
+In a third terminal, run the `iperf3` client in `node1` to connect to `node4`, with its Nextmini IP address `10.0.0.4`:
 
 ```bash
 docker compose exec node1 /bin/bash
@@ -148,4 +149,11 @@ Example output you can see in the terminal:
        11 |           4 |           2 | [[4, 1], [1, 2]]
        12 |           4 |           3 | [[4, 3]]
 (12 rows)
+```
+
+When finished, remove the project and restore the configuration.
+
+```bash
+docker compose down --volumes
+git checkout controller-config.toml
 ```
