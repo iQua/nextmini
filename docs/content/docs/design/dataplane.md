@@ -66,6 +66,14 @@ Kind `0x0800` carries an IPv4 packet of 20 through 65,535 bytes. The source take
 
 Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first payload byte. Control records and unsupported kinds allow 1 through 65,535 payload bytes. The reader counts and skips unsupported forms and kinds. This includes kind `0x88B5`, which older versions used for lossless packets. A wrong header constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
 
+### WireGuard messages
+
+One task per node, in `dataplane/src/node/network/wireguard/owner.rs`, owns the secret key, all sessions and the sockets. A direct neighbor gets bare WireGuard messages. Any other node gets the same message behind the 28-byte header with kind `0x7A12`. This includes handshakes, so a relay needs paths in both directions.
+
+A relay accepts this kind only from a neighbor's confirmed address and only for an installed unicast path. It lowers the hop limit and leaves the message unchanged. The destination opens the message with the session of the source in the header, and then checks that the inner source address belongs to that node.
+
+The label is zero on handshakes and keepalives. On data it is the first half of a BLAKE2s tag over the flow ID, with a random key that never leaves the source. Packets for a neighbor wait in its queue until its session is ready. Packets for a node behind a relay wait separately, so they cannot block others with the same next hop.
+
 ### Flow openings
 
 Max-mode connections, split TCP streams and lossless transfer streams share a 42-byte prefix in network byte order. Byte 0 is `06`. Bytes 1–28 hold the header above with kind `0x88B6` and a nonzero path. Byte 29 is the form. Bytes 30–37 hold the source and destination IPv4 addresses, followed by the two 16-bit ports in the same order. Upgrade all nodes together. The old 17-byte opening is rejected.

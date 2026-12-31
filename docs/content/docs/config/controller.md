@@ -59,7 +59,7 @@ Set these fields at the top of the controller file, before any TOML table. The c
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `protocol` | `Protocol` | `tcp` | Transport protocol: `tcp`, `udp`, or `quic`. |
+| `protocol` | `Protocol` | `tcp` | Transport protocol: `tcp`, `udp`, `wireguard`, or `quic`. |
 | `flow_transport` | `FlowTransport` | `tcp` | Transport for controller-managed flows: `tcp` or `lossless_unicast`. |
 | `scheduler_type` | `SchedulingDiscipline` | `fifo` | Scheduler discipline: `fifo` or `wrr` (weighted round-robin). |
 
@@ -179,7 +179,7 @@ Set `flow_transport` at the top of the controller file for all configured flows.
 
 With `flow_transport = "tcp"`, each receiving node accepts up to 256 simultaneous user-space TCP flows. The node logs a warning when it reaches the limit and ignores new connection requests until a slot opens. A sender can connect on a retry if a slot opens before it times out.
 
-With `flow_transport = "lossless_unicast"`, use TCP or QUIC links. Max mode requires TCP. On UDP the sender logs an error. The sender reports a finish only after receiver confirmation. A failed flow keeps `is_finished = false` and `finish_time` empty. The sequential flow test in `tools/insert-flow-test/sequential_flows.py` waits at most 60 seconds for each finish and stops before submitting the next flow if the first times out.
+With `flow_transport = "lossless_unicast"`, use TCP or QUIC links. Max mode requires TCP. On UDP the sender logs an error. With WireGuard links the controller refuses to start. The sender reports a finish only after receiver confirmation. A failed flow keeps `is_finished = false` and `finish_time` empty. The sequential flow test in `tools/insert-flow-test/sequential_flows.py` waits at most 60 seconds for each finish and stops before submitting the next flow if the first times out.
 
 ```toml
 [[flows]]

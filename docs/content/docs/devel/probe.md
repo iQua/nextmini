@@ -74,5 +74,5 @@ SELECT * FROM probe_results ORDER BY created_at DESC LIMIT 5;
 
 ## Limitations
 
-- Probes work only on TCP links. With `protocol = "udp"` or `"quic"` in the controller configuration, PostgreSQL refuses the insert into `probe_requests` with an error that says so. The tool prints it after `FAIL:` and exits with status 1.
+- Probes work only on TCP links. With `protocol = "udp"`, `"wireguard"` or `"quic"` in the controller configuration, PostgreSQL refuses the insert into `probe_requests` with an error that says so. The tool prints it after `FAIL:` and exits with status 1.
 - Probing requires an established topology connection between the two dataplane nodes. The connection may have been initiated by either endpoint, so both directions can be measured once the topology is ready.

@@ -13,7 +13,7 @@ import pytest
 from testbed.adapters import Nextmini
 from testbed.lab import until
 
-PROTOCOLS = ("tcp", "max", "udp", "quic", "quic-split")
+PROTOCOLS = ("tcp", "max", "udp", "quic", "quic-split", "wireguard")
 CASES = [(protocol, size) for protocol in PROTOCOLS for size in (2, 3)]
 
 
@@ -161,6 +161,46 @@ def test_quic_relay_mixes_tcp_ping_and_fragmented_udp(split):
         tcp.result()
 
 
+@pytest.mark.parametrize("protocol", ["udp", "wireguard"])
+def test_only_a_wireguard_relay_cannot_read_what_it_forwards(protocol):
+    record = """
+import socket, sys
+wire = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+wire.bind(("eth0", 0))
+out = sys.stdout.buffer
+out.write(b"recording")
+while out.write(wire.recv(65535)):
+    out.flush()
+"""
+    with (
+        Nextmini(protocol, 3) as net,
+        net.hosts[0].bind(net.address(0), socket.SOCK_DGRAM) as src,
+        net.hosts[2].bind(net.address(2), socket.SOCK_DGRAM) as dst,
+    ):
+        relay = net.hosts[1].start("record", "python3", "-c", record)
+        relay.wait_for(lambda: relay.log.read_bytes().startswith(b"recording"), "recorder")
+        dst.settimeout(5)
+        text, end = b"only for node 3".center(1200, b"."), os.urandom(32)
+        src.sendto(text, dst.getsockname())
+        assert dst.recvfrom(2048)[0] == text
+        # This one goes past the nodes and shows that everything before it is recorded.
+        with net.control.bind("192.0.2.254", socket.SOCK_DGRAM) as marker:
+            marker.sendto(end, ("192.0.2.2", 9))
+        relay.wait_for(lambda: end in relay.log.read_bytes(), "end of the recording")
+        assert (text in relay.log.read_bytes()) == (protocol == "udp")
+        mtu = 1280 if protocol == "wireguard" else 1400
+        assert f" mtu {mtu} " in net.hosts[0].run("ip", "link", "show", "nm0")
+
+
+def test_a_wireguard_mtu_above_the_underlay_loses_only_large_packets_and_says_why():
+    with Nextmini("wireguard", extra_node_config="mtu = 3000\n") as net:
+        assert net.hosts[0].ping(net.address(1))
+        with pytest.raises(RuntimeError):
+            net.hosts[0].run("ping", "-c1", "-W1", "-s", "2000", net.address(1))
+        assert "Failed to send a WireGuard message" in net.nodes[0].logs()
+        assert net.hosts[0].ping(net.address(1))
+
+
 @pytest.mark.parametrize(("protocol", "size"), CASES)
 def test_killed_node_rejoins(protocol, size):
     with nextmini(protocol, size) as net:
@@ -237,7 +277,7 @@ def test_controller_restart_restores_registration(restarted_controller):
     until(lambda: net.registered_ids() == expected, "all nodes registered")
 
 
-@pytest.mark.parametrize("protocol", ["tcp", "quic"])
+@pytest.mark.parametrize("protocol", ["tcp", "quic", "wireguard"])
 def test_invited_nodes_rejoin_after_restart_and_reset(protocol):
     with Nextmini(protocol, require_invite=True) as net:
         proof = net.invite.rsplit("-", 1)[1].encode()

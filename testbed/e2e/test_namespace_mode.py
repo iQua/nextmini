@@ -117,7 +117,7 @@ def net():
         yield Namespaces(lab)
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic", "udp", "max", "split"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "udp", "max", "split", "wireguard"])
 def test_two_hops_across_controller_restart(net, mode):
     net.tun(mode)
     for restart in (False, True):
@@ -275,8 +275,9 @@ def test_dead_nodes_are_reported_and_reaped(net, mode, node, sig, reason):
     assert net.host.run("ip", "-br", "link") == before
 
 
-def test_ping_across_sixty_node_quic_ring(net):
-    net.tun("quic", 60)
+@pytest.mark.parametrize("mode", ["quic", "wireguard"])
+def test_ping_across_sixty_node_ring(net, mode):
+    net.tun(mode, 60)
     bridge = f"nm{net.launcher.process.pid:x}-br0"
 
     def bridge_mac():

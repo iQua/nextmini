@@ -30,7 +30,7 @@ def test_udp_refuses_lossless_flows_and_different_weights_warn_once():
         net.query("INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes, flow_weight) "
                   "VALUES (1,2,'bytes',100,1), (1,2,'bytes',100,2), (1,2,'bytes',100,3)")
         src = net.nodes[0]
-        src.wait_for(lambda: src.logs().count("Lossless transfers cannot use UDP") == 3, "three UDP errors")
+        src.wait_for(lambda: src.logs().count("Lossless transfers need TCP or QUIC links") == 3, "three UDP errors")
         assert net.controller.logs().count("Lossless transfers ignore different flow weights") == 1
         assert net.query("SELECT count(*) FROM flows WHERE is_finished OR finish_time IS NOT NULL") == "0"
 
@@ -94,7 +94,7 @@ def exercise_flows(net):
 
 @pytest.mark.parametrize(
     ("protocol", "flow_transport"),
-    [(link, "tcp") for link in ("tcp", "max", "udp", "quic")] + [("tcp", "lossless_unicast")],
+    [(link, "tcp") for link in ("tcp", "max", "udp", "quic", "wireguard")] + [("tcp", "lossless_unicast")],
 )
 def test_controller_restart_under_load(protocol, flow_transport, monkeypatch):
     if flow_transport == "lossless_unicast":

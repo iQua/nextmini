@@ -12,9 +12,41 @@ protocol = "quic"
 scheduler_type = "fifo"
 ```
 
-The link protocol defaults to `tcp`. Use `udp` for datagrams or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
+The link protocol defaults to `tcp`. Use `udp` for datagrams, `wireguard` for [encrypted datagrams](#wireguard-links) or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
 
 [Max mode](/docs/design/dataplane#max-mode) and SOCKS5 for external clients and servers require `tcp`. With `quic`, [split TCP](/docs/design/dataplane#split-tcp) offers a local SOCKS5 proxy for connections to nodes' virtual IPv4 addresses. Enable it with [`split_tcp = "proxy"`](/docs/config/controller#node-specifications). Each hop uses a separate QUIC connection on UDP `max_server_port` for these streams.
+
+## WireGuard links
+
+With `protocol = "wireguard"`, nodes exchange ordinary traffic in encrypted [WireGuard](https://www.wireguard.com/protocol/) messages. The two end nodes of a flow share the encryption keys. This also holds over several hops: a relay forwards messages that it cannot read or change.
+
+```toml
+protocol = "wireguard"
+
+[topology]
+n_nodes = 3
+edges = [[1, 2], [2, 3]]
+```
+
+Each node makes a new X25519 key when it starts and keeps the secret in memory. The controller passes on the public keys. A restarted node replaces its old key on all other nodes. Links and routes stay up while the controller is away.
+
+**Set [`require_invite = true`](/docs/config/controller#node-invites) unless everything runs on one trusted machine.** The keys are only as trustworthy as the controller connection that delivers them. Without invites, anyone who can reach the controller can claim a free node ID, and someone on the path can replace keys.
+
+A relay still sees:
+
+- the numbers of the two end nodes and the path
+- the size, count and timing of messages
+- a random-looking label per flow, which separates flows in its queues but does not tell their addresses or ports
+
+In the `metrics` table, the source reports the exact flow and size of its packets. A relay reports the virtual addresses of the end nodes with both ports zero, and up to 15 bytes of padding per packet. With `wrr`, relays give all flows the same weight.
+
+Limits:
+
+- `topology.n_nodes` is required, at least through the topology itself, and at most 512. All nodes need the same Nextmini release.
+- The MTU defaults to 1,280 bytes. The network below must carry 60 bytes more on a direct link and 88 bytes more behind a relay. Nodes never fragment these messages. If one is too long, the node drops it and logs a warning. You can set `mtu` up to 9,000 on nodes.
+- [Lossless transfers](/docs/config/lossless) are not available yet. The controller refuses `flow_transport = "lossless_unicast"`, and Python transfer calls raise an error. Ordinary multicast, max mode, split TCP, link probes and `channel_backpressure = true` do not work on these links either.
+- A packet that arrives more than 8,000 packets behind the newest one of the same two nodes is lost. Use paths of similar delay between two nodes.
+- After 90 seconds without an answer from a neighbor, a node drops the packets for it and tries again after 30 seconds.
 
 ## Dataplane settings
 

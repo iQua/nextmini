@@ -13,6 +13,7 @@ TUNNELS = {
     "nextmini-tcp": ("no", "nm0"),
     "nextmini-udp": ("no", "nm0"),
     "nextmini-quic": ("yes", "nm0"),
+    "nextmini-wireguard": ("yes", "nm0"),
 }
 ADAPTERS = tuple(TUNNELS)
 
@@ -46,13 +47,13 @@ def table(rows):
             mtu = row["interfaces"][f"src/{device}"]["mtu"] if device else "-"
             mtus[name].add(str(mtu))
 
-    links = ["Adapter        Encrypted  Tunnel MTU"]
+    links = ["Adapter            Encrypted  Tunnel MTU"]
     for name, values in sorted(mtus.items()):
-        links.append(f"{name:<14} {TUNNELS[name][0]:<10} {', '.join(sorted(values))}")
-    network = ["Adapter        Scenario  N  Metric         Median [min..max]"]
-    costs = ["Adapter        Scenario  N  Process          CPU s/GB                   RSS MiB"]
+        links.append(f"{name:<18} {TUNNELS[name][0]:<10} {', '.join(sorted(values))}")
+    network = ["Adapter            Scenario  N  Metric         Median [min..max]"]
+    costs = ["Adapter            Scenario  N  Process          CPU s/GB                   RSS MiB"]
     for (name, scenario), trials in sorted(groups.items()):
-        prefix = f"{name:<14} {scenario:<8} {len(trials):>2}"
+        prefix = f"{name:<18} {scenario:<8} {len(trials):>2}"
         for metric in trials[0]["metrics"]:
             values = [t["metrics"][metric] for t in trials]
             network.append(f"{prefix}  {metric:<14} {_summary(values)}")

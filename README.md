@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/iQua/nextmini/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/iQua/nextmini/actions/workflows/ci.yml)
 
-Nextmini is a network emulator for experiments with real applications. A Rust controller distributes routes and collects results in PostgreSQL. Dataplane nodes give applications a virtual IP interface and carry traffic between nodes over TCP, UDP or QUIC. You can change the topology, routing and scheduling, or drive the dataplane from [Python](docs/content/docs/python-api.md).
+Nextmini is a network emulator for experiments with real applications. A Rust controller distributes routes and collects results in PostgreSQL. Dataplane nodes give applications a virtual IP interface and carry traffic between nodes over TCP, UDP, WireGuard or QUIC. You can change the topology, routing and scheduling, or drive the dataplane from [Python](docs/content/docs/python-api.md).
 
 ## Quick start
 
