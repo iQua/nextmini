@@ -61,7 +61,7 @@ The controller reads the topology from its configuration file and keeps routes, 
 - **Controller-managed flows.** The controller can start flows of a given size or duration and pace them in bytes per second. The default is user-space TCP, using the Netstack3 state machine from Fuchsia. A `lossless_unicast` flow uses its own TCP or QUIC stream on each hop. Both report completion only after the receiver has confirmed the data.
 - **Multicast.** One source sends to several receivers over one or more [explicit trees](/docs/design/multicast-groups). Lossless sessions can add RaptorQ forward error correction.
 - **Python.** [`nextmini_py`](/docs/python-api) runs a node inside a Python program for direct sends, multicast groups and lossless sessions.
-- **Many nodes on one host.** On Linux, [namespace mode](/docs/examples/networking/namespace) starts each node in its own network namespace without containers.
+- **Many nodes on one host.** On Linux, [namespace mode](/docs/namespace-mode) starts each node in its own network namespace without containers.
 - **Protected control connection.** With [node invites](/docs/config/controller#node-invites), nodes register over TLS 1.3 and only with a valid invite. Without them, use a trusted network.
 - **Tailscale clients.** The controller can also act as a [control server for standard Tailscale clients](/docs/config/tailnet). They reach each other, not Nextmini's own nodes.
 
