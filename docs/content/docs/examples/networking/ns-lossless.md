@@ -159,7 +159,7 @@ The runner signals the processes it started on exit. The namespace manager remov
 sudo ./examples/ns-lossless/cleanup.sh --config examples/ns-lossless/artifacts/plain-1r/dataplane-config.toml
 ```
 
-The database container keeps running for the next case. When you are done with it, remove the container and its data. The results stay in `examples/ns-lossless/artifacts` until you delete them.
+The database container keeps running for the next case. When you are done with it, remove the container and its data. The results stay in `examples/ns-lossless/artifacts` and belong to root, so delete them with `sudo rm -r`.
 
 ```bash
 docker rm --force --volumes nextmini-database
