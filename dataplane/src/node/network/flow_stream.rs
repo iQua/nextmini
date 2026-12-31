@@ -60,7 +60,10 @@ pub(crate) fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits
         .with_max_send_buffer_size(window)?
         .with_bidirectional_local_data_window(window.into())?
         .with_bidirectional_remote_data_window(window.into())?
-        .with_data_window(u64::from(window) * credit(credit(local.max(remote))))?
+        // s2n accepts no more than 4 GiB for a connection.
+        .with_data_window(
+            (u64::from(window) * credit(credit(local.max(remote)))).min(u32::MAX.into()),
+        )?
         // The first ping after a packet can restart the 30 s idle timer once.
         // Waiting the default 22.5 s to ping can hide a dead relay for 52.5 s.
         .with_max_keep_alive_period(Duration::from_secs(3))?
@@ -71,6 +74,8 @@ pub(crate) fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits
 pub struct FlowLink {
     connection: connection::Handle,
     home: Home,
+    /// How long the handshake took: one round trip and the work on both nodes.
+    pub(crate) round_trip: Duration,
 }
 
 pub(crate) fn dial(
@@ -99,20 +104,24 @@ pub(crate) fn dial_with(
                 let addr = address.parse::<SocketAddr>()?;
                 let limits = limits(window, count, 0)?;
                 let client = quic::client(Some(home.clone()), limits, identity.as_deref())?;
+                let start = Instant::now();
                 let mut conn = quic::dial(&client, addr, peer).await?;
+                let round_trip = start.elapsed();
+                debug!(peer, %address, ?round_trip, "Connected to a flow peer");
                 conn.keep_alive(true)?;
-                StartResult::Ok(conn)
+                StartResult::Ok((conn, round_trip))
             };
-            let mut conn = tokio::select! {
+            let (mut conn, round_trip) = tokio::select! {
                 _ = publish.closed() => return,
                 result = connect => match result {
-                    Ok(conn) => conn,
+                    Ok(dialed) => dialed,
                     Err(error) => return warn!(peer, %address, %error, "Failed to dial a flow peer"),
                 }
             };
             let _ = publish.send(Some(FlowLink {
                 connection: conn.handle(),
                 home,
+                round_trip,
             }));
             // Only the client opens streams. Accept therefore wakes on connection loss.
             tokio::select! {
