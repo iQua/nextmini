@@ -3,6 +3,7 @@
     "controller",
     "node",
     "lossless",
+    "namespace",
     "values",
     "environment",
     "example-configurations",

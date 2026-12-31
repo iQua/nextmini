@@ -21,10 +21,12 @@ Prepare your machine once with [Install](/docs/install#before-you-start). If you
 | [A file to two receivers](/docs/traffic/multicast-file) | 1 GB over two trees at once | Docker | 5 minutes |
 | [PyTorch training](/docs/traffic/pytorch) | four nodes train a model, with a view of the traffic | Docker | 10 minutes |
 | [100 nodes](/docs/run/many-containers) | one container for each node | Docker | 3 minutes |
+| [Five nodes without containers](/docs/run/namespace-mode) | the same five nodes as processes on one machine | Linux with `sudo` | 5 minutes |
 | [A ring of namespace nodes](/docs/run/namespace-ring) | 8 to 10,000 nodes without containers | Linux with `sudo` | 7 seconds for 200 nodes, 39 for 1,000 |
 | [Many flows](/docs/run/namespace-flows) | 180 flows between 136 nodes | Linux with `sudo` | 1 minute |
 | [Lossless transfers](/docs/run/namespace-lossless) | up to 100 receivers and 10 trees, with checksums | Linux with `sudo` | seconds for one case, 10 minutes for all |
 | [Three machines](/docs/run/several-machines) | the same network over a real one | three Linux machines | a few minutes |
+| [Compare topologies](/docs/studies/compare-topologies) | five nodes as a ring, as a mesh and in between, with the same traffic | Docker | 5 minutes |
 | [Trees from a linear program](/docs/studies/tree-program) | measure links, compute the best tree, use it | Docker | 2 minutes |
 | [Spring](/docs/studies/spring) | plan several trees, compare four methods, repeat a paper | Docker | 2 minutes for the demo |
 

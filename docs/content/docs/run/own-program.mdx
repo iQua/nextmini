@@ -1,0 +1,157 @@
+---
+title: "Your own program in each namespace"
+description: "Start one copy of a program for each node, beside the node or in its place."
+---
+
+You have written a program that should run on every node: a server on node 4, a client on node 1, and perhaps something that only listens on the others. Five terminals would do. But what if there are 100 nodes?
+
+Give the program to the command that starts the nodes. Then [namespace mode](/docs/run/namespace-mode) starts one copy of it in each namespace and tells each copy which node it is. There are two ways to use this:
+
+| | Beside the node | In place of the node |
+| --- | --- | --- |
+| Your program | uses ordinary sockets, like `ping` or a web server | is a Python program that creates the node itself |
+| It reaches the network | through `utun` | through the [Python API](/docs/reference/python-api) |
+| You change it for Nextmini | not at all | yes |
+
+## Prepare
+
+These steps are the same for both ways. They continue from the [first run](/docs/run/namespace-mode#first-run), which builds the programs and writes the folder `~/ns` with the five nodes.
+
+1. In terminal 1, start the database if it isn't running, then the controller.
+
+   ```bash
+   cd ~/nextmini
+   ./utils/start-database.sh
+   cd ~/ns
+   ~/nextmini/target/release/controller --reset-db
+   ```
+
+2. Leave it running. All other commands run in terminal 2.
+
+   ```bash
+   cd ~/nextmini
+   ```
+
+Between two of the runs below, stop the controller with `Ctrl+C` and start it again with its last line. The new run then begins with an empty database.
+
+## Run your own program
+
+Begin with the smallest program that shows what happens. Everything after `--` is the program and its arguments. `RUST_LOG=warn` keeps the messages about the start off the screen.
+
+```bash
+sudo RUST_LOG=warn ./target/release/nextmini --config-path ~/ns/nodes.toml -- \
+  sh -c 'echo "node $NEXTMINI_NODE_ID uses $NEXTMINI_CONFIG"'
+```
+
+```text
+node 1 uses /tmp/nextmini-ieMgNBuceSqn/1.toml
+node 2 uses /tmp/nextmini-ieMgNBuceSqn/2.toml
+node 3 uses /tmp/nextmini-ieMgNBuceSqn/3.toml
+node 4 uses /tmp/nextmini-ieMgNBuceSqn/4.toml
+node 5 uses /tmp/nextmini-ieMgNBuceSqn/5.toml
+```
+
+There were five namespaces with a network, but no Nextmini node in any of them. With `--`, the command only prepares the place. Your program decides what runs there. For this, it gets two variables:
+
+| Variable | Value |
+| --- | --- |
+| `NEXTMINI_NODE_ID` | The number of the node |
+| `NEXTMINI_CONFIG` | The path of a node file for this node alone |
+
+The node file holds your settings with `n_nodes = 1` and the number, the addresses and the controller address of this node. It is readable only by its owner and lies in a private folder in the temporary directory, which the supervisor removes at the end. Each copy also inherits the environment and the working directory.
+
+## Next to a node, through TUN
+
+A program with ordinary sockets needs the interface `utun`, and this interface belongs to a node. So let a small script start the node first and then your program.
+
+Here node 4 runs an `iperf3` server, and node 1 sends to it for five seconds. If `iperf3` is missing, install it with `sudo apt-get install -y iperf3`.
+
+```bash
+cat > ~/ns/run.sh <<'SH'
+#!/bin/sh
+./target/release/nextmini --config-path "$NEXTMINI_CONFIG" &
+case "$NEXTMINI_NODE_ID" in
+  4) iperf3 -s -1 ;;
+  1) until ping -c 1 -W 1 10.0.0.4 >/dev/null; do sleep 1; done
+     iperf3 -c 10.0.0.4 -t 5 ;;
+esac
+wait
+SH
+sudo RUST_LOG=warn ./target/release/nextmini --config-path ~/ns/nodes.toml -- sh ~/ns/run.sh
+```
+
+Both programs write to the same terminal, so their lines are mixed. At the end, you see the result of node 1:
+
+```text
+[ ID] Interval           Transfer     Bitrate         Retr
+[  5]   0.00-5.00   sec  22.9 MBytes  38.4 Mbits/sec   58            sender
+[  5]   0.00-5.03   sec  21.4 MBytes  35.7 Mbits/sec                  receiver
+```
+
+Why only 36 Mbit/s, when the link carries 80? Because it isn't alone. The flow of 50 MB in the description starts at the same moment and takes the same link, so each gets about half.
+
+The script waits with `ping` until the path is there, because an ordinary program doesn't get the signal of the controller.
+
+The nodes go on until you press `Ctrl+C`. You can also start the nodes without a program and go into a namespace later, with the function `node` from the [first run](/docs/run/namespace-mode#first-run).
+
+## In place of the built-in node
+
+A Python program can be the node. It gets packets from the network without an interface and without sockets.
+
+### Python
+
+`NEXTMINI_CONFIG` is all that such a program needs.
+
+```bash
+cat > ~/ns/worker.py <<'PY'
+import os
+import nextmini_py
+
+dp = nextmini_py.Dataplane(os.environ["NEXTMINI_CONFIG"])
+if dp.wait_for_topology_ready(timeout_ms=30_000):
+    print(f"Node {dp.node_id} is ready")
+PY
+```
+
+[Build the module](/docs/install#python-for-nodes-in-your-program) in a virtual environment first. Name its Python by path, because `sudo` doesn't keep your `PATH`.
+
+```bash
+sudo RUST_LOG=warn ./target/release/nextmini --config-path ~/ns/nodes.toml -- .venv/bin/python ~/ns/worker.py
+```
+
+```text
+Node 2 is ready
+Node 3 is ready
+Node 4 is ready
+Node 5 is ready
+Node 1 is ready
+```
+
+The nodes don't finish in the order of their numbers, because each one is a process of its own. A warning about a dropped packet can follow. It belongs to the flow of 50 MB, which begins just when the programs end.
+
+A Python node has no TUN interface. Send and receive with the [Python API](/docs/reference/python-api).
+
+## When does the run end?
+
+A built-in node runs until you stop it. A program may be finished earlier.
+
+- When all programs have ended, the command ends too. It returns zero if all of them returned zero.
+- If one fails, the supervisor logs it, and the others continue. At the end, the command returns an error.
+- When a program ends, the supervisor also stops the processes that it left behind in its process group. A server that a script has put into the background doesn't survive its script.
+
+Before `--`, the command line takes only the controller address, `--config-path`, `--n-nodes`, `--node-id-offset` and the three `auto_*` options. Put all other settings in the node file.
+
+## Clean up
+
+Press `Ctrl+C` in terminal 1 to stop the controller. Then remove the database and the folder:
+
+```bash
+docker rm --force --volumes nextmini-database
+rm -r ~/ns
+```
+
+## What to remember
+
+- Everything after `--` runs once in each namespace, and `NEXTMINI_NODE_ID` tells each copy who it is.
+- Ordinary programs need a node beside them. A Python program with `NEXTMINI_CONFIG` is the node itself.
+- Your programs run as root and see the files of the machine. Run only programs that you trust.

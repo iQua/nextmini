@@ -1,9 +1,13 @@
 ---
-title: "Three hosts with Docker Compose"
-description: "Run the controller and two nodes on three Linux machines, each with its own Compose file."
+title: "Several machines"
+description: "The controller and two nodes on three Linux machines, with a real network between them."
 ---
 
-The controller and two nodes run on three Linux machines. The nodes connect over the network between these machines.
+Until now, everything ran on one machine, and between two nodes there was nothing but its memory. How does the network behave when there is a real cable in between, or half a continent?
+
+Start one node on each machine. The description of the network stays as it is. What is new are the addresses: each node must tell the others under which address they can reach it from outside.
+
+On this page, there are three machines. One runs the controller with its database, and the other two run one node each. For the five nodes, you would take five machines for the nodes and repeat the same steps.
 
 ## What you need
 
@@ -20,6 +24,12 @@ Run `ip -4 addr` on each machine and write down its address and the name of its 
 | Controller machine | `192.0.2.1` | controller and PostgreSQL |
 | Node 1 | `192.0.2.2` | node 1 |
 | Node 2 | `192.0.2.3` | node 2 |
+
+## Why the nodes use the host's network
+
+In the earlier examples, each container had an address of Docker's network, such as `172.16.8.4`. The other machine can't reach this address, because it exists only inside the first one. So here both nodes run with `network_mode: host`. They see the machine's real interface and use the address that you write into `node1-config.toml` and `node2-config.toml`.
+
+Each file also has its own `private_network_name`. Two nodes with the same name believe that they share a private network, and use their private addresses. With different names, they use the public ones.
 
 ## Run it
 
@@ -136,53 +146,8 @@ docker volume ls
 
 No volume named `public-network_state` is left. Clean up like this before you repeat the example.
 
-## Let only invited nodes join
+## What to remember
 
-With an [invite](/docs/reference/controller#node-invites), the controller refuses other nodes, and each node talks to it over TLS. Begin after a cleanup.
-
-1. On the controller machine, require invites and start the controller.
-
-   ```bash
-   sed -i '1i require_invite = true' controller-config.toml
-   docker compose -f controller-docker-compose.yml up -d
-   docker compose -f controller-docker-compose.yml logs -f controller
-   ```
-
-   Wait until it shows `The controller is now listening on port 3000`. Press `Ctrl+C` to leave the log.
-
-2. Print the invite. Anyone who has this line can join, so do this in a private terminal and send the line privately.
-
-   ```bash
-   docker compose -f controller-docker-compose.yml exec -T controller /var/nextmini/controller invite
-   ```
-
-3. On node 1, put the line in place of `INVITE`, set the address and start the node. Keep this file private and out of Git.
-
-   ```bash
-   sed -i '1i invite = "INVITE"' node1-config.toml
-   sed -i 's/^public_network_addr = .*/public_network_addr = "192.0.2.2"/' node1-config.toml
-   docker compose -f node1-docker-compose.yml up -d
-   ```
-
-4. On node 2, do the same.
-
-   ```bash
-   sed -i '1i invite = "INVITE"' node2-config.toml
-   sed -i 's/^public_network_addr = .*/public_network_addr = "192.0.2.3"/' node2-config.toml
-   docker compose -f node2-docker-compose.yml up -d
-   docker compose -f node2-docker-compose.yml logs -f node2
-   ```
-
-   Wait until it shows `Controller signaled that all nodes are connected`. Press `Ctrl+C` to leave the log.
-
-5. On node 1, ping node 2 again.
-
-   ```bash
-   docker compose -f node1-docker-compose.yml exec node1 ping -I utun -c 3 10.0.0.2
-   ```
-
-6. Clean up as above. On the controller machine, also restore its configuration with `git checkout -- controller-config.toml`. Without `--volumes` the controller keeps its key, `signer.pem`, and your invites stay valid for the next start.
-
-## Why the nodes use the host's network
-
-Both nodes run with `network_mode: host`, so that they can use the machine's real interface and address from `node1-config.toml` and `node2-config.toml`. In a Docker bridge network they would only see addresses that the other machine can't reach.
+- Each node needs an address that the others can reach, and an open port 8080. The controller needs port 3000.
+- The nodes stop first, the controller last.
+- The links here are not encrypted, and anybody who reaches the controller can join. The [next page](/docs/run/invites) changes the second, and [other links](/docs/how-it-works/links) the first.

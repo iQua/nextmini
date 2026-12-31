@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="120" viewBox="0 0 800 120">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="6.00" width="132.00" height="56.00" rx="14.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="72.00" y="40.30" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Registered?</text>
+<text x="72.00" y="89.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">table nodes</text>
+<rect x="170.00" y="6.00" width="132.00" height="56.00" rx="14.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="236.00" y="40.30" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Linked?</text>
+<text x="236.00" y="89.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">topology-ready</text>
+<text x="236.00" y="109.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">in the log</text>
+<path d="M 142.00 34.00 L 157.00 34.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 165.00 34.00 L 151.00 38.80 L 151.00 29.20 Z" fill="#1e1e1e" stroke="none"/>
+<rect x="334.00" y="6.00" width="132.00" height="56.00" rx="14.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="400.00" y="40.30" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">A route?</text>
+<text x="400.00" y="89.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">table routes,</text>
+<text x="400.00" y="109.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">both directions</text>
+<path d="M 306.00 34.00 L 321.00 34.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 329.00 34.00 L 315.00 38.80 L 315.00 29.20 Z" fill="#1e1e1e" stroke="none"/>
+<rect x="498.00" y="6.00" width="132.00" height="56.00" rx="14.00" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<text x="564.00" y="40.30" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Sent?</text>
+<text x="564.00" y="89.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">table metrics,</text>
+<text x="564.00" y="109.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">link by link</text>
+<path d="M 470.00 34.00 L 485.00 34.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 493.00 34.00 L 479.00 38.80 L 479.00 29.20 Z" fill="#1e1e1e" stroke="none"/>
+<rect x="662.00" y="6.00" width="132.00" height="56.00" rx="14.00" fill="#ffe8cc" stroke="#d9880f" stroke-width="2.00"/>
+<text x="728.00" y="40.30" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Lost?</text>
+<text x="728.00" y="89.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">“dropped” in</text>
+<text x="728.00" y="109.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">the node logs</text>
+<path d="M 634.00 34.00 L 649.00 34.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 657.00 34.00 L 643.00 38.80 L 643.00 29.20 Z" fill="#1e1e1e" stroke="none"/>
+</g></svg>

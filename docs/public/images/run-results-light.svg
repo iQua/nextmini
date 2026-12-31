@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="772" height="338" viewBox="0 0 772 338">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="336.00" y="6.00" width="130.00" height="296.00" rx="14.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="401.00" y="160.30" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Controller</text>
+<rect x="6.00" y="16.00" width="110.00" height="48.00" rx="12.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="61.00" y="45.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Node 1</text>
+<path d="M 120.00 40.00 L 323.00 40.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 331.00 40.00 L 317.00 44.80 L 317.00 35.20 Z" fill="#1e1e1e" stroke="none"/>
+<text x="225.00" y="31.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">I am here</text>
+<rect x="536.00" y="16.00" width="230.00" height="48.00" rx="12.00" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<text x="651.00" y="35.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">nodes</text>
+<text x="651.00" y="55.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">who has joined</text>
+<path d="M 470.00 40.00 L 523.00 40.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 531.00 40.00 L 517.00 44.80 L 517.00 35.20 Z" fill="#1e1e1e" stroke="none"/>
+<rect x="6.00" y="90.00" width="110.00" height="48.00" rx="12.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="61.00" y="119.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Node 1</text>
+<path d="M 120.00 114.00 L 323.00 114.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 331.00 114.00 L 317.00 118.80 L 317.00 109.20 Z" fill="#1e1e1e" stroke="none"/>
+<text x="225.00" y="105.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">flow 1 begins</text>
+<rect x="536.00" y="90.00" width="230.00" height="122.00" rx="14.00" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<text x="651.00" y="146.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">flows</text>
+<text x="651.00" y="166.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">start, end and size</text>
+<path d="M 470.00 151.00 L 523.00 151.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 531.00 151.00 L 517.00 155.80 L 517.00 146.20 Z" fill="#1e1e1e" stroke="none"/>
+<rect x="6.00" y="164.00" width="110.00" height="48.00" rx="12.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="61.00" y="193.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Node 1</text>
+<path d="M 120.00 188.00 L 323.00 188.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 331.00 188.00 L 317.00 192.80 L 317.00 183.20 Z" fill="#1e1e1e" stroke="none"/>
+<text x="225.00" y="179.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">flow 1 is complete</text>
+<rect x="6.00" y="246.00" width="110.00" height="48.00" rx="12.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="61.00" y="275.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Each node</text>
+<path d="M 120.00 270.00 L 323.00 270.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 331.00 270.00 L 317.00 274.80 L 317.00 265.20 Z" fill="#1e1e1e" stroke="none"/>
+<text x="225.00" y="243.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">bytes to each neighbor,</text>
+<text x="225.00" y="263.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">every 5 seconds</text>
+<rect x="536.00" y="246.00" width="230.00" height="48.00" rx="12.00" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<text x="651.00" y="265.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">metrics</text>
+<text x="651.00" y="285.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">how much, over which link</text>
+<path d="M 470.00 270.00 L 523.00 270.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 531.00 270.00 L 517.00 274.80 L 517.00 265.20 Z" fill="#1e1e1e" stroke="none"/>
+<text x="651.00" y="327.60" font-size="16.00" fill="#7b5cc4" text-anchor="middle" dominant-baseline="alphabetic">tables in the database</text>
+</g></svg>

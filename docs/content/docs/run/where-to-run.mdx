@@ -1,0 +1,52 @@
+---
+title: "Choose where to run"
+description: "Docker, namespace mode or several machines: what each place needs, and what it can't show."
+---
+
+The five nodes run in Docker on your laptop. Now you want 1,000 nodes. Or you want to know what happens when two nodes are really 100 kilometers apart. Does your experiment have to change?
+
+Its description doesn't. The topology, the routes, the link rates and the flows stay as they are. What changes is how the nodes start, and there are three ways.
+
+<Figure
+  name="run-places"
+  width={798}
+  height={312}
+  alt="On the left, one machine with five containers, one for each node. In the middle, one Linux machine with many small nodes. On the right, three machines with one node each, linked by a real network."
+>
+  Look at what lies between the nodes. On the left and in the middle, it is only the memory of one machine.
+</Figure>
+
+## The three places
+
+| | Docker | Namespace mode | Several machines |
+| --- | --- | --- | --- |
+| You need | Docker, on Linux or macOS | one Linux machine and root | several Linux machines with Docker |
+| Each node has its own | network, hostname, files and processes | network and hostname | machine |
+| You start | one Compose file with a service for each node | one command with one file for all nodes | one node on each machine |
+| The largest run in this book | [100 nodes](/docs/run/many-containers) | [10,000 nodes](/docs/run/namespace-ring#measured-startup-time-and-memory) | [two nodes and a controller](/docs/run/several-machines) |
+| Good for | trying something out, handing it to others | large networks, many programs | real distances and real loss |
+
+The controller and its database run in Docker in most examples, also when the nodes don't. They need no special place, only an address that all nodes can reach.
+
+## What one machine can't show
+
+On one machine, there is no real network between the nodes. Two things follow from this.
+
+**A link is as fast as the machine, unless you say otherwise.** It has no delay and no limit of its own. For a limit, set a [link rate](/docs/reference/controller#link-rate-configuration). A delay needs a tool of Linux, [`tc`](/docs/run/namespace-mode#add-a-delay-or-a-rate-limit).
+
+**All nodes share the processors.** Say that your machine can move 10 Gbit/s from node to node. With one flow over one link, you see 10. With a flow that crosses four links, the same processors do the work four times, and you see less, although no link is slower. When the processors are busy, throughput and delay depend on the number of nodes and not only on your settings.
+
+So limit the links well below what your machine can do. Then the links decide the result and not the machine, and you can repeat it on another one. That is why the examples of this book use links of 10 MB per second.
+
+## Which one to take
+
+1. **Begin with Docker.** Every example up to 100 nodes runs there, and you can hand the folder to somebody else.
+2. **Change to namespace mode** when the containers get too many or too slow to start, or when you want a program of your own in each node without building an image for it.
+3. **Use several machines** when the question is about the real network: distance, loss, other people's traffic, or more processors than one machine has.
+
+You can also combine the last two in time: find your settings on one machine, then run the same description on several.
+
+## What to remember
+
+- The description of the network says nothing about the place. The same file works in all three.
+- On one machine, the processors are shared. Give the links a rate, so that the links decide and not the machine.

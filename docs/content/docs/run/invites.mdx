@@ -1,0 +1,111 @@
+---
+title: "Let only invited nodes join"
+description: "One secret line for all nodes. Without it, the controller refuses them."
+---
+
+Your controller listens on port 3000 of a machine that others can reach too. Somebody starts a node with the number 2 before you do. What happens?
+
+It joins. By default, the controller accepts every free number from everybody. The stranger's node gets the routes and the addresses of the others, and the packets for node 2 go to it. On a network that you share, this must not be possible.
+
+An **invite** prevents it. It is one line of text that the controller prints. A node that has it can join. A node without it is refused.
+
+<Figure
+  name="run-invite"
+  width={598}
+  height={364}
+  alt="Nodes 1 and 2 have encrypted connections to the controller, with the invite. A third node without an invite is refused. The link between nodes 1 and 2 is separate and protected only with QUIC or WireGuard."
+>
+  The invite protects the two blue connections. The gray link between the nodes needs a protection of its own.
+</Figure>
+
+## What the line does
+
+It works in both directions. The first part of the line lets the node recognize the controller, so that nobody can pretend to be it. The second part proves to the controller that the node belongs to you. The connection is encrypted before this proof is sent.
+
+Three things are important to know before you use it:
+
+- **All nodes have the same line.** It says that a node is invited, not which one it is. Every invited node can take every free number, and all of them trust each other.
+- **It never expires.** It stays valid when the controller restarts, and also after `--reset-db`. To make it invalid, you need a [new key and new lines for all nodes](/docs/reference/controller#node-invites).
+- **It doesn't encrypt your traffic.** For that, choose [QUIC or WireGuard links](/docs/how-it-works/links#who-can-read-what).
+
+## Try it
+
+This continues the example with [several machines](/docs/run/several-machines). You need the same three machines with the same addresses, and the images from that page. Begin after its cleanup.
+
+1. On the controller machine, require invites and start the controller.
+
+   ```bash
+   sed -i '1i require_invite = true' controller-config.toml
+   docker compose -f controller-docker-compose.yml up -d
+   docker compose -f controller-docker-compose.yml logs -f controller
+   ```
+
+   Wait until it shows `The controller is now listening on port 3000`. Press `Ctrl+C` to leave the log.
+
+2. Print the invite. Anyone who has this line can join, so do this in a private terminal and send the line privately.
+
+   ```bash
+   docker compose -f controller-docker-compose.yml exec -T controller /var/nextmini/controller invite
+   ```
+
+3. On node 1, put the line in place of `INVITE`, set the address and start the node. Keep this file private and out of Git.
+
+   ```bash
+   sed -i '1i invite = "INVITE"' node1-config.toml
+   sed -i 's/^public_network_addr = .*/public_network_addr = "192.0.2.2"/' node1-config.toml
+   docker compose -f node1-docker-compose.yml up -d
+   ```
+
+4. On node 2, do the same.
+
+   ```bash
+   sed -i '1i invite = "INVITE"' node2-config.toml
+   sed -i 's/^public_network_addr = .*/public_network_addr = "192.0.2.3"/' node2-config.toml
+   docker compose -f node2-docker-compose.yml up -d
+   docker compose -f node2-docker-compose.yml logs -f node2
+   ```
+
+   Wait until it shows `Controller signaled that all nodes are connected`. Press `Ctrl+C` to leave the log.
+
+5. On node 1, ping node 2 again.
+
+   ```bash
+   docker compose -f node1-docker-compose.yml exec node1 ping -I utun -c 3 10.0.0.2
+   ```
+
+And without the line? We started node 2 once without it. The container runs and tries again about every two seconds. Its log says why it doesn't get in:
+
+```text
+Cannot register with the controller, retrying node_id=2 reason=WebSocket protocol error: httparse error: invalid HTTP version. If the controller requires TLS, set invite in the node file
+```
+
+The controller writes down each attempt with the address it came from, and the table `nodes` holds only node 1:
+
+```text
+New connection from 192.0.2.3:51434.
+Control connection ended peer=192.0.2.3:51434 error=received corrupt message of type InvalidContentType
+```
+
+The two don't even speak the same language: the controller expects encryption, and a node without an invite doesn't use it. As soon as node 2 had the line, it joined.
+
+## Clean up
+
+Clean up [as on the page before](/docs/run/several-machines#clean-up). The commands there also remove the invite from the files of the two nodes. On the controller machine, restore its configuration too:
+
+```bash
+git checkout -- controller-config.toml
+```
+
+Without `--volumes` the controller keeps its key, `signer.pem`, and your invites stay valid for the next start.
+
+## In other places
+
+The two settings are the same everywhere: `require_invite = true` at the top of the controller's file, and `invite = "..."` in the file of each node. In [namespace mode](/docs/run/namespace-mode), all nodes share one file, so one line is enough. In Python, `Dataplane` reads the same file.
+
+The controller must be able to keep its key. In Docker, give it a volume for its working directory, as this example does. Otherwise each new container makes a new key, and the old lines are worthless. There is no option on the command line for the invite, because everybody on a machine can see the arguments of a program.
+
+## What to remember
+
+- With `require_invite = true`, only nodes with the secret line can join, and they check that they talk to your controller.
+- The line is the same for all nodes and never expires. Treat it like a password.
+- It protects the connection to the controller, not the links between the nodes.
