@@ -72,3 +72,5 @@ docker compose -f node2-docker-compose.yml down
 # Controller
 docker compose -f controller-docker-compose.yml down
 ```
+
+This keeps `signer.pem` for the next start, so your invites stay valid. To remove it together with the database, add `--volumes` to the controller's command.
