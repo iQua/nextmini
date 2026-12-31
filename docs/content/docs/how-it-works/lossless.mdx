@@ -1,0 +1,78 @@
+---
+title: "A lossless transfer"
+description: "The same slow link, but nothing gets lost. How a file travels when every node waits for the next one."
+---
+
+On the [page before](/docs/how-it-works/queues), half of the packets were lost in front of a slow link. Now node 1 has to bring 50 MB to node 4 over the same link, and every single byte must arrive. What has to change?
+
+One answer is TCP between the two ends: lose something, notice it, send it again. Nextmini offers a second one, for flows of the controller and for Python programs. In a **lossless transfer**, a node takes data only when it has room for it. Then nothing has to be dropped, and nothing has to be repeated.
+
+We ran it with the slow link of 10 MB per second between nodes 2 and 4:
+
+| | Bytes sent |
+| --- | ---: |
+| node 1 to node 2 | 50,000,000 |
+| node 2 to node 4 | 50,000,000 |
+
+It took 5.0 seconds, exactly what the slow link needs. Each byte crossed each link once.
+
+## A stream instead of packets
+
+An ordinary packet shares the link and its queue with all others. A lossless transfer gets a connection of its own on each link. It is opened when the transfer starts and closed when it ends.
+
+The data travels as **blocks**, in order. Here a block has 256 KiB, so 50 MB are 191 blocks. The path, the two ends and the size are said once, when the stream opens. The blocks need only their number and their length.
+
+## A place first, then the block
+
+<Figure
+  name="lossless-stream"
+  width={812}
+  height={188}
+  alt="Node 4 has written blocks 1 and 2. Blocks 3 and 4 wait in the queue of node 2, blocks 5 and 6 in the queue of node 1. Blocks 7 to 9 are not sent yet. At the end, node 4 reports to node 1 that it has all."
+>
+  Both queues are full, and still nothing is lost. Block 7 stays where it is until block 5 has left.
+</Figure>
+
+Each node has a small queue for each next node, here with two places. Follow the slow link:
+
+1. Node 2 has sent block 2 and is busy with block 3. Block 4 waits. The queue is full.
+2. Node 2 doesn't read the next block from its stream yet. The connection from node 1 fills up.
+3. Node 1 can't send block 5, so its queue stays full too.
+4. The source doesn't fetch block 7 from the file. It stays there and takes no memory.
+
+As soon as block 3 has left node 2, everything moves up by one place. This is backpressure again, but this time it holds up only this one transfer. Other flows have their own way, and the source of the data is a file, which can wait.
+
+The source can run ahead only by a few blocks for each node on the path. It doesn't matter whether the file has 50 MB or 50 GB: the nodes hold about the same amount of it at any moment.
+
+## When is it done?
+
+The source has sent the last block. Is the transfer finished? Not yet. The block could still be on its way, or node 4 could be unable to write it.
+
+So node 4 has the last word. It writes the last block, and only when nothing is left to write does it send "I have all" back along the streams. When this message reaches node 1, the flow is finished, and the time in the database is the time until then.
+
+## What can still go wrong
+
+Lossless means that no block is dropped on the way, and that you learn how the transfer ended. It doesn't mean that every transfer succeeds.
+
+- **A node on the way stops.** The stream breaks. On a single path, the transfer fails, and the source reports which receivers didn't get everything. With [several trees and error correction](/docs/how-it-works/trees), it can survive this.
+- **A receiver is slow.** All blocks go through the same queues, so the slowest receiver sets the pace for all receivers of this transfer.
+- **A receiver doesn't react any more.** After ten seconds of silence, the node before it gives up this branch. The others go on.
+
+## When to use which
+
+| | Packets | Lossless transfer |
+| --- | --- | --- |
+| Who can use it | every program | flows of the controller, Python programs |
+| Unit | a packet, up to the size that the interface allows | a block, up to 4 MiB |
+| When a queue is full | the packet is dropped | the node before it waits |
+| Receivers | one, or a [group](/docs/traffic/multicast-group) | one, or up to 1,024 at once |
+| Kind of link | all | TCP or QUIC, also [beside WireGuard](/docs/links/transport#transfers-and-split-tcp-beside-wireguard) |
+| Good for | testing real programs | bringing a file or a model to many nodes |
+
+You turn it on for the flows of the controller with `flow_transport = "lossless_unicast"`. The sizes of blocks and queues are in the [settings](/docs/reference/lossless).
+
+## What to remember
+
+- A block moves only when the next node has a place for it. So nothing is dropped and nothing is sent twice.
+- The waiting reaches back to the file, and other flows don't feel it.
+- A transfer is finished when the receiver says so, not when the source has sent everything.
