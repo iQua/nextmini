@@ -15,7 +15,7 @@ A link has three jobs:
 - **Say where each packet belongs.** That is the [header](/docs/how-it-works/packet#the-source-chooses-the-path) with the number of the path.
 - **Keep to its rate**, if you gave it one.
 
-You choose the kind of link once, for the whole network, with [`protocol`](/docs/links/transport#controller-settings).
+You choose the kind of link once, for the whole network, with [`protocol`](/docs/links/compare).
 
 ## Three kinds
 
@@ -43,7 +43,7 @@ TCP is the default. It needs no keys and is easy to look into with other tools.
 
 **With WireGuard, only the two ends have the key.** Node 1 encrypts for node 4. Node 2 sees the header with the path and the two ends, because it must pass the packet on. It also sees how large the packet is and when it came. It can't see the addresses inside, the ports or the content.
 
-This difference has a price in an experiment. A relay that can't see the flows can't treat them by weight, and it can't count them one by one.
+This difference has a price in an experiment. A relay that can't see the flows can't count them one by one.
 
 ## Where the keys come from
 

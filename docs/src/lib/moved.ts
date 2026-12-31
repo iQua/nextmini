@@ -15,7 +15,7 @@ export const movedPages = new Map([
 	['config/tailnet', 'tailscale/setup'],
 	['config/dataplane', 'reference/node'],
 	['config/lossless', 'reference/lossless'],
-	['config/transport', 'links/transport'],
+	['config/transport', 'reference/transport'],
 	['config/enums', 'reference/values'],
 	['config/environment', 'reference/environment'],
 	['config/examples', 'reference/example-configurations'],
@@ -40,6 +40,7 @@ export const movedPages = new Map([
 	['python-api', 'reference/python-api'],
 	['network/topology-and-routes', 'network/topologies'],
 	['network/custom-routes', 'network/routes'],
+	['links/transport', 'reference/transport'],
 ]);
 
 /**

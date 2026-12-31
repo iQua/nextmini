@@ -3,6 +3,8 @@ title: "Transport configuration"
 description: "Select the link protocol on the controller and tune QUIC congestion control on each node."
 ---
 
+This page has every setting and limit of the links. If you still have to choose, begin with [Choose the links](/docs/links).
+
 ## Controller settings
 
 The [controller](/docs/reference/controller) sends the link protocol and scheduling discipline to each node at startup. Put these fields at the top of the controller's `config.toml`, before any TOML table. Nodes reject `protocol` and `scheduler_type` in their files and have no `--protocol` or `--scheduler-type` flags.

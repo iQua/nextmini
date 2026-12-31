@@ -86,7 +86,7 @@ dp.send_to_node(dst_node_id=2, frozen=payload, src_port=40000, dst_port=50000)
 input("Press Enter when node 2 has printed the packet. ")
 ```
 
-On [WireGuard links](/docs/links/transport#wireguard-links), `send_to_node` raises an error if the payload is longer than the MTU minus 40 bytes, 1,240 by default.
+On [WireGuard links](/docs/reference/transport#wireguard-links), `send_to_node` raises an error if the payload is longer than the MTU minus 40 bytes, 1,240 by default.
 
 `register_receiver_from_node` subscribes to a `(src_node_id, src_port, dst_port)` flow. If you omit the ports, both calls use `user_space_client_port` (45535) and `user_space_server_port` (8888) from the node file. `send_to_node` sends one `PacketView` as an IPv4/TCP payload. It raises `RuntimeError` before sending if the payload exceeds 65,495 bytes. The packet is not acknowledged or sent again if it is lost. Use a [lossless session](#lossless-sessions) when every byte must arrive.
 
@@ -150,7 +150,7 @@ installed = dp.wait_for_group_routes(group_id, source_node_id, timeout_ms=30_000
 
 ## Lossless sessions
 
-A transfer uses a [dedicated stream](/docs/extend/node#lossless-transfer-streams) per tree and hop. A relay can also receive the data. Plain transfers use one tree. FEC sends coded symbols across trees and Cloudcast stripes whole blocks. All three modes require TCP or QUIC links, or WireGuard links with [`transfer_port`](/docs/links/transport#transfers-and-split-tcp-beside-wireguard) on the controller. Otherwise the calls raise `RuntimeError`. Relays can read the data, also beside WireGuard links.
+A transfer uses a [dedicated stream](/docs/extend/node#lossless-transfer-streams) per tree and hop. A relay can also receive the data. Plain transfers use one tree. FEC sends coded symbols across trees and Cloudcast stripes whole blocks. All three modes require TCP or QUIC links, or WireGuard links with [`transfer_port`](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard) on the controller. Otherwise the calls raise `RuntimeError`. Relays can read the data, also beside WireGuard links.
 
 **Breaking change.** Remove `src_port` and `dst_port` from calls to `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`. Passing either keyword raises `TypeError`. The packet methods `send_to_node`, `register_receiver_from_node` and `register_receiver_for_group` still accept both ports.
 

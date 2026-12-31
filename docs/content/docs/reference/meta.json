@@ -2,6 +2,7 @@
   "pages": [
     "controller",
     "node",
+    "transport",
     "lossless",
     "values",
     "environment",

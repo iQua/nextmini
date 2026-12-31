@@ -190,11 +190,11 @@ The [end-to-end tests](/docs/extend/testbed) run each of these in namespace mode
 
 | Feature | How to use it |
 | --- | --- |
-| TCP, QUIC and [WireGuard](/docs/links/transport#wireguard-links) links | Set [`protocol`](/docs/reference/controller#protocol-settings) in the controller file. |
+| TCP, QUIC and [WireGuard](/docs/reference/transport#wireguard-links) links | Set [`protocol`](/docs/reference/controller#protocol-settings) in the controller file. |
 | Applications over TUN | On by default. Start the application in the namespace of a node, as with `ping` above. |
 | [Max mode](/docs/extend/node#max-mode) | Set `operating_mode = "max"` for the source nodes in the controller file, with TCP links. |
 | [Split TCP](/docs/extend/node#split-tcp) | Set `split_tcp = "proxy"` for a node in the controller file, with QUIC or WireGuard links. The SOCKS5 proxy listens on `127.0.0.1:8081` inside that node's namespace. |
-| Lossless transfers from the controller | Set [`flow_transport = "lossless_unicast"`](/docs/reference/lossless), with TCP or QUIC links, in max mode, or with WireGuard links and [`transfer_port`](/docs/links/transport#transfers-and-split-tcp-beside-wireguard). |
+| Lossless transfers from the controller | Set [`flow_transport = "lossless_unicast"`](/docs/reference/lossless), with TCP or QUIC links, in max mode, or with WireGuard links and [`transfer_port`](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard). |
 | Lossless transfers over several trees | See the [lossless example](/docs/run/namespace-lossless), over TCP links. For other links, change `protocol` in `examples/ns-lossless/generate.py`, because each run writes the configuration files again. WireGuard links also need `transfer_port` below that line, and no `channel_backpressure` further down. |
 | Python programs | One [`nextmini_py`](/docs/reference/python-api) node per namespace, also for lossless transfers, over TCP or QUIC links, or WireGuard links with `transfer_port`. |
 | Restarting the controller | The nodes reconnect, and traffic continues. |
