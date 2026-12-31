@@ -15,7 +15,7 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError};
 use pyo3::prelude::PyModuleMethods;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
-use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
+use pyo3_async_runtimes::tokio::get_runtime;
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing_subscriber::EnvFilter;
@@ -32,7 +32,7 @@ use nextmini::node::python::interface::{
 use nextmini::node::python::transfer::{self, Receipt, Transfer};
 use nextmini::node::{NodeId, NodeIdExt};
 #[cfg(feature = "python-extension")]
-use nextmini_messages::DataplaneToController;
+use nextmini_messages::{DataplaneToController, GroupCall};
 
 pub use crate::buffer::{PacketBuilder, PacketView};
 
@@ -40,6 +40,8 @@ pub use crate::buffer::{PacketBuilder, PacketView};
 static PROCESS: OnceLock<u32> = OnceLock::new();
 /// Each stopping node holds a receiver until its ports are free.
 static STOPPING: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+/// Each awaited call holds a receiver until it is done. `true` says that Python exits.
+static EXIT: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 static TRACING: OnceLock<()> = OnceLock::new();
 
 type Order = (u64, oneshot::Sender<Vec<Transfer>>);
@@ -226,6 +228,53 @@ impl Drop for NodeRuntime {
             .name("nextmini-stop".into())
             .spawn(stop);
     }
+}
+
+/// Every awaited call. Its answer must not reach for an interpreter that is shutting down,
+/// because Python then ends the thread and with it the process. So none answers after `EXIT`.
+fn future_into_py<T>(
+    py: Python<'_>,
+    work: impl Future<Output = PyResult<T>> + Send + 'static,
+) -> PyResult<Bound<'_, PyAny>>
+where
+    T: for<'py> IntoPyObject<'py> + Send + 'static,
+{
+    let mut exit = EXIT.subscribe();
+    if *exit.borrow() {
+        return Err(PyRuntimeError::new_err("Python is exiting"));
+    }
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        tokio::select! {
+            biased;
+            _ = exit.wait_for(|exit| *exit) => {}
+            result = work => return result,
+        }
+        drop(exit);
+        std::future::pending().await
+    })
+}
+
+/// Python calls this just before it shuts down, while other threads can still enter it.
+/// The time limit is only for safety: nothing here waits for a node or for a peer.
+#[pyfunction]
+fn finish_calls(py: Python<'_>) {
+    if PROCESS.get() != Some(&std::process::id()) {
+        return;
+    }
+    EXIT.send_replace(true);
+    py.detach(|| {
+        let runtime = get_runtime();
+        runtime.block_on(async {
+            // A call that has just ended hands over its answer before the only worker gets to
+            // this task, and the only blocking thread delivers the answers in order.
+            let last = async {
+                EXIT.closed().await;
+                let flush = async { runtime.spawn_blocking(|| ()).await };
+                let _ = runtime.spawn(flush).await;
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(1), last).await;
+        })
+    });
 }
 
 /// Keep the same future alive across signal checks so a pending send or a timeout
@@ -846,11 +895,8 @@ impl Dataplane {
     #[pyo3(signature = (group_id))]
     fn join_group(&self, py: Python<'_>, group_id: usize) -> PyResult<()> {
         let node = self.0.get()?;
-        node.block_on(
-            py,
-            node.controller
-                .send(DataplaneToController::JoinGroup { group_id }),
-        )
+        let message = DataplaneToController::JoinGroup { group_id };
+        node.repeatable_call(py, GroupCall::Join(group_id), message)
     }
 
     #[pyo3(signature = (group_id))]
@@ -881,11 +927,8 @@ impl Dataplane {
         edges: Vec<(u32, u32)>,
     ) -> PyResult<()> {
         let node = self.0.get()?;
-        node.block_on(
-            py,
-            node.controller
-                .send(DataplaneToController::SetGroupRoutes { group_id, edges }),
-        )
+        let message = DataplaneToController::SetGroupRoutes { group_id, edges };
+        node.repeatable_call(py, GroupCall::SetRoutes(group_id), message)
     }
 
     /// Set multiple multicast trees for a group.
@@ -909,11 +952,8 @@ impl Dataplane {
             })
             .collect();
 
-        node.block_on(
-            py,
-            node.controller
-                .send(DataplaneToController::SetGroupRoutesMulti { group_id, trees }),
-        )
+        let message = DataplaneToController::SetGroupRoutesMulti { group_id, trees };
+        node.repeatable_call(py, GroupCall::SetRoutes(group_id), message)
     }
 
     #[pyo3(signature = (timeout_ms=None))]
@@ -924,7 +964,9 @@ impl Dataplane {
     ) -> PyResult<Option<(usize, String, usize)>> {
         let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
-        let matched = node.wait_for_event_matching(py, timeout, |event| {
+        // Every create has one answer, and they come in the order of the calls.
+        let refused = |call: &GroupCall| matches!(call, GroupCall::Create(_));
+        let matched = node.wait_for_event_matching(py, timeout, refused, |event| {
             matches!(event, PythonEvent::GroupCreated { .. })
         })?;
 
@@ -948,7 +990,8 @@ impl Dataplane {
         let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
         let local_node = node.cfg.node_id;
-        let matched = node.wait_for_event_matching(py, timeout, |event| {
+        let refused = |call: &GroupCall| *call == GroupCall::Join(group_id);
+        let matched = node.wait_for_event_matching(py, timeout, refused, |event| {
             matches!(
                 event,
                 PythonEvent::LocalMemberJoined {
@@ -972,7 +1015,8 @@ impl Dataplane {
     ) -> PyResult<bool> {
         let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
-        let matched = node.wait_for_event_matching(py, timeout, |event| {
+        let refused = |call: &GroupCall| *call == GroupCall::SetRoutes(group_id);
+        let matched = node.wait_for_event_matching(py, timeout, refused, |event| {
             matches!(
                 event,
                 PythonEvent::GroupRoutesInstalled {
@@ -992,7 +1036,8 @@ impl Dataplane {
     fn wait_for_topology_ready(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<bool> {
         let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
-        let matched = node.wait_for_event_matching(py, timeout, |event| {
+        let refused = |_: &GroupCall| false;
+        let matched = node.wait_for_event_matching(py, timeout, refused, |event| {
             matches!(event, PythonEvent::TopologyReady)
         })?;
 
@@ -1065,24 +1110,37 @@ fn unicast_packet(
 }
 
 impl Node {
-    fn wait_for_event_matching<F>(
+    /// Sends a call that a program may repeat for the same group, unlike a create.
+    fn repeatable_call(
+        &self,
+        py: Python<'_>,
+        call: GroupCall,
+        message: DataplaneToController,
+    ) -> PyResult<()> {
+        self.block_on(py, async {
+            self.event_stash.forget_refusals(&self.py_if, &call).await;
+            self.controller.send(message).await;
+        })
+    }
+
+    /// Raises if the controller refused a call that `refused` accepts.
+    fn wait_for_event_matching(
         &self,
         py: Python<'_>,
         timeout: Option<Duration>,
-        matcher: F,
-    ) -> PyResult<Option<PythonEvent>>
-    where
-        F: FnMut(&PythonEvent) -> bool + Send,
-    {
+        refused: impl Fn(&GroupCall) -> bool + Send,
+        matcher: impl Fn(&PythonEvent) -> bool + Send,
+    ) -> PyResult<Option<PythonEvent>> {
         self.block_on(py, async {
-            let wait = self.event_stash.next_matching(&self.py_if, matcher);
+            let wait = self.event_stash.next_answer(&self.py_if, refused, matcher);
             match timeout {
                 Some(duration) => tokio::time::timeout(duration, wait)
                     .await
-                    .unwrap_or_default(),
+                    .unwrap_or(Ok(None)),
                 None => wait.await,
             }
-        })
+        })?
+        .map_err(PyRuntimeError::new_err)
     }
 }
 
@@ -1124,6 +1182,43 @@ impl EventStash {
             self.changed.notify_waiters();
         }
     }
+
+    /// The matching event, or the text of a refusal if that comes first.
+    async fn next_answer(
+        &self,
+        py_if: &PythonInterfaceHandle,
+        refused: impl Fn(&GroupCall) -> bool,
+        matcher: impl Fn(&PythonEvent) -> bool,
+    ) -> Result<Option<PythonEvent>, String> {
+        let event = self.next_matching(py_if, move |event| match event {
+            PythonEvent::GroupRefused { call, .. } => refused(call),
+            event => matcher(event),
+        });
+        match event.await {
+            Some(PythonEvent::GroupRefused { call, reason }) => {
+                Err(format!("{call} was refused: {reason}"))
+            }
+            event => Ok(event),
+        }
+    }
+
+    /// A refusal of an earlier call must not fail the wait for a new one that may succeed.
+    async fn forget_refusals(&self, py_if: &PythonInterfaceHandle, refused: &GroupCall) {
+        loop {
+            // Without the budget of the task, only an empty queue ends this loop.
+            let event = tokio::select! {
+                biased;
+                Some(event) = tokio::task::unconstrained(py_if.next_event()) => event,
+                _ = std::future::ready(()) => break,
+            };
+            let mut pending = self.pending.lock().expect("event stash poisoned");
+            pending.push_back(event);
+        }
+        self.pending.lock().expect("event stash poisoned").retain(
+            |event| !matches!(event, PythonEvent::GroupRefused { call, .. } if call == refused),
+        );
+        self.changed.notify_waiters();
+    }
 }
 
 fn next_py_message_id() -> u64 {
@@ -1142,8 +1237,15 @@ fn multicast_session_id(group_id: u64, source_node_id: usize) -> u64 {
 }
 
 #[pymodule]
-fn nextmini_py(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn nextmini_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     init_tracing_subscriber();
+
+    // It only passes on answers, one at a time because of the GIL. `finish_calls` needs the order.
+    let mut calls = tokio::runtime::Builder::new_multi_thread();
+    calls.enable_all().worker_threads(1).max_blocking_threads(1);
+    pyo3_async_runtimes::tokio::init(calls);
+    py.import("atexit")?
+        .call_method1("register", (wrap_pyfunction!(finish_calls, m)?,))?;
 
     m.add_class::<Dataplane>()?;
     m.add_class::<PacketReceiver>()?;
@@ -1333,6 +1435,76 @@ mod tests {
             })
         ));
         assert!(matches!(ready, Some(PythonEvent::TopologyReady)));
+        assert!(stash.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reaches_the_wait_for_its_own_call_unless_the_call_was_repeated() {
+        let events = PythonInterfaceHandle::new(1, true);
+        let stash = EventStash::default();
+        let limit = Duration::from_secs(5);
+        let refuse = async |call| {
+            let reason = "no".into();
+            events
+                .publish_event(PythonEvent::GroupRefused { call, reason })
+                .await;
+        };
+        let create = || {
+            let answer = stash.next_answer(
+                &events,
+                |call| matches!(call, GroupCall::Create(_)),
+                |event| matches!(event, PythonEvent::GroupCreated { .. }),
+            );
+            async {
+                tokio::time::timeout(limit, answer)
+                    .await
+                    .expect("no answer")
+            }
+        };
+        let wait = |call: GroupCall| {
+            let joined = |e: &PythonEvent| matches!(e, PythonEvent::LocalMemberJoined { .. });
+            let answer = stash.next_answer(&events, move |refused| *refused == call, joined);
+            async {
+                tokio::time::timeout(limit, answer)
+                    .await
+                    .expect("no answer")
+            }
+        };
+        let created = PythonEvent::GroupCreated {
+            group_id: 7,
+            src_node_id: 1,
+            group_ip: Ipv4Addr::LOCALHOST,
+        };
+
+        // These arrive before any wait. The two creates have their answers in order.
+        refuse(GroupCall::Create("a".into())).await;
+        events.publish_event(created.clone()).await;
+        refuse(GroupCall::Join(5)).await;
+        refuse(GroupCall::SetRoutes(5)).await;
+        let error = wait(GroupCall::SetRoutes(5)).await.unwrap_err();
+        assert_eq!(error, "set_group_routes(5) was refused: no");
+        let error = wait(GroupCall::Join(5)).await.unwrap_err();
+        assert_eq!(error, "join_group(5) was refused: no");
+        assert!(create().await.unwrap_err().contains("\"a\""));
+        assert!(create().await.unwrap().is_some());
+
+        // Two open waits get one answer each.
+        let (one, two, ()) = tokio::join!(biased; create(), create(), async {
+            events.publish_event(created).await;
+            refuse(GroupCall::Create("b".into())).await;
+        });
+        assert_ne!(one.is_ok(), two.is_ok());
+
+        // A new join after a refused one that no wait has seen.
+        refuse(GroupCall::Join(5)).await;
+        refuse(GroupCall::Join(6)).await;
+        stash.forget_refusals(&events, &GroupCall::Join(5)).await;
+        let (group_id, node_id) = (5, 1);
+        events
+            .publish_event(PythonEvent::LocalMemberJoined { group_id, node_id })
+            .await;
+        assert!(wait(GroupCall::Join(5)).await.unwrap().is_some());
+        assert!(wait(GroupCall::Join(6)).await.is_err());
         assert!(stash.pending.lock().unwrap().is_empty());
     }
 

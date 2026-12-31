@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::{error, warn};
 
-use nextmini_messages::{GroupDirectoryEntry, GroupId, GroupRoutingTableEntry};
+use nextmini_messages::{GroupCall, GroupDirectoryEntry, GroupId, GroupRoutingTableEntry};
 
 use crate::node::packet::Packet;
 use crate::node::{FlowId, FlowIdExt, NodeId};
@@ -169,6 +169,10 @@ pub enum PythonEvent {
         group_id: GroupId,
         src_node_id: NodeId,
         group_ip: Ipv4Addr,
+    },
+    GroupRefused {
+        call: GroupCall,
+        reason: String,
     },
     GroupDirectoryUpdated {
         entries: Vec<GroupDirectoryEntry>,

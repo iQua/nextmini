@@ -1,4 +1,5 @@
-"""Drop Python nodes and fork a program that has some. Three nodes share one process."""
+"""Drop Python nodes, fork a program that has some, and let the controller refuse group calls.
+Three nodes share one process."""
 
 import shutil
 import sys
@@ -16,6 +17,7 @@ import os
 import signal
 import sys
 import threading
+import time
 
 import nextmini_py as nm
 
@@ -161,6 +163,37 @@ def fork():
         exchange(src, dst)
 
 
+def refused():
+    one, two, three = nodes.values()
+    one.create_group("same")
+    group, _, _ = one.group_is_ready(timeout_ms=5000)
+    two.create_group("same")
+    two.create_group("other")
+    # These waits have no limit. The two answers come in the order of the calls.
+    assert 'create_group("same")' in fails(two.group_is_ready)
+    other, _, _ = two.group_is_ready()
+    tree = [(2, 3)]
+    for call, wait in (
+        (lambda: two.join_group(99), lambda: two.wait_for_local_membership(99)),
+        (lambda: two.set_group_routes(99, tree), lambda: two.wait_for_group_routes(99, 2)),
+        (lambda: two.set_group_routes(group, tree), lambda: two.wait_for_group_routes(group, 1)),
+        (
+            lambda: two.set_group_routes_multi(other, [(1, tree), (1, tree)]),
+            lambda: two.wait_for_group_routes(other, 2),
+        ),
+    ):
+        call()
+        assert "refused" in fails(wait)
+    two.leave_group(99)
+    while "leave_group(99)" not in open("worker.log").read():
+        time.sleep(0.05)
+    # A good call after a refused one succeeds.
+    two.set_group_routes(other, tree)
+    assert two.wait_for_group_routes(other, 2, timeout_ms=5000)
+    three.join_group(other)
+    assert three.wait_for_local_membership(other, timeout_ms=5000)
+
+
 nodes = {n: nm.Dataplane(f"node{n}.toml") for n in (1, 2, 3)}
 for dp in nodes.values():
     assert dp.wait_for_topology_ready(timeout_ms=15000)
@@ -245,7 +278,7 @@ data_bucket = {{ rate = 1048576, bucket_size = 262144 }}
 
 
 @pytest.mark.parametrize("protocol", ["tcp", "quic"])
-@pytest.mark.parametrize("case", ["rebuild", "pending", "relay", "fork"])
+@pytest.mark.parametrize("case", ["rebuild", "pending", "relay", "fork", "refused"])
 def test_python_node_lifetime(case, protocol):
     with Lab() as lab:
         host, _ = start_controller(lab, protocol)
@@ -261,7 +294,7 @@ def test_program_exits_cleanly_with_a_pending_receive(case):
     with Lab() as lab:
         host, controller = start_controller(lab, "tcp")
         (lab.path / "ending.py").write_text(ENDING)
-        for run in range(1, 4):  # A crash that is left is rare, so more runs would only fail by chance.
+        for run in range(1, 11):
             program = host.start("ending", sys.executable, "ending.py", case, RUST_LOG="warn")
             assert program.process.wait(timeout=25) == 0, program.logs()
             controller.wait_for(
