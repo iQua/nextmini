@@ -74,7 +74,7 @@ A relay accepts this kind only from a neighbor's confirmed address and only for 
 
 The label is zero on handshakes and keepalives. On encrypted data it is the first half of a BLAKE2s tag over the flow ID, with a random key that never leaves the source. Packets for a neighbor wait in its queue until its session is ready. Packets for a node behind a relay wait separately, so they cannot block others with the same next hop.
 
-[Without encryption](/docs/links/transport#wireguard-links-without-encryption), the same task sends every packet behind the header with kind `0x0800`, also to a direct neighbor. It makes no sessions and no handshakes, and accepts packets only from the address that the controller gave for a neighbor. The processors then check the path and its two ends, as for packets from QUIC links.
+[Without encryption](/docs/reference/transport#wireguard-links-without-encryption), the same task sends every packet behind the header with kind `0x0800`, also to a direct neighbor. It makes no sessions and no handshakes, and accepts packets only from the address that the controller gave for a neighbor. The processors then check the path and its two ends, as for packets from QUIC links.
 
 ### Flow openings
 
@@ -136,7 +136,7 @@ Nodes on macOS, TCP links, and concurrent processing with `enforce_tcp_order` en
 
 On Linux, a node with WireGuard links has one additional thread, however many neighbors and ports it has. This thread runs the task that owns the sessions and sockets, and the scheduler of each neighbor. Processor lanes, TUN readers and TUN writers stay on the ordinary Tokio workers. The thread ends with the node. Standalone nodes, namespace nodes and nodes in Python programs all use it. On macOS everything stays on the ordinary workers.
 
-[Transfers and split TCP](/docs/links/transport#transfers-and-split-tcp-beside-wireguard) never run on this thread. On Linux and macOS, their listeners and every neighbor dialed for them have threads of their own, like the [flow sockets](#split-tcp) on QUIC links.
+[Transfers and split TCP](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard) never run on this thread. On Linux and macOS, their listeners and every neighbor dialed for them have threads of their own, like the [flow sockets](#split-tcp) on QUIC links.
 
 ### Packet runs and queue limits
 

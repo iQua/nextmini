@@ -1,9 +1,34 @@
 ---
-title: "Many nodes on one machine"
-description: "Generates and runs a large Docker Compose topology (default 100 dataplane nodes) for scale testing on a single machine."
+title: "Docker on one machine"
+description: "What Docker adds to a node, and how a script turns five containers into 100."
 ---
 
-This example starts 100 nodes on one machine, each in its own container, and links all of them with each other.
+In [your own experiment](/docs/own-experiment), you copied the file `docker-compose.yml` without looking inside. What does it do for the five nodes? And do you have to write 100 services by hand if you want 100 nodes?
+
+## One node, one container
+
+The network between the nodes is described in `controller-config.toml`. The Compose file says only which programs run. For node 1 of the [five nodes](/docs/own-experiment), it comes down to this:
+
+```yaml
+node1:
+  build:
+    context: ../..
+    dockerfile: dataplane/Dockerfile
+  cap_add: [NET_ADMIN]
+  devices: [/dev/net/tun]
+  depends_on: [controller]
+  command: /var/nextmini/nextmini --node-id 1 controller:3000
+```
+
+- `build` compiles the node once. All five services share the same image.
+- `NET_ADMIN` and `/dev/net/tun` let the node make its interface `utun`, but only inside its container. Your machine keeps its own interfaces.
+- The command gives the node its number and the address of the controller. Everything else it [learns from the controller](/docs/how-it-works/controller).
+
+To add node 6, you would copy these lines, write `--node-id 6` and add its links to `controller-config.toml`.
+
+For 100 nodes, let a script do it. The example `examples/multi-nodes` writes a Compose file with as many services as you like and links every node with every other.
+
+How many links is that? Each of the 100 nodes has 99 neighbors, and each link belongs to two nodes: **100 × 99 / 2 = 4,950 links.** With a route in each direction, there are 9,900 routes. You will find this number in the database.
 
 ## What you need
 
@@ -59,9 +84,15 @@ The [steps before you start](/docs/install#before-you-start) and Python 3. The i
    docker compose logs --tail 5 node100
    ```
 
+8. Count the routes that the controller computed.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT count(*) FROM routes;"
+   ```
+
 ## Check the result
 
-The ping has 0% packet loss, and 100 nodes are running:
+The ping has 0% packet loss, 100 nodes are running, and there are 9,900 routes:
 
 ```text
 3 packets transmitted, 3 received, 0% packet loss, time 2045ms
@@ -81,3 +112,5 @@ docker compose ps --all
 ```
 
 The last command prints only the header line.
+
+For more nodes than this, a container for each one is a lot of weight. The [next page](/docs/run/namespace-mode) leaves the containers away.

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="706" height="228" viewBox="0 0 706 228">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<text x="6.00" y="23.55" font-size="18.00" fill="#ececec" text-anchor="start" dominant-baseline="alphabetic">fifo: one queue for all</text>
+<rect x="6.00" y="40.00" width="32.00" height="32.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="22.00" y="61.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="38.00" y="40.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="54.00" y="61.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="70.00" y="40.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="86.00" y="61.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="102.00" y="40.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="118.00" y="61.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="134.00" y="40.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="150.00" y="61.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="166.00" y="40.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="182.00" y="61.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="198.00" y="40.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="214.00" y="61.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="230.00" y="40.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="246.00" y="61.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<path d="M 268.00 56.00 L 350.00 56.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 358.00 56.00 L 344.00 60.80 L 344.00 51.20 Z" fill="#ececec" stroke="none"/>
+<text x="376.00" y="61.60" font-size="16.00" fill="#a9adb1" text-anchor="start" dominant-baseline="alphabetic">B leaves after all the A in front of it</text>
+<text x="6.00" y="125.55" font-size="18.00" fill="#ececec" text-anchor="start" dominant-baseline="alphabetic">wrr: one queue for each flow</text>
+<rect x="6.00" y="142.00" width="32.00" height="32.00" rx="0.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="10 7"/>
+<rect x="38.00" y="142.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="54.00" y="163.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="70.00" y="142.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="86.00" y="163.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="102.00" y="142.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="118.00" y="163.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="134.00" y="142.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="150.00" y="163.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="166.00" y="142.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="182.00" y="163.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="198.00" y="142.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="214.00" y="163.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="230.00" y="142.00" width="32.00" height="32.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="246.00" y="163.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="6.00" y="190.00" width="32.00" height="32.00" rx="0.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="10 7"/>
+<rect x="38.00" y="190.00" width="32.00" height="32.00" rx="0.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="10 7"/>
+<rect x="70.00" y="190.00" width="32.00" height="32.00" rx="0.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="10 7"/>
+<rect x="102.00" y="190.00" width="32.00" height="32.00" rx="0.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="10 7"/>
+<rect x="134.00" y="190.00" width="32.00" height="32.00" rx="0.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="10 7"/>
+<rect x="166.00" y="190.00" width="32.00" height="32.00" rx="0.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="10 7"/>
+<rect x="198.00" y="190.00" width="32.00" height="32.00" rx="0.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="10 7"/>
+<rect x="230.00" y="190.00" width="32.00" height="32.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="246.00" y="211.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<path d="M 268.00 158.00 L 350.16 174.43" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 358.00 176.00 L 343.33 177.96 L 345.21 168.55 Z" fill="#ececec" stroke="none"/>
+<path d="M 268.00 206.00 L 350.16 189.57" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 358.00 188.00 L 345.21 195.45 L 343.33 186.04 Z" fill="#ececec" stroke="none"/>
+<text x="376.00" y="187.60" font-size="16.00" fill="#a9adb1" text-anchor="start" dominant-baseline="alphabetic">the queues take turns, so B leaves next</text>
+</g></svg>

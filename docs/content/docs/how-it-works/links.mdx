@@ -1,0 +1,76 @@
+---
+title: "Links between nodes"
+description: "What a link is, which three kinds there are and who can read what they carry."
+---
+
+Node 1 sends a packet to node 4, and node 2 passes it on. Can node 2 read it? Can somebody who listens on the cable? The answer depends on the links that you choose.
+
+## What a link is
+
+In your description, a link is a pair of numbers, such as `[1, 2]`. In the running network it is a connection between two processes that carries packets in both directions. There is one for each pair of neighbors, and everything between the two shares it: all flows, all routes and both directions.
+
+A link has three jobs:
+
+- **Keep the packets apart.** A TCP connection is a stream of bytes without borders. So the sender writes the length in front of each packet.
+- **Say where each packet belongs.** That is the [header](/docs/how-it-works/packet#the-source-chooses-the-path) with the number of the path.
+- **Keep to its rate**, if you gave it one.
+
+You choose the kind of link once, for the whole network, with [`protocol`](/docs/links/compare).
+
+## Three kinds
+
+| | TCP | QUIC | WireGuard |
+| --- | --- | --- | --- |
+| Encrypted | no | on each link | from the first node to the last |
+| A relay can read the packets | yes | yes | no |
+| A packet that the network below loses | is sent again | is sent again | stays lost |
+| Good for | experiments on one machine or in a trusted network | links over the Internet, lossless transfers over long distances | traffic that relays must not read |
+
+TCP is the default. It needs no keys and is easy to look into with other tools.
+
+## Who can read what
+
+<Figure
+  name="links-who-reads"
+  width={742}
+  height={340}
+  alt="With TCP nothing is locked. With QUIC the links from 1 to 2 and from 2 to 4 are locked separately. With WireGuard one lock spans from node 1 to node 4."
+>
+  Look at node 2. With QUIC, the lock ends there and a new one begins. With WireGuard, it passes through.
+</Figure>
+
+**With QUIC, each link has its own lock.** Node 1 encrypts for node 2. Node 2 decrypts, looks up the path and encrypts again for node 4. Nobody on the cable can read along, but node 2 can. That is fine when all nodes are yours.
+
+**With WireGuard, only the two ends have the key.** Node 1 encrypts for node 4. Node 2 sees the header with the path and the two ends, because it must pass the packet on. It also sees how large the packet is and when it came. It can't see the addresses inside, the ports or the content.
+
+This difference has a price in an experiment. A relay that can't see the flows can't count them one by one.
+
+## Where the keys come from
+
+Each node makes its own keys when it starts, and the secret part never leaves it. The controller passes on the public parts. For QUIC, it also signs them, so that node 1 can check that it really talks to node 2.
+
+This makes the controller the point that everybody trusts. If strangers can reach it, one of them could join as node 3. In a network that isn't yours alone, let only [invited nodes](/docs/reference/controller#node-invites) join.
+
+## Lost below, or lost in the node?
+
+A packet can disappear in two places, and the kind of link decides only about the first.
+
+1. **In the network below.** A cable or a router on the Internet drops it. TCP and QUIC links notice this and send it again. The packets behind it wait until it is there. A WireGuard link doesn't wait: the packet is missing, and the others go on.
+2. **In a node**, because a queue is full. The link hasn't even seen the packet yet, so no kind of link can help. The [next page](/docs/how-it-works/queues) is about this place.
+
+On one machine, the network below loses practically nothing. All loss that you see there comes from the second place.
+
+## Traffic that needs its own connections
+
+Some traffic doesn't use the link between two neighbors but a connection beside it:
+
+- In [max mode](/docs/links/max-mode), each flow gets TCP connections of its own.
+- A [lossless transfer](/docs/how-it-works/lossless) gets a stream of its own on each link.
+
+With WireGuard links, lossless transfers run over QUIC beside them. **Relays can read these transfers**, even though they can't read the packets.
+
+## What to remember
+
+- Two neighbors have one link, and all their packets share it.
+- QUIC protects each link, and relays can read. WireGuard protects the whole way, and relays can't.
+- TCP and QUIC repair what the network below loses. No link repairs what a full queue drops.

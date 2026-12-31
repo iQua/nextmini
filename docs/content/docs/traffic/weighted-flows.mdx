@@ -1,0 +1,101 @@
+---
+title: "Weighted flows"
+description: "Two flows share a link one to two. Calculate the shares first, then measure them."
+---
+
+Two downloads share one link, and one of them is more urgent. You don't want to stop the other one. It should just get less. Can you say "twice as much for this one"?
+
+You can, with **weights**. The scheduler `wrr` keeps [a queue for each flow](/docs/network/queues#a-queue-for-each-flow) and takes packets from them in turn. With the weights 1 and 2, it takes one packet from the first flow and two from the second.
+
+Here the link from node 1 to node 2 carries 100 MB per second, which is 800 Mbit/s. Two [flows of the controller](/docs/traffic/flows) with 10 GB each want all of it.
+
+<Figure
+  name="weights"
+  width={748}
+  height={194}
+  alt="Flow A has weight 1 and flow B weight 2. The link takes one packet of A, then two of B, and so on. A gets a third of the link and B two thirds."
+>
+  Read the packets on the link from the right. For each A, there are two B.
+</Figure>
+
+**Three shares of 800 Mbit/s are 267 each. The first flow should get about 267 and the second about 533.**
+
+A weight counts at the node where the flow begins, so the limited link must begin there too. The nodes behind it don't know the weights and treat all flows alike. The folder of this example keeps its old name `smoltcp-test`.
+
+## What you need
+
+The [steps before you start](/docs/install#before-you-start) and nothing else. The images are the same as in the [first example](/docs/first-run). When they are built, the example takes 2 minutes.
+
+## Run it
+
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/smoltcp-test
+   docker compose build
+   ```
+
+2. Start the network and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`. The controller then starts both flows.
+
+3. In terminal 2, look at the settings: the scheduler is `wrr` (weighted round robin), the link has `rate = 100_000_000` and the flows have `flow_weight = 1` and `flow_weight = 2`. Lines with `#` are not active.
+
+   ```bash
+   cd ~/nextmini/examples/smoltcp-test
+   grep -nE "scheduler_type|flow_weight|rate =|bucket_size" controller-config.toml
+   ```
+
+4. Check that all three nodes registered. The count is `3`.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
+   ```
+
+5. Ping node 2 from node 1 while the flows are running.
+
+   ```bash
+   docker compose exec node1 ping -c 3 10.0.0.2
+   ```
+
+6. The nodes write the bytes of each flow into the database every five seconds. Give them half a minute, then compare the average rates.
+
+   ```bash
+   sleep 30
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT encode(flow_id, 'hex') AS flow, round(avg(bytes) * 8 / 5 / 1000000) AS mbps FROM metrics WHERE local_node_id = 1 GROUP BY flow_id ORDER BY mbps;"
+   ```
+
+## Check the result
+
+```text
+               flow               | mbps
+----------------------------------+------
+ 0a0000010a0000020000000000000000 |    0
+ c0a80001c0a80002b1e022b800000000 |  232
+ c0a80001c0a80002b1e122b800000000 |  508
+(3 rows)
+```
+
+The first row is the ping. The last row is about twice the row before it, and together they stay just below 800 Mbit/s, close to what we calculated. The average includes the first seconds, in which the flows were still getting started. The flows end after a few minutes, so measure before that.
+
+## Repeat it or change it
+
+Clean up first, because the controller doesn't repeat finished flows. The weights, the length and the link rate are in `controller-config.toml`. `git checkout -- controller-config.toml` restores the file.
+
+When one flow ends, the other gets the whole link. So with 10 GB each, the second flow finishes first, and the first one speeds up at the end. Weights divide a link only while both flows want it.
+
+## Clean up
+
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network and the database:
+
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   ```
+
+   The last command prints only the header line.

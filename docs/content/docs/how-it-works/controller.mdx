@@ -1,0 +1,92 @@
+---
+title: "What the controller does"
+description: "Five nodes start in any order. How they become one network, and what happens when something changes."
+---
+
+`docker compose up` starts five nodes at almost the same time. None of them knows an address of another, and nobody can say which one comes first. Less than a second later they are linked as in your description. How?
+
+Follow nodes 1 and 2. Say that node 2 is the faster one.
+
+<Figure
+  name="controller-start"
+  width={782}
+  height={570}
+  alt="Node 2 joins first and gets its settings and routes. Node 1 joins and also learns where node 2 is. Node 1 opens the link. Both report that they are ready, and the controller tells both that all are ready."
+>
+  Read from top to bottom. The node that comes later opens the link, because only then both addresses are known.
+</Figure>
+
+## A node joins
+
+A node starts with two facts: its number and the address of the controller. It connects, says "I am node 2" and gives the address where others can reach it. The controller checks that no other node with this number is there. Then it answers with everything the node must know now:
+
+- the settings that are the same for all, such as the kind of the links,
+- the neighbors that are already there, with their addresses,
+- the routes that lead over this node, and the rates of its links.
+
+Node 2 finds no neighbor yet. When node 1 joins, it learns the address of node 2, and node 2 learns the address of node 1. Exactly one of them opens the link: the one that joined later. So there is never a second link between the same two nodes, and the order of the start doesn't matter.
+
+## All are ready
+
+If a flow started now, its packets could reach a node that has no link yet. So the controller waits. Each node reports when it has installed its routes and opened its links. When all five have done so, the controller tells everyone, and only then do its flows begin. Its log shows this moment:
+
+```text
+Broadcasting topology-ready signal to 5 dataplane nodes.
+```
+
+Your own programs don't know this signal. If a script starts them, let it wait for this line.
+
+## You change a row
+
+The routes are rows in the database, and the controller notices when they change. To move the traffic from node 2 to node 3, no restart is needed. We ran this while the network was up:
+
+```sql
+UPDATE routes SET edges = '[[1, 3], [3, 4]]' WHERE route_id = 1;
+```
+
+PostgreSQL tells the controller, the controller computes each node's part again, and the nodes replace their tables. Then we sent three pings from node 1 to node 4 and looked at the byte counts:
+
+| From | To | Bytes |
+| ---: | ---: | ---: |
+| 1 | 3 | 252 |
+| 3 | 4 | 252 |
+| 4 | 2 | 252 |
+| 2 | 1 | 252 |
+
+Three pings of 84 bytes are 252 bytes. They went out over node 3. The answers still came back over node 2, because the way back is a route of its own, and we hadn't changed it.
+
+Three changes work like this at any time:
+
+| You | What follows |
+| --- | --- |
+| add, change or delete a row in `routes` | all nodes get the new routes |
+| add a row to `flows` | the source starts the flow |
+| add or remove a member of a [group](/docs/traffic/multicast-groups) | the nodes on its trees get new steps |
+
+The links and their rates are different. The controller reads them from your file when it starts, so they need a new start of the network.
+
+During a change, some nodes have the new routes a little earlier than others. A packet that meets a node without its path is dropped. If it belongs to a TCP connection, TCP sends it again.
+
+## The controller goes away
+
+What if the controller stops in the middle of your experiment? We stopped it and pinged node 4 again:
+
+```text
+3 packets transmitted, 3 received, 0% packet loss, time 2042ms
+```
+
+Nothing happened to the traffic. The nodes have their links and routes and continue. What is missing until the controller is back: no node can join, no route can change, and no new result reaches the database.
+
+Each node tries to reach the controller again every two to three seconds. Meanwhile it keeps its reports, up to 16,384 of them. When the controller returns, it finds its experiment in the database. It sends each node the current state, and the nodes deliver what they kept. A flow that finished in between is recorded with its real times. Byte counts of the last seconds before the break can be missing.
+
+This is also why the controller keeps old results when you start it again with the same database. For a new experiment, [begin with an empty one](/docs/reference/controller#restarts-and-new-experiments).
+
+## A node goes away
+
+If node 2 stops, its links close, and packets of route 1 are lost. The controller doesn't look for another way by itself. The route is part of your experiment, and it stays as you wrote it. Your program can react, for example by changing the row in `routes`. When node 2 starts again, it joins like any new node and opens the links to its neighbors.
+
+## What to remember
+
+- The later of two neighbors opens the link, so nodes can start in any order.
+- Flows of the controller start when all nodes are ready.
+- Routes, flows and groups can change during the run. Traffic goes on while the controller is away.

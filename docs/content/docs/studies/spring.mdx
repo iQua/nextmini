@@ -1,0 +1,123 @@
+---
+title: "Spring: try two workers"
+description: "One file for two workers, four ways to send it, and why two trees together are the fastest."
+---
+
+A trainer has a new version of a model, and every worker needs it. The links have different speeds. Should the trainer send a copy to each worker, or should the workers help each other?
+
+*Spring* answers with several trees at once. Every tree reaches every worker, and the file is [coded in pieces](/docs/how-it-works/trees#any-pieces-will-do). When a tree stalls, another tree can deliver a useful piece for the same block of the file. A relay only copies pieces. A worker can both decode and forward them.
+
+Take the smallest case: a trainer T and two workers A and B.
+
+<Figure
+  name="study-spring"
+  width={664}
+  height={294}
+  alt="The trainer T is linked with A at 5 Mbps and with B at 3 Mbps. A can send to B at 5 Mbps, and B to A at 3 Mbps. Tree 0 goes from T to A and on to B. Tree 1 goes from T to B and on to A."
+>
+  Follow the blue tree and then the orange one. They use different links, so their rates add up to 8 Mbps.
+</Figure>
+
+## Why these rates
+
+The trainer T can send to A at 5 Mbps and B at 3 Mbps. A can forward to B at 5 Mbps and B can forward to A at 3 Mbps.
+
+| Method | What the trainer sends | Planned rate |
+| --- | --- | ---: |
+| Star | A complete copy to each worker | 3 Mbps |
+| Best single tree | One copy along T → A → B | 5 Mbps |
+| Spring | One stream of symbols over T → A → B and T → B → A | 8 Mbps |
+| Nextmini's Cloudcast mode with 16 stripes | Ten fixed stripes on the first path and six on the second | 8 Mbps |
+
+The star finishes at the pace of the slower direct link. Using both chains can fill both links. Fixed striping can work well while the rates stay steady. Try [Figure 5b](/docs/studies/spring-figures#single-machine-transfers) to see what happens when one feed slows down.
+
+So much for the plan. Now send a real file and see how close it comes.
+
+## What you need
+
+The [steps before you start](/docs/install#before-you-start) and [`uv`](https://docs.astral.sh/uv/getting-started/installation/), which also fetches Python 3.13, NumPy and SciPy. The demo limits each link with Linux's traffic shaper HTB (Hierarchical Token Bucket). Figures 4 and 5a also use the virtual interface `ifb`. Linux loads both kernel modules when they are needed. If a run reports that one is missing, load them with `sudo modprobe -a sch_htb ifb`.
+
+The first run takes longer, because it builds two images of about 0.5 GB each. When they are built, the demo takes about 2 minutes. The table under [Reproduce the figures](/docs/studies/spring-figures) gives the time of each figure.
+
+## Try two workers
+
+1. In terminal 1, plan the trees for the small network in `network.json`.
+
+   ```bash
+   cd ~/nextmini/examples/spring
+   uv run plan.py network.json
+   ```
+
+   It writes `plan.json` and prints a rate of 8 Mbps with two trees.
+
+2. Send a file of 8 MiB with four methods, one after the other. The command returns when all four are done.
+
+   ```bash
+   uv run demo.py network.json plan.json
+   ```
+
+## Check the result
+
+```text
+Planned rate 8 Mbps
+  Tree 0  5 Mbps  T→A, A→B
+  Tree 1  3 Mbps  T→B, B→A
+Star 3 Mbps  |  Best single tree 5 Mbps (no hop cap)
+...
+Method        Planned Mbps  Measured Mbps  SHA-256  Drops
+Spring                8.00           7.34  match    0
+Star                  3.00           2.88  match    0
+Single tree           5.00           4.77  match    0
+Cloudcast             8.00           7.65  match    0
+```
+
+The planned rates are always 8, 3, 5 and 8, and every method shows `match`. The measured rates lie a little below the planned ones because of headers and start-up. `Drops` counts packets that the shaper dropped. An unavailable counter appears as `n/a`. Any mismatch makes the command fail.
+
+## Follow one block
+
+The trainer creates a [multicast group](/docs/extend/multicast-groups) and installs the trees. Workers join. The trainer waits for the forwarding entries and receivers, then starts a lossless [Python API](/docs/reference/python-api) session. Nextmini sends a manifest (`MANIFEST`) describing the file layout and up to 255 trees. The workers that reply `READY` form the group for this transfer.
+
+The sender visits writable trees in round-robin order. A full queue blocks further work on that tree until it drains. Each worker pools distinct RaptorQ symbols by source block across all trees. After each round, workers report completion or a deficit for each incomplete block. The sender uses the largest reported deficit per block to decide how many extra symbols to send. In Figure 2b of the paper, two source symbols and one extra symbol suffice to reconstruct a block while its third source symbol is still in flight.
+
+The system builds on conceptual flows, fractional tree packing, Steiner pricing, application-layer multicast and the RaptorQ standard. Spring connects these techniques in one service. It measures links, verifies an explicit packing, installs replication routes and uses feedback and backpressure to share a coded object across those routes.
+
+## Repeat it or change it
+
+Run the same two commands again. Nothing has to be removed first: when the demo ends, also after `Ctrl+C`, it removes its containers, network, database and temporary files. It publishes no ports. Only one demo or replay can run at a time, because all use the project name `spring-example`. To send a file of your own, add `--file PATH`. After a change in the code, remove the images so that the next run builds them again:
+
+```bash
+docker image rm spring-example-node:local spring-example-controller:local
+```
+
+## Clean up
+
+The demo removes everything except the images. In terminal 1, check that, and remove what the planner left in the folder:
+
+```bash
+docker ps --all --filter "name=spring-example"
+rm -f plan.json
+git status --short .
+docker image rm spring-example-node:local spring-example-controller:local
+```
+
+`ps` prints only the header line, and `git status` prints nothing. The last command is optional. It frees disk space, and the next run builds the images again. Keep them if you go on to the next pages.
+
+## Citation
+
+The design of *Spring* is presented in full detail in the paper co-authored by Xindan Zhang and Baochun Li, titled [Spring: Fountain-Coded Multicast as a Service](https://iqua.ece.toronto.edu/papers/xzhang-icnp26.pdf), published in the 34th IEEE International Conference on Network Protocols (ICNP 2026). The [example folder](https://github.com/iQua/nextmini/tree/main/examples/spring) contains its single-session version, a transfer driver and the measurements behind Figures 3 through 7.
+
+```bibtex
+@inproceedings{zhang2026spring,
+  author = {Xindan Zhang and Baochun Li},
+  title = {{Spring: Fountain-Coded Multicast as a Service}},
+  booktitle = {Proceedings of the 34th IEEE International Conference on Network Protocols (ICNP)},
+  month = oct,
+  address = {Tempe, Arizona, USA},
+  year = {2026}
+}
+```
+
+## What to remember
+
+- Two trees over different links add their rates. Here, 5 and 3 make 8.
+- Fixed shares are as good as Spring while the rates stay steady. When one link slows down, only Spring moves its pieces to the other tree.

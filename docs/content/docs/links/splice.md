@@ -1,9 +1,13 @@
 ---
 title: "Splice throughput"
-description: "Run a proxied client-server TCP stream through local Nextmini dataplane nodes and observe splice throughput."
+description: "How fast do three nodes pass a stream on, if they never touch it? And how programs outside the network use it."
 ---
 
-A client sends data as fast as it can to a server, over a path of three nodes. The first node is a SOCKS5 proxy for the client. On Linux the nodes pass the data on with `splice`, without copying it into the program. The route is `[1, 2, 3, 4, 5]`: 1 is the client, 2 to 4 are the nodes and 5 is the server.
+A relay in [max mode](/docs/links/max-mode) lets the kernel move the data. How much gets through three of them in a row?
+
+This page measures it with a client and a server that aren't nodes at all. The client speaks to the first node as to a **SOCKS5 proxy**: "please connect me to this address". Many programs can do that, for example `curl` and web browsers. The nodes pass the connection on and join it with `splice`, a call of Linux that moves data between two connections without copying it into the program.
+
+The route is `[1, 2, 3, 4, 5]`. 1 is the client, 2 to 4 are the nodes and 5 is the server. Because the two ends of this route aren't nodes, the first node opens the proxy.
 
 ## What you need
 
@@ -45,7 +49,7 @@ external_server  | Throughput: 34.01 Gbps, Total received: 69.87 GB.
 external_client  | Send Throughput: 34.21 Gbps, Total sent: 69.92 GB.
 ```
 
-The rate depends on your machine. The test has no end. Stop it when you have seen enough.
+The rate depends on your machine. Per second, more than 4 GB passed the three nodes here. The test has no end. Stop it when you have seen enough.
 
 ## Repeat it or change it
 

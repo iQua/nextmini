@@ -1,0 +1,143 @@
+---
+title: "Addresses and names"
+description: "Every node gets its address from its number. And why a name such as node4 leads to the wrong network."
+---
+
+You want to send from node 1 to node 4. Is it `ping 10.0.0.4` or `ping node4`? Both get an answer. But only one of them tests your network.
+
+<Figure
+  name="addresses"
+  width={802}
+  height={340}
+  alt="Nodes 1, 2 and 4 each have an interface utun in Nextmini's network and an interface eth0 in Docker's network. A ping to 10.0.0.4 goes over node 2. A ping to the name node4 goes directly through Docker's network."
+>
+  Two networks, two ways. The blue one goes over node 2, as your route says. The orange one doesn't know your routes.
+</Figure>
+
+## Try both ways
+
+Take a copy of the five nodes and start it. You need [Docker and the code](/docs/install#before-you-start), and the page takes 5 minutes when the images are built.
+
+```bash
+cd ~/nextmini/examples
+cp -r five-nodes my-network
+cd my-network
+docker compose up --build --wait --wait-timeout 90
+```
+
+Look at the two interfaces of node 1. The address of `eth0` can be another one on your machine.
+
+```bash
+docker compose exec node1 ifconfig | grep -A1 -E "^(eth0|utun)"
+```
+
+```text
+eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500
+        inet 192.168.97.8  netmask 255.255.255.0  broadcast 192.168.97.255
+--
+utun: flags=4305<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST>  mtu 1400
+        inet 10.0.0.1  netmask 255.255.0.0  destination 10.0.0.1
+```
+
+This network has a route to node 4, but none to node 5. So node 5 must be out of reach. Ask by address and by name:
+
+```bash
+docker compose exec node1 ping -c 2 -w 3 10.0.0.5
+docker compose exec node1 ping -c 2 -w 3 node5
+```
+
+```text
+3 packets transmitted, 0 received, 100% packet loss, time 2038ms
+2 packets transmitted, 2 received, 0% packet loss, time 1016ms
+```
+
+The name works, and that is the trap. `node5` is a name that Docker gave to the container, and it leads to `192.168.97.x` through `eth0`. None of your routes, rates and queues is on this way.
+
+**In an experiment, use the addresses that begin with `10.`** If a result looks too good, check this first.
+
+## The number makes the address
+
+You never chose the address `10.0.0.4`. A node calculates it from a base address, which the controller sends, and its own number:
+
+| Node | Base | Address |
+| ---: | --- | --- |
+| 1 | `10.0.0.0` | `10.0.0.1` |
+| 4 | `10.0.0.0` | `10.0.0.4` |
+| 255 | `10.0.0.0` | `10.0.0.255` |
+| 256 | `10.0.0.0` | `10.0.1.0` |
+| 1,000 | `10.0.0.0` | `10.0.3.232` |
+
+So you know each address before the network exists, and a script can compute it. For large numbers, divide by 256: 1,000 is 3 × 256 + 232.
+
+The mask `255.255.0.0` leaves room for about 65,000 nodes. Nobody hands out addresses, and there is nothing to wait for.
+
+## When the addresses are taken
+
+Perhaps your office or your VPN uses `10.0.0.0` already. Then give Nextmini another base. It belongs at the top of the controller's file, before the first table:
+
+```bash
+{ echo 'base_addr = "10.7.0.0"'; cat controller-config.toml; } > new.toml
+mv new.toml controller-config.toml
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+docker compose exec node1 ping -c 3 10.7.0.4
+```
+
+```text
+PING 10.7.0.4 (10.7.0.4) 56(84) bytes of data.
+```
+
+Nothing else had to change. Your description speaks only of node numbers.
+
+## Three kinds of addresses
+
+A node appears under more than one address in the results.
+
+| Begins with | Who has it | Setting |
+| --- | --- | --- |
+| `10.0.` | your programs, through `utun` | `base_addr`, `net_mask` |
+| `192.168.0.` | [flows of the controller](/docs/traffic/flows), which run inside the node | `user_space_base_addr` |
+| `239.255.` | [groups](/docs/traffic/multicast-groups), one address for all members | `multicast_pool_base` |
+
+Flows of the controller don't use the operating system, so they have an address of their own in the same node. Node 4 is `10.0.0.4` for `ping` and `192.168.0.4` for such a flow. The [settings](/docs/reference/controller#network-address-configuration) list the limits.
+
+## Where the number comes from
+
+The number is the one thing that a node must bring along. The controller doesn't hand it out. In `docker-compose.yml` of the five nodes, it is on the command line:
+
+```yaml
+command: /var/nextmini/nextmini --node-id 4 controller:3000
+```
+
+You can also write `node_id = 4` into the [file of the node](/docs/reference/node#node-identity). Several of the older examples do neither. There, a node subtracts the controller's address from its own in Docker's network. With the controller at `172.16.8.3`, the container `172.16.8.4` becomes node 1. This works only in such a network, so say the number yourself in your own.
+
+Each number can be there only once. A second node 3 is refused and stops:
+
+```text
+Failed to start Nextmini: node ID 3 is already in use
+```
+
+## Names of your own
+
+Nextmini's network has no names. If you want some, let the operating system know them. This gives node 4 the name `n4` on node 1:
+
+```bash
+docker compose exec node1 sh -c 'echo "10.7.0.4 n4" >> /etc/hosts'
+docker compose exec node1 ping -c 3 n4
+```
+
+Choose names that Docker doesn't use, or you are back in the trap. If you want names for machines of people, look at [chapter 6](/docs/tailscale), where Tailscale apps bring them along.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -r my-network
+```
+
+## What to remember
+
+- The address of a node is the base address plus its number.
+- Names of containers lead around Nextmini. Use the addresses in every measurement.
+- If `10.0.0.0` is taken, change `base_addr`. Nothing else has to change.

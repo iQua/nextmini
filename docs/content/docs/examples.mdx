@@ -11,20 +11,30 @@ Prepare your machine once with [Install](/docs/install#before-you-start). If you
 | --- | --- | --- | --- |
 | [A first run](/docs/first-run) | three nodes, `ping` and `iperf3` | Docker, also on a Mac | 2 minutes |
 | [Five nodes](/docs/own-experiment) | links, a route, a slow link and a flow, built step by step | Docker, also on a Mac | 10 minutes |
-| [Topologies and routes](/docs/network/topology-and-routes) | a full mesh, a ring and the routes that the controller computes | Docker | 3 minutes |
+| [Topologies](/docs/network/topologies) | a full mesh, a ring and the routes that the controller computes | Docker | 3 minutes |
+| [Two ways for one pair](/docs/network/routes#two-ways-for-one-pair) | 20 connections over two routes, and routes that change while the network runs | Docker | 10 minutes |
+| [Slow and long links](/docs/network/link-rates) | a rate, a burst and a delay, each calculated and measured | Docker | 10 minutes |
+| [Queues](/docs/network/queues) | how long a `ping` waits behind a download, with five kinds of queues | Docker | 10 minutes |
+| [Three kinds of links](/docs/links/tcp) | who can read a packet, and what a lost one does: TCP, [QUIC](/docs/links/quic), [WireGuard](/docs/links/wireguard) | Docker | 5 minutes each |
 | [Max mode](/docs/links/max-mode) | each flow gets a TCP connection of its own | Docker | 2 minutes |
-| [Splice throughput](/docs/links/splice) | how fast such a connection passes three nodes | Docker | 4 minutes |
-| [curl over several hops](/docs/traffic/curl) | an ordinary download of 50 GB over five nodes | Docker | 5 minutes |
-| [Flows from the controller](/docs/traffic/flows) | three flows of an exact size and rate | Docker | 2 minutes |
+| [Splice throughput](/docs/links/splice) | how fast such a connection passes through three nodes | Docker | 4 minutes |
+| [Split TCP](/docs/links/split-tcp) | a download over a long path with losses, 15 to 28 seconds or 3 | Docker | 10 minutes |
+| [A web server on a node](/docs/traffic/programs) | programs that know nothing about Nextmini | Docker | 5 minutes |
+| [A download through a proxy](/docs/traffic/curl) | an ordinary download of 50 GB over five nodes | Docker | 5 minutes |
+| [Flows from the controller](/docs/traffic/flows) | exact amounts and rates, started by a row in the database | Docker | 5 minutes |
+| [Three lossless flows](/docs/traffic/lossless-transfers#three-transfers-at-a-rate) | three flows of an exact size and rate | Docker | 2 minutes |
 | [Weighted flows](/docs/traffic/weighted-flows) | two flows share a link one to two | Docker | 2 minutes |
-| [A multicast group by hand](/docs/traffic/multicast-group) | one message to two receivers, each step visible | Docker | 2 minutes |
-| [A file to two receivers](/docs/traffic/multicast-file) | 1 GB over two trees at once | Docker | 5 minutes |
+| [A multicast group by hand](/docs/traffic/multicast-groups) | one message to two receivers, each step visible | Docker | 2 minutes |
+| [A file to two receivers](/docs/traffic/error-correction) | 1 GB over two trees at once, also when a relay fails | Docker | 10 minutes |
+| [A Python program as a node](/docs/traffic/python-node) | a hello, then a file of 100 MB for two nodes | Docker | 5 minutes |
 | [PyTorch training](/docs/traffic/pytorch) | four nodes train a model, with a view of the traffic | Docker | 10 minutes |
 | [100 nodes](/docs/run/many-containers) | one container for each node | Docker | 3 minutes |
+| [Five nodes without containers](/docs/run/namespace-mode) | the same five nodes as processes on one machine | Linux with `sudo` | 5 minutes |
 | [A ring of namespace nodes](/docs/run/namespace-ring) | 8 to 10,000 nodes without containers | Linux with `sudo` | 7 seconds for 200 nodes, 39 for 1,000 |
 | [Many flows](/docs/run/namespace-flows) | 180 flows between 136 nodes | Linux with `sudo` | 1 minute |
 | [Lossless transfers](/docs/run/namespace-lossless) | up to 100 receivers and 10 trees, with checksums | Linux with `sudo` | seconds for one case, 10 minutes for all |
 | [Three machines](/docs/run/several-machines) | the same network over a real one | three Linux machines | a few minutes |
+| [Compare topologies](/docs/studies/compare-topologies) | five nodes as a ring, as a mesh and in between, with the same traffic | Docker | 5 minutes |
 | [Trees from a linear program](/docs/studies/tree-program) | measure links, compute the best tree, use it | Docker | 2 minutes |
 | [Spring](/docs/studies/spring) | plan several trees, compare four methods, repeat a paper | Docker | 2 minutes for the demo |
 

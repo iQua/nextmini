@@ -1,0 +1,98 @@
+---
+title: "Where the time goes"
+description: "At 10 Gbit/s, a node has one microsecond for each packet. What it spends it on, and which part sets the speed."
+---
+
+Node 1 sends data to node 4, and you want 10 Gbit/s. How long may node 1 work on one packet?
+
+10 Gbit/s are 10,000 bits in each microsecond. A packet of 1,280 bytes has 10,240 bits. (This is the default size on WireGuard links, other links use 1,400 bytes.) So a new packet has to leave every 1.02 microseconds (µs).
+
+<Figure
+  name="perf-budget"
+  width={802}
+  height={176}
+  alt="At 1 Gbit/s a packet has 10.2 microseconds, at 10 Gbit/s 1.02 and at 100 Gbit/s 0.10."
+>
+  The time for one packet of 1,280 bytes. At ten times the speed, a tenth of it is left.
+</Figure>
+
+One microsecond is short. When we woke a sleeping thread on the cloud VM, about 10 µs passed until it ran. In that time, ten packets should have left.
+
+## Three kinds of cost
+
+Everything that a node does for a packet belongs to one of three kinds. They are worth keeping apart, because each has its own remedy.
+
+| Cost | Examples | What helps |
+| --- | --- | --- |
+| **For each call** | A read from the TUN interface, a write to a socket, a look into the routes | [Do it for many packets at once](/docs/performance/batches) |
+| **For each hand-over** | One thread gives a packet to another and wakes it | [Keep the work on one thread](/docs/performance/threads) |
+| **For each byte** | Encryption, copies | [Copy less](/docs/performance/copy-less). Encryption stays |
+
+The first two shrink when packets travel together. Forty packets in one call cost little more than one. The third doesn't: forty packets have forty times as many bytes to encrypt.
+
+## The slowest thread sets the speed
+
+Several threads work on the packets of one connection, one after the other, like stations on an assembly line. Take three of them as an example. Thread A needs 0.5 µs for a packet, thread B 1.0 µs and thread C 0.3 µs.
+
+<Figure
+  name="perf-slowest-thread"
+  width={797}
+  height={232}
+  alt="Thread B works without a gap. Threads A and C wait between two packets. A packet leaves every microsecond."
+>
+  Follow the numbers of the packets. Thread B never rests, and the other two wait for it.
+</Figure>
+
+Each packet costs 1.8 µs of work, and still one leaves every 1.0 µs. Three things follow:
+
+- **Only thread B counts for the speed.** If thread A gets twice as fast, nothing changes. If thread B needs 0.8 µs, the speed rises from 10.2 to 12.8 Gbit/s.
+- **More cores don't help.** Thread B is one thread, and it can use one core.
+- **Speed and effort are two numbers.** The speed depends on the busiest thread, the effort is the sum of all. A trick can improve one and worsen the other, so this chapter gives both where we have them.
+
+## An example: encryption
+
+On a [WireGuard link](/docs/reference/transport#wireguard-links), one thread encrypts all packets that a node sends and decrypts all that it receives. On the laptop VM, with eight connections, this thread needs 0.98 µs for each packet. About 80% of that is the cipher.
+
+This gives a limit without any further measurement. A thread that needs 0.98 µs for 1,280 bytes can't do more than 10.4 Gbit/s, headers included.
+
+You can test the claim about the cipher, because Nextmini can [switch the encryption off](/docs/reference/transport#wireguard-links-without-encryption) for experiments. If the cipher takes most of the time, the link must become much faster without it.
+
+| Laptop VM, two runs | One connection | Eight connections |
+| --- | ---: | ---: |
+| Encrypted | 7.56 and 7.83 Gbit/s | 8.97 and 8.81 Gbit/s |
+| Not encrypted | 18.65 and 19.59 Gbit/s | 25.91 and 25.77 Gbit/s |
+
+<Figure
+  name="perf-cipher"
+  width={772}
+  height={116}
+  alt="Encrypted, a packet leaves every 1.1 microseconds, which is 8.9 Gbit/s. Not encrypted, one leaves every 0.4 microseconds, which is 25.8 Gbit/s."
+>
+  The time from one packet to the next, computed from the runs with eight connections.
+</Figure>
+
+It does. All the rest, from the TUN interface through the processor and the queue to the socket, keeps up with a packet every 0.4 µs.
+
+The same test on the Xeon server gives another picture. With eight connections, the speed rises from 4.13 to 7.15 Gbit/s, but with one only from 4.42 to 4.97 (three runs each). So with one connection on that machine, something else is almost as slow as the cipher. **Where the limit is depends on the machine and on the traffic.**
+
+## What Nextmini's own part costs
+
+How much of the microsecond goes into choosing routes and keeping queues? We let packets run through the code in memory, without sockets, TUN interface and encryption. On the cloud VM, with eight connections, the way through the sending and the receiving node took 1.10 µs for each packet. Three of the parts at the sender:
+
+| Part | Time for each packet |
+| --- | ---: |
+| The processor chooses the route | 0.04 µs |
+| The packet goes into the queue of the link and out again | 0.24 µs |
+| Length and header are put in front of the packet | 0.16 µs |
+
+*Ten rounds, December 2026, an earlier version.*
+
+- **The decision is the cheapest part.** The choice of the path, which makes Nextmini what it is, takes 4% of the time. Here, packets came 37 at a time, and those of one connection share one decision.
+- **Queues and memory cost more than thinking.** Another 0.12 µs came on top when the packet went from one thread to another, even without waking it.
+- **The machine matters more than any of this.** The same way took 0.19 µs on the laptop, less than a fifth.
+
+## What to remember
+
+- At 10 Gbit/s, a packet of 1,280 bytes has one microsecond.
+- Costs for each call and each hand-over shrink when packets travel together. Costs for each byte don't.
+- The busiest thread sets the speed. The next page shows which threads there are.

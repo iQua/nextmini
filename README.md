@@ -22,7 +22,7 @@ To keep the nodes running and try an application, follow the [interactive exampl
 | --- | --- |
 | Linux or macOS | Build and test the Rust workspace, run the controller with PostgreSQL, and use the Python bindings with the local interface disabled. |
 | Docker on Linux or macOS | Run the quick start. Only the node containers need TUN and `NET_ADMIN`. The [end-to-end testbed](docs/content/docs/extend/testbed.md) uses a privileged Linux container. |
-| Linux hosts | Run [network namespace experiments](docs/content/docs/run/namespace-ring.md), traffic control and host-network deployments. Linux supports zero-copy splice. Other platforms copy data. |
+| Linux hosts | Run [network namespace experiments](docs/content/docs/run/namespace-ring.mdx), traffic control and host-network deployments. Linux supports zero-copy splice. Other platforms copy data. |
 
 Use an isolated lab network. The default TCP links carry application data in clear text.
 

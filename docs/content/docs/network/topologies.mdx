@@ -1,0 +1,214 @@
+---
+title: "Topologies"
+description: "Which nodes are linked: your own list of links, or one of four ready-made shapes."
+---
+
+Five nodes have six links, and you can write them down in one line. What about 100 nodes in a ring, or 20 switches in a data center? Nobody wants to type hundreds of pairs.
+
+The **topology** is the shape of a network: its nodes and the links between them. You describe it in the table `[topology]` of the controller's file, in one of two ways.
+
+## Your own list [#define-the-topology]
+
+List the links, each as a pair of node numbers. These are the five nodes:
+
+```toml
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+```
+
+You don't have to say that there are five nodes. The controller counts the numbers in the list. A pair is a link in both directions, so `[1, 2]` and `[2, 1]` mean the same.
+
+When a node joins, the controller tells it its neighbors, and it opens links only to these. Nodes 1 and 4 could reach each other through Docker, but they don't get a link, because the list has none.
+
+## Four ready-made shapes
+
+For regular networks, name the shape and its size.
+
+<Figure
+  name="topology-shapes"
+  width={808}
+  height={236}
+  alt="A full mesh of six nodes, a ring of six nodes, a torus of three by three nodes and a fat tree of twenty switches in three layers."
+>
+  Look at the number of links. A full mesh grows fastest: every new node needs a link to each of the others.
+</Figure>
+
+| Shape | Its size in the file | Nodes | Links |
+| --- | --- | ---: | ---: |
+| `full_mesh`, everybody with everybody | `n_nodes` | n | n × (n − 1) / 2 |
+| `ring`, a circle | `n_nodes` | n | n |
+| `torus`, a grid whose edges are joined | `n` nodes in each of `dim` directions, 1 to 3 | n<sup>dim</sup> | dim × n<sup>dim</sup>, from n = 3 |
+| `fat_tree`, three layers of switches | `k`, an even number | 5k² / 4 | k³ / 2 |
+
+With 100 nodes, a full mesh has 4,950 links and a ring has 100. In a ring, packets go over up to 50 nodes. In a full mesh, they never go over a second one. Most experiments with a shape are about this trade.
+
+This is how each one looks in the file:
+
+```toml
+[topology]
+type = "full_mesh"
+full_mesh_config = { n_nodes = 4 }
+```
+
+```toml
+[topology]
+type = "ring"
+ring_config = { n_nodes = 4 }
+```
+
+```toml
+[topology]
+type = "fat_tree"
+fat_tree_config = { k = 4 }
+```
+
+```toml
+[topology]
+type = "torus"
+torus_config = { dim = 3, n = 4 }
+```
+
+Two things to know:
+
+- The fat tree has only the switches, 20 of them for `k = 4`. If your experiment needs servers below them, add them with a list of your own.
+- The torus above has 4 × 4 × 4 = 64 nodes. Calculate before you start: the network is ready only when all of them are there.
+
+## The controller counts
+
+An experiment starts when every node of the topology has reported that it is ready. If your file describes five nodes and you start four, the controller waits for the fifth, and its flows never begin. When a run doesn't start, compare the two numbers first.
+
+Sometimes you want a node without any link, for example one that joins later through a change of yours. Say so with the total number:
+
+```toml
+[topology]
+edges = [[1, 2], [2, 3], [3, 4], [4, 1]]
+n_nodes = 5  # four linked nodes and one without links
+```
+
+The number can't be smaller than the nodes in the list. Without a topology, the controller doesn't know how many nodes to expect. It then never gives the signal to start, and warns about this in its log.
+
+The rest of this page runs two shapes. Four nodes stand first in a full mesh, where you send data from node 1 to node 4, and then in a ring, where you read the routes.
+
+## What you need
+
+The [steps before you start](/docs/install#before-you-start) and nothing else. The images are the same as in the [first example](/docs/first-run). When they are built, the example takes 3 minutes.
+
+## Run the full mesh
+
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/routes
+   docker compose build
+   ```
+
+2. Start the network and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`.
+
+3. In terminal 2, start an `iperf3` server on node 4.
+
+   ```bash
+   cd ~/nextmini/examples/routes
+   docker compose exec node4 iperf3 -s
+   ```
+
+   Wait until it prints `Server listening on 5201`.
+
+4. In terminal 3, send data from node 1 to node 4 for ten seconds.
+
+   ```bash
+   cd ~/nextmini/examples/routes
+   docker compose exec node1 iperf3 -c 10.0.0.4
+   ```
+
+   It prints one line per second and ends with `iperf Done.` The rate depends on your machine.
+
+5. Press `Ctrl+C` in terminal 2 to stop the server.
+6. Press `Ctrl+C` in terminal 1 to stop the network.
+
+## Run the ring
+
+1. In terminal 1, remove the first network and its database. A controller that finds old routes in its database keeps them.
+
+   ```bash
+   docker compose down --volumes
+   ```
+
+2. Replace the configuration with the one for a ring.
+
+   ```bash
+   cp ring-controller-config.toml controller-config.toml
+   cat controller-config.toml
+   ```
+
+3. Start the network in the background.
+
+   ```bash
+   docker compose up -d
+   ```
+
+4. Follow the controller.
+
+   ```bash
+   docker compose logs -f controller
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`. Press `Ctrl+C` in terminal 1 to leave the log.
+
+5. Read the routes.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT * FROM routes ORDER BY src_node_id, dst_node_id;"
+   ```
+
+## Check the result
+
+The ring has 12 routes, one for each pair of nodes in each direction. Neighbours have one hop. Opposite nodes have two:
+
+```text
+ route_id | src_node_id | dst_node_id |      edges
+----------+-------------+-------------+------------------
+        1 |           1 |           2 | [[1, 2]]
+        2 |           1 |           3 | [[1, 4], [4, 3]]
+        3 |           1 |           4 | [[1, 4]]
+        4 |           2 |           1 | [[2, 1]]
+        5 |           2 |           3 | [[2, 3]]
+        6 |           2 |           4 | [[2, 3], [3, 4]]
+        7 |           3 |           1 | [[3, 4], [4, 1]]
+        8 |           3 |           2 | [[3, 2]]
+        9 |           3 |           4 | [[3, 4]]
+       10 |           4 |           1 | [[4, 1]]
+       11 |           4 |           2 | [[4, 3], [3, 2]]
+       12 |           4 |           3 | [[4, 3]]
+(12 rows)
+```
+
+Two paths between opposite nodes are equally short, and the controller picks one. With the same file, it always picks the same one. [Routes and several paths](/docs/network/routes) shows how to decide this yourself.
+
+## Repeat it or change it
+
+Before each change, clean up as below, so that the controller reads the new file. Then write another shape from this page into `controller-config.toml`, and start again with step 2 of the full mesh. The folder has four node containers. For more nodes, copy the block of `node4` in `docker-compose.yml` and give each copy the next name and the next address.
+
+## Clean up
+
+In terminal 1, remove the containers, the network and the database, and restore the configuration:
+
+```bash
+docker compose down --volumes
+docker compose ps --all
+git checkout -- controller-config.toml
+git status --short .
+```
+
+`ps` prints only the header line, and `git status` prints nothing.
+
+## What to remember
+
+- A topology says who is linked with whom. It says nothing yet about the way of the packets.
+- Write a short list yourself, and name the shape if the network is regular.
+- Start exactly as many nodes as the topology has. The controller waits for all of them.

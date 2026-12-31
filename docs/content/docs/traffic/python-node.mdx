@@ -1,0 +1,254 @@
+---
+title: "A Python program as a node"
+description: "The node runs inside your program, and your code hands it the data directly. From the first hello to a file for two receivers."
+---
+
+A web server sends whatever it is asked for. But suppose that you study how to spread a model over many machines. Then your own code should decide: which group, which tree, which file, and what to do when a receiver is missing. An ordinary network interface has no words for this.
+
+So turn it around. Don't put your program on a node. Put the node into your program.
+
+<Figure
+  name="python-node"
+  width={762}
+  height={388}
+  alt="On the left, an ordinary program talks to the operating system and its interface utun, and a separate process is the node. On the right, one process holds the Python code and the node, which exchange data directly."
+>
+  Count the borders that the data crosses. On the right, your code speaks to the node by calling functions.
+</Figure>
+
+`nextmini_py` is a Python module with a complete node in it. One line starts it:
+
+```python
+dp = nm.Dataplane("node4.toml")
+```
+
+To the other nodes, it is a node like any other. It has links, a number and routes. Only `utun` is missing, so `ping` can't reach it.
+
+## Build an image with the module
+
+You need [Docker and the code](/docs/install#before-you-start). The first build compiles the module and takes about 6 minutes, and the rest of the page 5 minutes. The folder `examples/lp/toy` has a recipe for the image:
+
+```bash
+cd ~/nextmini/examples
+docker build -t nextmini-python -f lp/toy/Dockerfile ..
+```
+
+## Make two programs of nodes 1, 4 and 5
+
+Take the five nodes again. Nodes 2 and 3 stay ordinary nodes. The containers of 1, 4 and 5 get the new image and wait for your programs. A second file for Docker says so:
+
+```bash
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+cat > docker-compose.override.yml <<'YAML'
+x-python: &python
+  build: !reset null
+  image: nextmini-python
+  command: sleep infinity
+  init: true
+  volumes: ["./:/work"]
+  working_dir: /work
+  environment: {RUST_LOG: warn}
+  healthcheck: {disable: true}
+
+services:
+  node1: *python
+  node4: *python
+  node5: *python
+YAML
+```
+
+The healthcheck is off because it looks for `utun`. Each of the three nodes needs a file that says who it is and where the controller is:
+
+```bash
+for n in 1 4 5; do
+  cat > node$n.toml <<TOML
+controller_addr = "ws://controller:3000"
+private_network_interface = "eth0"
+node_id = $n
+TOML
+done
+cat > controller-config.toml <<'TOML'
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+TOML
+```
+
+## Say hello
+
+The receiver runs on node 4. It must register before the data comes, and it says for whom it waits: node 1, with this pair of ports.
+
+```bash
+cat > hear.py <<'PY'
+import nextmini_py as nm
+
+dp = nm.Dataplane("node4.toml")
+receiver = dp.register_receiver_from_node(src_node_id=1, src_port=40000, dst_port=50000)
+dp.wait_for_topology_ready(timeout_ms=60_000)
+
+packet = receiver.recv(timeout_ms=30_000)
+if packet is None:
+    print("Nothing came.")
+else:
+    print(f"{packet.src_ip} says {packet.payload.decode()!r}")
+PY
+cat > say.py <<'PY'
+import time
+import nextmini_py as nm
+
+dp = nm.Dataplane("node1.toml")
+dp.wait_for_topology_ready(timeout_ms=60_000)
+dp.send_to_node(dst_node_id=4, frozen=nm.PacketView(b"hello"), src_port=40000, dst_port=50000)
+time.sleep(2)  # when the program ends, its node is gone
+PY
+```
+
+All five nodes must be there before `wait_for_topology_ready` returns. So node 5 needs a program too, even if it only waits:
+
+```bash
+docker compose up --build --wait --wait-timeout 90
+docker compose exec -d node5 python -c "import nextmini_py as nm, time; dp = nm.Dataplane('node5.toml'); time.sleep(20)"
+docker compose exec -d node1 python say.py
+docker compose exec node4 python hear.py
+```
+
+```text
+192.168.0.1 says 'hello'
+```
+
+Node 2 passed the packet on, like any other. The address is the [second address](/docs/network/addresses#three-kinds-of-addresses) of node 1, which it uses for everything that begins inside the node.
+
+What if it had been lost? Nobody would have noticed. `send_to_node` sends one packet and doesn't ask whether it arrived. That is right for small messages between your programs. It is wrong for a file.
+
+## Send a file to two nodes
+
+For everything that must arrive, there are lossless transfers. The receivers form a [group](/docs/traffic/multicast-groups), and the source installs a tree for it. Here is the source:
+
+```bash
+cat > send_file.py <<'PY'
+import time
+import nextmini_py as nm
+
+dp = nm.Dataplane("node1.toml")
+dp.wait_for_topology_ready(timeout_ms=60_000)
+
+# 1. A group, and a tree over node 2 to its members.
+dp.create_group("my-file")
+group_id, group_ip, me = dp.group_is_ready(timeout_ms=30_000)
+dp.set_group_routes(group_id, [(1, 2), (2, 4), (2, 5)])
+assert dp.wait_for_group_routes(group_id, me, timeout_ms=30_000)
+
+# 2. The file. The source waits up to 15 seconds for receivers that aren't ready.
+start = time.monotonic()
+transfer = dp.send_data_from_file(
+    group_id=group_id, dest_ip=group_ip, receiver_ids=[4, 5], path="original"
+)
+
+# 3. The end, as the receivers report it.
+arrived = dp.lossless_wait(transfer, timeout_ms=60_000)
+print(f"Arrived: {arrived}, at nodes {dp.lossless_receivers(transfer)}, {time.monotonic() - start:.1f} s")
+time.sleep(2)
+PY
+```
+
+And the receivers. The first group in a fresh database has the number 1. A node can't join before the group exists, so the program tries again until it does:
+
+```bash
+cat > get_file.py <<'PY'
+import sys, time
+import nextmini_py as nm
+
+dp = nm.Dataplane(f"node{sys.argv[1]}.toml")
+dp.wait_for_topology_ready(timeout_ms=60_000)
+
+while True:
+    try:
+        dp.join_group(1)
+        if dp.wait_for_local_membership(1, timeout_ms=1_000):
+            break
+    except RuntimeError:
+        time.sleep(0.5)
+
+transfer = dp.receive_data_to_file(1, source_node_id=1, output_path=f"copy-{dp.node_id}")
+print(f"Node {dp.node_id} has the file: {dp.lossless_wait(transfer, timeout_ms=60_000)}")
+time.sleep(4)  # node 1 still needs the last answer
+PY
+```
+
+Make a file of 100 MB, limit the link from node 1 to node 2 to 20 MB per second, and start all three:
+
+```bash
+head -c 100000000 /dev/urandom > original
+cat >> controller-config.toml <<'TOML'
+
+[[link_rates]]
+src_node_id = 1
+dst_node_id = 2
+rate = 20_000_000
+bucket_size = 100_000
+TOML
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+docker compose exec -T node4 python get_file.py 4 &
+docker compose exec -T node5 python get_file.py 5 &
+docker compose exec -T node1 python send_file.py
+wait
+```
+
+**100 MB at 20 MB per second take 5 seconds, although two nodes get the file.** The first link carries it only once, and node 2 makes the copy.
+
+```text
+Arrived: True, at nodes [4, 5], 5.4 s
+Node 4 has the file: True
+Node 5 has the file: True
+```
+
+Before that, you may see the warning `group 1 does not exist`. A receiver was faster than the source and tried again.
+
+Compare the three files. The checksums must be equal:
+
+```bash
+cksum original copy-4 copy-5
+```
+
+```text
+156937959 100000000 original
+156937959 100000000 copy-4
+156937959 100000000 copy-5
+```
+
+## Things to know before you write your own
+
+- **The node lives as long as the object.** When `dp` goes away or the program ends, the node is gone, and so is everything that it hasn't sent. Therefore the short `sleep` at the end of each program.
+- **A label works once.** The controller refuses a second group `my-file` until you start with a fresh database.
+- **Most calls only ask.** `create_group`, `join_group` and `set_group_routes` return at once. The waiting call after each one tells you whether the controller agreed.
+- **One program, one node.** To use several processes, start them with `spawn`, not with `fork`.
+- **`lossless_wait` answers for all.** It returns `True` only if every receiver has everything. `lossless_receivers` tells you which ones do.
+
+The [Python API](/docs/reference/python-api) lists all calls, also those for `asyncio`, and what happens when a node stops in the middle.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+docker image rm nextmini-python
+cd ..
+rm -r my-network
+```
+
+On Linux, the copies belong to `root`, because the containers wrote them. If `rm` complains, use `sudo rm -r my-network`.
+
+## What to remember
+
+- `nm.Dataplane("node.toml")` makes your program a node, without `utun` and without a second process.
+- `send_to_node` is for messages that may get lost. A lossless transfer is for data that must arrive.
+- Ask for something, then wait for the answer. That is the pattern of nearly every call.

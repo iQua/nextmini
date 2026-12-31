@@ -1,3 +1,1 @@
-{
-  "pages": ["curl", "flows", "weighted-flows", "multicast-group", "multicast-file", "pytorch"]
-}
+{ "pages": ["programs", "curl", "flows", "weighted-flows", "lossless-transfers", "multicast-groups", "error-correction", "python-node", "pytorch"] }

@@ -1,9 +1,17 @@
 ---
-title: "Lossless transfers between namespace nodes"
-description: "Runs one lossless file transfer per invocation through namespace mode and verifies matching hashes."
+title: "One file to many receivers"
+description: "One script runs a lossless transfer with any number of trees and receivers, and compares the checksums."
 ---
 
-One source sends a file to one or more receivers. Each node runs in its own Linux network namespace, and the controller runs on the machine itself. After the transfer a script compares the checksum of every copy with the original.
+[Chapter 1](/docs/how-it-works/trees) sent a file to two receivers over two trees. Does it also work with 20 receivers and 10 trees? With 100 receivers? And how can you be sure that each of them has exactly the same file?
+
+This finished experiment in [namespace mode](/docs/run/namespace-mode) answers it with one command for each case. One source sends a file to one or more receivers. Each node runs in its own Linux network namespace, and the controller runs on the machine itself. After the transfer a script compares the checksum of every copy with the original.
+
+The networks look like the five nodes, only longer and wider. Each tree has two relays, one behind the other, and the second one makes a copy for every receiver:
+
+**nodes = 1 source + 2 × trees + receivers**
+
+One tree and one receiver are 4 nodes. Three trees and 100 receivers are 107.
 
 ## What you need
 
@@ -37,12 +45,14 @@ The script builds the controller and Nextmini, starts PostgreSQL in the containe
 The last lines look like this:
 
 ```text
-VERIFICATION PASSED: artifacts sha256=601fc533f64b11042a9ae821c272064871306a99496652afb5758c8979d8834d
-PERFORMANCE receivers count=1 min_gbps=... avg_gbps=... max_gbps=... slowest_node=... fastest_node=...
+VERIFICATION PASSED: artifacts sha256=d30eb241f95e7c37c033251a78eae1610ac9b02dc99625442158180d35818c1b
+PERFORMANCE receivers count=1 min_gbps=113.102794 avg_gbps=113.102794 max_gbps=113.102794 slowest_node=4 fastest_node=4
 Case plain-1r completed successfully.
 ```
 
-`VERIFICATION PASSED` and the last line must appear. The checksum changes with each run because the file is random. The rates depend on your machine. They count from a receiver's first complete block to its last, without the setup.
+`VERIFICATION PASSED` and the last line must appear. The checksum is the same in every run, because the file is always the same pattern of bytes. It changes only with the size of the file.
+
+The rate counts from a receiver's first complete block to its last, without the setup. This file has only 256 KB, so that moment is much too short for a useful rate, and 113 Gbit/s means nothing. The larger cases below give rates that you can compare.
 
 You can check the files again at any time:
 
@@ -69,7 +79,7 @@ Choose your own numbers of trees and receivers. The mode is `fec` unless you say
 ./examples/ns-lossless/run.sh --mode fec --trees 3 --receivers 20 --no-build
 ```
 
-Send 64 MB without coding to five receivers:
+For 20 receivers this took two seconds on our machine, with the start and the end of 27 nodes. Now send 64 MB without coding to five receivers:
 
 ```bash
 ./examples/ns-lossless/run.sh --mode plain --trees 1 --receivers 5 --payload-size $((64*1024*1024)) --block-size $((8*1024)) --no-build
@@ -154,3 +164,9 @@ Check that nothing is left. The first command prints `No Nextmini devices are le
 ip -brief link | grep "^nm" || echo "No Nextmini devices are left."
 git status --short
 ```
+
+## What to remember
+
+- One command starts the network, sends the file and compares the checksums of all copies.
+- The number of nodes is 1 + 2 × trees + receivers.
+- Use a large file when you want a rate. A small one only shows that the transfer is correct.

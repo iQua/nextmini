@@ -1,0 +1,179 @@
+---
+title: "Read the results"
+description: "Which node reports what, how to ask the database, and how to repeat a run and collect the numbers."
+---
+
+The flow from node 1 to node 4 is finished. How long did it take, how fast was it, and what did each link carry? You want these numbers in a file, for one run or for thirty.
+
+Nobody has to watch the nodes for this. They report to the controller, and the controller writes everything into a PostgreSQL database.
+
+<Figure
+  name="run-results"
+  width={772}
+  height={338}
+  alt="Node 1 says that it is here, which goes into the table nodes. Node 1 also reports the start and the end of flow 1, which go into the table flows. Each node reports every five seconds how many bytes it gave to each neighbor, which goes into the table metrics."
+>
+  Read each line from left to right. The report of a node becomes a row in one of three tables.
+</Figure>
+
+## Start the five nodes
+
+You need [Docker and the code](/docs/install#before-you-start), on Linux or macOS. The page takes five minutes when the images are built. All commands run in one terminal.
+
+```bash
+cd ~/nextmini/examples/five-nodes
+docker compose up --build --wait --wait-timeout 90
+```
+
+The description contains one flow of 50 MB from node 1 to node 4, over a link of 10 MB per second. It starts by itself. Wait ten seconds, so that all reports are there.
+
+## How long did it take?
+
+Every flow of the controller is a row in the table `flows`. The two times are milliseconds since 1970, so their difference is the duration.
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT id, src_node_id AS src, dst_node_id AS dst, finish_time - start_time AS ms,
+          round(flow_len_bytes * 8.0 / (finish_time - start_time) / 1000, 1) AS mbit_per_s
+   FROM flows WHERE is_finished;"
+```
+
+```text
+ id | src | dst |  ms  | mbit_per_s
+----+-----+-----+------+------------
+  1 |   1 |   4 | 5181 |       77.2
+(1 row)
+```
+
+**50,000,000 bytes × 8 = 400 million bits. In 5.181 seconds, that is 77.2 Mbit/s.** The source reports the start and the end, and the end is the moment when the last byte was confirmed. A flow that failed, or that still runs, has `is_finished = f` and no `finish_time`.
+
+## What did each link carry?
+
+Every five seconds, each node writes down how many bytes it gave to each neighbor, separately for each flow. These rows are in the table `metrics`.
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT time_read, bytes FROM metrics
+   WHERE local_node_id = 1 AND remote_node_id = 2 ORDER BY time_read;"
+```
+
+```text
+           time_read           |  bytes
+-------------------------------+----------
+ 2026-12-31 22:05:46.458401+00 | 48724312
+ 2026-12-31 22:05:51.456941+00 |  3204636
+(2 rows)
+```
+
+The flow began shortly before the first of the two reports, and the rest is in the second one. Add them up: 51,928,948 bytes. That is more than the 50 MB of the flow, because each packet also carries the headers of IP and TCP.
+
+Two things follow for your own experiments. Wait at least five seconds after the end before you add up. And for a curve over time, make the interval shorter with [`metrics_collection_interval`](/docs/reference/node#metrics).
+
+## And your own programs?
+
+The controller didn't start them, so they have no row in `flows`. But a node notices every TCP connection that begins at its interface `utun`, and reports it into the table `app_flows`. Try it with `iperf3`:
+
+```bash
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -t 5
+```
+
+Wait ten seconds again. Then join the two tables. Both know a connection by the same `flow_id`.
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT f.id, f.route_id, m.local_node_id AS node, m.remote_node_id AS next, sum(m.bytes) AS bytes
+   FROM app_flows f JOIN metrics m USING (flow_id)
+   WHERE f.src_node_id = 1 GROUP BY 1, 2, 3, 4 ORDER BY 1, 3;"
+```
+
+```text
+ id | route_id | node | next |  bytes
+----+----------+------+------+----------
+  2 |        1 |    1 |    2 |     1618
+  2 |        1 |    2 |    4 |     1618
+  3 |        1 |    1 |    2 | 52631853
+  3 |        1 |    2 |    4 | 52631853
+(4 rows)
+```
+
+`iperf3` opened two connections, a small one for its control messages and a large one for the data. Both took route 1. This is how you find out which path a connection has chosen if there are several.
+
+The `flow_id` isn't a secret number. It is made of the two addresses and the two ports, in hexadecimal:
+
+| `0a000001` | `0a000004` | `85b2` | `1451` |
+| --- | --- | --- | --- |
+| 10.0.0.1 | 10.0.0.4 | port 34226 | port 5201 |
+
+`ping` and UDP programs have no connection, so they are missing in `app_flows`. Their bytes are in `metrics` all the same.
+
+## Into a file
+
+With `--csv`, `psql` writes a table that every spreadsheet and Python can read. `-T` belongs to it, because the output goes into a file and not to your terminal.
+
+```bash
+docker compose exec -T postgres psql -U pgusr -d nextmini --csv -c "SELECT * FROM flows" > ~/flows.csv
+cat ~/flows.csv
+```
+
+```text
+id,src_node_id,dst_node_id,flow_len_type,flow_len_bytes,flow_len_duration,flow_rate,flow_weight,start_time,finish_time,is_finished,is_probe
+1,1,4,bytes,50000000,,,,1798754741596,1798754746777,t,f
+```
+
+## Repeat it three times
+
+One run is one number. Is the next one the same? This loop starts the experiment from scratch three times and collects the durations.
+
+```bash
+echo "run,milliseconds" > ~/results.csv
+for run in 1 2 3; do
+  docker compose down --volumes > /dev/null 2>&1
+  docker compose up --wait --wait-timeout 90 > /dev/null 2>&1
+  until ms=$(docker compose exec -T postgres psql -U pgusr -d nextmini -At -c \
+      "SELECT finish_time - start_time FROM flows WHERE is_finished;") && [ -n "$ms" ]; do sleep 1; done
+  echo "$run,$ms" >> ~/results.csv
+done
+cat ~/results.csv
+```
+
+```text
+run,milliseconds
+1,5180
+2,5181
+3,5185
+```
+
+The three runs are within a tenth of a percent, because the slow link decides. Without a link rate, your machine would decide, and the numbers would differ much more. If you change a setting, change it in `controller-config.toml` between two such loops.
+
+If the flow never finishes, the loop waits forever. Press `Ctrl+C` and see [what is wrong](/docs/run/when-it-fails).
+
+## Why the old results are still there
+
+Restart only the controller, without removing the database:
+
+```bash
+docker compose restart controller
+docker compose logs controller | grep "already holds"
+```
+
+```text
+The database already holds an experiment. Configured routes and flows were not applied. Use --reset-db to start a new one.
+```
+
+The controller has found your experiment and continues it. The nodes connect again by themselves, the finished flow stays finished, and all results are kept. That is what you want after a crash or a short break.
+
+It isn't what you want for a new experiment. A changed route or flow in the file has no effect as long as the old ones are in the database. So `docker compose down --volumes` stands at the beginning of the loop. Without Docker, start the controller once with `--reset-db`, and stop all nodes before you do. [The reference](/docs/reference/controller#restarts-and-new-experiments) has the exact rules.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+rm ~/flows.csv ~/results.csv
+```
+
+## What to remember
+
+- `flows` has the durations, `metrics` the bytes on each link, `app_flows` the connections of your own programs.
+- The bytes come every five seconds. Wait before you add them up.
+- Remove the database between two runs. Otherwise the controller continues the old experiment.

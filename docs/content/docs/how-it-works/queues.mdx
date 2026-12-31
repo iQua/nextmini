@@ -1,0 +1,110 @@
+---
+title: "When a queue is full"
+description: "Packets come faster than a link can take them. Some wait, some are lost, or the source waits too."
+---
+
+A program on node 1 sends 20 MB per second to node 4. The link from node 1 to node 2 is fast, but the one from node 2 to node 4 takes only 10 MB per second. Half of the data has no place on it. Where does it go?
+
+We built this network from the [five nodes](/docs/own-experiment), with routes over node 2 to nodes 4 and 5, and measured it. All numbers on this page are from these runs.
+
+<Figure
+  name="queue-full"
+  width={808}
+  height={328}
+  alt="Node 2 receives 20 MB per second for node 4. Its queue for node 4 is full, because the link takes only 10 MB per second. A packet that finds no place is dropped. The queue for node 5 is almost empty."
+>
+  Compare the two queues in node 2. The upper one is full, and the next packet for node 4 is lost. The lower one doesn't notice.
+</Figure>
+
+## What waits
+
+Node 2 puts each packet for node 4 into the queue for node 4. This queue has 1,000 places. More packets come in than go out, so all places are taken after about 0.14 seconds.
+
+From then on, every packet that gets a place has 1,000 others in front of it. How long does it wait?
+
+**1,000 packets × 1,400 bytes = 1.4 MB. At 10 MB per second, that takes 140 milliseconds.**
+
+You can see this time with `ping`:
+
+| `ping` from node 1 to | Quiet network | While the program sends |
+| --- | ---: | ---: |
+| node 4 | 0.2 ms | **140 ms** |
+| node 5 | 0.2 ms | 0.2 ms |
+
+Packets for node 5 go through node 2 as well, but they wait in a queue of their own. A slow neighbor slows down only its own traffic.
+
+## What is dropped
+
+A packet that finds the queue full is dropped. That hits every second one here: of the 116,554 packets of the program, 58,358 didn't arrive. Node 2 counts them and says so in its log:
+
+```text
+Fifo: dropped 3709 packets in the last 500ms (queue len: 1000/1000, total dropped: 52214)
+```
+
+Did you notice that no `ping` was lost, although the queue was full? The queue keeps 256 more places in reserve. Only flows with fewer than eight packets in the queue may use them. A small flow, such as a ping or the start of a new connection, therefore gets through beside a large one.
+
+## How the source learns about it
+
+The program in this example used UDP. It sends at its speed and never hears about the loss. An ordinary download uses TCP, and TCP listens: when packets are missing, it sends them again and slows down.
+
+We sent with TCP over the same path:
+
+| Program | Sent at | Arrived at | Lost or sent again |
+| --- | ---: | ---: | ---: |
+| UDP | 160 Mbit/s | 78 Mbit/s | 58,358 packets |
+| TCP | 81 Mbit/s | 77 Mbit/s | 59 packets |
+
+Both use the link completely. But TCP found the right speed with 59 lost packets, because each loss tells it to send less. The queue still stays well filled: a `ping` took 118 milliseconds.
+
+## Let the waiting travel back
+
+There is another way. With the setting [`channel_backpressure`](/docs/reference/node), a node doesn't drop the packet. It waits until there is a place. This waiting spreads against the direction of the packets, and that is called **backpressure**.
+
+<Figure
+  name="queue-waiting"
+  width={812}
+  height={218}
+  alt="Four numbered steps lead from right to left: from the full queue in node 2 over the link to the full queue in node 1 and to the program."
+>
+  Follow the orange numbers from right to left. The packets go one way, and the waiting goes the other.
+</Figure>
+
+1. The queue in node 2 is full. Node 2 stops taking packets from the link.
+2. The link fills up, because nobody empties it.
+3. The queue in node 1 fills up. Node 1 stops reading from its TUN interface.
+4. Now the operating system of node 1 holds the packets back.
+
+What did it bring in the same two runs?
+
+| | TCP | UDP |
+| --- | --- | --- |
+| Lost in the nodes | nothing | nothing |
+| Lost before node 1 took them | nothing | 42% of the packets |
+| `ping` to node 4 | 228 ms, none lost | 1,210 ms, 10 of 15 lost |
+| `ping` to node 5 | 0.2 ms, none lost | 531 ms, 8 of 15 lost |
+
+With TCP, not one packet had to be sent again. In exchange, packets waited longer.
+
+With UDP, the loss only moved to another place. The program goes on at 20 MB per second whatever the network does, so the operating system had to drop what node 1 didn't take. And look at node 5. Its packets share the link from node 1 to node 2, and this link stood still. The slow neighbor now holds up everybody.
+
+So backpressure can't make a link faster. It decides who waits. It helps if the sender can wait too, and it does harm if several destinations share a link.
+
+## Which one to choose
+
+| You want | Then |
+| --- | --- |
+| a network like the Internet, where TCP finds its speed | leave everything as it is |
+| no loss inside the nodes, for programs that can wait | turn on `channel_backpressure` |
+| short waiting times | make the queue shorter with `queue_capacity`, or let [`Red`](/docs/reference/node) drop a few packets early |
+| fair shares for the flows on a link | use [weights](/docs/traffic/weighted-flows) |
+| to send a file or a model without any loss | use a [lossless transfer](/docs/how-it-works/lossless), which has its own streams |
+
+A longer queue is rarely the answer. With 4,000 places, nothing more would arrive, and each packet would wait 560 milliseconds. A queue is there for short bursts, not for a sender that is always too fast.
+
+On WireGuard links, `channel_backpressure` isn't available. Without a rate, their queues have 4,000 places, because behind them no connection holds back a burst.
+
+## What to remember
+
+- A full queue first costs time, then packets. Its waiting time is its length divided by the speed of the link.
+- Each neighbor has its own queue, so one slow link doesn't slow down the others.
+- With backpressure, nothing is dropped in the nodes, but the waiting reaches everyone who shares the way.

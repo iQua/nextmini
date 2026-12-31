@@ -1,0 +1,148 @@
+---
+title: "What didn't help"
+description: "Good ideas that made Nextmini slower, or faster on one machine only, and what each of them taught us."
+---
+
+Every idea on this page sounded right: more threads, fewer copies, more data in flight. We built each one, measured it at least twice, and left it out or didn't make it the default.
+
+Before you read on, look at the drawing and guess. Which of these ideas would you have tried first?
+
+<Figure
+  name="perf-dropped"
+  width={730}
+  height={306}
+  alt="One thread for all links of a relay was 27% slower, packets over QUIC without a copy 21%, WireGuard's queues on the workers 12%, a message for each packet of a run 8%, measuring the round trip all the time 6%, four receiving sockets 4%. A larger share for each tree changed nothing."
+>
+  Seven ideas against the version without them. They come from three machines and different settings, so compare each only with zero.
+</Figure>
+
+All numbers are from December 2026 and from the versions of that time.
+
+## More threads
+
+### Several sockets for QUIC
+
+**The idea.** All links that a node has accepted share one socket and [one thread](/docs/performance/threads#one-thread-for-each-quic-socket). At a receiver of three trees, this thread was busy for 85 to 87% of the time. Linux can spread the links over several sockets with the same port, each with a thread.
+
+**The result.** A coded transfer over three trees to seven receivers on the cloud VM, three runs each:
+
+| Sockets | Speed |
+| --- | ---: |
+| 1 | 2.92, 2.89 and 2.91 Gbit/s |
+| 2 | 2.82, 2.79 and 2.84 Gbit/s |
+| 4 | 2.81, 2.77 and 2.77 Gbit/s |
+
+**What we learned.** The load did spread, and it still became slower. Eleven nodes were running on this machine and used 20 of its 24 cores. When the machine as a whole is full, another thread has no core to run on.
+
+### Helpers for the cipher of WireGuard
+
+**The idea.** One thread encrypts everything, and this is [the limit](/docs/performance/time-budget#an-example-encryption). Four helpers could share the work.
+
+**The result.** It depends on the machine:
+
+| Machine | Connections | Without helpers | With helpers |
+| --- | ---: | ---: | ---: |
+| Laptop VM, two runs | 1 | 4.13 and 4.23 Gbit/s | **7.93 and 6.14 Gbit/s** |
+| | 8 | 5.06 and 5.54 Gbit/s | **6.97 and 6.40 Gbit/s** |
+| Xeon server, average of two runs | 1 | **4.13 Gbit/s** | 3.27 Gbit/s |
+| | 8 | **4.02 Gbit/s** | 3.90 Gbit/s |
+
+*The laptop VM ran an older version than the Xeon server, so compare only within a row. Without helpers, its link carries more today.*
+
+**What we learned.** The gain on one machine was the loss on another. It would also have meant four more threads for each node, and a changed copy of the encryption library with 4,400 lines that we would have to maintain. So it isn't built in.
+
+### One thread for all links, or none of its own
+
+The other direction didn't work either. A relay with a [single thread for all its links](/docs/performance/threads#one-thread-for-each-quic-socket) was 28 / 27% slower on the Threadripper than one with a thread for each socket (one / eight connections, six rounds).
+
+And when we moved only the queues of WireGuard from its thread to the workers, eight connections fell from 9.74 and 9.56 to 8.53 and 8.38 Gbit/s (laptop VM, two runs). The queue and the task that empties it belong together.
+
+## Fewer copies
+
+To send packets over QUIC without a copy sounds like a sure gain. On the Threadripper, it was 21% slower. The page on copies explains [when one more copy is faster](/docs/performance/copy-less#when-one-more-copy-is-faster).
+
+## More on the way
+
+### A larger share for each tree
+
+**The idea.** The trees of a transfer [share the data in flight](/docs/performance/queues#data-on-a-long-way). With three trees, each gets a third of 4 MiB. With the full 4 MiB for each, the groups in the sockets should become larger.
+
+**The result.** They did, by a third to a half. The speed was 2.64, 2.59 and 2.58 Gbit/s, and before 2.72, 2.56 and 2.58 (cloud VM, three runs).
+
+**What we learned.** Large groups are often a sign of a fast run and not its cause. If a number moves together with the speed, that doesn't mean that it moves the speed.
+
+### A larger window for split TCP
+
+**The idea.** Each connection of [split TCP](/docs/performance/queues#a-window-for-each-connection) has a window of 512 KiB. Why not 1 MiB?
+
+**The result.** On the cloud VM, one connection over three nodes was slower, 4.61 instead of 4.91 Gbit/s. Beside eight connections over two nodes, the slowest 1% of small requests took 36 instead of 15 ms (12 rounds).
+
+**What we learned.** A larger window is only good for a long way, and it is bad for everybody who shares a short one. The same happened with [a fixed limit of 12 or 64 MiB](/docs/performance/queues#data-on-a-long-way) for transfers.
+
+### Longer queues for QUIC
+
+This one did help the speed, and we still didn't take it. The page on queues has [the numbers](/docs/performance/queues#why-not-for-quic).
+
+## Cleaner, but slower
+
+### A message for each packet
+
+**The idea.** A [run](/docs/performance/batches#packets-of-one-flow-travel-as-a-run) of 48 packets is one message, but the queue should count 48 packets. The simple way is to send 47 empty messages along.
+
+**The result.** Exact, and 9 / 8% slower: 7.68 / 7.25 instead of 8.45 / 7.86 Gbit/s (Threadripper, one / eight connections, five rounds). Today, a run takes one place for every eight packets.
+
+**What we learned.** Even an empty message costs a hand-over.
+
+### Measure the round trip all the time
+
+**The idea.** The [data in flight](/docs/performance/queues#data-on-a-long-way) follows the round trip. The QUIC library measures it again and again and can report each value.
+
+**The result.** About 6% slower: 4.76 Gbit/s as the average of 16 runs, and 5.09 without it in 12 runs (cloud VM). Now the node takes the time of the opening, once.
+
+**What we learned.** Watching costs time too. Ask how exact a value has to be before you pay for it. Here, a rough one is enough.
+
+### Wait instead of dropping
+
+**The idea.** If the queue is full, the node could [wait instead of dropping](/docs/how-it-works/queues) the packet. Then TCP wouldn't have to send anything again.
+
+**The result.** Beside eight connections over QUIC, the answer to a small request took 36 ms, and packets were then lost at the receiver instead (cloud VM, five rounds).
+
+**What we learned.** The loss didn't go away, it moved. You can turn on this behavior with `channel_backpressure`, but it isn't the default.
+
+### A queue for each flow
+
+**The idea.** If each flow has its own queue in front of a link, a large flow can't push out a small one.
+
+**The result.** With eight connections over QUIC, the speed fell to half (cloud VM, five rounds).
+
+**What we learned.** The queues take turns packet by packet and tear the runs apart. Afterwards nearly every packet travels alone. The [reserve for small flows](/docs/performance/queues#a-reserve-for-small-flows) solves the same problem and keeps the runs. If you need [weights](/docs/traffic/weighted-flows), remember this price.
+
+## Little or no difference
+
+| Idea | Machine | Result |
+| --- | --- | --- |
+| A processor takes several messages at once | Threadripper and cloud VM, nine rounds | Level |
+| Only four workers for each node, coded transfer | Cloud VM, two runs | 2.91 and 2.90 against 2.88 and 2.89 Gbit/s |
+| A receive buffer of 1 instead of 8 MiB in the QUIC library, coded transfer | Cloud VM, three runs | 2.80, 2.76 and 2.81 against 2.86 to 2.92 Gbit/s |
+
+If a change brings nothing, we take the version with less code.
+
+## One result that we can't explain
+
+The [basket for the TCP reader](/docs/performance/batches#a-basket-for-the-tcp-reader) is built in and makes a flow 26% faster. When we tried it for the first time, with 64 instead of 32 KiB, a TCP link became 18% *slower*: 4.98 instead of 6.08 Gbit/s, in each of five rounds on the laptop VM.
+
+Two things were different then. The node still wrote each packet to the TUN interface on its own, and the later test had no TUN interface at all. Perhaps the answer is there. Nobody has looked.
+
+So an idea that failed once may be worth another try when the code around it has changed. The same is true the other way round.
+
+## How we decide
+
+- **Two runs at least,** and if possible in turns with the version without the change. The next page explains [why in turns](/docs/performance/measure#take-turns).
+- **More than one machine,** if the gain depends on cores, caches or the clock.
+- **Speed is not everything.** The slowest 1% of small requests, the CPU time and the amount of code count as well.
+
+## What to remember
+
+- More threads don't help when the machine is full, or when the work belongs together.
+- Two numbers that rise together needn't be cause and effect.
+- Measure the good idea too. Many of ours didn't work.
