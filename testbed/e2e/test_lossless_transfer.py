@@ -130,6 +130,16 @@ def test_lossless_through_two_relays(net):
     until(lambda: query("SELECT local_node_id, remote_node_id, count(DISTINCT flow_id), sum(bytes) "
                         "FROM metrics GROUP BY 1, 2 ORDER BY 1, 2") == totals, "payload counts at each hop")
 
+    # The slow port would hold back ARP replies too, and the kernel would then drop the receiver's
+    # answers. When it asks depends on the time of the first packet, so pin what it knows now.
+    inside = ("nsenter", "-t", children(children(net.launcher.process.pid)[0])[3], "-n") if namespace else ()
+    host = switch if namespace else net.hosts[-1]
+    for entry in host.run(*inside, "ip", "-4", "neigh", "show").splitlines():
+        address, _, dev, *rest = entry.split()
+        if "lladdr" in rest:
+            mac = rest[rest.index("lladdr") + 1]
+            host.run(*inside, "ip", "neigh", "replace", address, "lladdr", mac, "dev", dev, "nud", "permanent")
+
     # Limit only the receiver's ingress. Its answers travel in the opposite direction.
     switch.run("tc", "qdisc", "replace", "dev", port, "root", "netem", "rate", "40kbit")
     try:

@@ -229,7 +229,10 @@ def test_lossless_without_default_route(net, protocol, trees):
         "--block-size", str(block), "--symbols-per-block", "32", "--payload-size", str(size),
         "--controller-addr", f"ws://127.0.0.1:{net.port}")
     controller = (net.path / "controller-config.toml").read_text().split("[db]")[0]
-    net.start(controller.replace('"tcp"', f'"{protocol}"'), (net.path / "dataplane-config.toml").read_text())
+    nodes = (net.path / "dataplane-config.toml").read_text()
+    if protocol == "wireguard":
+        nodes = nodes.replace("channel_backpressure = true\n", "")  # refused on these links
+    net.start(controller.replace('"tcp"', f'"{protocol}"'), nodes)
     bridge = f"nm{net.launcher.process.pid:x}-br0"
     assert f"-i {bridge} -o {bridge}" in net.host.run("iptables", "-S", "FORWARD")
     assert "No default IPv4" in net.launcher.log.read_text()
