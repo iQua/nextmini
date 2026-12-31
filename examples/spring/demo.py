@@ -152,7 +152,7 @@ def write_case(
 def build_images() -> None:
     for name, recipe in [
         ("controller", "controller/Dockerfile"),
-        ("node", "examples/fec/Dockerfile"),
+        ("node", "examples/spring/Dockerfile"),
     ]:
         image = f"{PROJECT}-{name}:local"
         if (

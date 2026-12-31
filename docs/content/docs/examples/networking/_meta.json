@@ -1,12 +1,12 @@
 {
-  "title": "Namespace and Multicast",
+  "title": "Networking",
   "pages": [
     "namespace",
     "ns-flow",
     "ns-lossless",
-    "ns-public",
     "multicast-flow",
     "multicast-docker",
-    "spring"
+    "spring",
+    "public-network"
   ]
 }

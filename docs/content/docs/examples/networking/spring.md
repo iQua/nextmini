@@ -160,7 +160,7 @@ Use one Linux host per dataplane node and a controller reachable by all of them.
 Build the node image on each node from the repository root. Build the controller image on its host.
 
 ```sh
-docker build -t spring-example-node:local -f examples/fec/Dockerfile .
+docker build -t spring-example-node:local -f examples/spring/Dockerfile .
 docker build -t spring-example-controller:local -f controller/Dockerfile .
 ```
 

@@ -30,7 +30,7 @@ docker compose exec node1 sh train_lenet5.sh
 
 The MPI test should print four greetings. The training script uses four ranks to train LeNet-5 on MNIST. The initial `uv run` downloads the dependencies into each container.
 
-The other launchers are `train_gpt2.sh`, `train_resnet.sh` and `train_vgg16.sh`. For a multi-host deployment, see [PyTorch on Docker Swarm](/docs/examples/distributed/pytorch). See the [Python API](/docs/python-api) for sending application data directly through the dataplane.
+The other launchers are `train_gpt2.sh`, `train_resnet.sh` and `train_vgg16.sh`. See the [Python API](/docs/python-api) for sending application data directly through the dataplane.
 
 ## Stop the example
 

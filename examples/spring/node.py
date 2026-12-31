@@ -15,7 +15,7 @@ from uuid import uuid4
 try:
     import nextmini_py as nm  # ty: ignore[import-not-found]
 except ImportError as exc:
-    raise SystemExit("Use the image built with examples/fec/Dockerfile.") from exc
+    raise SystemExit("Use the image built with examples/spring/Dockerfile.") from exc
 
 
 SETUP_MS = 120_000

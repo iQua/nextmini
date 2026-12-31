@@ -1,17 +1,12 @@
 ---
 title: "Examples"
-description: "Guided scenarios for local, networked, distributed, workload, and deployment testing."
+description: "Networks, transfers and workloads that you can run on one Linux machine or on several."
 ---
 
-Use these examples to run and validate Nextmini in different environments.
+Start with [three nodes on one machine](/docs/examples/local/simple). CI runs it on every pull request.
 
-Start with [three nodes on one machine](/docs/examples/local/simple). CI runs that one on every pull request.
+- **One machine:** [flows defined by the controller](/docs/examples/local/simple-flow), [topologies and routes](/docs/examples/local/routes), [max mode](/docs/examples/local/simple-max), [curl over several hops](/docs/examples/local/curl) and [100 nodes](/docs/examples/local/multi-nodes).
+- **Networking:** [namespace nodes](/docs/examples/networking/namespace), [lossless transfers](/docs/examples/networking/ns-lossless), [multicast](/docs/examples/networking/multicast-docker) and [three hosts](/docs/examples/networking/public-network). [Spring](/docs/examples/networking/spring) plans multicast trees and sends one file over all of them with RaptorQ.
+- **Workloads:** [PyTorch training](/docs/examples/workloads/pytorch) and [multicast tree optimization](/docs/examples/workloads/lp).
 
-- **Local:** single-machine examples, including [routes](/docs/examples/local/routes), [controller-managed flows](/docs/examples/local/simple-flow), [max mode](/docs/examples/local/simple-max) and [curl over several hops](/docs/examples/local/curl).
-- **Networking:** [namespace nodes](/docs/examples/networking/namespace), [lossless transfers](/docs/examples/networking/ns-lossless) and [multicast](/docs/examples/networking/multicast-docker).
-- [Spring](/docs/examples/networking/spring) plans multicast trees and sends one file over all of them with RaptorQ.
-- **Workloads:** [PyTorch training](/docs/examples/workloads/pytorch), [multicast tree optimization](/docs/examples/workloads/lp) and [reinforcement learning](/docs/examples/workloads/rl).
-- **Distributed:** Docker Swarm and [Compose files for larger topologies](/docs/examples/distributed/multi-nodes).
-- **Deployment:** [separate virtual machines](/docs/examples/deployment/public-network), [bare metal](/docs/examples/deployment/bare-metal) and [Fly.io](/docs/examples/deployment/flyio).
-
-Two folders have no page here. `examples/fec` contains scripts for a trainer, workers and relays on cloud hosts. `tools/monitor` shows throughput from the controller's database in a terminal.
+`tools/monitor` shows throughput from the controller's database in a terminal.

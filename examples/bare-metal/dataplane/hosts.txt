@@ -1,7 +1,0 @@
-# Nextmini Node List
-# Format: NODE_ID|USER@HOST|PUBLIC_IP
-
-1|lab@192.0.2.1|192.0.2.1
-2|lab@192.0.2.2|192.0.2.2
-3|lab@192.0.2.3|192.0.2.3
-4|lab@192.0.2.4|192.0.2.4

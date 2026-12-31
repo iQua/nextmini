@@ -41,9 +41,3 @@ iperf-results.md
 
 # Memory report
 memory-report.txt
-
-# Models saved by the RL example
-examples/rl/output/
-
-# FEC local env
-examples/fec/.env

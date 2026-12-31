@@ -4,7 +4,7 @@
 This module is designed to be importable and runnable as:
 
 ```bash
-python -m examples.lp.main --controller-config examples/rl/configs-docker/controller-config.toml --src 1 --dests 2,3
+python -m examples.lp.main --controller-config examples/lp/toy/controller-config.toml --src 1 --dests 2,3
 ```
 
 Optional: apply the computed edges to a live controller *from the source node* using the Python
@@ -12,9 +12,9 @@ bindings:
 
 ```bash
 python -m examples.lp.main \
-  --controller-config examples/rl/configs-docker/controller-config.toml \
+  --controller-config examples/lp/toy/controller-config.toml \
   --src 1 --dests 2,3 \
-  --apply --node-config examples/rl/configs-docker/trainer-config.toml --group-id 7
+  --apply --node-config examples/lp/toy/node1-config.toml --group-id 7
 ```
 """
 
