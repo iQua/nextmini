@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="802" height="176" viewBox="0 0 802 176">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<text x="99.60" y="32.55" font-size="18.00" fill="#1e1e1e" text-anchor="end" dominant-baseline="alphabetic">1 Gbit/s</text>
+<rect x="115.60" y="6.00" width="409.60" height="40.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="537.20" y="32.55" font-size="18.00" fill="#3b6fb6" text-anchor="start" dominant-baseline="alphabetic">10.2 µs</text>
+<text x="795.60" y="31.60" font-size="16.00" fill="#5f6367" text-anchor="end" dominant-baseline="alphabetic">98,000 packets a second</text>
+<text x="99.60" y="94.55" font-size="18.00" fill="#1e1e1e" text-anchor="end" dominant-baseline="alphabetic">10 Gbit/s</text>
+<rect x="115.60" y="68.00" width="40.96" height="40.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="168.56" y="94.55" font-size="18.00" fill="#3b6fb6" text-anchor="start" dominant-baseline="alphabetic">1.02 µs</text>
+<text x="795.60" y="93.60" font-size="16.00" fill="#5f6367" text-anchor="end" dominant-baseline="alphabetic">980,000 packets a second</text>
+<text x="99.60" y="156.55" font-size="18.00" fill="#1e1e1e" text-anchor="end" dominant-baseline="alphabetic">100 Gbit/s</text>
+<rect x="115.60" y="130.00" width="4.10" height="40.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="131.70" y="156.55" font-size="18.00" fill="#3b6fb6" text-anchor="start" dominant-baseline="alphabetic">0.10 µs</text>
+<text x="795.60" y="155.60" font-size="16.00" fill="#5f6367" text-anchor="end" dominant-baseline="alphabetic">9,800,000 packets a second</text>
+</g></svg>
