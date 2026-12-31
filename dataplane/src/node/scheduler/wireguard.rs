@@ -16,11 +16,15 @@ use crate::node::network::{framing::Drops, wireguard::charge};
 use crate::node::{FlowId, NodeId, config::LocalConfig, packet::Packet, run::Run};
 
 const QUOTA: usize = 128;
+const FULL: &str = "WireGuard queue of the next hop is full";
+/// The default capacity of a link with a rate. The rate limits it, so more packets only wait longer.
+const PACED_CAPACITY: usize = 1000;
 pub(crate) type Batch = SmallVec<Packet, 1>;
 
 #[derive(Default)]
 struct Queue {
     capacity: usize,
+    paced_capacity: usize,
     len: usize,
     red: Option<Red>,
     fifo: VecDeque<Packet>,
@@ -41,11 +45,28 @@ impl Queue {
         };
         Self {
             capacity,
+            paced_capacity: config.queue_capacity.map_or(PACED_CAPACITY, |_| capacity),
             red: matches!(config.scheduler_drop_strategy, DropStrategy::Red)
-                .then(|| Red::new(capacity, CapacityUnit::Packets, 0.7, 0.9, 0.8)),
+                .then(|| Self::red(capacity)),
             weighted: matches!(config.scheduler_type, SchedulingDiscipline::Wrr),
             ..Default::default()
         }
+    }
+
+    fn red(capacity: usize) -> Red {
+        Red::new(capacity, CapacityUnit::Packets, 0.7, 0.9, 0.8)
+    }
+
+    /// Returns how many waiting packets no longer fit.
+    fn pace(&mut self) -> usize {
+        if self.capacity == self.paced_capacity {
+            return 0;
+        }
+        let waiting: Vec<_> = std::iter::from_fn(|| self.pop()).collect();
+        self.capacity = self.paced_capacity;
+        self.red = self.red.take().map(|_| Self::red(self.capacity));
+        let kept = waiting.into_iter().map(|packet| self.push(packet));
+        kept.filter(|kept| !kept).count()
     }
 
     fn weight(&mut self, id: FlowId, weight: usize) {
@@ -220,7 +241,13 @@ async fn schedule(
                 SchedulerWriterMessage::RateLimit(spec) if spec.rate == 0 || spec.bucket_size == 0 => {
                     warn!(node_id, ?spec, "Ignored invalid WireGuard rate limit");
                 }
-                SchedulerWriterMessage::RateLimit(spec) => bucket = Some(TokenBucket::new(spec)),
+                SchedulerWriterMessage::RateLimit(spec) => {
+                    bucket = Some(TokenBucket::new(spec));
+                    let dropped = queue.pace();
+                    if dropped > 0 {
+                        drops.add(dropped, FULL, None, None);
+                    }
+                }
                 // The controller refuses probes unless the links use TCP.
                 SchedulerWriterMessage::LinkProbePackets(_) => {}
             },
@@ -244,7 +271,7 @@ async fn schedule(
                 let mut push = |packet: Packet| {
                     let flow_id = packet.flow_id;
                     if !queue.push(packet) {
-                        drops.add(1, "WireGuard queue of the next hop is full", None, Some(flow_id));
+                        drops.add(1, FULL, None, Some(flow_id));
                     }
                 };
                 for message in incoming.drain(..) {
@@ -408,6 +435,53 @@ mod tests {
             .unwrap();
         assert!(busy.reader_sender.is_closed() && quiet.reader_sender.is_closed());
         assert!(hops.recv(|_| true).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_shortens_the_default_queue_but_not_a_chosen_one() {
+        for (queue_capacity, expected) in [(None, 1000), (Some(2000), 2000)] {
+            for waiting in [0, 3000] {
+                let config = LocalConfig {
+                    protocol: Protocol::WireGuard,
+                    queue_capacity,
+                    ..Default::default()
+                };
+                let mut hops = Hops::default();
+                let mut link = hops.replace(1, &config).await;
+                for sent in 0..6000 {
+                    if sent == waiting {
+                        link.limit_rate(TokenBucketSpec {
+                            rate: 1 << 30,
+                            bucket_size: 1 << 20,
+                        });
+                    }
+                    link.send(packet(1)).await;
+                    tokio::task::yield_now().await;
+                }
+                let mut kept = 0;
+                while let Ok(Some((_, batch))) =
+                    timeout(Duration::from_millis(1), hops.recv(|_| true)).await
+                {
+                    kept += batch.len();
+                }
+                // Up to one batch was already on its way out.
+                let range = expected..=expected + QUOTA + 1;
+                assert!(range.contains(&kept), "{kept} of {expected}, {waiting}");
+            }
+        }
+
+        let mut queue = Queue::new(&LocalConfig {
+            protocol: Protocol::WireGuard,
+            scheduler_drop_strategy: DropStrategy::Red,
+            ..Default::default()
+        });
+        assert_eq!(queue.pace(), 0);
+        // Without the averaging, every arrival is dropped from 90 % of the capacity on.
+        queue.red.as_mut().unwrap().weight_factor = 0;
+        for _ in 0..4000 {
+            queue.push(packet(1));
+        }
+        assert!((700..=900).contains(&queue.len), "{}", queue.len);
     }
 
     #[tokio::test]
