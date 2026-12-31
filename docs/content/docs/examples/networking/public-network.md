@@ -113,7 +113,7 @@ docker compose -f node2-docker-compose.yml exec node2 iperf3 -c 10.0.0.1 -t 5
 
 ## Clean up
 
-Stop the nodes before the controller. On node 1:
+Stop the nodes before the controller, in the terminals where you set `CONTROLLER_IP`. On node 1:
 
 ```bash
 docker compose -f node1-docker-compose.yml down
