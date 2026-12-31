@@ -883,6 +883,7 @@ impl ControllerInterfaceHandle {
 
 #[cfg(test)]
 mod tests {
+    use crate::node::processor::ProcessorMessage;
     use std::net::Ipv4Addr;
 
     use nextmini_messages::GroupDirectoryEntry;
@@ -1169,10 +1170,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_group_with_two_trees_keeps_one_link_to_a_neighbor() {
-        use crate::node::processor::ProcessorMessage;
-
         let mut receiver = state();
-        let mut messages = receiver.processors.broadcast_sender().subscribe();
+        let mut messages = receiver.processors.watch_workers();
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = peer.local_addr().unwrap();
         let routes = [0, 1].map(|tree_id| GroupRoutingTableEntry {
@@ -1370,6 +1369,17 @@ mod tests {
         ));
     }
 
+    /// Every worker that hasn't confirmed yet also holds this sender.
+    async fn next_request(
+        updates: &mut mpsc::UnboundedReceiver<ProcessorMessage>,
+    ) -> mpsc::UnboundedSender<()> {
+        loop {
+            if let ProcessorMessage::Sync(done) = updates.recv().await.expect("workers ended") {
+                return done;
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_group_route_update_waits_for_every_worker_and_defers_flows_until_routes_are_quiet() {
         use nextmini_messages::{FlowLen, FlowSpec};
@@ -1387,7 +1397,8 @@ mod tests {
             channel_backpressure: true,
             ..Default::default()
         };
-        let processors = ProcessorHandle::new(config.clone());
+        let mut processors = ProcessorHandle::new(config.clone());
+        let mut updates = processors.watch_workers();
         let mut receiver = test_receiver(config.clone(), processors.clone());
 
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(1);
@@ -1398,6 +1409,7 @@ mod tests {
             )
             .expect("install test scheduler");
         processors.sync_workers().await;
+        next_request(&mut updates).await;
 
         let routes = vec![GroupRoutingTableEntry {
             route_id: 9_000_002,
@@ -1423,9 +1435,9 @@ mod tests {
                 }],
             })
             .await;
-        // A message leaves the broadcast channel once every worker has taken it.
-        assert!(
-            processors.broadcast_sender().is_empty(),
+        assert_eq!(
+            next_request(&mut updates).await.strong_count(),
+            1,
             "base routes were marked installed before every worker had them"
         );
         for message in [
@@ -1454,19 +1466,20 @@ mod tests {
             processors.process_packet(parked.clone()).await;
         }
 
+        while updates.try_recv().is_ok() {}
         let message = update(routes);
         let update_task = tokio::spawn(async move {
             receiver.process_control_msg(message).await;
             receiver
         });
+        let request = next_request(&mut updates).await;
         timeout(Duration::from_secs(2), async {
-            // The routes are the same as before. Only the request to confirm waits for the worker.
-            while processors.broadcast_sender().is_empty() {
+            while request.strong_count() != 2 {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("the route update did not reach the workers");
+        .expect("the route update should wait for exactly one worker");
         sleep(Duration::from_millis(100)).await;
         assert!(
             !update_task.is_finished(),
@@ -1481,8 +1494,9 @@ mod tests {
             .await
             .expect("route update should finish after the parked worker resumes")
             .expect("route update task should not panic");
-        assert!(
-            processors.broadcast_sender().is_empty(),
+        assert_eq!(
+            request.strong_count(),
+            1,
             "the route update returned before the last worker had it"
         );
 

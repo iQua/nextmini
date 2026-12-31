@@ -172,7 +172,7 @@ The statistics task sends flow reports to the controller once a second. If a con
 
 IPv4 fragments share a flow for each address pair. The node forwards them without interpreting their payload as TCP flags or data. The destination kernel reassembles the datagram.
 
-Processor lanes receive route and group updates over a broadcast channel. The [max-mode connector](#max-mode) has its own routing table. It receives individual packets in order and hands them to the task that owns each flow's TCP connection. If there is no route, it logs the failure and drops the packet.
+Each processor lane has a control channel of its own for routes, links, rates and registrations of flows. It has no limit, so a busy lane misses no update. The [max-mode connector](#max-mode) has its own routing table. It receives individual packets in order and hands them to the task that owns each flow's TCP connection. If there is no route, it logs the failure and drops the packet.
 
 ## Processor route resolution
 

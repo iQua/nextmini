@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use nextmini_messages::{DataplaneToController, FlowLen, FlowSpec, FlowTransport};
-use tokio::sync::broadcast;
 use tokio::time::{advance, timeout};
 
 use super::*;
@@ -39,17 +38,22 @@ fn flow() -> Flow {
 struct Client {
     flows: UserSpaceFlows,
     output: mpsc::Receiver<ProcessorPacket>,
-    events: broadcast::Receiver<ProcessorMessage>,
+    events: mpsc::UnboundedReceiver<ProcessorMessage>,
     reports: mpsc::UnboundedReceiver<DataplaneToController>,
 }
 
 impl Client {
     fn new(config: LocalConfig, flows: Vec<Flow>) -> Self {
-        let (processors, output) = ProcessorHandle::new_sequential_stub_for_test(config.clone());
+        let (mut processors, output) =
+            ProcessorHandle::new_sequential_stub_for_test(config.clone());
+        let mut events = processors.watch_workers();
         let (controller, reports) = ControllerInterfaceHandle::test_handle();
         let stats = FlowStatsReporterHandle::new(controller, config.clone());
-        let mut handle = UserSpaceFlows::new(config, processors.clone(), stats);
-        let events = processors.broadcast_sender().subscribe();
+        let mut handle = UserSpaceFlows::new(config, processors, stats);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ProcessorMessage::ConnectServer(_))
+        ));
         handle.add_flows(flows);
         Self {
             flows: handle,
@@ -89,10 +93,10 @@ async fn registers_the_reverse_sender_and_forward_weight_and_route() {
     let (id, _) = c.sender().await;
     assert_eq!((id.src_port(), id.dst_port()), (5000, 4001));
     assert!(
-        matches!(c.events.recv().await, Ok(ProcessorMessage::SetFlowWeight(fid,7)) if fid==id.reverse())
+        matches!(c.events.recv().await, Some(ProcessorMessage::SetFlowWeight(fid,7)) if fid==id.reverse())
     );
     assert!(
-        matches!(c.events.recv().await, Ok(ProcessorMessage::PinRouteForFlow(fid,23)) if fid==id.reverse())
+        matches!(c.events.recv().await, Some(ProcessorMessage::PinRouteForFlow(fid,23)) if fid==id.reverse())
     );
     assert_eq!(c.sender().await.0.dst_port(), 4002);
     assert!(
