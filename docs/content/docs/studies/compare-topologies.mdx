@@ -1,0 +1,192 @@
+---
+title: "Compare topologies"
+description: "Five nodes in three shapes carry the same traffic. Calculate which one is finished first, then measure it."
+---
+
+Five nodes want to exchange files. You can link each one with every other, which takes ten links. A ring needs only five. Does the full mesh finish in half the time? And is there something in between?
+
+This is the simplest kind of study: change one thing, keep everything else.
+
+## Three shapes
+
+<Figure
+  name="study-shapes"
+  width={792}
+  height={300}
+  alt="Five nodes in three shapes. As a ring, each node is linked with the next one, 5 links. The five nodes of this book have 6 links: 1-2, 1-3, 2-4, 2-5, 3-4 and 3-5. As a full mesh, each node is linked with every other one, 10 links."
+>
+  Go from node 1 to node 3 in each shape. The ring needs two steps, the other two only one.
+</Figure>
+
+The traffic is the same in all three. Every node sends 20 MB to the node after the next one: 1 to 3, 2 to 4, 3 to 5, 4 to 1 and 5 to 2. Every link carries 10 MB per second in each direction. The controller finds the [shortest path](/docs/network/topology-and-routes) for each flow.
+
+## Calculate first
+
+**Full mesh.** Every flow has a direct link for itself. **20 MB / 10 MB per second = 2 seconds.**
+
+**Ring.** Every flow takes two links, so each link carries two flows. The one from 2 to 3 carries the flow from 1 to 3 and the one from 2 to 4. Each gets half: **20 MB / 5 MB per second = 4 seconds.**
+
+**Five nodes.** Four of the flows have a direct link. Only nodes 4 and 1 aren't neighbors. Their flow goes over node 2 or node 3, and no other flow uses these links in this direction. So again **2 seconds**, with six links instead of ten.
+
+Write down your numbers before you measure. Otherwise you will find a reason for any result.
+
+## Prepare the study
+
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, everything here takes about 5 minutes. All commands run in one terminal. If the [five nodes](/docs/own-experiment) still run, remove them first, because the containers have the same names.
+
+Make a folder with the containers of the five nodes and one file for each shape.
+
+```bash
+cd ~/nextmini/examples
+mkdir compare
+cd compare
+cp ../five-nodes/docker-compose.yml .
+echo "[[1, 2], [2, 3], [3, 4], [4, 5], [5, 1]]" > ring.txt
+echo "[[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]" > five.txt
+echo "[[1, 2], [1, 3], [1, 4], [1, 5], [2, 3], [2, 4], [2, 5], [3, 4], [3, 5], [4, 5]]" > mesh.txt
+```
+
+A small program writes the configuration. Links, rates and flows come from two lists, so nothing else can differ between the shapes.
+
+```bash
+cat > make.py <<'PY'
+import json
+import sys
+
+edges = json.load(open(sys.argv[1] + ".txt"))
+flows = [(1, 3), (2, 4), (3, 5), (4, 1), (5, 2)]
+
+print("db.host = \"postgres\"")
+print("topology.edges =", edges)
+print("routing.protocol = \"shortest_path\"")
+for a, b in edges:
+    for src, dst in (a, b), (b, a):
+        print(f"[[link_rates]]\nsrc_node_id = {src}\ndst_node_id = {dst}")
+        print("rate = 10_000_000\nbucket_size = 100_000")
+for src, dst in flows:
+    print(f"[[flows]]\nsrc_node_id = {src}\ndst_node_id = {dst}")
+    print("flow_spec = { flow_len = { Bytes = 20_000_000 } }")
+PY
+python3 make.py ring | head -7
+```
+
+```text
+db.host = "postgres"
+topology.edges = [[1, 2], [2, 3], [3, 4], [4, 5], [5, 1]]
+routing.protocol = "shortest_path"
+[[link_rates]]
+src_node_id = 1
+dst_node_id = 2
+rate = 10_000_000
+```
+
+## Run it three times
+
+Build the images once. Then a loop runs each shape three times. Every run starts with an empty database, waits until all flows are finished and prints the time of the slowest one, in milliseconds.
+
+```bash
+docker compose build
+cat > study.sh <<'SH'
+for run in 1 2 3; do
+  for shape in ring five mesh; do
+    python3 make.py $shape > controller-config.toml
+    docker compose down --volumes > /dev/null 2>&1
+    docker compose up --wait --wait-timeout 90 > /dev/null 2>&1
+    until ms=$(docker compose exec -T postgres psql -U pgusr -d nextmini -At -c \
+        "SELECT max(finish_time - start_time) FROM flows HAVING bool_and(is_finished);") && [ -n "$ms" ]; do sleep 1; done
+    echo "$shape,$run,$ms"
+  done
+done
+SH
+bash study.sh | tee neighbors.csv
+```
+
+```text
+ring,1,4471
+five,1,2149
+mesh,1,2070
+ring,2,4442
+five,2,2149
+mesh,2,2276
+ring,3,4437
+five,3,2275
+mesh,3,2275
+```
+
+## Compare
+
+| Shape | Links | Calculated | Measured, median of three |
+| --- | ---: | ---: | ---: |
+| Ring | 5 | 4 s | 4.4 s |
+| Five nodes | 6 | 2 s | 2.1 s |
+| Full mesh | 10 | 2 s | 2.3 s |
+
+The answer to the first question is yes: the ring takes twice as long as the mesh. And there is something in between. One more link than in the ring is enough, if it is in the right place.
+
+The measured times are 0.1 to 0.5 seconds longer than the calculated ones. The calculation leaves out the headers, the start and the last confirmation. So don't read anything into differences of this size: the five nodes aren't faster than the mesh, the two are equal.
+
+## Change the traffic
+
+Is the shape with six links always as good as the full mesh? Let all nodes send to node 1 at once, as they do when one node collects the results of the others.
+
+Calculate again. In the **full mesh**, node 1 has four links and each carries one flow: 2 seconds. In the **ring**, node 1 has two links for four flows, so two flows share each: 4 seconds. The **five nodes** also have two links into node 1. That should be 4 seconds too.
+
+```bash
+sed -i.bak 's/^flows = .*/flows = [(2, 1), (3, 1), (4, 1), (5, 1)]/' make.py
+bash study.sh | tee collect.csv
+```
+
+```text
+ring,1,4147
+five,1,6225
+mesh,1,2276
+ring,2,4147
+five,2,6223
+mesh,2,2274
+ring,3,4146
+five,3,6226
+mesh,3,2071
+```
+
+The ring and the mesh are as expected. But the five nodes take **6 seconds**, longer than the ring with one link less. Why? Look at the paths:
+
+```bash
+python3 make.py five > controller-config.toml
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT src_node_id, edges FROM routes WHERE dst_node_id = 1 ORDER BY src_node_id;"
+```
+
+```text
+ src_node_id |      edges
+-------------+------------------
+           2 | [[2, 1]]
+           3 | [[3, 1]]
+           4 | [[4, 3], [3, 1]]
+           5 | [[5, 3], [3, 1]]
+(4 rows)
+```
+
+Nodes 4 and 5 can both go over node 2 or over node 3. The two ways are equally short, and the controller took node 3 both times. So three flows share the link from 3 to 1, **3 × 20 MB / 10 MB per second = 6 seconds**, and the link from 2 to 1 is idle most of the time.
+
+This isn't a mistake. A shortest path counts links and knows nothing about the traffic on them. To send node 5 over node 2, write the [routes yourself](/docs/network/custom-routes).
+
+This is the reason to calculate first. Without the expected 4 seconds, you would have taken the 6 seconds for a property of the shape.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -r compare
+git status --short
+```
+
+`git status` prints nothing.
+
+## What to remember
+
+- Change one thing, and calculate the result before you measure it.
+- More links help only if the traffic uses them. For traffic between neighbors, six well-placed links were as good as ten.
+- A shortest path doesn't look at the load. Check the routes when a result surprises you.
