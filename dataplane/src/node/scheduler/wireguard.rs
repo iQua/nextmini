@@ -15,7 +15,7 @@ use super::token_bucket::TokenBucket;
 use crate::node::network::{framing::Drops, wireguard::charge};
 use crate::node::{FlowId, NodeId, config::LocalConfig, packet::Packet, run::Run};
 
-const QUOTA: usize = 64;
+const QUOTA: usize = 128;
 pub(crate) type Batch = SmallVec<Packet, 1>;
 
 #[derive(Default)]

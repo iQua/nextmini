@@ -14,7 +14,10 @@ use crate::node::network::raise_receive_buffer;
 type Datagram = (SocketAddr, Packet);
 const SLOTS: usize = 8;
 const MAX: usize = u16::MAX as usize;
+/// The most segments in one message. A receiver refuses more.
 const SEGMENTS: usize = 64;
+/// Datagrams per system call. Two full messages of 1,312-byte segments fit.
+const BATCH: usize = 2 * SEGMENTS;
 
 pub(super) struct Socket {
     #[cfg(target_os = "linux")]
@@ -118,7 +121,7 @@ impl Socket {
         let send = |p: &[Datagram]| self.io.try_io(Interest::WRITABLE, |s| linux::send(s, p));
         #[cfg(not(target_os = "linux"))]
         let send = |p: &[Datagram]| self.io.try_send_to(&p[0].1, p[0].0).map(|_| 1);
-        Ok(flush(&batch[..batch.len().min(SEGMENTS)], send, done))
+        Ok(flush(&batch[..batch.len().min(BATCH)], send, done))
     }
 }
 
@@ -179,7 +182,7 @@ mod linux {
         messages: [mmsghdr; SLOTS],
         names: [sockaddr_in6; SLOTS],
         control: [cmsg::Storage<{ cmsg::MAX_LEN }>; SLOTS],
-        vectors: [iovec; SEGMENTS],
+        vectors: [iovec; BATCH],
     }
 
     impl Headers {
@@ -269,7 +272,7 @@ mod linux {
             let count = if size > 0 && mmsghdr::SUPPORTS_GSO {
                 packets[pos..]
                     .iter()
-                    .take(65507 / size)
+                    .take(SEGMENTS.min(65507 / size))
                     .take_while(|(a, p)| a == to && p.len() == size)
                     .count()
                     .max(1)

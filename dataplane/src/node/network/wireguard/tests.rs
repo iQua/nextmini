@@ -321,6 +321,24 @@ async fn loopback_splits_gro_and_rechecks_a_full_batch_once() -> std::io::Result
 }
 
 #[tokio::test]
+async fn a_full_batch_of_small_datagrams_arrives_whole() -> std::io::Result<()> {
+    let raw = std::net::UdpSocket::bind(addr(0).1)?;
+    let to = raw.local_addr()?;
+    let socket = socket::Socket::new(raw)?;
+    let batch = batch(to, 128);
+    let run = async {
+        assert_eq!(socket.send(&batch, |r| r.unwrap()).await?, 128);
+        let (mut buffers, mut seen) = (Default::default(), vec![]);
+        while seen.len() < 128 {
+            socket.receive(&mut buffers, |_, p| seen.push(p[0])).await?;
+        }
+        assert_eq!(seen, (0..128).collect::<Vec<_>>());
+        Ok(())
+    };
+    timeout(Duration::from_secs(5), run).await?
+}
+
+#[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "requires a privileged Linux container"
