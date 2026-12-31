@@ -1,0 +1,151 @@
+---
+title: "Copy less"
+description: "Every copy costs time for every byte. Where Nextmini avoids them, and where an extra copy makes it faster."
+---
+
+Node 1 reads a large packet from the TUN interface, cuts it up and sends the parts to node 2 over TCP. On this short way, each byte is copied four times: from the operating system into the node, when the large packet is cut, into the memory where the packet stays, and back into the operating system. One gigabyte of traffic moves four gigabytes in memory.
+
+Batches don't help here. [Forty packets have forty times as many bytes](/docs/performance/time-budget#three-kinds-of-cost). Can we leave out some of the copies?
+
+Sometimes we can. But memory has a second cost, and it is less obvious: somebody has to ask for it, and the core that needs the bytes has to fetch them. That is why this page also has a case where one more copy is faster.
+
+## One buffer for many packets
+
+**The problem.** At 714,000 packets in a gigabyte, a node would ask for memory 714,000 times and give it back as often.
+
+**The idea.** Ask once for all packets that come together. Each packet is then only a view: it says where in the buffer it begins and ends. A counter keeps track of how many views are left, and the last one gives the buffer back.
+
+<Figure
+  name="perf-shared-buffer"
+  width={808}
+  height={216}
+  alt="48 packets with their own memory, 48 packets in one buffer, and the same buffer with one packet left. It is still as large as before."
+>
+  The upper two rows hold the same packets. The last row shows the price: one orange packet keeps the whole buffer.
+</Figure>
+
+**How it works.** The task that reads the TUN interface puts the 48 packets of a large read into one buffer. A gigabyte then needs 15,000 requests for memory. The readers of QUIC and WireGuard links do the same with what the network delivers. If node 2 sends a packet to several neighbors, each of them gets a view of the same bytes.
+
+**What it brought.** We took the one buffer for each TUN read away again. On the Threadripper, the speed stayed the same, but the CPU time for each gigabyte rose by 7 / 9% with one / eight connections. On the cloud VM there was no clear difference (nine rounds, December 2026, an earlier version). The other places were not measured on their own.
+
+**What it costs.** A packet of 1,400 bytes that waits in a queue can keep a buffer of 64 KiB, almost fifty times its size. Small groups are therefore copied into memory of their own. On a QUIC link, that is a run of fewer than seven packets. On a WireGuard link, it is a message that fills no more than an eighth of the buffer.
+
+*In the code:* `packets_from_read` in `local/reader_tso.rs`, `MIN_SHARED_PACKETS` in `network/framing.rs`, `take` in `network/wireguard/socket.rs`.
+
+## When one more copy is faster
+
+**The problem.** The QUIC library can take a buffer over as it is, or copy its content into its own memory. Surely the first is better?
+
+**The idea.** Think of the [slowest thread](/docs/performance/time-budget#the-slowest-thread-sets-the-speed). Without the copy, the bytes still lie where another core wrote them, in many small places. The library fetches them from there when it encrypts, and it does so on the busiest thread. With the copy, that thread finds everything in one place and close by.
+
+<Figure
+  name="perf-cold-memory"
+  width={808}
+  height={246}
+  alt="Without a copy, the busiest thread on core 2 fetches five packets from five places of core 1. With a copy, core 1 puts them together, and the busiest thread fetches one block."
+>
+  The orange thread sets the speed. The copy on the right costs core 1 some time, and saves core 2 more.
+</Figure>
+
+**How it works.** Packets and small pieces are copied into the library. Only blocks of 256 KiB and more go to it without a copy, because then the bytes weigh more than the places.
+
+**What it brought.** Three trials without the copy, all slower:
+
+| What was sent over QUIC | With the copy | Without |
+| --- | ---: | ---: |
+| Packets, Threadripper, one / eight connections, five rounds | **4.94 / 4.68 Gbit/s** | 3.89 / 3.72 Gbit/s |
+| Pieces of 8 KiB of a lossless transfer, laptop VM, ten rounds | **10.97 Gbit/s** | 10.03 Gbit/s |
+| Pieces that a relay passes to several neighbors, cloud VM, three runs | **2.86 to 2.92 Gbit/s** | 2.65, 2.71 and 2.77 Gbit/s |
+
+*December 2026, earlier versions.*
+
+In the first two trials, the task in front of the library could still run on another core. Today it [shares the thread](/docs/performance/threads#one-thread-for-each-quic-socket) of the library, and we haven't repeated them. The direct way for large blocks was not measured on its own.
+
+**What it costs.** There are two ways through the code, one for small pieces and one for large blocks.
+
+*In the code:* `write_prefixed` in `network/framing.rs` for packets, `owned` in `transfer/tree.rs` for blocks.
+
+## Files that Python never touches
+
+**The problem.** A Python program sends a model of 2 GB. If it reads the file first and hands over the bytes, the 2 GB are in memory twice before the first packet leaves.
+
+**The idea.** The program names the file, and the node reads it.
+
+**How it works.** `send_data_from_file` asks the operating system to show the file as if it were memory. A part of the file is only loaded when the node sends it. The class `PacketBuilder` does something similar for single packets: Python fills the memory of the packet, and `freeze()` turns it into a packet without a copy. A packet made from Python `bytes` is copied.
+
+**What it brought.** Not measured on its own.
+
+**What it costs.** The file must not change until the transfer is over. The node would send a mix of old and new content, and if the file gets shorter, the program can crash.
+
+*In the code:* `python-api/src/lib.rs` and `python-api/src/buffer.rs`.
+
+## Large pages for a received transfer
+
+**The problem.** A program at node 4 receives 2,000 MiB into memory. The operating system hands out memory in **pages** of 4 KiB, and only when a page is touched for the first time. Each first touch stops the program for a moment. This is a **page fault**, and 2,000 MiB have 512,000 of them.
+
+**The idea.** Linux also has pages of 2 MiB. The same transfer needs 1,000.
+
+<Figure
+  name="perf-pages"
+  width={808}
+  height={234}
+  alt="An area of 2 MiB, once as 512 small pages with 512 stops and once as one large page with one stop."
+>
+  The same 2 MiB of memory. Each blue field on the left stops the receiver once.
+</Figure>
+
+**How it works.** The first message of a transfer says how large it will be. The receiver reserves the memory for it at once and asks for large pages with `madvise`. Only then does it report that it is ready.
+
+**What it brought.** A transfer with [error correction](/docs/performance/error-correction) on the cloud VM, two rounds with and without large pages:
+
+| Links | Speed | Page faults |
+| --- | ---: | ---: |
+| TCP | 11 and 36% higher | 96% fewer |
+| QUIC | 29 and 29% higher | 83% fewer |
+
+*December 2026, an earlier version.*
+
+**What it costs.** The memory for the whole transfer is taken at the start. And it works only on Linux, if the file `/sys/kernel/mm/transparent_hugepage/enabled` says `madvise` or `always`.
+
+The order matters too. We tried to let the memory grow with the transfer and to ask for large pages at each step. That was much slower: 2.83 and 2.80 Gbit/s instead of 5.41 and 4.80 (cloud VM, two runs). At each step, the receiver stood still for a time that grew with what it had already stored. The operating system probably copied all of it.
+
+*In the code:* `Capture::reserve` and `reserve_huge` in `python/transfer.rs`.
+
+## A relay that never sees the data
+
+**The problem.** In [max mode](/docs/links/max-mode), node 2 connects two TCP connections with each other. It reads bytes from one and writes the same bytes to the other. Why should they come into the node at all?
+
+**The idea.** Leave the data in the operating system and only say where it goes. On Linux, the system call `splice` does this.
+
+<Figure
+  name="perf-splice"
+  width={804}
+  height={240}
+  alt="When copying, the data goes from a socket up into the memory of node 2 and down to the other socket. With splice, it goes from socket to socket through a pipe inside the operating system."
+>
+  Follow the blue arrows. On the right, they never enter node 2.
+</Figure>
+
+**How it works.** Between the two sockets lies a **pipe**, a small buffer of the operating system. One `splice` moves data from the first socket into the pipe, another from the pipe to the second socket. In a transfer of 9.7 GB, we counted 296,355 of these calls and fewer than 3,000 ordinary reads and writes. On other systems, the node copies.
+
+**What it brought.** One connection on the desktop, three runs each:
+
+| Way | Speed | Lowest and highest run |
+| --- | ---: | ---: |
+| The two programs without Nextmini | 78.5 Gbit/s | 78.3 to 79.1 |
+| Through one node in max mode | 81.7 Gbit/s | 78.1 to 83.7 |
+| Through nine nodes | 45.4 Gbit/s | 43.1 to 51.7 |
+
+With one node in between, the programs at the ends are the limit. How much of this is due to `splice` itself? We haven't compared it with copying yet, so we can't say.
+
+{/* The comparison of max mode with and without splice on the desktop goes here. */}
+
+**What it costs.** A relay that doesn't see the data can't do anything with it: no error correction, no trees, none of our queues. Each connection keeps six files open in the relay, two sockets and two pipes with two ends each. And it works only between TCP links.
+
+*In the code:* `splice_bidirectional` in `connector.rs`. You can [try it yourself](/docs/links/splice).
+
+## What to remember
+
+- Packets that arrive together share one buffer. A single waiting packet can keep all of it.
+- A copy is worth its time if it spares the busiest thread.
+- What a relay doesn't need to see can stay in the operating system.
