@@ -193,7 +193,7 @@ flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_we
 | Field | Type | Description |
 |-------|------|-------------|
 | `flow_len` | `FlowLen` | `{ Bytes = n }` or `{ Duration = seconds }` |
-| `flow_rate` | `Option<usize>` | Rate in bytes per second (required for Duration flows with lossless_unicast). A lossless flow may send up to two seconds of this rate at once. |
+| `flow_rate` | `Option<usize>` | Rate in bytes per second (required for Duration flows with lossless_unicast). A lossless flow may send up to 50 milliseconds of this rate at once, or one block where that is more. A block is at most 100 milliseconds of the rate. |
 | `flow_weight` | `Option<usize>` | Weight for weighted round-robin scheduling. Lossless transfer streams ignore weights. The controller warns once when it sees different weights. |
 
 ## Node specifications

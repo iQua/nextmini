@@ -83,7 +83,11 @@ impl LosslessUnicastFlowManager {
             info!(%flow_id, dst, total, "Lossless sender started");
             let send = async {
                 let config = &cfg.lossless_runtime_config;
-                let pacing = bucket_from_flow_rate(flow.flow_spec.flow_rate, &config.data_bucket);
+                let pacing = bucket_from_flow_rate(
+                    flow.flow_spec.flow_rate,
+                    config.default_block_size,
+                    &config.data_bucket,
+                );
                 let size = transfer::plain_size(config.default_block_size, pacing.as_ref());
                 let route =
                     transfer::route(&processors, flow_id, flow.route_id, None, key, total, size);
@@ -143,13 +147,17 @@ fn flow_bytes(flow: &Flow) -> Option<u64> {
 /// rate override was provided.
 fn bucket_from_flow_rate(
     flow_rate: Option<usize>,
+    block_size: usize,
     default_bucket: &Option<TokenBucketSpec>,
 ) -> Option<TokenBucketSpec> {
     if let Some(rate) = flow_rate {
-        Some(TokenBucketSpec {
+        let mut spec = TokenBucketSpec {
             rate,
-            bucket_size: rate.saturating_mul(2),
-        })
+            bucket_size: usize::MAX,
+        };
+        // About 50 ms of the rate, but room for one record of this transfer.
+        spec.bucket_size = transfer::plain_size(block_size, Some(&spec)).max(rate / 20);
+        Some(spec)
     } else {
         default_bucket.clone()
     }
@@ -251,13 +259,38 @@ mod tests {
             bucket_size: 300,
         });
 
-        assert_eq!(
-            bucket_from_flow_rate(Some(250), &default),
-            Some(TokenBucketSpec {
-                rate: 250,
-                bucket_size: 500,
-            })
-        );
-        assert_eq!(bucket_from_flow_rate(None, &default), default);
+        // 50 ms of the rate. A slow flow's records, a tenth of a second each, need more.
+        for (rate, bucket_size) in [(10_000_000, 500_000), (1_000_000, 100_000), (250, 25)] {
+            assert_eq!(
+                bucket_from_flow_rate(Some(rate), 8500, &default),
+                Some(TokenBucketSpec { rate, bucket_size })
+            );
+        }
+        assert_eq!(bucket_from_flow_rate(None, 8500, &default), default);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_rate_holds_from_the_first_record_on() {
+        use crate::node::scheduler::token_bucket::TokenBucket;
+        use tokio::time::Instant;
+
+        for rate in [10_000, 1_000_000, 10_000_000, 1_000_000_000] {
+            let spec = bucket_from_flow_rate(Some(rate), 8500, &None).unwrap();
+            // A block with its header, as the sender charges it.
+            let record = transfer::plain_size(8500, Some(&spec)) + 12;
+            let records = (2 * rate).div_ceil(record);
+            let mut bucket = TokenBucket::new(spec);
+            let start = Instant::now();
+            for _ in 0..records {
+                bucket.wait_for_record(record).await.unwrap();
+            }
+            // Two seconds of data, of which at most a tenth of a second passes at once.
+            let seconds = start.elapsed().as_secs_f64();
+            let expected = (records * record) as f64 / rate as f64;
+            assert!(
+                (expected - 0.11..expected * 1.02).contains(&seconds),
+                "rate {rate}: {seconds} s for {expected} s of data"
+            );
+        }
     }
 }

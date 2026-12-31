@@ -35,7 +35,7 @@ The [steps before you start](/docs/examples#before-you-start) and nothing else. 
 
    The count is `4`.
 
-4. Look at the flows.
+4. Look at the flows. The longest takes about 2 seconds, so run the command again if one is not finished yet.
 
    ```bash
    docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, flow_len_bytes, is_finished, finish_time - start_time AS milliseconds FROM flows ORDER BY id;"
@@ -48,13 +48,13 @@ All three flows are finished (`t`):
 ```text
  id | flow_len_bytes | is_finished | milliseconds
 ----+----------------+-------------+--------------
-  1 |       10000000 | t           |           23
-  2 |       20000000 | t           |           18
-  3 |       10000000 | t           |           18
+  1 |       10000000 | t           |          951
+  2 |       20000000 | t           |         1951
+  3 |       10000000 | t           |          951
 (3 rows)
 ```
 
-The milliseconds differ from run to run. They are small because a lossless flow may send two seconds of its `flow_rate` at once.
+The milliseconds differ a little from run to run. At a `flow_rate` of 10,000,000 bytes per second, each takes 50 milliseconds less than its size divided by the rate, because a lossless flow may send that much of the rate at once.
 
 ## Repeat it or change it
 
