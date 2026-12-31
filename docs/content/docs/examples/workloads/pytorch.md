@@ -3,7 +3,7 @@ title: "PyTorch on four local nodes"
 description: "Run Open MPI and a distributed PyTorch training job over a Nextmini overlay."
 ---
 
-This example needs Docker Compose v2 on a Linux engine with TUN and `NET_ADMIN`, an OpenSSH client with `ssh-keygen` on the host and enough space for the Python packages and training data. The Python packages and datasets require Internet access. Full model training has not been verified.
+This example needs Docker Compose v2 on a Linux engine with TUN and `NET_ADMIN`, an OpenSSH client with `ssh-keygen` on the host and enough space for the Python packages and training data. The Python packages and datasets require Internet access. Each of the four containers downloads PyTorch, so allow several gigabytes of disk space.
 
 ## Start the four nodes
 
@@ -28,9 +28,20 @@ docker compose exec node1 sh run-test.sh
 docker compose exec node1 sh train_lenet5.sh
 ```
 
-The MPI test should print four greetings. The training script uses four ranks to train LeNet-5 on MNIST. The initial `uv run` downloads the dependencies into each container.
+The MPI test should print four greetings. The training script uses four ranks to train LeNet-5 on MNIST for ten epochs. The initial `uv run` downloads the dependencies into each container. After each epoch, rank 0 prints the test accuracy. It should pass 0.9 in the first epochs.
 
-The other launchers are `train_gpt2.sh`, `train_resnet.sh` and `train_vgg16.sh`. See the [Python API](/docs/python-api) for sending application data directly through the dataplane.
+See the [Python API](/docs/python-api) for sending application data directly through the dataplane.
+
+## Watch the traffic
+
+`tools/monitor` reads the controller's database and shows the data rates of nodes, links and flows. It needs [`uv`](https://docs.astral.sh/uv/). Run it from the repository root on the same machine during the training. `Ctrl+C` ends it.
+
+```bash
+cd tools/monitor
+uv run dashboard.py
+```
+
+It works with every example that publishes PostgreSQL on port 5432 of the host. For another address, set `NEXTMINI_DB_HOST` and `NEXTMINI_DB_PORT`.
 
 ## Stop the example
 

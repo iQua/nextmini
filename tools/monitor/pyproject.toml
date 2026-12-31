@@ -1,11 +1,9 @@
 [project]
-name = "strato-dashboard"
+name = "nextmini-monitor"
 version = "0.1.0"
-description = "A simple dashboard for monitoring Strato throughput at runtime."
-readme = "README.md"
+description = "Shows throughput and flows from the controller's database in a terminal."
 requires-python = ">=3.12"
 dependencies = [
     "psycopg2-binary",
     "rich",
-    "numpy"
 ]

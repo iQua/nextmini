@@ -48,6 +48,12 @@ class ExampleSafety(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_every_example_has_a_page_and_pages_name_only_examples_that_exist(self):
+        files = subprocess.check_output(["git", "ls-files", "examples"], cwd=ROOT, text=True)
+        folders = {name.split("/")[1] for name in files.split()}
+        text = "\n".join(page.read_text() for page in PAGES.rglob("*.md"))
+        self.assertEqual(folders, set(re.findall(r"(?<!docs/)\bexamples/([\w-]+)", text)))
+
     def test_cleanup_does_not_target_host_resources_by_pattern(self):
         # Do not run cleanup commands, even on a test host.
         unsafe = re.compile(

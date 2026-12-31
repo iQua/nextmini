@@ -1,13 +1,10 @@
 [project]
-name = "pytorch-mpi"
+name = "nextmini-pytorch"
 version = "0.1.0"
-description = "A simple dashboard for monitoring nextmini throughput at runtime."
-readme = "README.md"
+description = "Distributed PyTorch training over a Nextmini overlay."
 requires-python = ">=3.12"
 dependencies = [
+    "numpy",
     "torch",
     "torchvision",
-    "transformers",
-    "datasets",
-    "tqdm"
 ]
