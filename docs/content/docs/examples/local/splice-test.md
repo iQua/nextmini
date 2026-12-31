@@ -1,5 +1,5 @@
 ---
-title: "Splice Throughput Example"
+title: "Splice throughput"
 description: "Run a proxied client-server TCP stream through local Nextmini dataplane nodes and observe splice throughput."
 ---
 

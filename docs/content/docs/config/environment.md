@@ -1,5 +1,5 @@
 ---
-title: "Config Environment Variables"
+title: "Config environment variables"
 description: "Lists environment variables for database resets, logging, tests and helper scripts."
 ---
 

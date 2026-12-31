@@ -1,5 +1,5 @@
 ---
-title: "Config Enums"
+title: "Config enums"
 description: "Reference for all enum values used in Nextmini controller and dataplane configuration."
 ---
 

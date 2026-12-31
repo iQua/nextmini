@@ -1,5 +1,5 @@
 ---
-title: "LP Multicast Tree Example"
+title: "Multicast trees from a linear program"
 description: "Runs LP-based multicast tree selection and applies the result in a reproducible three-node toy deployment."
 ---
 

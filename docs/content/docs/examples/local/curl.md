@@ -1,5 +1,5 @@
 ---
-title: "HTTP Throughput with curl"
+title: "HTTP throughput with curl"
 description: "Runs an HTTP download from a client to a server through a multi-hop Nextmini dataplane."
 ---
 

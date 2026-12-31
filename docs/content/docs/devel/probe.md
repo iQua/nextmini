@@ -1,5 +1,5 @@
 ---
-title: "Link Probing"
+title: "Link probing"
 description: "Measure link bandwidth between dataplane nodes using the probe tool."
 ---
 

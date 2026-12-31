@@ -1,5 +1,5 @@
 ---
-title: "Build and Test Guide"
+title: "Build and test guide"
 description: "Build the Rust workspace, run the CI checks, and test the Python wheel."
 ---
 

@@ -1,5 +1,5 @@
 ---
-title: "Python API Design"
+title: "Python API design"
 description: "Implementation notes for how nextmini_py is embedded into the Rust dataplane."
 ---
 

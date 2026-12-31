@@ -1,11 +1,11 @@
 ---
-title: "Multicast Docker Harness"
+title: "Multicast in Docker"
 description: "Runs a source and two receivers with lossless multicast, artifact capture, and checksum-based verification."
 ---
 
 The `examples/multicast-docker` harness runs PostgreSQL, the controller and five `nextmini_py` nodes in a dedicated Docker network. Source `1` sends a tensor through routers `2` and `3` to receivers `4` and `5`.
 
-This page focuses on running the harness. For lifecycle semantics and packet-level behavior, see [Example: Multicast Flow Lifecycle](/docs/examples/networking/multicast-flow) and [Multicast integration guide](/docs/devel/multicast).
+This page focuses on running the harness. For lifecycle semantics and packet-level behavior, see [Multicast flow lifecycle](/docs/examples/networking/multicast-flow) and [Multicast integration guide](/docs/devel/multicast).
 
 The source creates a group and installs two shortest-path trees from `controller-config.toml`. Tree `0` branches at node `2` and tree `1` branches at node `3`. Each receiver joins the group and writes a readiness file before the source starts sending. The receivers save their payloads alongside the source metadata under `examples/multicast-docker/artifacts`.
 

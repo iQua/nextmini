@@ -1,5 +1,5 @@
 ---
-title: "Dataplane Design"
+title: "Dataplane design"
 description: "Design-level explanation of packet processing, ingress modes, and routing lookup in the dataplane."
 ---
 
@@ -160,7 +160,7 @@ IPv4 fragments share a flow for each address pair. The node forwards them withou
 
 Processor lanes receive route and group updates over a broadcast channel. The [max-mode connector](#max-mode) has its own routing table. It receives individual packets in order and hands them to the task that owns each flow's TCP connection. If there is no route, it logs the failure and drops the packet.
 
-## Processor Route Resolution
+## Processor route resolution
 
 Every processor worker and the connector keep their own routing table. The controller installs path numbers, endpoints and next hops by message. Upgrade all nodes and the controller together. The group route message now includes a separate `tree_id`.
 

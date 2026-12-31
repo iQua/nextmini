@@ -1,5 +1,5 @@
 ---
-title: "Public Network Compose Deployment"
+title: "Three hosts with Docker Compose"
 description: "Run Nextmini across separate VMs with per-role Docker Compose files, host networking, and public-IP controller wiring."
 ---
 
@@ -7,7 +7,7 @@ This example runs Nextmini across three VMs without Docker Swarm, using the asse
 
 The three-host deployment has not been run here. Use dedicated Linux test VMs and restrict the controller and dataplane listeners to your lab. Only the controller VM publishes PostgreSQL, on loopback. The example addresses in `192.0.2.0/24` are placeholders.
 
-## VM Role Split
+## VM role split
 
 | VM role | Runs | Files on that VM |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ The three-host deployment has not been run here. Use dedicated Linux test VMs an
 | Node 1 VM | `node1` dataplane | `node1-docker-compose.yml`, `node1-config.toml` |
 | Node 2 VM | `node2` dataplane | `node2-docker-compose.yml`, `node2-config.toml` |
 
-## Why Host Networking Is Required
+## Why host networking is required
 
 `node1` and `node2` use `network_mode: host` so the dataplane can bind to the VM's real interfaces (`public_network_interface`) and public IP (`public_network_addr`) from `node*-config.toml`.
 

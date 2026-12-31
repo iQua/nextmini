@@ -1,5 +1,5 @@
 ---
-title: "Large Node Count on One Host"
+title: "Many nodes on one machine"
 description: "Generates and runs a large Docker Compose topology (default 100 dataplane nodes) for scale testing on a single machine."
 ---
 

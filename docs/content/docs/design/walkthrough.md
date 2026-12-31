@@ -1,5 +1,5 @@
 ---
-title: "Source Walkthrough"
+title: "Source walkthrough"
 description: "A guided reading order for the Nextmini source, from startup to packet forwarding."
 ---
 

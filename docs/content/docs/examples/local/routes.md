@@ -1,5 +1,5 @@
 ---
-title: "Defining the Network Topology and Routes"
+title: "Network topology and routes"
 description: "Shows how to encode topology and route definitions in controller configuration."
 ---
 
@@ -38,7 +38,7 @@ Before changing the topology or routes, save any results you need. Remove the pr
 docker compose down --volumes
 ```
 
-### Defining the Network Topology
+### Defining the network topology
 
 The network topology is defined in the `[topology]` section of the configuration file. Four preset topologies are supported: `full_mesh`, `ring`, `fat_tree`, and `torus`, each with its own configuration parameters:
 
@@ -75,7 +75,7 @@ edges = [[1, 2], [2, 4], [1, 3], [3, 4]]
 
 Nextmini's controller uses the network topology to determine which neighboring nodes a new node should connect with when it joins. The dataplane only sets up links (TCP, UDP, WireGuard or QUIC) between neighboring nodes in the network topology.
 
-### Defining the Routing Protocol or Custom Routes
+### Defining the routing protocol or custom routes
 
 So far, the shortest path routing protocol is supported by Nextmini's controller to compute the routes between any source-destination pair:
 
@@ -100,7 +100,7 @@ route = [[1, 2], [2, 4], [1, 3], [3, 4]]
 
 Nextmini's controller will read these routes, and automatically compute the node IDs for the source and destination.
 
-### Example: Defining a Ring Topology with the Shortest Path Protocol
+### Defining a ring with the shortest path protocol
 
 After taking down the previous run, replace the contents of `examples/routes/controller-config.toml` with the following configuration. The same settings are in `examples/routes/ring-controller-config.toml`.
 

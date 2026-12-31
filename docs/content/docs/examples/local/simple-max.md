@@ -1,5 +1,5 @@
 ---
-title: "Simple Max Mode Example"
+title: "Max mode"
 description: "Run a three-node local path with a Max-mode ingress node and a controller-defined long flow."
 ---
 

@@ -1,5 +1,5 @@
 ---
-title: "Multicast Groups"
+title: "Multicast groups"
 description: "Architectural overview of Nextmini multicast groups, DAG propagation, and forwarding behavior."
 ---
 

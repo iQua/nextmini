@@ -1,9 +1,9 @@
 ---
-title: "Example Configurations"
+title: "Example configurations"
 description: "Collects practical TOML snippets for common Nextmini controller and dataplane setups."
 ---
 
-## Minimal Controller Configuration
+## Minimal controller configuration
 
 You can override individual `[db]` fields. If only the hostname differs from the [defaults](/docs/config/controller#database-configuration), set just `host`. Use a new database for each example to load its configured routes and flows.
 
@@ -16,7 +16,7 @@ full_mesh_config = { n_nodes = 4 }
 host = "postgres"
 ```
 
-## Minimal Dataplane Configuration
+## Minimal dataplane configuration
 
 Give every node its own number.
 
@@ -26,7 +26,7 @@ controller_addr = "ws://192.168.1.1:3000"
 private_network_interface = "eth0"
 ```
 
-## Full Controller Configuration
+## Full controller configuration
 
 ```toml
 port = 3000
@@ -64,7 +64,7 @@ database = "nextmini"
 port = "5432"
 ```
 
-## Full Dataplane Configuration
+## Full dataplane configuration
 
 ```toml
 controller_addr = "ws://192.168.1.1:3000"

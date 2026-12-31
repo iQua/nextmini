@@ -1,5 +1,5 @@
 ---
-title: "Namespace Lossless Example"
+title: "Lossless transfers between namespace nodes"
 description: "Runs one lossless file transfer per invocation through namespace mode and verifies matching hashes."
 ---
 

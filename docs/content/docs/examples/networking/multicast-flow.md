@@ -1,5 +1,5 @@
 ---
-title: "Example: Multicast Flow Lifecycle"
+title: "Multicast flow lifecycle"
 description: "Walks through multicast flow setup, routing, and data delivery with one source and member nodes."
 ---
 
@@ -8,7 +8,7 @@ This walkthrough shows the controller/dataplane interactions for a simple multic
 
 ---
 
-## 1. Source Creates a Group
+## 1. Source creates a group
 
 Source node (dataplane) sends:
 
@@ -36,7 +36,7 @@ Dataplane updates its `group_ip → group_id` directory upon receiving the direc
 
 ---
 
-## 2. Source Installs a Multicast DAG
+## 2. Source installs a multicast DAG
 
 The source (or an external solver) supplies explicit DAG edges for the group:
 
@@ -65,7 +65,7 @@ InstallGroupRoutes {
 
 ---
 
-## 3. Members Join
+## 3. Members join
 
 Nodes `3` and `6` issue join requests:
 
@@ -98,7 +98,7 @@ InstallGroupRoutes {
 
 ---
 
-## 4. Traffic Delivery
+## 4. Traffic delivery
 
 The source application sends packets to `239.255.0.6`.
 
@@ -110,7 +110,7 @@ The source application sends packets to `239.255.0.6`.
 
 ---
 
-## 5. Member Leaves
+## 5. Member leaves
 
 When node `6` leaves:
 
@@ -157,7 +157,7 @@ rx_dp.leave_group(group_id)
 
 ---
 
-## Verification Checklist
+## Verification checklist
 
 - `cargo check --locked --workspace`
 - `cargo test --locked -p controller build_group_routes_for_node_includes_local_delivery`

@@ -1,5 +1,5 @@
 ---
-title: "Namespace Flow Example"
+title: "Many flows between namespace nodes"
 description: "Generate namespace configs and run many identical flows on one Linux host."
 ---
 

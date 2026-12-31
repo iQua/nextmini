@@ -1,5 +1,5 @@
 ---
-title: "Simple Flow Example"
+title: "Flows defined by the controller"
 description: "Run controller-defined flows across four local dataplane containers on one host."
 ---
 
