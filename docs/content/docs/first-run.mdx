@@ -1,0 +1,104 @@
+---
+title: "A first run"
+description: "Start three nodes in Docker, reach one from the other and send data between them."
+---
+
+Can one node reach another? On this page you start a network of three nodes, ask that question with `ping`, and then send data as fast as it goes. The network runs in Docker, as five containers: one for each node, one for the controller and one for its database. Each node is linked with both others.
+
+## What you need
+
+[Docker and the code](/docs/install#before-you-start), nothing else. The page opens no port on your machine. The first build took 6 minutes on a machine with 4 cores and 3 minutes on a fast laptop. The images and Docker's build cache need 7 GB. The steps after it take 2 minutes.
+
+## Run the short test
+
+Is everything in place? A script finds out. It builds the images, starts the network, pings nodes 2 and 3 from node 1 and removes everything again.
+
+In terminal 1:
+
+```bash
+cd ~/nextmini
+./examples/simple/quick-start.sh
+echo "Exit code $?"
+```
+
+The test passed if both pings report `3 packets transmitted, 3 received, 0% packet loss` and the last line is `Exit code 0`.
+
+## Run it step by step
+
+Now do the same by hand, so that the network stays and you can look around.
+
+1. In terminal 1, build and start the network. The command returns when all containers are healthy.
+
+   ```bash
+   cd ~/nextmini/examples/simple
+   docker compose up --build --wait --wait-timeout 90
+   ```
+
+2. List the containers. You see `postgres`, `controller` and `node1` to `node3`, all `Up`.
+
+   ```bash
+   docker compose ps
+   ```
+
+3. Look at the address of node 1. The interface `utun` has `10.0.0.1`. Nodes 2 and 3 have `10.0.0.2` and `10.0.0.3`.
+
+   ```bash
+   docker compose exec node1 ifconfig utun
+   ```
+
+   Docker didn't make this interface. The node did: what a program sends to `utun` goes to the node, and the node passes it on.
+
+4. Ping the other two nodes through the network.
+
+   ```bash
+   docker compose exec node1 ping -I utun -c 3 -w 15 10.0.0.2
+   docker compose exec node1 ping -I utun -c 3 -w 15 10.0.0.3
+   ```
+
+5. Start an `iperf3` server on node 1. It runs in the background and ends after one transfer.
+
+   ```bash
+   docker compose exec -d node1 iperf3 -s -1
+   ```
+
+6. Send data from node 2 for five seconds.
+
+   ```bash
+   docker compose exec node2 iperf3 -c 10.0.0.1 -t 5
+   ```
+
+## Check the result
+
+Each ping ends like this, with 0% loss:
+
+```text
+--- 10.0.0.2 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2004ms
+```
+
+`iperf3` prints one line per second and ends with `iperf Done.` The rate depends on your machine. The laptop reached 12 Gbit/s:
+
+```text
+[ ID] Interval           Transfer     Bitrate         Retr
+[  4]   0.00-5.00   sec  7.05 GBytes  12.1 Gbits/sec   14            sender
+[  4]   0.00-5.00   sec  7.05 GBytes  12.1 Gbits/sec                  receiver
+```
+
+`ping` and `iperf3` know nothing about Nextmini. They only used an address in its network. Your own programs can do the same.
+
+## Clean up
+
+In terminal 1, remove the containers, the network and the database:
+
+```bash
+docker compose down --volumes
+docker compose ps --all
+```
+
+The last command prints only the header line.
+
+## Repeat it or change it
+
+For a fresh start, begin again with step 1. The number of nodes and the topology are in `controller-config.toml`. [Topologies and routes](/docs/network/topology-and-routes) explains the settings.
+
+To write such a file yourself, line by line, go on with [your own experiment](/docs/own-experiment).

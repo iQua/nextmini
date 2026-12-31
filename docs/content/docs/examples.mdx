@@ -1,0 +1,40 @@
+---
+title: "Example experiments"
+description: "Every example of the book in one table: what it shows, where it runs and how long it takes."
+---
+
+Which example is closest to what you have in mind? Each one is a folder that runs, with a page that leads you through it from the first command to the cleanup. Take the closest one and change it.
+
+Prepare your machine once with [Install](/docs/install#before-you-start). If you haven't run anything yet, begin with the first two rows.
+
+| Example | What it shows | Runs in | Time |
+| --- | --- | --- | --- |
+| [A first run](/docs/first-run) | three nodes, `ping` and `iperf3` | Docker, also on a Mac | 2 minutes |
+| [Five nodes](/docs/own-experiment) | links, a route, a slow link and a flow, built step by step | Docker, also on a Mac | 10 minutes |
+| [Topologies and routes](/docs/network/topology-and-routes) | a full mesh, a ring and the routes that the controller computes | Docker | 3 minutes |
+| [Max mode](/docs/links/max-mode) | each flow gets a TCP connection of its own | Docker | 2 minutes |
+| [Splice throughput](/docs/links/splice) | how fast such a connection passes three nodes | Docker | 4 minutes |
+| [curl over several hops](/docs/traffic/curl) | an ordinary download of 50 GB over five nodes | Docker | 5 minutes |
+| [Flows from the controller](/docs/traffic/flows) | three flows of an exact size and rate | Docker | 2 minutes |
+| [Weighted flows](/docs/traffic/weighted-flows) | two flows share a link one to two | Docker | 2 minutes |
+| [A multicast group by hand](/docs/traffic/multicast-group) | one message to two receivers, each step visible | Docker | 2 minutes |
+| [A file to two receivers](/docs/traffic/multicast-file) | 1 GB over two trees at once | Docker | 5 minutes |
+| [PyTorch training](/docs/traffic/pytorch) | four nodes train a model, with a view of the traffic | Docker | 10 minutes |
+| [100 nodes](/docs/run/many-containers) | one container for each node | Docker | 3 minutes |
+| [A ring of namespace nodes](/docs/run/namespace-ring) | 8 to 10,000 nodes without containers | Linux with `sudo` | 7 seconds for 200 nodes, 39 for 1,000 |
+| [Many flows](/docs/run/namespace-flows) | 180 flows between 136 nodes | Linux with `sudo` | 1 minute |
+| [Lossless transfers](/docs/run/namespace-lossless) | up to 100 receivers and 10 trees, with checksums | Linux with `sudo` | seconds for one case, 10 minutes for all |
+| [Three machines](/docs/run/several-machines) | the same network over a real one | three Linux machines | a few minutes |
+| [Trees from a linear program](/docs/studies/tree-program) | measure links, compute the best tree, use it | Docker | 2 minutes |
+| [Spring](/docs/studies/spring) | plan several trees, compare four methods, repeat a paper | Docker | 2 minutes for the demo |
+
+The times don't include the first build, which takes 3 to 6 minutes. All examples here were run in December 2026 with this version. Only Spring's part on real machines was left out.
+
+## How to read the pages
+
+- Run one block after the other. Text such as "terminal 2" means a second window on the same machine. A new window opens in your home folder, so its first block starts with `cd`. If your checkout isn't in `~/nextmini`, change that line.
+- The first example that you run compiles Nextmini inside Docker. The next ones reuse most of it.
+- `docker compose up` keeps running and prints the logs. `Ctrl+C` stops the containers and keeps them with their database. Wait for the prompt. `docker compose down --volumes` removes them. Always do that before a second run, because the controller keeps old nodes, routes and finished flows in its database.
+- Rates and times depend on the machine. Counts, checksums and status codes don't.
+
+If something goes wrong, see [when a run doesn't start](/docs/install#when-a-run-doesnt-start).

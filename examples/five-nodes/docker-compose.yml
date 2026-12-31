@@ -1,0 +1,60 @@
+name: nextmini-five-nodes
+
+# No other network can reach the containers, so the database needs no password.
+networks:
+  default:
+    internal: true
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: dataplane/Dockerfile
+  cap_add: [NET_ADMIN]
+  devices: [/dev/net/tun]
+  depends_on: [controller]
+  healthcheck:
+    test: ["CMD", "test", "-e", "/sys/class/net/utun"]
+    interval: 1s
+    timeout: 2s
+    retries: 60
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_USER: pgusr
+      POSTGRES_DB: nextmini
+      TZ: UTC
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pgusr", "-d", "nextmini"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  controller:
+    build:
+      context: ../..
+      dockerfile: controller/Dockerfile
+    volumes:
+      - ./controller-config.toml:/var/nextmini/config.toml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: /var/nextmini/controller
+
+  node1:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 1 controller:3000
+  node2:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 2 controller:3000
+  node3:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 3 controller:3000
+  node4:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 4 controller:3000
+  node5:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 5 controller:3000

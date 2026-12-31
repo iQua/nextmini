@@ -328,6 +328,75 @@ async fn a_late_opening_joins_the_current_round_after_a_missing_reply() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_tree_that_opens_after_the_only_joined_one_died_completes_the_transfer() {
+    let mut open = coded();
+    let actor = Actor::new(2);
+    let (sink, mut file) = duplex(13);
+    let mut done = actor.register(open.key, open.total, sink).await.unwrap();
+    for (last, records) in [
+        (false, [data(0, 0, b"abcd"), data(0, 1, b"efgh")]),
+        (true, [data(1, 0, b"ijkl"), data(1, 1, b"m\0\0\0")]),
+    ] {
+        let ((mut read, mut write), socket) = pipe(128);
+        tokio::spawn(actor.clone().receive(open, socket, Options::default()));
+        let ready = timeout(SECOND, Answer::read(&mut read, open)).await;
+        assert_eq!(ready.unwrap().unwrap(), Answer::Ready(2));
+        let list = data(u32::MAX, 0, b"\0\0\0\x02");
+        for record in std::iter::once(list).chain(records) {
+            record.write(&mut write).await.unwrap();
+        }
+        if last {
+            let answer = Answer::read(&mut read, open).await.unwrap();
+            assert_eq!(answer, Answer::Done(2));
+        } else {
+            drop(write);
+            // The paused clock moves only once this path has ended.
+            assert!(timeout(SECOND / 2, &mut done).await.is_err());
+        }
+        open.header.path += 1;
+    }
+    assert_eq!(done.await.unwrap().unwrap(), open.header.label);
+    let mut result = vec![];
+    file.read_to_end(&mut result).await.unwrap();
+    assert_eq!(result, b"abcdefghijklm");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_receiver_without_a_path_waits_only_for_trees_that_have_not_opened() {
+    use transfer::actor::Input;
+
+    let none = Duration::ZERO;
+    for (joined, lived, wait) in [
+        (1, none, SECOND),
+        (1, SECOND / 4, SECOND * 3 / 4),
+        (1, 2 * SECOND, none),
+        (2, none, none),
+    ] {
+        let open = coded();
+        let actor = Actor::new(2);
+        let done = actor.register(open.key, open.total, sink()).await.unwrap();
+        let (up, _answers) = mpsc::channel(4);
+        let mut paths = vec![];
+        for path in 0..joined {
+            let mut open = open;
+            open.header.path += path;
+            paths.push(actor.join(open, &up, SECOND).await.unwrap());
+        }
+        let admitted = Input::Admitted(paths[0].clone());
+        paths[0].send(admitted).await.unwrap();
+        let record = Input::Data(data(0, 0, b"abcd"));
+        paths[0].send(record).await.unwrap();
+        tokio::time::sleep(lived).await;
+        let start = Instant::now();
+        drop(paths);
+        assert!(done.await.is_err());
+        // Timers have a resolution of a millisecond.
+        let waited = start.elapsed();
+        assert!(waited.abs_diff(wait) < SECOND / 100, "{waited:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_singular_set_of_k_symbols_needs_one_more() {
     use crate::node::transfer::fec::{BlockParams, Decoder, Encoder};

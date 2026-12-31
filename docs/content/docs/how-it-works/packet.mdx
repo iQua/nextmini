@@ -1,0 +1,130 @@
+---
+title: "The way of a packet"
+description: "One packet travels from a program on node 1 over node 2 to a program on node 4."
+---
+
+On node 1 you type `ping 10.0.0.4`. A third of a millisecond later there is an answer, although node 1 has no link to node 4. Which way did the packet go, and who decided that?
+
+The network is that of [your own experiment](/docs/own-experiment): five nodes, and one route in each direction between nodes 1 and 4. Route 1 leads over nodes 1, 2 and 4, and route 2 leads back.
+
+<Figure
+  name="packet-journey"
+  width={812}
+  height={356}
+  alt="In node 1 the packet goes from the program through the TUN interface and a processor into the queue for node 2. Over the link it reaches a processor of node 2 and the queue for node 4. In node 4 it goes from a processor through the TUN interface to the program."
+>
+  Follow the blue arrows. In node 2 the packet stays at the bottom: no program there ever sees it.
+</Figure>
+
+## Into the node
+
+`ping` hands its packet to the operating system, as always. The operating system looks for an interface that leads to `10.0.0.4` and finds `utun`. This is a **TUN interface**: at its other end there is no cable but a program, and here this program is the node. The node reads the packet as it is, with its IP addresses and its content.
+
+That is why programs need no change. They use an ordinary address on an ordinary interface.
+
+## One processor for each flow
+
+A node has several **processors**, by default one for each CPU core of the machine. A processor takes packets, looks up where they go next and passes them on. Each one has its own copy of the routes, so none has to wait for another.
+
+Which processor gets the packet? That depends on its **flow**: all packets with the same two addresses and the same two ports, such as one TCP connection. The node computes a number from these four values, and the number selects the processor. All packets of a flow therefore pass through the same processor, one after the other, and leave it in the order in which they came.
+
+## The source chooses the path
+
+Now the processor of node 1 needs a route that starts at node 1 and ends at node 4. There is just one, route 1. The processor writes this choice into a small header and puts it in front of the packet.
+
+<Figure
+  name="packet-header"
+  width={796}
+  height={210}
+  alt="The header holds the path number 1, the first node 1, the last node 4, the hops left and a label. On the first link 255 hops are left, on the second 254. The packet of the program behind it stays the same."
+>
+  The same packet on both links. Only one number changes, the hops that are left.
+</Figure>
+
+- **Path** is the number of the route. **From** and **to** are its first and its last node.
+- **Hops left** starts at 255 and goes down by one at each relay. It ends a journey that would otherwise go round in circles.
+- **Label** is a number computed from the flow. It lets every node tell flows apart without reading the packet.
+
+The packet of the program stays as it was. You can see this in the output of `ping`: it reports `ttl=64`, the value with which the answer started. An ordinary router would have lowered it. To the two programs, nodes 1 and 4 look like direct neighbors.
+
+## Through the queue and over the link
+
+Node 1 has one **queue** for each neighbor. The packet joins the queue for node 2 and waits until those before it have left. If the link has a rate, this is where it takes effect. At 10 MB per second, one packet of 1,400 bytes can leave every 0.14 milliseconds on average, and the others wait.
+
+A link is one connection between two neighbors, here over TCP. In front of each packet the node writes its length, in 4 bytes. The header of 28 bytes follows only if it differs from that of the packet before. When 1,000 packets of one flow leave in a row, the first costs 32 extra bytes and each of the others 4.
+
+## The relay follows
+
+Node 2 has the packet now. It could look at the address `10.0.0.4` and think about a good way there. It doesn't. The source has chosen, and the relay follows:
+
+1. It looks up path 1 in its own table and checks that this path really leads from node 1 to node 4.
+2. It lowers the hops that are left from 255 to 254.
+3. It puts the packet into the queue for the next node on this path, node 4.
+
+So the whole path is decided at one place, the source. If you give two nodes several routes, you never have to ask what a relay in the middle might prefer.
+
+The same parts are inside every node. Packets can also come from other doors than the TUN interface: from flows that the controller started, or from a Python program. From the processor on, they are all treated alike.
+
+<Figure
+  name="packet-path"
+  width={1000}
+  height={446}
+  alt="Links, the TUN interface, user-space flows and the Python API feed the processors. Each processor has a routing table and passes packets to the scheduler of the next node, which has a reader, a queue and a writer."
+>
+  One node from the inside: four doors on the left, processors in the middle, and on the right one queue for each neighbor.
+</Figure>
+
+## Out of the node
+
+In the table of node 4, path 1 ends. Before node 4 delivers the packet, it checks the addresses inside: do they belong to node 1 and node 4, as the path says? Then it writes the packet to its own TUN interface. The operating system takes over and answers the ping.
+
+The answer is a new packet with a journey of its own. Node 4 is its source, so node 4 chooses the path, and it finds route 2. Without this second route, your packet would still arrive, but `ping` would report 100% loss, because the answer could not leave node 4.
+
+## Two flows, two paths
+
+What if there are two routes from node 1 to node 4? We added a second one, over node 3, while the network was running. Then we ran `iperf3` four times. The link from node 1 to node 2 still had its limit of 80 Mbit/s, and the links of node 3 had none.
+
+<Figure
+  name="packet-two-paths"
+  width={677}
+  height={310}
+  alt="Flow A goes from node 1 over node 2 to node 4. Flow B goes from node 1 over node 3 to node 4."
+>
+  Each flow has one path and keeps it. Two flows between the same nodes can take different ones.
+</Figure>
+
+| Run | Its packets went over | Sent at |
+| ---: | --- | ---: |
+| 1 | node 3 | 9,420 Mbit/s |
+| 2 | node 2 | 88 Mbit/s |
+| 3 | node 2 | 92 Mbit/s |
+| 4 | node 2 | 93 Mbit/s |
+
+Each run is a new TCP connection with a new port, so it is a new flow. Node 1 computes its choice from the addresses, the ports and the numbers of the routes. The result looks random from flow to flow, but it is always the same for one flow. The packets of a connection therefore never overtake each other on two different paths. If the routes change, node 1 chooses again.
+
+With only a few flows, chance decides how evenly the paths are used. With hundreds, it evens out.
+
+## Where it can get lost
+
+An ordinary packet gets one try. If a node can't pass it on, the node drops it, counts it and mentions it in its log. This happens when
+
+- the source has no route to the destination, as in [step 1](/docs/own-experiment#step-1-nodes-and-links) of your experiment,
+- a queue is full,
+- no hops are left,
+- the path is unknown to a relay, for example because you have just replaced it.
+
+Nobody in Nextmini sends the packet again. If it belongs to a TCP connection, TCP itself notices the gap and repeats it, as on any network.
+
+## Three exceptions
+
+Three kinds of traffic travel differently:
+
+- On [WireGuard links](/docs/links/transport#wireguard-links), node 1 also encrypts the packet for node 4. Node 2 sees the header but not what is behind it.
+- In [max mode](/docs/links/max-mode), a flow gets TCP connections of its own along the path, and relays don't look at packets at all.
+- A [lossless transfer](/docs/reference/lossless) has its own stream on each link and doesn't use the queues for packets.
+
+## What to remember
+
+- The source chooses the path and writes its number in front of the packet. Relays only follow it.
+- A flow stays on one path and in one order. Different flows can take different paths.
+- Packets wait in one queue for each neighbor, and that is where a slow link shows.

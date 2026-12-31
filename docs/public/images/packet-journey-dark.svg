@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="812" height="356" viewBox="0 0 812 356">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="6.00" width="204.00" height="344.00" rx="14.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="22.00" y="33.55" font-size="18.00" fill="#58b46b" text-anchor="start" dominant-baseline="alphabetic">Node 1</text>
+<text x="194.00" y="33.60" font-size="16.00" fill="#a9adb1" text-anchor="end" dominant-baseline="alphabetic">source</text>
+<rect x="304.00" y="6.00" width="204.00" height="344.00" rx="14.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="320.00" y="33.55" font-size="18.00" fill="#58b46b" text-anchor="start" dominant-baseline="alphabetic">Node 2</text>
+<text x="492.00" y="33.60" font-size="16.00" fill="#a9adb1" text-anchor="end" dominant-baseline="alphabetic">relay</text>
+<rect x="602.00" y="6.00" width="204.00" height="344.00" rx="14.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="618.00" y="33.55" font-size="18.00" fill="#58b46b" text-anchor="start" dominant-baseline="alphabetic">Node 4</text>
+<text x="790.00" y="33.60" font-size="16.00" fill="#a9adb1" text-anchor="end" dominant-baseline="alphabetic">receiver</text>
+<rect x="22.00" y="50.00" width="172.00" height="46.00" rx="11.50" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="108.00" y="78.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Program</text>
+<rect x="22.00" y="124.00" width="172.00" height="46.00" rx="11.50" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="108.00" y="152.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">TUN interface</text>
+<rect x="22.00" y="198.00" width="172.00" height="46.00" rx="11.50" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="108.00" y="226.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Processor</text>
+<rect x="22.00" y="282.00" width="172.00" height="46.00" rx="11.50" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="108.00" y="310.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Queue for node 2</text>
+<rect x="320.00" y="198.00" width="172.00" height="46.00" rx="11.50" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="406.00" y="226.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Processor</text>
+<rect x="320.00" y="282.00" width="172.00" height="46.00" rx="11.50" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="406.00" y="310.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Queue for node 4</text>
+<rect x="618.00" y="50.00" width="172.00" height="46.00" rx="11.50" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="704.00" y="78.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Program</text>
+<rect x="618.00" y="124.00" width="172.00" height="46.00" rx="11.50" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="704.00" y="152.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">TUN interface</text>
+<rect x="618.00" y="198.00" width="172.00" height="46.00" rx="11.50" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="704.00" y="226.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Processor</text>
+<path d="M 108.00 99.00 L 108.00 112.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 108.00 120.00 L 100.40 101.00 L 115.60 101.00 Z" fill="#74aef2" stroke="none"/>
+<path d="M 108.00 173.00 L 108.00 186.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 108.00 194.00 L 100.40 175.00 L 115.60 175.00 Z" fill="#74aef2" stroke="none"/>
+<path d="M 108.00 247.00 L 108.00 270.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 108.00 278.00 L 100.40 259.00 L 115.60 259.00 Z" fill="#74aef2" stroke="none"/>
+<path d="M 406.00 247.00 L 406.00 270.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 406.00 278.00 L 398.40 259.00 L 413.60 259.00 Z" fill="#74aef2" stroke="none"/>
+<path d="M 704.00 195.00 L 704.00 182.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 704.00 174.00 L 711.60 193.00 L 696.40 193.00 Z" fill="#74aef2" stroke="none"/>
+<path d="M 704.00 121.00 L 704.00 108.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 704.00 100.00 L 711.60 119.00 L 696.40 119.00 Z" fill="#74aef2" stroke="none"/>
+<path d="M 198.00 305.00 L 257.00 305.00 L 257.00 221.00 L 307.00 221.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 315.00 221.00 L 296.00 228.60 L 296.00 213.40 Z" fill="#74aef2" stroke="none"/>
+<text x="257.00" y="330.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">link</text>
+<path d="M 496.00 305.00 L 555.00 305.00 L 555.00 221.00 L 605.00 221.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 613.00 221.00 L 594.00 228.60 L 594.00 213.40 Z" fill="#74aef2" stroke="none"/>
+<text x="555.00" y="330.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">link</text>
+</g></svg>
