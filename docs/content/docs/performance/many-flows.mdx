@@ -1,0 +1,187 @@
+---
+title: "Many flows, many cores"
+description: "One flow keeps its order on one core. Many flows can use many cores, and most decisions need to be made only once."
+---
+
+Eight programs on node 1 send to node 4 at the same time, and your machine has 18 cores. Now there is work for more than one core. How do you share it out without mixing up the packets?
+
+A **flow** is one conversation between two programs, for example one TCP connection. The packets of a flow must arrive in order. TCP takes packets that overtake each other for a loss, and slows down. Packets of different flows don't know each other, and their order doesn't matter.
+
+This gives the two ideas of this page. Work is divided by flow, not by packet. And what is true for one packet of a flow is true for the next, so it needs to be found out only once.
+
+## Each flow has its processor
+
+**The problem.** If each packet went to the next free processor, packet 2 could be done before packet 1.
+
+**The idea.** All packets of a flow go to the same processor.
+
+<Figure
+  name="perf-flows-to-processors"
+  width={810}
+  height={244}
+  alt="Packets of three flows are sorted by flow. The blue flow goes to processor 1. The orange and the purple flow both go to processor 3. Processors 2 and 4 are free."
+>
+  Each color is a flow. In every color the numbers stay in order. But two flows have met at processor 3.
+</Figure>
+
+**How it works.** A node has one processor for each core by default. It computes a number from the addresses and ports of a packet, always the same number for the same flow, and this number chooses the processor. Nobody has to keep a list.
+
+**What it brought.** Not measured on its own for TCP and WireGuard links. With QUIC links on Linux, all processors [share one thread](/docs/performance/threads#processors-move-to-the-link), so there is nothing to gain.
+
+**What it costs.** Chance decides, and chance isn't fair. With eight flows and 18 processors, you might expect that each flow gets its own. In five of six cases, at least two of them meet, although others stay free. And a single flow never uses more than one processor.
+
+*In the code:* `ingress_lane` in `processor.rs`.
+
+## Several queues for the TUN interface
+
+**The problem.** All flows come out of one TUN interface, and one task reads it.
+
+**The idea.** Linux can divide a TUN interface into several queues and sorts the flows by itself. Each queue gets a task that reads and one that writes.
+
+**How it works.** The setting [`num_tun_queues`](/docs/reference/node) says how many. The default is 1.
+
+**What it brought.** Four connections over a TCP link on the desktop, three runs each:
+
+| | One queue | Four queues |
+| --- | ---: | ---: |
+| Without [large packets](/docs/performance/batches#large-packets-at-the-tun-interface) | 7.56 Gbit/s | **13.59 Gbit/s** |
+| With large packets, as today | 16.70 Gbit/s | 16.29 Gbit/s |
+
+*Medians, December 2026, an earlier version. The first row needed a special build.*
+
+One trick has made the other nearly needless. Since the node reads large packets, one task is fast enough, and four queues bring no more speed in this case. But all nodes together used 4.7 instead of 5.5 cores.
+
+**What it costs.** About 10 MiB of memory for each queue.
+
+*In the code:* `local/interface.rs`.
+
+## Max mode: a connection for each flow
+
+**The problem.** In normal mode, all flows from node 1 to node 2 share one connection, and one task sends for all of them. It is the [slowest thread](/docs/performance/time-budget#the-slowest-thread-sets-the-speed) for all eight. If a real network loses a packet of one flow, TCP holds back the others until it has come again.
+
+**The idea.** Each flow gets a TCP connection of its own.
+
+<Figure
+  name="perf-max-mode"
+  width={808}
+  height={218}
+  alt="In normal mode, four flows share one connection and one task between nodes 1 and 2. In max mode, each of the four flows has its own connection and task."
+>
+  Four flows in four colors. In max mode, none of them has to wait for another.
+</Figure>
+
+**How it works.** The first packet of a flow opens a connection to the next node. A task and a queue belong to it, and Tokio runs the tasks on different cores. At a relay, the two connections of a flow are joined, on Linux [with `splice`](/docs/performance/copy-less#a-relay-that-never-sees-the-data).
+
+**What it brought.** The same version in both modes on the laptop VM, five rounds, one / eight connections:
+
+| Nodes | Normal mode | Max mode |
+| --- | ---: | ---: |
+| Two | 10.12 / 11.83 Gbit/s | 11.24 / 15.70 Gbit/s |
+| Three | 8.53 / 9.98 Gbit/s | 10.76 / 15.36 Gbit/s |
+
+*Medians, December 2026, an earlier version.*
+
+With eight connections, the gain is much larger than with one. And the relay in the second row costs almost nothing in max mode.
+
+**What it costs.** A connection, a task and a queue for each flow. The first packet waits until the connection is open, so a program with many short flows waits often. [Max mode](/docs/links/max-mode) needs TCP links.
+
+*In the code:* `TcpMaxClient::carry` in `network/tcp_max.rs`.
+
+## Choose the path once
+
+**The problem.** Node 1 has [two paths](/docs/how-it-works/packet) to node 4. If it chose anew for each packet, this would take time, and a flow could end up on both.
+
+**The idea.** It works like a train ticket. At the start, you ask for the way and get a ticket. On the way, everybody only looks at the ticket.
+
+<Figure
+  name="perf-ticket"
+  width={800}
+  height={152}
+  alt="Node 1 asks once for each flow which path to take and puts path number 0 in front of the packet. Node 2 looks up path 0 and sends the packet to node 4."
+>
+  The orange field is the ticket. Node 2 reads only this number, not the packet.
+</Figure>
+
+**How it works.** The processor at node 1 chooses a path when it sees a flow for the first time, and remembers it. It writes the number of the path into the header in front of the packet. Node 2 looks up this number in a small table.
+
+**What it brought.** A small test program that does nothing but this, in billionths of a second (ns) for each packet:
+
+| | Before | With path numbers |
+| --- | ---: | ---: |
+| Choice at the source | 12 to 14 ns | 16 to 18 ns |
+| Look at a relay | 12 to 14 ns | **7 to 8 ns** |
+
+*December 2026, an earlier version.*
+
+The source has become slower and each relay faster. Next to the microsecond that a packet has, both are small. The path number is there because [several trees](/docs/how-it-works/trees) and paths need it, not for speed.
+
+**What it costs.** When the controller sends new routes, a node forgets all choices and makes them again.
+
+*In the code:* `select` and `select_route_for_key` in `route.rs`.
+
+## Send the header only when it changes
+
+**The problem.** The header with the path number has 28 bytes. That is 2% of a packet of 1,400 bytes, and for all packets of a flow it is the same.
+
+**The idea.** One envelope for ten letters to the same person.
+
+**How it works.** In front of each packet on a TCP or QUIC link is its length. One bit of the length means "same header as before". Then the header is left out.
+
+**What it brought.** In a small test program on the laptop, writing and reading took 31.8 instead of 35.1 ns for each packet (24 rounds, an earlier version). We didn't measure the speed of a link.
+
+**What it costs.** Almost nothing. If the header changes with every packet, reading takes 2.2 ns longer.
+
+But the header itself wasn't free. When it was introduced, QUIC links on the cloud VM became 7.9% slower with eight connections (216 rounds, an earlier version). It pays for what it makes possible, not for speed.
+
+*In the code:* `write_records` and `RecordReader` in `network/framing.rs`.
+
+## Report a flow once a second
+
+**The problem.** The controller wants to know which flows exist. An early version reported a flow again and again while its packets came in: 832 messages in 2.4 seconds for a single connection.
+
+**The idea.** Once a second is enough. The same connection now sends 3.
+
+**How it works.** The task that reads the TUN interface remembers when it reported a flow. There is room for 32 flows. If there are more, some are reported more often, but none is forgotten.
+
+**What it brought.** Without this limit, the Threadripper needed 6% more CPU time for each gigabyte with one connection, at the same speed (12 rounds, an earlier version).
+
+**What it costs.** Nothing that we are sure of. In a first test, the speed was even 5% higher without the limit (nine rounds), but the second test didn't confirm it.
+
+*In the code:* `controller/flowstats.rs`.
+
+## A stream for each lossless transfer
+
+**The problem.** Earlier, [lossless transfers](/docs/how-it-works/lossless) went the way of the packets. They were cut into small parts, sorted by flow, put into queues and confirmed one by one. A program that sent faster than the network filled the memory of the nodes.
+
+**The idea.** TCP and QUIC deliver data in order by themselves. So each transfer gets a stream of its own on each link, and packets, processors and queues for packets are left out.
+
+**How it works.** Node 1 cuts the data into blocks of at least 256 KiB. Node 2 passes each block on as it is. If it has no more room, it stops reading, and then node 1 waits.
+
+**What it brought.** The versions before and after, as a whole. 15 transfers at once from one node to the other, on the laptop VM with TCP links, ten rounds:
+
+| | Before | After |
+| --- | ---: | ---: |
+| All transfers together | 25.8 Gbit/s | **123.5 Gbit/s** |
+| Memory of both nodes | 4,865 MiB | **22 MiB** |
+
+*Medians, December 2026, an earlier version.*
+
+Today, one transfer over TCP links on the desktop reaches 84.3 Gbit/s over three nodes and 24.8 over eleven (medians of three runs).
+
+**Where it hurts.** A single transfer over QUIC became slower at first, 8.05 instead of 8.95 Gbit/s in the same ten rounds. And each new stream over TCP has to find its speed. With a round trip of 50 ms, a transfer of 10 MB took 1.36 instead of 0.26 seconds.
+
+*In the code:* `transfer/link.rs` and `transfer/tree.rs`.
+
+## Where one core remains the limit
+
+Some work stays on one core, however many flows there are:
+
+- [All encryption of WireGuard links](/docs/performance/threads#one-thread-for-wireguard)
+- [All links that a node has accepted over QUIC](/docs/performance/threads#one-thread-for-each-quic-socket)
+- The sending on one TCP link in normal mode
+
+## What to remember
+
+- Flows can be spread over cores, the packets of one flow can't.
+- Decide once for each flow, and let the packets carry the result.
+- A trick can make an older one needless. Measure again after each change.
