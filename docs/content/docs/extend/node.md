@@ -164,7 +164,7 @@ One task for each TCP or QUIC link owns its queue. It takes up to 256 packets pe
 
 ### Local delivery and max mode
 
-Each TUN queue has separate Tokio tasks for reading and writing packets. The processor sends IPv4 traffic for `local_address` to the TUN writer. Other local IPv4 traffic can go to the Python interface or user-space TCP.
+Each TUN queue has separate Tokio tasks for reading and writing packets. The processor sends IPv4 traffic for `local_address` to the TUN writer. Other local IPv4 traffic can go to a Python receiver or user-space TCP. Each processor lane has its own table of these flows. A packet of a flow that is not in it goes to the task that starts the user-space TCP servers.
 
 Each TUN reader reports a TCP flow to the statistics task when it first sees data. It reports the flow again on the first data packet at least one second after the previous report. The reader keeps 32 entries. Two flows that hash to the same entry can cause extra reports. The reader reports outgoing FINs and resets immediately. When the TUN writer delivers a peer reset, it also reports the end of the local sending flow. A peer FIN leaves that direction open. After a reset from the peer, the statistics task ignores queued data for the finished flow. A new SYN lets the same ports be reused immediately. Pure ACKs do not start a flow.
 
