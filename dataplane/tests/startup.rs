@@ -1,11 +1,11 @@
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use nextmini_messages::ControllerToDataplane;
 use tokio::net::TcpListener;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -30,10 +30,10 @@ async fn namespace_program_rejects_node_options_that_would_be_lost() {
     }
 }
 
-#[tokio::test]
-async fn node_fails_to_start_when_the_startup_reply_is_not_the_first_message() {
+/// A node that registers with the returned listener, which plays the controller.
+async fn node(name: &str, log: Stdio, errors: Stdio) -> (TcpListener, Child) {
     let controller = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = Path::new(env!("CARGO_TARGET_TMPDIR")).join("startup.toml");
+    let config = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::write(
         &config,
         format!(
@@ -45,14 +45,22 @@ async fn node_fails_to_start_when_the_startup_reply_is_not_the_first_message() {
     let node = Command::new(env!("CARGO_BIN_EXE_nextmini"))
         .arg("--config-path")
         .arg(config)
-        .env("RUST_LOG", "error")
-        .stdout(Stdio::piped())
+        .env("RUST_LOG", "info")
+        .stdout(log)
+        .stderr(errors)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    (controller, node)
+}
 
-    let output = timeout(Duration::from_secs(10), async {
-        let (stream, _) = controller.accept().await.unwrap();
+/// Sends a node a first message that isn't its start-up reply, and returns how it ended.
+async fn refuse_to_start(controller: TcpListener, mut node: Child) -> Output {
+    timeout(Duration::from_secs(10), async {
+        let (stream, _) = tokio::select! {
+            connection = controller.accept() => connection.unwrap(),
+            status = node.wait() => panic!("the node ended before it registered: {status:?}"),
+        };
         let mut socket = accept_async(stream).await.unwrap();
         socket.next().await.unwrap().unwrap();
         let first = ControllerToDataplane::AddNodeAddress {
@@ -65,9 +73,31 @@ async fn node_fails_to_start_when_the_startup_reply_is_not_the_first_message() {
         node.wait_with_output().await.unwrap()
     })
     .await
-    .expect("the node runs without its start-up reply");
+    .expect("the node runs without its start-up reply")
+}
 
+#[tokio::test]
+async fn node_fails_to_start_when_the_startup_reply_is_not_the_first_message() {
+    let (controller, node) = node("startup.toml", Stdio::piped(), Stdio::inherit()).await;
+    let output = refuse_to_start(controller, node).await;
     let log = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{log}");
     assert!(log.contains("AddNodeAddress"), "{log}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_stops_a_node_as_ctrl_c_does() {
+    let (controller, mut node) = node("sigterm.toml", Stdio::null(), Stdio::inherit()).await;
+    let status = timeout(Duration::from_secs(10), async {
+        // The node waits for the reply to its registration from here on.
+        let _connection = controller.accept().await.unwrap();
+        let pid = node.id().unwrap().to_string();
+        let kill = Command::new("kill").arg(pid).status().await.unwrap();
+        assert!(kill.success());
+        node.wait().await.unwrap()
+    })
+    .await
+    .expect("the node runs after SIGTERM");
+    assert_eq!(status.code(), Some(0), "{status}");
 }

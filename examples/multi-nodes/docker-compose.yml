@@ -61,7 +61,6 @@ services:
                 ipv4_address: 172.16.8.4
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -85,7 +84,6 @@ services:
                 ipv4_address: 172.16.8.5
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -110,7 +108,6 @@ services:
                 ipv4_address: 172.16.8.6
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -135,7 +132,6 @@ services:
                 ipv4_address: 172.16.8.7
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -160,7 +156,6 @@ services:
                 ipv4_address: 172.16.8.8
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -185,7 +180,6 @@ services:
                 ipv4_address: 172.16.8.9
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -210,7 +204,6 @@ services:
                 ipv4_address: 172.16.8.10
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -235,7 +228,6 @@ services:
                 ipv4_address: 172.16.8.11
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -260,7 +252,6 @@ services:
                 ipv4_address: 172.16.8.12
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -285,7 +276,6 @@ services:
                 ipv4_address: 172.16.8.13
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -310,7 +300,6 @@ services:
                 ipv4_address: 172.16.8.14
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -335,7 +324,6 @@ services:
                 ipv4_address: 172.16.8.15
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -360,7 +348,6 @@ services:
                 ipv4_address: 172.16.8.16
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -385,7 +372,6 @@ services:
                 ipv4_address: 172.16.8.17
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -410,7 +396,6 @@ services:
                 ipv4_address: 172.16.8.18
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -435,7 +420,6 @@ services:
                 ipv4_address: 172.16.8.19
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -460,7 +444,6 @@ services:
                 ipv4_address: 172.16.8.20
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -485,7 +468,6 @@ services:
                 ipv4_address: 172.16.8.21
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -510,7 +492,6 @@ services:
                 ipv4_address: 172.16.8.22
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -535,7 +516,6 @@ services:
                 ipv4_address: 172.16.8.23
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -560,7 +540,6 @@ services:
                 ipv4_address: 172.16.8.24
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -585,7 +564,6 @@ services:
                 ipv4_address: 172.16.8.25
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -610,7 +588,6 @@ services:
                 ipv4_address: 172.16.8.26
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -635,7 +612,6 @@ services:
                 ipv4_address: 172.16.8.27
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -660,7 +636,6 @@ services:
                 ipv4_address: 172.16.8.28
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -685,7 +660,6 @@ services:
                 ipv4_address: 172.16.8.29
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -710,7 +684,6 @@ services:
                 ipv4_address: 172.16.8.30
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -735,7 +708,6 @@ services:
                 ipv4_address: 172.16.8.31
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -760,7 +732,6 @@ services:
                 ipv4_address: 172.16.8.32
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -785,7 +756,6 @@ services:
                 ipv4_address: 172.16.8.33
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -810,7 +780,6 @@ services:
                 ipv4_address: 172.16.8.34
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -835,7 +804,6 @@ services:
                 ipv4_address: 172.16.8.35
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -860,7 +828,6 @@ services:
                 ipv4_address: 172.16.8.36
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -885,7 +852,6 @@ services:
                 ipv4_address: 172.16.8.37
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -910,7 +876,6 @@ services:
                 ipv4_address: 172.16.8.38
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -935,7 +900,6 @@ services:
                 ipv4_address: 172.16.8.39
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -960,7 +924,6 @@ services:
                 ipv4_address: 172.16.8.40
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -985,7 +948,6 @@ services:
                 ipv4_address: 172.16.8.41
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1010,7 +972,6 @@ services:
                 ipv4_address: 172.16.8.42
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1035,7 +996,6 @@ services:
                 ipv4_address: 172.16.8.43
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1060,7 +1020,6 @@ services:
                 ipv4_address: 172.16.8.44
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1085,7 +1044,6 @@ services:
                 ipv4_address: 172.16.8.45
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1110,7 +1068,6 @@ services:
                 ipv4_address: 172.16.8.46
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1135,7 +1092,6 @@ services:
                 ipv4_address: 172.16.8.47
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1160,7 +1116,6 @@ services:
                 ipv4_address: 172.16.8.48
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1185,7 +1140,6 @@ services:
                 ipv4_address: 172.16.8.49
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1210,7 +1164,6 @@ services:
                 ipv4_address: 172.16.8.50
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1235,7 +1188,6 @@ services:
                 ipv4_address: 172.16.8.51
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1260,7 +1212,6 @@ services:
                 ipv4_address: 172.16.8.52
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1285,7 +1236,6 @@ services:
                 ipv4_address: 172.16.8.53
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1310,7 +1260,6 @@ services:
                 ipv4_address: 172.16.8.54
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1335,7 +1284,6 @@ services:
                 ipv4_address: 172.16.8.55
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1360,7 +1308,6 @@ services:
                 ipv4_address: 172.16.8.56
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1385,7 +1332,6 @@ services:
                 ipv4_address: 172.16.8.57
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1410,7 +1356,6 @@ services:
                 ipv4_address: 172.16.8.58
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1435,7 +1380,6 @@ services:
                 ipv4_address: 172.16.8.59
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1460,7 +1404,6 @@ services:
                 ipv4_address: 172.16.8.60
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1485,7 +1428,6 @@ services:
                 ipv4_address: 172.16.8.61
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1510,7 +1452,6 @@ services:
                 ipv4_address: 172.16.8.62
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1535,7 +1476,6 @@ services:
                 ipv4_address: 172.16.8.63
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1560,7 +1500,6 @@ services:
                 ipv4_address: 172.16.8.64
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1585,7 +1524,6 @@ services:
                 ipv4_address: 172.16.8.65
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1610,7 +1548,6 @@ services:
                 ipv4_address: 172.16.8.66
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1635,7 +1572,6 @@ services:
                 ipv4_address: 172.16.8.67
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1660,7 +1596,6 @@ services:
                 ipv4_address: 172.16.8.68
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1685,7 +1620,6 @@ services:
                 ipv4_address: 172.16.8.69
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1710,7 +1644,6 @@ services:
                 ipv4_address: 172.16.8.70
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1735,7 +1668,6 @@ services:
                 ipv4_address: 172.16.8.71
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1760,7 +1692,6 @@ services:
                 ipv4_address: 172.16.8.72
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1785,7 +1716,6 @@ services:
                 ipv4_address: 172.16.8.73
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1810,7 +1740,6 @@ services:
                 ipv4_address: 172.16.8.74
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1835,7 +1764,6 @@ services:
                 ipv4_address: 172.16.8.75
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1860,7 +1788,6 @@ services:
                 ipv4_address: 172.16.8.76
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1885,7 +1812,6 @@ services:
                 ipv4_address: 172.16.8.77
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1910,7 +1836,6 @@ services:
                 ipv4_address: 172.16.8.78
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1935,7 +1860,6 @@ services:
                 ipv4_address: 172.16.8.79
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1960,7 +1884,6 @@ services:
                 ipv4_address: 172.16.8.80
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -1985,7 +1908,6 @@ services:
                 ipv4_address: 172.16.8.81
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2010,7 +1932,6 @@ services:
                 ipv4_address: 172.16.8.82
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2035,7 +1956,6 @@ services:
                 ipv4_address: 172.16.8.83
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2060,7 +1980,6 @@ services:
                 ipv4_address: 172.16.8.84
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2085,7 +2004,6 @@ services:
                 ipv4_address: 172.16.8.85
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2110,7 +2028,6 @@ services:
                 ipv4_address: 172.16.8.86
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2135,7 +2052,6 @@ services:
                 ipv4_address: 172.16.8.87
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2160,7 +2076,6 @@ services:
                 ipv4_address: 172.16.8.88
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2185,7 +2100,6 @@ services:
                 ipv4_address: 172.16.8.89
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2210,7 +2124,6 @@ services:
                 ipv4_address: 172.16.8.90
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2235,7 +2148,6 @@ services:
                 ipv4_address: 172.16.8.91
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2260,7 +2172,6 @@ services:
                 ipv4_address: 172.16.8.92
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2285,7 +2196,6 @@ services:
                 ipv4_address: 172.16.8.93
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2310,7 +2220,6 @@ services:
                 ipv4_address: 172.16.8.94
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2335,7 +2244,6 @@ services:
                 ipv4_address: 172.16.8.95
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2360,7 +2268,6 @@ services:
                 ipv4_address: 172.16.8.96
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2385,7 +2292,6 @@ services:
                 ipv4_address: 172.16.8.97
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2410,7 +2316,6 @@ services:
                 ipv4_address: 172.16.8.98
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2435,7 +2340,6 @@ services:
                 ipv4_address: 172.16.8.99
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2460,7 +2364,6 @@ services:
                 ipv4_address: 172.16.8.100
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2485,7 +2388,6 @@ services:
                 ipv4_address: 172.16.8.101
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2510,7 +2412,6 @@ services:
                 ipv4_address: 172.16.8.102
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:
@@ -2535,7 +2436,6 @@ services:
                 ipv4_address: 172.16.8.103
         stdin_open: true
         privileged: true
-        init: true
         # environment:
         #   - RUST_LOG=debug
         volumes:

@@ -21,6 +21,7 @@ use sqlx::{Pool, Postgres};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::server::TlsStream;
@@ -116,6 +117,20 @@ async fn main() -> AnyResult<()> {
         return tailnet_key::nodes(&args).await;
     }
     tracing_subscriber::fmt().init();
+    // `docker stop` sends SIGTERM. A container's first process ignores it, and Ctrl+C, unless it
+    // listens for them.
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = run(args) => return result,
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+    info!("Received a stop signal, stopping the controller");
+    Ok(())
+}
+
+async fn run(args: Vec<std::ffi::OsString>) -> AnyResult<()> {
     let reset = reset_requested(&args, std::env::var("CONTROLLER_RESET_DB").ok().as_deref())?;
     let config = get_config("config.toml")?;
     // Check both listeners and the server identity before a requested database reset.

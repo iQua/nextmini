@@ -5,14 +5,30 @@
 mod node;
 
 use std::error::Error;
+use std::future::Future;
 
 use tokio::runtime;
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info};
 
 use node::conductor::Conductor;
 use node::config::LocalConfig;
 #[cfg(target_os = "linux")]
 use node::namespace::manager::NamespaceManager;
+
+/// Ends with Ctrl+C or `SIGTERM`, which `docker stop` sends. A container's first process ignores
+/// both unless it listens for them. Listening starts with the call, not with the first poll.
+fn stop_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        Ok(())
+    })
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt::init();
@@ -43,7 +59,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     info!("Started deploying a single dataplane node.");
     let rt = runtime::Runtime::new().expect("Failed to create the Tokio runtime.");
 
-    if let Err(e) = rt.block_on(Conductor::deploy(config, tokio::signal::ctrl_c())) {
+    let deployed = rt.block_on(async { Conductor::deploy(config, stop_signal()?).await });
+    if let Err(e) = deployed {
         error!("{e}");
         std::process::exit(1);
     }

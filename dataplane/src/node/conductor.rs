@@ -68,7 +68,7 @@ impl Conductor {
             result = &mut task => result?.map_err(|e| format!("Failed to start Nextmini: {e}"))?,
             signal = interrupt => {
                 signal?;
-                info!(node_id, "Received Ctrl+C, stopping Nextmini");
+                info!(node_id, "Received a stop signal, stopping Nextmini");
                 task.abort();
             }
         }
