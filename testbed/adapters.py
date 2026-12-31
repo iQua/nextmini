@@ -107,7 +107,8 @@ TRANSFER_PORT = 8082  # Used beside WireGuard links only.
 class Nextmini(Direct):
     """A chain of nodes that start in order, or a full mesh of nodes that start together.
 
-    The protocol "max" stands for TCP with every node in max mode.
+    The protocol "max" stands for TCP with every node in max mode, and "wireguard-clear" for
+    WireGuard links without encryption.
     With split TCP, only node 1 offers a SOCKS5 proxy.
     """
 
@@ -122,7 +123,8 @@ class Nextmini(Direct):
         self.split = split
         self.max_port = MAX_PORT
         self.transfer_port = transfer_port
-        self.protocol = "tcp" if protocol == "max" else protocol
+        self.protocol = {"max": "tcp", "wireguard-clear": "wireguard"}.get(protocol, protocol)
+        self.encryption = "wireguard_encryption = false\n" if protocol == "wireguard-clear" else ""
         if modes is None:
             modes = ("max",) * size if protocol == "max" else ()
         elif len(modes) != size:
@@ -160,7 +162,7 @@ class Nextmini(Direct):
 max_server_port = {self.max_port}
 transfer_port = {self.transfer_port}
 protocol = "{self.protocol}"
-flow_transport = "{self.flow_transport}"
+{self.encryption}flow_transport = "{self.flow_transport}"
 [topology]
 n_nodes = {self.size}
 edges = {edges}

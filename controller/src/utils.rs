@@ -38,6 +38,7 @@ pub struct StartupResponseParams {
     pub node_spec: Option<NodeSpec>,
     pub quic: Option<QuicCertificates>,
     pub transfer_port: u16,
+    pub wireguard_encryption: bool,
 }
 
 /// Builds a startup message for the dataplane, which includes basic information about the node.
@@ -54,6 +55,7 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         node_spec,
         quic,
         transfer_port,
+        wireguard_encryption,
     } = params;
 
     // Set default node specification if None
@@ -75,7 +77,9 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         scheduler_type,
         node_spec,
         quic,
-        transfer_port,
+        // Without encryption the message has one more field, and this one must hold its place.
+        transfer_port: (transfer_port != 0 || !wireguard_encryption).then_some(transfer_port),
+        wireguard_encryption,
     }
 }
 
@@ -589,10 +593,14 @@ mod tests {
             scheduler_type: SchedulingDiscipline::Fifo,
             quic: None,
             transfer_port: 0,
+            wireguard_encryption: false,
             node_spec: None,
         };
 
         let message = build_startup_response(params);
+        // The last field must arrive in its own place.
+        let bytes = rmp_serde::to_vec(&message).unwrap();
+        assert_eq!(message, rmp_serde::from_slice(&bytes).unwrap());
         match message {
             ControllerToDataplane::StartUp {
                 node_id, node_spec, ..
@@ -624,6 +632,7 @@ mod tests {
             scheduler_type: SchedulingDiscipline::Fifo,
             quic: None,
             transfer_port: 0,
+            wireguard_encryption: true,
             node_spec: Some(NodeSpec {
                 node_id: 5,
                 operating_mode: OperatingMode::Max,

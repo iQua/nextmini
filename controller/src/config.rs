@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Deserializer, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 use nextmini_messages::{
     FlowLen, FlowSpec, FlowTransport, NodeSpec, OperatingMode, Protocol, SchedulingDiscipline,
@@ -164,6 +164,9 @@ pub struct Config {
     /// UDP port for lossless transfers beside WireGuard links. Zero, the default, turns them off.
     pub transfer_port: u16,
 
+    /// Only for WireGuard links, which encrypt without a value. `false` is for experiments.
+    pub wireguard_encryption: Option<bool>,
+
     /// Transport used between nodes.
     pub protocol: Protocol,
 
@@ -281,6 +284,16 @@ pub fn get_config(filename: &str) -> Result<Config> {
             Some(_) => {}
         }
     }
+    match config.wireguard_encryption {
+        Some(_) if config.protocol != Protocol::WireGuard => bail!(
+            "{filename}: wireguard_encryption works only with protocol = \"wireguard\". Remove the line."
+        ),
+        Some(false) => warn!(
+            filename,
+            "WireGuard links run without encryption. Anyone on the way can read, change and forge the packets."
+        ),
+        _ => {}
+    }
     let keep_port = match config.protocol {
         Protocol::Quic | Protocol::WireGuard => split_node.is_some(),
         Protocol::Tcp | Protocol::Udp => max_node.is_some() || config.uses_proxy(),
@@ -350,6 +363,7 @@ impl Default for Config {
             multicast_pool_mask: Ipv4Addr::new(255, 255, 0, 0),
             max_server_port: 8081,
             transfer_port: 0,
+            wireguard_encryption: None,
             protocol: Protocol::Tcp,
             flow_transport: FlowTransport::Tcp,
             routes: Vec::new(),
@@ -473,6 +487,20 @@ mod tests {
         let ring = "[topology]\ntype = 'ring'\nring_config = { n_nodes = 3 }";
         assert_eq!(wireguard(ring).unwrap().max_server_port, 0);
         load("wireguard", "[topology]\nn_nodes = 513").unwrap();
+    }
+
+    #[test]
+    fn only_wireguard_links_take_the_encryption_setting() {
+        for value in [true, false] {
+            let settings = format!("wireguard_encryption = {value}\n[topology]\nn_nodes = 2");
+            for protocol in ["tcp", "udp", "quic"] {
+                let settings = format!("protocol = '{protocol}'\n{settings}");
+                let error = load("encryption", &settings).unwrap_err().to_string();
+                assert!(error.contains("wireguard_encryption works only"), "{error}");
+            }
+            let config = load("encryption", &format!("protocol = 'wireguard'\n{settings}"));
+            assert_eq!(config.unwrap().wireguard_encryption, Some(value));
+        }
     }
 
     #[test]

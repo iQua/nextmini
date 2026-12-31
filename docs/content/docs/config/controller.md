@@ -56,11 +56,12 @@ The controller derives the line from the signer. It never expires and survives r
 
 ## Protocol settings
 
-Set these fields at the top of the controller file, before any TOML table. The controller sends `protocol` and `scheduler_type` to each node in its `StartUp` message.
+Set these fields at the top of the controller file, before any TOML table. The controller sends `protocol`, `wireguard_encryption` and `scheduler_type` to each node in its `StartUp` message.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `protocol` | `Protocol` | `tcp` | Transport protocol: `tcp`, `udp`, `wireguard`, or `quic`. |
+| `wireguard_encryption` | `bool` | `true` | Only for `protocol = "wireguard"`, refused with other links. With `false`, [WireGuard links carry readable packets](/docs/config/transport#wireguard-links-without-encryption) for experiments. **Anyone on the way can then read, change and forge them.** |
 | `flow_transport` | `FlowTransport` | `tcp` | Transport for controller-managed flows: `tcp` or `lossless_unicast`. |
 | `scheduler_type` | `SchedulingDiscipline` | `fifo` | Scheduler discipline: `fifo` or `wrr` (weighted round-robin). |
 

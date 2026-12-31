@@ -90,7 +90,8 @@ fn startup(max_server_port: u16, quic: Option<nextmini_messages::QuicCertificate
             operating_mode: OperatingMode::Normal,
             split_tcp: Default::default(),
         },
-        transfer_port: 0,
+        transfer_port: None,
+        wireguard_encryption: true,
     }
 }
 
@@ -149,7 +150,7 @@ async fn a_side_port_that_is_taken_ends_a_wireguard_node_at_its_start() {
         else {
             unreachable!()
         };
-        (*protocol, *transfer_port) = (Protocol::WireGuard, transfer);
+        (*protocol, *transfer_port) = (Protocol::WireGuard, Some(transfer));
         let (node, _socket) = tokio::join!(ControllerInterfaceHandle::new(cfg), async {
             let mut socket = accept(&listener).await;
             send(&mut socket, reply).await;
@@ -503,13 +504,23 @@ async fn a_silent_controller_gets_a_ping_after_ten_seconds_then_is_replaced() {
 async fn a_changed_startup_setting_is_identified_even_for_an_invalid_new_subnet() {
     let (listener, mut socket, node) = start().await;
     let mut changed = startup(0, None);
-    if let Down::StartUp { transfer_port, .. } = &mut changed {
-        *transfer_port = 1;
+    for (port, encryption, name) in [
+        (1, true, "transfer_port"),
+        (0, false, "wireguard_encryption"),
+    ] {
+        if let Down::StartUp {
+            transfer_port,
+            wireguard_encryption,
+            ..
+        } = &mut changed
+        {
+            (*transfer_port, *wireguard_encryption) = (Some(port), encryption);
+        }
+        assert_eq!(
+            super::connection::changed_setting(&node.config, &changed),
+            name
+        );
     }
-    assert_eq!(
-        super::connection::changed_setting(&node.config, &changed),
-        "transfer_port"
-    );
     let Down::StartUp { net_mask, .. } = &mut changed else {
         unreachable!()
     };

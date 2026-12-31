@@ -106,7 +106,7 @@ The node rejects the following fields in its configuration file. It also rejects
 | `user_space_base_addr` | Received from controller startup configuration. |
 | `user_space_address` | Computed from node identity and user-space base network. |
 | `operating_mode` | Updated from controller node specifications. |
-| `protocol`, `scheduler_type` | Received from the [controller configuration](/docs/config/controller#protocol-settings). |
+| `protocol`, `wireguard_encryption`, `scheduler_type` | Received from the [controller configuration](/docs/config/controller#protocol-settings). |
 | `quic` | Holds the node's QUIC key and the certificates signed by the controller. |
 | `split_tcp` | Set per node in the [controller configuration](/docs/config/controller#node-specifications). The node rejects `proxy` unless the links use QUIC or WireGuard. |
 | `max_server_port` | The controller sends `0` to disable the listeners. With [split TCP](/docs/design/dataplane#split-tcp) enabled, every node accepts QUIC flow streams on this UDP port. Nodes set to `proxy` also accept SOCKS5 on loopback over TCP. |

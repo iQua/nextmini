@@ -13,7 +13,7 @@ import pytest
 from testbed.adapters import Nextmini
 from testbed.lab import until
 
-PROTOCOLS = ("tcp", "max", "udp", "quic", "quic-split", "wireguard")
+PROTOCOLS = ("tcp", "max", "udp", "quic", "quic-split", "wireguard", "wireguard-clear")
 CASES = [(protocol, size) for protocol in PROTOCOLS for size in (2, 3)]
 
 
@@ -161,8 +161,8 @@ def test_quic_relay_mixes_tcp_ping_and_fragmented_udp(split):
         tcp.result()
 
 
-@pytest.mark.parametrize("protocol", ["udp", "wireguard"])
-def test_only_a_wireguard_relay_cannot_read_what_it_forwards(protocol):
+@pytest.mark.parametrize("protocol", ["udp", "wireguard", "wireguard-clear"])
+def test_only_relays_of_encrypted_wireguard_links_cannot_read_what_they_forward(protocol):
     record = """
 import socket, sys
 wire = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
@@ -173,22 +173,42 @@ while out.write(wire.recv(65535)):
     out.flush()
 """
     with (
-        Nextmini(protocol, 3) as net,
+        Nextmini(protocol, 4) as net,
         net.hosts[0].bind(net.address(0), socket.SOCK_DGRAM) as src,
-        net.hosts[2].bind(net.address(2), socket.SOCK_DGRAM) as dst,
+        net.hosts[3].bind(net.address(3), socket.SOCK_DGRAM) as dst,
     ):
         relay = net.hosts[1].start("record", "python3", "-c", record)
         relay.wait_for(lambda: relay.log.read_bytes().startswith(b"recording"), "recorder")
         dst.settimeout(5)
-        text, end = b"only for node 3".center(1200, b"."), os.urandom(32)
+        text, end = b"only for node 4".center(1200, b"."), os.urandom(32)
         src.sendto(text, dst.getsockname())
         assert dst.recvfrom(2048)[0] == text
         # This one goes past the nodes and shows that everything before it is recorded.
         with net.control.bind("192.0.2.254", socket.SOCK_DGRAM) as marker:
             marker.sendto(end, ("192.0.2.2", 9))
         relay.wait_for(lambda: end in relay.log.read_bytes(), "end of the recording")
-        assert (text in relay.log.read_bytes()) == (protocol == "udp")
-        assert f" mtu {1280 if protocol == 'wireguard' else 1400} " in net.hosts[0].run("ip", "link", "show", "nm0")
+        assert (text in relay.log.read_bytes()) == (protocol != "wireguard")
+        for process in (net.controller, *net.nodes):
+            warned = b"links run without encryption" in process.log.read_bytes()
+            assert warned == (protocol == "wireguard-clear"), process.logs()
+        assert f" mtu {1400 if protocol == 'udp' else 1280} " in net.hosts[0].run("ip", "link", "show", "nm0")
+
+
+@pytest.mark.parametrize("protocol", ["wireguard", "wireguard-clear"])
+def test_a_node_that_keeps_the_old_encryption_setting_is_cut_off(protocol):
+    with Nextmini(protocol) as net:
+        assert net.hosts[0].ping(net.address(1))
+        port = re.search(r'public_network_port = "(\d+)"', (net.lab.path / "node2.toml").read_text())[1]
+        config = net.lab.path / "config.toml"
+        line, text = "wireguard_encryption = false\n", config.read_text()
+        config.write_text(text.replace(line, "") if net.encryption else line + text)
+        net.nodes[1].stop(kill=True)
+        net.restart_controller()
+        net.nodes[1] = net._node(1, port)
+        old, new = net.nodes
+        old.wait_for(lambda: "setting wireguard_encryption changed" in old.logs(), "refusal")
+        assert not net.hosts[0].ping(net.address(1))
+        new.wait_for(lambda: "not the same wireguard_encryption" in new.logs(), "dropped packets")
 
 
 def test_a_wireguard_mtu_above_the_underlay_loses_only_large_packets_and_says_why():

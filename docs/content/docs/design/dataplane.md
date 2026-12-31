@@ -72,7 +72,9 @@ One task per node, in `dataplane/src/node/network/wireguard/owner.rs`, owns the 
 
 A relay accepts this kind only from a neighbor's confirmed address and only for an installed unicast path. It lowers the hop limit and leaves the message unchanged. The destination opens the message with the session of the source in the header, and then checks that the inner source address belongs to that node.
 
-The label is zero on handshakes and keepalives. On data it is the first half of a BLAKE2s tag over the flow ID, with a random key that never leaves the source. Packets for a neighbor wait in its queue until its session is ready. Packets for a node behind a relay wait separately, so they cannot block others with the same next hop.
+The label is zero on handshakes and keepalives. On encrypted data it is the first half of a BLAKE2s tag over the flow ID, with a random key that never leaves the source. Packets for a neighbor wait in its queue until its session is ready. Packets for a node behind a relay wait separately, so they cannot block others with the same next hop.
+
+[Without encryption](/docs/config/transport#wireguard-links-without-encryption), the same task sends every packet behind the header with kind `0x0800`, also to a direct neighbor. It makes no sessions and no handshakes, and accepts packets only from the address that the controller gave for a neighbor. The processors then check the path and its two ends, as for packets from QUIC links.
 
 ### Flow openings
 

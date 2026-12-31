@@ -195,6 +195,12 @@ pub struct LocalConfig {
     #[serde(skip)]
     pub transfer_port: u16,
 
+    /// Only an experiment turns it off. WireGuard links then carry readable packets.
+    #[default(true)]
+    #[arg(skip)]
+    #[serde(skip)]
+    pub wireguard_encryption: bool,
+
     #[default(0)]
     #[arg(long)]
     pub node_id: NodeId,
@@ -825,6 +831,7 @@ impl LocalConfig {
                         scheduler_type,
                         node_spec,
                         transfer_port,
+                        wireguard_encryption,
                         ..
                     } => {
                         if node_spec.operating_mode == OperatingMode::Max
@@ -850,6 +857,12 @@ impl LocalConfig {
                                     "mtu = {mtu} is above the {MAX_MTU} bytes that WireGuard links carry."
                                 ));
                             }
+                            // Without keys, a neighbour knows this node only by one address.
+                            if !wireguard_encryption
+                                && self.private_network_port != self.public_network_port
+                            {
+                                return Err("wireguard_encryption = false needs the same private_network_port and public_network_port.".into());
+                            }
                         }
                         self.node_id = node_id;
                         self.protocol = protocol;
@@ -862,7 +875,8 @@ impl LocalConfig {
                         self.local_address = node_id.ip_addr(virtual_base_addr, net_mask);
                         self.user_space_address = node_id.ip_addr(user_space_base_addr, net_mask);
                         self.max_server_port = max_server_port;
-                        self.transfer_port = transfer_port;
+                        self.transfer_port = transfer_port.unwrap_or(0);
+                        self.wireguard_encryption = wireguard_encryption;
                         self.scheduler_type = scheduler_type;
                         self.operating_mode = node_spec.operating_mode;
                         self.split_tcp = node_spec.split_tcp;
@@ -1169,7 +1183,8 @@ mod tests {
             scheduler_type: SchedulingDiscipline::Fifo,
             node_spec,
             quic: None,
-            transfer_port: 8082,
+            transfer_port: Some(8082),
+            wireguard_encryption: config.wireguard_encryption,
         };
         let reply = Message::binary(rmp_serde::to_vec(&reply).unwrap());
         config.update(Ok(reply))?;
@@ -1216,6 +1231,11 @@ mod tests {
             assert!(error.contains(reason), "{error}");
         }
         start("mtu = 9000", Protocol::WireGuard).unwrap();
+        let mut two_ports = LocalConfig::parse_file("public_network_port = '1'").unwrap();
+        start_with(two_ports.clone(), Protocol::WireGuard, normal).unwrap();
+        two_ports.wireguard_encryption = false; // The controller sends the same value.
+        let error = start_with(two_ports, Protocol::WireGuard, normal).unwrap_err();
+        assert!(error.contains("the same private_network_port"), "{error}");
     }
 
     #[test]

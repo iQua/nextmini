@@ -45,6 +45,14 @@ pub(crate) fn charge(packet: &IpPacket) -> usize {
     }
 }
 
+fn ipv4(packet: &[u8]) -> Option<&Ipv4<Ipv4Options>> {
+    let decoder = Ipv4Decoder {
+        checksum: false,
+        ..Ipv4Decoder::CHECK_ALL
+    };
+    decoder.decode_ref(packet).ok()
+}
+
 /// Whether the type, the zero bytes and the length belong to a WireGuard message.
 fn well_formed(message: &[u8], mtu: usize) -> bool {
     match (message, message.len()) {
@@ -81,6 +89,8 @@ struct Peers {
     public: PublicKey,
     local: Vec<Ipv4Addr>,
     mtu: usize,
+    /// Without it nobody proves an address, so only the one that the controller gave counts.
+    encrypted: bool,
     mac: Blake2sMac<U16>,
     limiter: Arc<RateLimiter>,
     table: IndexTable,
@@ -106,6 +116,7 @@ impl Peers {
             public,
             local,
             mtu,
+            encrypted: true,
             mac: Blake2sMac::new(&key),
             limiter: Arc::new(RateLimiter::new(&public, limit)),
             table: IndexTable::from_os_rng(),
@@ -183,6 +194,10 @@ impl Peers {
         peer.hint = hint;
         peer.allowed = allowed;
         peer.retry = None;
+        if !self.encrypted {
+            peer.confirmed = true;
+            self.learn(id, hint);
+        }
         fresh
     }
 
@@ -217,7 +232,9 @@ impl Peers {
         while left > 0 {
             let id = self.order[0];
             let p = self.peers.get_mut(&id).unwrap();
-            let idle = p.hint.is_none() && p.tunnel.is_none() || p.retry.is_some_and(|t| t > now);
+            let idle = !self.encrypted
+                || p.hint.is_none() && p.tunnel.is_none()
+                || p.retry.is_some_and(|t| t > now);
             if !idle && self.local_budget == 0 {
                 break;
             }
@@ -354,11 +371,7 @@ impl Peers {
         if let TunnResult::WriteToTunnel(ip) = &mut result
             && !ip.is_empty()
         {
-            let decoder = Ipv4Decoder {
-                checksum: false,
-                ..Ipv4Decoder::CHECK_ALL
-            };
-            let plain: &Ipv4<Ipv4Options> = decoder.decode_ref(&ip[..]).ok()?;
+            let plain = ipv4(ip)?;
             let len = usize::from(plain.header.total_len.get());
             if ip.len() > len + 15
                 || !self.peers[&id].allowed.contains(&plain.header.source())
