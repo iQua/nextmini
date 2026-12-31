@@ -75,7 +75,7 @@ Each machine in a network remembers its neighbors: which address belongs to whic
 
 How many does a ring need? Each node needs four. **4 × 256 = 1,024**, so 256 nodes fill the table. After that, the kernel drops packets to new neighbors, and the nodes take much longer to connect. The start of 500 nodes took 165 seconds with this limit, and 33 seconds with a higher one.
 
-Before you start more than about 200 nodes, raise the limit on the Linux machine itself, not in a container. This needs `sudo`.
+Before you start more than about 200 nodes, raise the limit on the Linux machine itself, not in a container. This needs `sudo`. The script of the example doesn't change it.
 
 ```bash
 sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=32768 \

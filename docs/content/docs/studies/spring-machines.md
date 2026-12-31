@@ -3,7 +3,7 @@ title: "Spring: run it on real machines"
 description: "Measure all links of a wide-area network, plan the trees for them and send a file."
 ---
 
-On one machine, you decide how fast each link is. Between real cities, nobody tells you. The rates are unknown, they differ in each direction, and other people's traffic changes them while you look.
+On one machine, you decide how fast each link is. Between real cities, nobody tells you. How do you plan trees for links that you don't know? The rates are unknown, they differ in each direction, and other people's traffic changes them while you look.
 
 So a trial has three parts: measure every link, plan the trees for these numbers, send the file. One node runs on each machine.
 
