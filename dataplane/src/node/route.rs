@@ -441,7 +441,8 @@ impl RoutingTable {
         })?;
         let choice = Selection::new(number, flow_id);
         // Nothing here sees a client's flow end. Its choice is the same for every packet.
-        if self.config.client(flow_id.src_ip()).is_some() {
+        let client = |ip| self.config.client(ip).is_some();
+        if client(flow_id.src_ip()) || client(flow_id.dst_ip()) {
             return Ok(choice);
         }
         self.report_route_assignment(flow_id, number, flowstats_reporter);
@@ -907,7 +908,8 @@ mod tests {
             unicast_route(12, vec![2, 3]),
             unicast_route(13, vec![4]),
         ]);
-        let flow = |port| make_flow_id([10, 0, 128, 1].into(), [10, 0, 0, 5].into(), port, 80);
+        let ends = [[10, 0, 128, 1].into(), [10, 0, 0, 5].into()];
+        let flow = |port| make_flow_id(ends[0], ends[1], port, 80);
         let mut used = AHashMap::new();
         for id in (4000..5000).map(flow) {
             let first = table.choose_path(id, None, None).unwrap();
@@ -921,6 +923,27 @@ mod tests {
             let (header, _) = table.choose_path(flow(1), None, None).unwrap();
             assert_eq!(header.path as usize, path);
         }
+
+        // The answers of a node behind the entry.
+        let mut table = RoutingTable::new(LocalConfig {
+            node_id: 5,
+            ..table.config
+        });
+        let route = |id, hops| RoutingTableEntry {
+            src_node_id: 5,
+            dst_node_id: 1,
+            ..unicast_route(id, hops)
+        };
+        table.install_routes(vec![route(12, vec![2, 3]), route(13, vec![4])]);
+        used.clear();
+        for port in 4000..5000 {
+            let id = make_flow_id(ends[1], ends[0], 80, port);
+            let first = table.choose_path(id, None, None).unwrap();
+            assert_eq!(table.choose_path(id, None, None).unwrap(), first);
+            *used.entry(first.1[0]).or_insert(0) += 1;
+        }
+        assert_eq!(used.len(), 3, "{used:?}");
+        assert!(table.cache.is_empty());
     }
 
     #[test]
