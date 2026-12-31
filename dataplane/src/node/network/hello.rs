@@ -18,7 +18,7 @@ pub fn encode(local_node_id: NodeId) -> [u8; LEN] {
     [FORM, VERSION, 0, 0, 0, a, b, c]
 }
 
-pub fn decode(buf: &[u8; LEN]) -> Option<NodeId> {
+pub(crate) fn decode(buf: &[u8; LEN]) -> Option<NodeId> {
     matches!(buf, [FORM, VERSION, 0, 0, 0, ..]).then(|| node_id(buf))
 }
 
