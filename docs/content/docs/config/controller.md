@@ -171,7 +171,7 @@ rate = 100_000_000         # bytes per second
 bucket_size = 312_000_000  # token bucket size in bytes
 ```
 
-Each directed link has separate allowances for ordinary scheduled traffic and for [lossless transfer streams](/docs/design/dataplane#lossless-transfer-streams). Each can use the full configured rate, so together they can reach **twice the link rate**. In this example the two can carry 200,000,000 bytes per second in total if the network permits it. Each bucket can also allow a short burst. Set `bucket_size` to at least 10 milliseconds of the rate, for example 1,000,000 bytes at 100,000,000 bytes per second. A sender waits at least a millisecond when its bucket is empty and discards what the bucket cannot hold, so with a small bucket the link stays far below its rate.
+Each directed link has separate allowances for ordinary scheduled traffic and for [lossless transfer streams](/docs/design/dataplane#lossless-transfer-streams). Each can use the full configured rate, so together they can reach **twice the link rate**. In this example the two can carry 200,000,000 bytes per second in total if the network permits it. Each bucket can also allow a short burst of `bucket_size` bytes. A sender that finds too little in its bucket sleeps for at least a millisecond. The bucket therefore holds 2 milliseconds of the rate on top of `bucket_size`, for example 200,000 bytes at 100,000,000 bytes per second, so that a small `bucket_size` does not lower the rate.
 
 ## Flow configuration
 
