@@ -804,8 +804,7 @@ impl Dataplane {
             cfg.config_path = config_path.to_string();
             let controller = conductor.controller_handle();
 
-            let py_if = PythonInterfaceHandle::new(cfg.channel_capacity, cfg.channel_backpressure);
-            processor.connect_python_interface(py_if.clone());
+            let py_if = PythonInterfaceHandle::default();
             controller.attach_python_interface(py_if.clone()).await;
 
             tokio::spawn(async move { conductor.run().await });
@@ -839,7 +838,7 @@ impl Dataplane {
         let sp = src_port.unwrap_or(node.cfg.user_space_client_port);
         let dp = dst_port.unwrap_or(node.cfg.user_space_server_port);
         let flow_id = Packet::flow_id_from_parts(src_ip, sp, dst_ip, dp);
-        let rx = node.block_on(py, node.py_if.register_receiver(flow_id))?;
+        let rx = node.processor.register_python_receiver(flow_id);
         Py::new(py, PacketReceiver::new(rx))
     }
 
@@ -859,7 +858,7 @@ impl Dataplane {
         let sp = src_port.unwrap_or(node.cfg.user_space_client_port);
         let dp = dst_port.unwrap_or(node.cfg.user_space_server_port);
         let flow_id = Packet::flow_id_from_parts(src_ip, sp, dst_ip, dp);
-        let rx = node.block_on(py, node.py_if.register_receiver(flow_id))?;
+        let rx = node.processor.register_python_receiver(flow_id);
         Py::new(py, PacketReceiver::new(rx))
     }
 
@@ -1377,7 +1376,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn timed_out_python_waiters_preserve_every_unmatched_event() {
         const EVENTS: usize = 2_048;
-        let events = PythonInterfaceHandle::new(1, true);
+        let events = PythonInterfaceHandle::default();
         let stash = Arc::new(EventStash::default());
         for node_id in 0..EVENTS {
             events
@@ -1417,7 +1416,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_python_waits_receive_each_others_stashed_events() {
-        let events = PythonInterfaceHandle::new(1, true);
+        let events = PythonInterfaceHandle::default();
         let stash = EventStash::default();
         let waits = async {
             // Poll both waiters first, then deliver their events in reverse order.
@@ -1447,7 +1446,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_reaches_the_wait_for_its_own_call_unless_the_call_was_repeated() {
-        let events = PythonInterfaceHandle::new(1, true);
+        let events = PythonInterfaceHandle::default();
         let stash = EventStash::default();
         let limit = Duration::from_secs(5);
         let refuse = async |call| {

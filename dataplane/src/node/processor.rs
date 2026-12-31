@@ -29,7 +29,7 @@ use crate::node::network::framing::Drops;
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::packet::{Envelope, Packet};
 #[cfg(feature = "python-extension")]
-use crate::node::python::interface::PythonInterfaceHandle;
+use crate::node::python::interface::{self, PythonDelivery};
 use crate::node::route::{HopBuffer, RoutingTable};
 use crate::node::run::Run;
 use crate::node::scheduler::sched::SchedulerHandle;
@@ -83,7 +83,7 @@ pub enum ProcessorMessage {
     PinRouteForFlow(FlowId, usize),
     SetFlowStatsReporter(Box<FlowStatsReporterHandle>),
     #[cfg(feature = "python-extension")]
-    ConnectPythonInterface(PythonInterfaceHandle),
+    ConnectPythonReceiver(FlowId, mpsc::Sender<PythonDelivery>),
     /// Every worker confirms on the channel of the caller that it has handled what came before.
     Sync(mpsc::UnboundedSender<()>),
 }
@@ -217,19 +217,16 @@ impl ProcessorHandle {
         };
     }
 
-    /// Connects the in-process Python interface so local packets can be delivered directly.
+    /// Registers a Python receiver, which gets every packet of the flow that arrives from now on.
     #[cfg(feature = "python-extension")]
     #[allow(dead_code)]
-    pub fn connect_python_interface(&self, interface: PythonInterfaceHandle) {
-        if let Err(e) = self
-            .broadcast_sender()
-            .send(ProcessorMessage::ConnectPythonInterface(interface))
-        {
-            error!(
-                "Error sending the ConnectPythonInterface message to the processors: {}",
-                e
-            );
-        };
+    pub fn register_python_receiver(&self, flow_id: FlowId) -> mpsc::Receiver<PythonDelivery> {
+        let (sender, receiver) = mpsc::channel(self.config().channel_capacity);
+        let message = ProcessorMessage::ConnectPythonReceiver(flow_id, sender);
+        if self.broadcast_sender().send(message).is_err() {
+            error!(flow_id, "No processor is left to serve a Python receiver");
+        }
+        receiver
     }
 
     /// Disconnects the user-space packet sender from the processor's hashmap of senders.
@@ -951,9 +948,9 @@ struct Processor {
     // the pending lane in front of each scheduler
     fanout_dispatchers: AHashMap<NodeId, FanoutDispatcher>,
 
-    // optional in-process Python delivery path
+    // channel senders for the flows that Python code receives
     #[cfg(feature = "python-extension")]
-    python_interface: Option<PythonInterfaceHandle>,
+    python_receivers: AHashMap<FlowId, mpsc::Sender<PythonDelivery>>,
 }
 
 impl Processor {
@@ -976,7 +973,7 @@ impl Processor {
             fanout_dispatchers: AHashMap::new(),
             config,
             #[cfg(feature = "python-extension")]
-            python_interface: None,
+            python_receivers: AHashMap::new(),
         }
     }
 
@@ -1119,8 +1116,8 @@ impl Processor {
                 self.flowstats_reporter = Some(*flowstats_reporter);
             }
             #[cfg(feature = "python-extension")]
-            ProcessorMessage::ConnectPythonInterface(interface) => {
-                self.python_interface = Some(interface);
+            ProcessorMessage::ConnectPythonReceiver(flow_id, sender) => {
+                self.python_receivers.insert(flow_id, sender);
             }
             ProcessorMessage::Sync(done) => {
                 let _ = done.send(());
@@ -1284,20 +1281,26 @@ impl Processor {
                     scheduler.send(packet).await;
                 }
             } else {
+                // Registrations hold for every packet that arrives after them. Python code can also
+                // replace a receiver that this worker knows.
+                let known = self.user_space_senders.get(&packet.flow_id);
+                if cfg!(feature = "python-extension")
+                    || known.is_none_or(|sender| sender.is_closed())
+                {
+                    self.handle_waiting_messages().await;
+                }
                 #[cfg(feature = "python-extension")]
-                if let Some(ref py_if) = self.python_interface {
-                    match py_if.deliver(packet).await {
+                if let Some(receiver) = self.python_receivers.get(&packet.flow_id) {
+                    let wait = self.config.channel_backpressure;
+                    match interface::deliver(receiver, wait, packet).await {
                         Ok(()) => return,
-                        Err(returned_packet) => {
-                            packet = returned_packet;
-                        }
+                        Err(returned) => packet = returned,
+                    }
+                    if receiver.is_closed() {
+                        self.python_receivers.remove(&packet.flow_id);
                     }
                 }
 
-                let known = self.user_space_senders.get(&packet.flow_id);
-                if known.is_none_or(|sender| sender.is_closed()) {
-                    self.handle_waiting_messages().await;
-                }
                 if let Some(sender) = self.user_space_sender(packet.flow_id)
                     && let Err(err) = sender.try_send(packet)
                 {
@@ -2363,6 +2366,34 @@ mod tests {
             assert!(second.try_recv().is_ok());
         }
         assert!(unknown.try_recv().is_err());
+    }
+
+    #[cfg(feature = "python-extension")]
+    #[tokio::test]
+    async fn a_python_receiver_gets_the_first_packet_after_its_registration() {
+        let (processors, _packets) =
+            ProcessorHandle::new_sequential_stub_for_test(LocalConfig::default());
+        let mut worker = worker(2, vec![path(1, &[2])]);
+        worker.broadcast_receiver = processors.broadcast_sender().subscribe();
+        let id = ip(1, 2).flow_id;
+        let mut user_space = sink(&mut worker, id);
+        let count = |receiver: &mut mpsc::Receiver<PythonDelivery>| {
+            std::iter::from_fn(|| receiver.try_recv().ok()).count()
+        };
+        worker.process_packet(ip(1, 2)).await;
+        assert!(user_space.try_recv().is_ok());
+
+        let mut first = processors.register_python_receiver(id);
+        worker.process_packet(ip(1, 2)).await;
+        assert_eq!(count(&mut first), 1);
+        let mut second = processors.register_python_receiver(id);
+        worker.process_packet(ip(1, 2)).await;
+        assert_eq!((count(&mut first), count(&mut second)), (0, 1));
+
+        drop(second);
+        worker.process_packet(ip(1, 2)).await;
+        assert!(user_space.try_recv().is_ok());
+        assert!(worker.python_receivers.is_empty());
     }
 
     #[tokio::test]

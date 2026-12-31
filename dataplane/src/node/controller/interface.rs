@@ -1144,7 +1144,7 @@ mod tests {
         use futures_util::FutureExt;
 
         let mut receiver = state();
-        let python = PythonInterfaceHandle::new(1, false);
+        let python = PythonInterfaceHandle::default();
         receiver
             .controller
             .attach_python_interface(python.clone())
@@ -1257,7 +1257,7 @@ mod tests {
         use futures_util::FutureExt;
 
         let mut receiver = state();
-        let python = PythonInterfaceHandle::new(1, false);
+        let python = PythonInterfaceHandle::default();
         receiver
             .controller
             .attach_python_interface(python.clone())
@@ -1347,8 +1347,8 @@ mod tests {
         let processors = ProcessorHandle::new(config.clone());
         let mut receiver = test_receiver(config, processors);
         let controller = receiver.controller.clone();
-        let first = PythonInterfaceHandle::new(1, false);
-        let second = PythonInterfaceHandle::new(1, false);
+        let first = PythonInterfaceHandle::default();
+        let second = PythonInterfaceHandle::default();
         let group = |group_id| ControllerToDataplane::GroupCreated {
             group_id,
             group_ip: Ipv4Addr::new(239, 1, 1, 1),
