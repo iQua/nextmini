@@ -3,7 +3,6 @@
 import hashlib
 import json
 import sys
-import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -90,30 +89,27 @@ class TransferTests(unittest.TestCase):
         self.dp.wait_for_local_membership.assert_called_once()
         self.dp.receive_data_to_file.assert_called_once_with(7, 1, self.case["output"])
 
-    def test_demo_reads_the_checksums_and_the_rate_that_nodes_print(self) -> None:
-        def write_blocks(*_: object, **__: object) -> bool:
-            with self.path.open("ab") as file:
-                for block in (b"a" * 1000, b"b" * 2000):
-                    file.write(block)
-                    file.flush()
-                    time.sleep(0.05)
-            return True
-
-        written = b"a" * 1000 + b"b" * 2000
-        notice = json.dumps([7, hashlib.sha256(written).hexdigest()]).encode()
+    def test_demo_reads_the_lines_that_nodes_print(self) -> None:
         logs = {}
         for i in (1, 2, 3):
-            self.path.write_bytes(written if i == 1 else b"")
             self.dp.node_id = i
-            self.dp.lossless_wait.side_effect = None if i == 1 else write_blocks
-            self.inbox.recv.return_value.payload = b"ready" if i == 1 else notice
+            payload = b"ready" if i == 1 else json.dumps([7, self.digest]).encode()
+            self.inbox.recv.return_value.payload = payload
             with redirect_stdout(StringIO()) as out:
                 node.transfer(self.dp, self.case)
             logs[i] = out.getvalue()
         self.assertIn("SPRING SEND", logs[1])
-        # The second block of 2,000 bytes took at least 50 ms.
-        self.assertGreater(read_result(logs, 1, (2, 3)), 0)
-        self.assertLessEqual(read_result(logs, 1, (2, 3)), 0.32)
+        self.assertGreaterEqual(read_result(logs, 1, (2, 3)), 0)
+
+    def test_rate_leaves_out_the_first_block(self) -> None:
+        sizes = [(1.0, 1_000_000), (1.5, 2_000_000), (3.0, 3_000_000)]
+        self.assertAlmostEqual(node.file_mbps(sizes), 8)
+        self.assertEqual(node.file_mbps(sizes[:1]), 0)
+
+    def test_timer_notes_the_whole_file_after_the_transfer(self) -> None:
+        timer = node.FileTimer(str(self.path))
+        timer.stop()
+        self.assertEqual(timer.sizes[-1][1], len(b"example"))
 
     def test_receiver_never_signals_ready_if_routes_are_missing(self) -> None:
         self.dp.node_id = 2

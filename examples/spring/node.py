@@ -29,32 +29,38 @@ def sha256(path: str) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def file_mbps(sizes: list[tuple[float, int]]) -> float:
+    """Rate from the first block to the last. One block alone has no interval."""
+    if len(sizes) < 2:
+        return 0.0
+    (start, first), (end, last) = sizes[0], sizes[-1]
+    return (last - first) * 8e-6 / (end - start)
+
+
 class FileTimer(Thread):
-    """Measure how fast Nextmini writes a file from its first block to its last."""
+    """Note when a file grows. Nextmini writes every block as soon as it is complete."""
 
     def __init__(self, path: str) -> None:
         super().__init__(daemon=True)
         self.path = path
-        self.done = Event()
-        self.first = self.last = (time.monotonic(), 0)
+        self.ended = Event()
+        self.sizes: list[tuple[float, int]] = []
         self.start()
 
     def run(self) -> None:
         ended = False
+        last = 0
         while not ended:
-            ended = self.done.wait(0.002)
+            ended = self.ended.wait(0.002)
             size = os.path.getsize(self.path)
-            if size != self.last[1]:
-                self.last = (time.monotonic(), size)
-                if self.first[1] == 0:
-                    self.first = self.last
+            if size != last:
+                self.sizes.append((time.monotonic(), size))
+                last = size
 
-    def mbps(self) -> float:
-        """Call this when the transfer has ended. One block alone has no interval."""
-        self.done.set()
+    def stop(self) -> float:
+        self.ended.set()
         self.join()
-        seconds = self.last[0] - self.first[0]
-        return (self.last[1] - self.first[1]) * 8e-6 / seconds if seconds else 0.0
+        return file_mbps(self.sizes)
 
 
 def wait_for_peers(
@@ -134,7 +140,7 @@ def transfer(dp: nm.Dataplane, case: dict[str, Any]) -> None:
             return
 
     complete = dp.lossless_wait(session, timeout_ms=TRANSFER_MS)
-    mbps = None if node_id == source else timer.mbps()
+    mbps = None if node_id == source else timer.stop()
     if not complete:
         raise RuntimeError(f"Transfer failed or timed out on node {node_id}.")
     if mbps is not None:
