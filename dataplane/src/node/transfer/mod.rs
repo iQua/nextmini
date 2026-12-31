@@ -293,11 +293,7 @@ impl Upstream {
             node,
             bytes: 0,
             // The smallest that a parent can use. Its reports suit a longer path too.
-            limit: if opts.quic {
-                open.flight(link::FLIGHT)
-            } else {
-                u64::MAX
-            },
+            limit: if opts.quic { open.flight(1) } else { u64::MAX },
             ticks,
             answers,
             writer,

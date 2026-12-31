@@ -1304,6 +1304,65 @@ async fn a_long_path_carries_more_than_4_mib_before_the_first_report() {
     sender.abort();
 }
 
+/// Sends two blocks of 4 MiB to one receiver, each tree over a delayed link of its own.
+async fn send_large_blocks(trees: u16, delay: Duration) {
+    let opts = Options {
+        quic: true,
+        ..Default::default()
+    };
+    let ca = test_signer();
+    let mut open = group_opening();
+    (open.trees, open.block_size, open.total) = (trees, 4 << 20, 8 << 20);
+    let actor = Actor::new(2);
+    let done = actor.register(open.key, open.total, sink()).await.unwrap();
+    let (mut routes, mut readers) = (vec![], JoinSet::new());
+    for tree in 0..trees {
+        let limits = transfer::limits().unwrap();
+        let mut server = quic::test_server(&test_identity(&ca, 2), None, limits);
+        let dial = flow_stream::dial_with(
+            delayed(server.local_addr().unwrap(), delay)
+                .await
+                .to_string(),
+            transfer::WINDOW,
+            transfer::STREAMS,
+            2,
+            Some(test_identity(&ca, 1).into()),
+        );
+        let mut open = open;
+        open.header.path += u32::from(tree);
+        routes.push((open, vec![(peer(2), Link::Quic(dial))]));
+        let actor = actor.clone();
+        readers.spawn(async move {
+            let mut conn = server.accept().await.unwrap();
+            let stream = conn.accept_bidirectional_stream().await.unwrap().unwrap();
+            let mut socket = link::quic(stream, None, tokio::runtime::Handle::current());
+            let got = Opening::read(&mut socket.0, SECOND).await.unwrap();
+            let _ = actor.receive(got, socket, opts).await;
+            let _ = conn.accept_bidirectional_stream().await;
+        });
+    }
+    let stripes = (0..trees).collect::<Vec<_>>();
+    let never = std::future::pending::<()>();
+    let bytes = bytes::Bytes::from(vec![7; open.total as usize]);
+    let data = transfer::source::BlockSource::new(bytes, open.total);
+    let send = transfer::striped::send(routes, &[2], opts, data, &stripes, None, never);
+    let sent = timeout(20 * SECOND, send).await;
+    let sent = sent.unwrap_or_else(|_| panic!("{trees} trees, {delay:?}: stopped for good"));
+    assert_eq!(sent.unwrap(), outcome(&[2], &[]));
+    done.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_larger_than_a_trees_share_cross_long_paths() {
+    let mut cases = JoinSet::new();
+    for (trees, ms) in [(3, 6), (4, 6), (8, 12), (17, 40)] {
+        cases.spawn(send_large_blocks(trees, Duration::from_millis(ms)));
+    }
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_stuck_receiver_leaves_an_independent_transfer_running_on_the_same_link() {
     for quic in [false, true] {

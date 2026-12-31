@@ -21,11 +21,11 @@ use super::{Options, PLAIN_BLOCK};
 use crate::node::network::{flow_stream, quic::StartResult, tcp_max};
 
 pub(crate) const STREAMS: u64 = 512;
-/// What a transfer may have in flight on a hop of up to 10 ms. More makes
-/// short hops slower.
-pub(super) const FLIGHT: u64 = 4 << 20;
-const MAX_FLIGHT: u64 = 8 * FLIGHT;
-pub(crate) const WINDOW: u32 = window(MAX_FLIGHT) as u32;
+/// The stream window for 4 MiB in flight, enough for a round trip of 10 ms.
+/// More in flight makes short hops slower.
+pub(super) const SHORT_WINDOW: u32 = 5 << 20;
+const MAX_SCALE: u32 = 8;
+pub(crate) const WINDOW: u32 = MAX_SCALE * SHORT_WINDOW;
 pub(crate) type Socket = (Box<dyn AsyncRead + Unpin + Send>, Writer);
 type Dial = watch::Receiver<Option<flow_stream::FlowLink>>;
 
@@ -34,24 +34,18 @@ pub(crate) fn limits() -> StartResult<Limits> {
     Ok(flow_stream::limits(WINDOW, 0, STREAMS)?.with_max_send_buffer_size(4 << 20)?)
 }
 
-/// The part of the stream window that belongs to this many bytes in flight.
-pub(super) const fn window(budget: u64) -> u64 {
-    budget / 4 * 5
-}
-
-/// Allows 3.4 Gbit/s at up to 80 ms.
-pub(super) fn budget(round_trip: Duration) -> u64 {
-    let micros = round_trip.as_micros() as u64;
-    (FLIGHT * micros / 10_000).clamp(FLIGHT, MAX_FLIGHT)
+/// How many times 4 MiB a transfer may have in flight on a hop.
+pub(super) fn scale(round_trip: Duration) -> u64 {
+    (round_trip.as_millis() as u64 / 10).clamp(1, MAX_SCALE.into())
 }
 
 // Leave a tenth for batched stream credit, plus the 66-byte opening
 // and one unused byte. Allow for one roster and every record prefix.
-pub(super) fn flight(block: u32, budget: u64) -> u64 {
+pub(super) fn flight(block: u32) -> u64 {
     let block = u64::from(block);
     let roster = 12 + 4 * super::MAX_RECEIVERS as u64;
-    let records = (window(budget) * 9 / 10 - 67 - roster) / (block + 12);
-    (records * block).min(budget)
+    let records = (u64::from(SHORT_WINDOW) * 9 / 10 - 67 - roster) / (block + 12);
+    (records * block).min(4 << 20)
 }
 
 #[derive(Clone)]
@@ -77,8 +71,8 @@ pub(super) async fn connect(link: Link, opts: Options) -> io::Result<Socket> {
                     .clone()
                     .unwrap();
                 let stream = link.stream().await?;
-                let budget = budget(link.round_trip);
-                Ok(quic(stream, Some((dial, budget)), link.runtime()))
+                let scale = scale(link.round_trip);
+                Ok(quic(stream, Some((dial, scale)), link.runtime()))
             })
             .await?
         }
@@ -160,7 +154,7 @@ fn pump(mut stream: ReceiveStream, runtime: &Handle) -> impl AsyncRead + Unpin +
 pub(crate) enum Writer {
     Tcp(Option<OwnedWriteHalf>),
     // Keep the dial alive across address updates until this stream ends. The
-    // number is what all trees of the transfer may have in flight on it.
+    // number is its `scale`.
     Quic {
         write: SendStream,
         runtime: Handle,
@@ -173,8 +167,8 @@ pub(crate) trait Output: AsyncWrite + Unpin + Send + 'static {
         Handle::current()
     }
 
-    fn budget(&self) -> u64 {
-        FLIGHT
+    fn scale(&self) -> u64 {
+        1
     }
 
     fn quic_send(&mut self) -> Option<&mut SendStream> {
@@ -191,13 +185,13 @@ impl Output for Writer {
         }
     }
 
-    fn budget(&self) -> u64 {
+    fn scale(&self) -> u64 {
         match self {
             Self::Quic {
-                dial: Some((_, budget)),
+                dial: Some((_, scale)),
                 ..
-            } => *budget,
-            _ => FLIGHT,
+            } => *scale,
+            _ => 1,
         }
     }
 

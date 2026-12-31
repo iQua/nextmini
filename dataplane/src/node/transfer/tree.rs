@@ -106,7 +106,7 @@ impl Hop {
                     write.flush().await?;
                 }
                 let limit = if opts.quic {
-                    open.flight(write.budget())
+                    open.flight(write.scale())
                 } else {
                     u64::MAX
                 };

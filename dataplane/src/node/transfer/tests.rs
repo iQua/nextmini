@@ -22,14 +22,15 @@ fn quic_leaves_credit_for_all_stalled_streams_and_batched_updates() {
     assert_eq!((w, count, d), (40 << 20, 576, u32::MAX.into()));
     assert!(count >= super::STREAMS + count / 10);
     // Finished streams can still hold all they were sent. On a short path, that
-    // is at most the part of the window that belongs to 4 MiB in flight.
-    assert!(d > count * (link::window(link::FLIGHT) + 1500) + d / 10);
-    for budget in [link::FLIGHT, 20 << 20, 32 << 20] {
-        let w = link::window(budget);
+    // is at most the window for 4 MiB in flight.
+    let short = u64::from(link::SHORT_WINDOW);
+    assert!(d > count * (short + 1500) + d / 10);
+    for scale in [1, 5, 8] {
+        let w = scale * short;
         for block in [1, 10, 128, 8500, 1 << 20, 4 << 20] {
-            let bytes = super::flight(block, budget);
+            let bytes = scale * super::flight(block);
             let records = bytes.div_ceil(u64::from(block));
-            assert!((u64::from(block)..=budget).contains(&bytes));
+            assert!((u64::from(block)..=scale * (4 << 20)).contains(&bytes));
             let roster = 12 + 4 * super::MAX_RECEIVERS as u64;
             assert!(66 + roster + bytes + records * 12 + w / 10 < w);
         }
@@ -38,20 +39,25 @@ fn quic_leaves_credit_for_all_stalled_streams_and_batched_updates() {
 
 #[test]
 fn a_hop_may_have_4_mib_in_flight_per_10_ms_of_round_trip_up_to_32_mib() {
-    for (ms, mib) in [
-        (0, 4),
-        (1, 4),
-        (10, 4),
-        (20, 8),
-        (50, 20),
-        (80, 32),
-        (600, 32),
-    ] {
-        let budget = link::budget(std::time::Duration::from_millis(ms));
-        assert_eq!(budget, mib << 20, "{ms} ms");
-        let mut open = opening(64 << 20, 8192);
-        open.trees = 3;
-        assert_eq!(open.flight(budget), budget / 3);
+    for (ms, mib) in [(0, 4), (19, 4), (20, 8), (59, 20), (80, 32), (600, 32)] {
+        let scale = link::scale(Duration::from_millis(ms));
+        assert_eq!(opening(64 << 20, 8192).flight(scale), mib << 20, "{ms} ms");
+    }
+}
+
+#[test]
+fn a_sender_stops_only_where_the_receiver_has_counted_everything() {
+    for (trees, scale) in [3, 4, 8, 17]
+        .into_iter()
+        .flat_map(|t| (1..=8).map(move |s| (t, s)))
+    {
+        for block in [8500, 1 << 20, 4 << 20] {
+            let mut open = opening(64 << 20, block);
+            open.trees = trees;
+            let (sender, receiver) = (open.flight(scale), open.flight(1));
+            assert_eq!(sender % receiver, 0, "{trees} trees, {scale}, {block}");
+            assert!(sender * u64::from(trees) <= scale * (4 << 20));
+        }
     }
 }
 
