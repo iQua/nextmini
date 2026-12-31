@@ -141,7 +141,7 @@ Run each command in terminal 1 from the same folder. The times are from a machin
 | `replay.py planner` | solves the 200 networks of Figure 3 | 2 minutes |
 | `replay.py fig4` | Figure 4 with three buffer sizes, 18 transfers | 6 minutes |
 | `replay.py fig5a` | Figure 5a, 9 relay counts with 3 transfers each | 14 minutes |
-| `replay.py fig5b` | Figure 5b, 4 rates and 2 methods with 3 transfers each | FIG5B |
+| `replay.py fig5b` | Figure 5b, 4 rates and 2 methods with 3 transfers each | 37 minutes |
 
 1. Run the tests. The last line is `OK`.
 

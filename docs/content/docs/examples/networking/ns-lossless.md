@@ -19,7 +19,7 @@ ip -V
 sudo iptables --version
 ```
 
-TIME
+The first build takes about 3 minutes. Then a case takes a few seconds, and both sweeps together take about 10 minutes.
 
 ## Run one transfer
 
@@ -82,7 +82,7 @@ Run both sweeps, 110 transfers in all. The first uses 1 to 10 trees with 20 rece
 grep -c "VERIFICATION PASSED" sweep.txt
 ```
 
-The count is `110`. SWEEP Leave out one of the two options to run only the other sweep.
+The count is `110`. If the count is lower, the last lines of the output name the case that failed. The sweep stops there. On a busy machine a case can miss its time limit of 30 seconds, so let nothing else run. Leave out one of the two options to run only the other sweep.
 
 Don't use `--no-build` after `cargo build --release`. That builds Nextmini without the feature `python-extension`, which this example needs, and each case then waits until it times out. Run once without the option to repair it.
 

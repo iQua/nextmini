@@ -11,7 +11,7 @@ Four containers train LeNet-5 on MNIST together. Each one is a Nextmini node, an
 - `ssh-keygen`, for the key that MPI uses between the containers. On Debian and Ubuntu: `sudo apt-get install -y openssh-client`.
 - [`uv`](https://docs.astral.sh/uv/getting-started/installation/) for the monitor.
 
-TIME
+The first run takes about 10 minutes: 5 for the build, 1 for the downloads and 2 to 3 for the training. It needs 25 GB of disk space. Each container downloads PyTorch for itself, 1.7 GB with the data, and the cleanup removes these copies.
 
 ## Run it
 

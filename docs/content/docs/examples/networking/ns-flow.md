@@ -20,7 +20,7 @@ ip -V
 sudo iptables --version
 ```
 
-TIME
+The first build takes about 3 minutes. The flows are finished less than a minute later.
 
 ## Run it
 
