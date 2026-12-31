@@ -158,7 +158,7 @@ You can also list the edges yourself. The controller then counts distinct node I
 edges = [[1, 2], [2, 4], [1, 3], [3, 4]]
 ```
 
-When a node joins, the controller tells it its neighbours. Nodes set up links (TCP, UDP, WireGuard or QUIC) only with these.
+When a node joins, the controller tells it its neighbours. Nodes set up links (TCP, WireGuard or QUIC) only with these.
 
 ## Define the routes
 

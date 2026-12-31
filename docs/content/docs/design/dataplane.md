@@ -17,7 +17,7 @@ In sequential mode, a flow hash selects a bounded processor queue. Each queue ha
 
 ### Link hello
 
-A shared TCP or QUIC packet link starts with eight bytes in each direction. A UDP dialer sends the same bytes once as a datagram. All integers use network byte order.
+A shared TCP or QUIC packet link starts with eight bytes in each direction. All integers use network byte order.
 
 | Bytes | Value |
 | --- | --- |
@@ -26,7 +26,7 @@ A shared TCP or QUIC packet link starts with eight bytes in each direction. A UD
 | 2–4 | Zero |
 | 5–7 | Sending node ID |
 
-The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version or node ID closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. TCP and UDP trust the ID in the hello. Keep their ports on a trusted network.
+The listener answers as soon as it has all eight bytes, even if it will reject the version. The dialer can send records immediately. Its reader checks the answer before accepting records. A mismatched version or node ID closes the link. After five seconds without a complete answer the dialer warns and keeps waiting. A busy listener can answer later. TCP trusts the ID in the hello. Keep its ports on a trusted network.
 
 On QUIC links, each end checks that the node ID in the hello matches the peer's certificate. The dialer also checks the ID of the intended neighbor during TLS. The separate QUIC connection for split TCP streams has no link hello. Its dialer checks the next hop and its listener checks membership in the same network.
 
@@ -45,7 +45,7 @@ Each TCP or QUIC link record starts with a four-byte length in network byte orde
 
 The first record in each direction on each stream must include a header. The writer sends another header only when a field changes, even across separate writes. A skipped record or a TCP probe also sets the header for the next record. The reader closes the link if the first record omits the header or if the length is outside the range in the table.
 
-Each UDP datagram starts directly with its own header. The UDP reader always reserves room for a 9,000-byte inner packet and the header. The scheduler and traffic counters use the inner size.
+The scheduler and traffic counters use the size of the payload.
 
 The 28-byte header uses the Geneve format (RFC 8926) with one critical path option.
 
@@ -64,7 +64,7 @@ The 28-byte header uses the Geneve format (RFC 8926) with one critical path opti
 
 Kind `0x0800` carries an IPv4 packet of 20 through 65,535 bytes. The source takes the endpoints from the selected path. A link writer counts and drops packets that have no header.
 
-Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first payload byte. Control records and unsupported kinds allow 1 through 65,535 payload bytes. The reader counts and skips unsupported forms and kinds. This includes kind `0x88B5`, which older versions used for lossless packets. A wrong header constant or a zero path on a non-control record closes a TCP or QUIC link. On UDP it drops that datagram alone.
+Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/probe) with path zero and form 1. The form is the first payload byte. Control records and unsupported kinds allow 1 through 65,535 payload bytes. The reader counts and skips unsupported forms and kinds. This includes kind `0x88B5`, which older versions used for lossless packets. A wrong header constant or a zero path on a non-control record closes a TCP or QUIC link.
 
 ### WireGuard messages
 
@@ -126,7 +126,7 @@ Processor lanes start on the ordinary workers. Each established link, including 
 
 A node with TUN enabled has one additional TUN thread. Each TUN reader or writer follows the lanes until it handles 64 packets within 1 ms. It then uses the TUN thread until it has handled fewer than 64 packets in the past 100 ms. It finishes its batch before moving.
 
-Nodes on macOS, TCP and UDP links, and concurrent processing with `enforce_tcp_order` enabled keep the ordinary worker layout.
+Nodes on macOS, TCP links, and concurrent processing with `enforce_tcp_order` enabled keep the ordinary worker layout.
 
 ### WireGuard thread on Linux
 

@@ -34,7 +34,7 @@ async fn invite_requires_opt_in_and_survives_a_change_of_protocol() -> anyhow::R
             );
         }
         let mut original = None;
-        for protocol in ["tcp", "udp", "quic"] {
+        for protocol in ["tcp", "quic"] {
             fs::write(
                 &config,
                 format!("protocol = '{protocol}'\nrequire_invite = true"),
@@ -99,9 +99,10 @@ async fn checks_the_quic_signer_before_resetting_the_database() -> anyhow::Resul
         }
     };
     timeout(Duration::from_secs(15), async {
-        for protocol in ["tcp", "udp"] {
-            assert!(run(protocol).await.is_none() && !path.exists());
-        }
+        // The removed protocol ends the controller before it could reset the database.
+        let error = run("udp").await.expect("removed protocol reached database");
+        assert!(error.contains("config.toml: protocol = \"udp\" was removed."));
+        assert!(run("tcp").await.is_none() && !path.exists());
         assert!(run("quic").await.is_none());
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
         let original = fs::read(&path)?;

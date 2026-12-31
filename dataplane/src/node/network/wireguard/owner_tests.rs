@@ -46,11 +46,21 @@ impl Node {
     }
 
     async fn on(home: Home, id: NodeId, routes: &[RoutingTableEntry], encrypted: bool) -> Self {
+        Self::sized(home, id, routes, encrypted, 1280).await
+    }
+
+    async fn sized(
+        home: Home,
+        id: NodeId,
+        routes: &[RoutingTableEntry],
+        encrypted: bool,
+        mtu: i32,
+    ) -> Self {
         let config = LocalConfig {
             node_id: id,
             local_address: address(id),
             user_space_address: Ipv4Addr::new(192, 168, 0, id as u8),
-            mtu: Some(1280),
+            mtu: Some(mtu),
             num_packet_processors: 1,
             public_network_port: "0".into(),
             private_network_port: "0".into(),
@@ -239,6 +249,20 @@ async fn exchange(encrypted: bool, short: usize, long: usize) {
     assert_eq!(b.next().await, text(1, 2, &[2; 1240]).bytes());
     let longest = tap.take().iter().map(Vec::len).max();
     assert_eq!(longest, Some(long));
+}
+
+#[tokio::test]
+async fn without_encryption_the_largest_packet_arrives_after_small_ones() {
+    let a = &mut Node::sized(Home::workers(), 1, &direct(1), false, 9000).await;
+    let mut b = Node::sized(Home::workers(), 2, &direct(2), false, 9000).await;
+    a.know(2, b.key, Some(b.socket)).await;
+    b.know(1, a.key, Some(a.socket)).await;
+    // More than one receive buffer in total, so it has to be refilled.
+    for size in [1360, 1360, 8960, 20, 8960].repeat(8) {
+        let sent = text(1, 2, &vec![7; size]);
+        a.send(sent.clone()).await;
+        assert_eq!(b.next().await, sent.bytes());
+    }
 }
 
 fn chain(node: NodeId) -> Vec<RoutingTableEntry> {
