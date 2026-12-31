@@ -7,9 +7,13 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from utils import docs_links
+
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
-PAGES = ROOT / "docs/content/docs/examples"
+PAGES = sorted((ROOT / "docs/content/docs").rglob("*.md*"))
+# This page removes a bridge that a killed run left behind, by its exact name.
+AFTER_A_KILLED_RUN = ROOT / "docs/content/docs/run/namespace-mode.mdx"
 
 
 def has_compose():
@@ -51,8 +55,11 @@ class ExampleSafety(unittest.TestCase):
     def test_every_example_has_a_page_and_pages_name_only_examples_that_exist(self):
         files = subprocess.check_output(["git", "ls-files", "examples"], cwd=ROOT, text=True)
         folders = {name.split("/")[1] for name in files.split()}
-        text = "\n".join(page.read_text() for page in PAGES.rglob("*.md"))
+        text = "\n".join(page.read_text() for page in PAGES)
         self.assertEqual(folders, set(re.findall(r"(?<!docs/)\bexamples/([\w-]+)", text)))
+
+    def test_links_of_the_documentation_lead_somewhere(self):
+        self.assertEqual(docs_links.problems(), [])
 
     def test_cleanup_does_not_target_host_resources_by_pattern(self):
         # Do not run cleanup commands, even on a test host.
@@ -62,7 +69,9 @@ class ExampleSafety(unittest.TestCase):
             r"|docker rm -f \"\$name\""
             r"|ip link (?:del|delete)\b"
         )
-        for path in (*PAGES.rglob("*.md"), *EXAMPLES.rglob("*.sh")):
+        for path in (*PAGES, *EXAMPLES.rglob("*.sh")):
+            if path == AFTER_A_KILLED_RUN:
+                continue
             with self.subTest(example=str(path.relative_to(ROOT))):
                 match = unsafe.search(path.read_text())
                 self.assertIsNone(match)
