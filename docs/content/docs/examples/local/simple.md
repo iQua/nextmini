@@ -11,7 +11,7 @@ The [steps before you start](/docs/examples#before-you-start) and nothing else. 
 
 ## Run the short test
 
-CI runs the same script on every pull request. It builds the images, starts the network, pings nodes 2 and 3 from node 1 and removes everything again.
+The script builds the images, starts the network, pings nodes 2 and 3 from node 1 and removes everything again.
 
 In terminal 1:
 

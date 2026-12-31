@@ -6,7 +6,7 @@ Nextmini is a network emulator for experiments with real applications. A Rust co
 
 ## Quick start
 
-Use a Linux Docker engine with Compose v2 and access to `/dev/net/tun`. On macOS, use a Docker VM that provides TUN. From a fresh checkout, run the same command as CI.
+Use a Linux Docker engine with Compose v2 and access to `/dev/net/tun`. On macOS, use a Docker VM that provides TUN. From a fresh checkout, run this command.
 
 ```sh
 ./examples/simple/quick-start.sh

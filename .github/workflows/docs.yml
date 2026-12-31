@@ -1,0 +1,23 @@
+name: Documentation
+
+on:
+  pull_request:
+    paths: ["docs/**", "examples/**", "utils/test_examples.py", ".github/workflows/docs.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest utils.test_examples
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+        working-directory: docs
+      - run: bun run types:check
+        working-directory: docs
