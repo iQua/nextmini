@@ -339,10 +339,11 @@ These runs started a ring over TCP links on a workstation with a 24-core AMD Thr
 
 | Nodes | Runs | Startup time | Memory | Per node |
 | ---: | ---: | ---: | ---: | ---: |
+| 200 | 1 | 7 s | 0.4 GB | 1.8 MB |
 | 1,000 | 3 | 39 s | 2.5 GB | 2.5 MB |
 | 10,000 | 2 | 508 s | 28 GB | 2.8 MB |
 
-The times are the median of three runs (38.6 to 40.1 s) and the mean of two (507.1 and 508.4 s). Ten times as many nodes took 13 times as long, with about the same memory for each node. The [Nextmini paper](https://iqua.ece.toronto.edu/papers/nextmini.pdf) (Figure 8, page 8) has other numbers, from an earlier version on another server.
+The numbers for 1,000 nodes are the median of three runs (38.6 to 40.1 s), those for 10,000 the mean of two (507.1 and 508.4 s). From 1,000 to 10,000 nodes, the start took 13 times as long, with about the same memory for each node. The [Nextmini paper](https://iqua.ece.toronto.edu/papers/nextmini.pdf) (Figure 8, page 8) has other numbers, from an earlier version on another server.
 
 Earlier runs of the [ring example](/docs/examples/networking/namespace) on a test machine give more detail for up to 800 nodes. The time runs from the first registered node to the last. The memory is that of the whole machine, before and after the nodes joined. The controller and PostgreSQL took about 0.8 GB of it.
 
@@ -400,7 +401,6 @@ Runs with more than 1,020 nodes also have `-br1` and so on. If forwarding was of
 | `Namespace node 3 exited on signal SIGKILL` | One node is gone. The others go on without it, and the supervisor doesn't restart it. The kernel sends this signal when memory runs out. The message appears only once all nodes have started. |
 | `All namespace nodes exited` | No node is left. The launcher cleans up and returns an error. |
 | `A namespace program failed` | At least one of [your programs](#run-your-own-program) returned an error. |
-| `Failed to add address` with `No such device` | The node started before its interface arrived. It tries again, so a few of these lines are harmless. |
 | `Timed out waiting for namespace handshake` or `failed to establish carrier` | A node didn't set up its interface in time. The run stops. On a busy machine, raise `handshake_timeout_ms` or `carrier_max_wait_ms`. |
 | `Cannot run ip` or `Cannot run iptables` with `No such file or directory` | `auto_add_forward_rules` and `auto_add_nat` need this command. Install it. |
 | `No default IPv4 interface for NAT` | `auto_add_nat` needs a default IPv4 route. |

@@ -257,7 +257,8 @@ async fn without_encryption_the_largest_packet_arrives_after_small_ones() {
     let mut b = Node::sized(Home::workers(), 2, &direct(2), false, 9000).await;
     a.know(2, b.key, Some(b.socket)).await;
     b.know(1, a.key, Some(a.socket)).await;
-    for size in [1360, 1360, 8960, 20, 8960] {
+    // More than one receive buffer in total, so it has to be refilled.
+    for size in [1360, 1360, 8960, 20, 8960].repeat(8) {
         let sent = text(1, 2, &vec![7; size]);
         a.send(sent.clone()).await;
         assert_eq!(b.next().await, sent.bytes());

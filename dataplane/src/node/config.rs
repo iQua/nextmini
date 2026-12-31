@@ -343,7 +343,7 @@ pub struct LocalConfig {
     #[arg(skip)]
     pub local_netmask: Ipv4Addr,
 
-    /// The transport protocol: TCP or QUIC.
+    /// The link protocol: TCP, QUIC or WireGuard.
     #[default(Protocol::Tcp)]
     #[arg(skip)]
     #[serde(skip)]

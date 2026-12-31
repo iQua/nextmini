@@ -78,9 +78,11 @@ The new limit holds until the next restart of the machine. [Namespace mode](/doc
 ./examples/namespace/run.sh --n-nodes 400
 ```
 
+## Repeat it or change it
+
 Clean up before each run with another number of nodes. A new database starts without the nodes of the previous run. If you only restart the controller, it keeps them.
 
-Without `--n-nodes`, the script starts the 400 nodes set in `examples/namespace/config.toml`. It gives the same number to the controller and doesn't change the files. `--no-monitor` leaves out the memory report. `./examples/namespace/run.sh --help` lists all options.
+Without `--n-nodes`, the script starts the 400 nodes set in `examples/namespace/config.toml`, so [raise the limit](#start-hundreds-of-nodes) first. It gives the same number to the controller and doesn't change the files. `--no-monitor` leaves out the memory report. `./examples/namespace/run.sh --help` lists all options.
 
 To start the parts yourself, use two terminals. In terminal 1, start the controller and the database.
 
