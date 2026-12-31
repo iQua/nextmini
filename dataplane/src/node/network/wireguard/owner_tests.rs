@@ -233,21 +233,29 @@ fn chain(node: NodeId) -> Vec<RoutingTableEntry> {
     vec![path(7, [1, 3], hop(3)), path(8, [3, 1], hop(1))]
 }
 
-#[tokio::test]
-async fn a_relay_forwards_packets_that_it_cannot_read() {
-    let mut nodes = Vec::new();
-    for id in 1..=3 {
-        nodes.push(Node::new(id, &chain(id)).await);
-    }
-    let [mut a, mut relay, mut b] = <[Node; 3]>::try_from(nodes).ok().unwrap();
-    a.know(3, b.key, None).await;
-    b.know(1, a.key, None).await;
+/// Nodes 1 and 3 with node 2 as their relay.
+async fn line() -> ([Node; 3], [Tap; 2]) {
+    let mut a = Node::new(1, &chain(1)).await;
+    let relay = Node::new(2, &chain(2)).await;
+    let mut b = Node::new(3, &chain(3)).await;
     let mut first = Tap::link(&a, &relay).await;
-    let mut second = Tap::link(&relay, &b).await;
-    a.send(text(1, 3, TEXT)).await;
-    assert_eq!(b.next().await, text(1, 3, TEXT).bytes());
+    a.know(3, b.key, None).await;
+    a.send(text(1, 3, b"on the old route")).await;
+    // Its handshake with node 3 goes to the relay, so the packet waits by now.
+    while first.seen.recv().await.unwrap()[0] != 5 {}
+    a.updates.update(Update::Routes(chain(1))).await;
+    b.know(1, a.key, None).await;
+    let second = Tap::link(&relay, &b).await;
     b.send(text(3, 1, TEXT)).await;
     assert_eq!(a.next().await, text(3, 1, TEXT).bytes());
+    ([a, relay, b], [first, second])
+}
+
+#[tokio::test]
+async fn a_relay_forwards_packets_that_it_cannot_read() {
+    let ([mut a, mut relay, mut b], [mut first, mut second]) = line().await;
+    a.send(text(1, 3, TEXT)).await;
+    assert_eq!(b.next().await, text(1, 3, TEXT).bytes());
 
     // The source knows the packet. The relay sees its padded length and no ports.
     assert_eq!(a.metric().await, (2, 78, text(1, 3, TEXT).flow_id as u64));
@@ -276,6 +284,12 @@ async fn a_relay_forwards_packets_that_it_cannot_read() {
         .choose_path(text(1, 3, TEXT).flow_id, None, None)
         .unwrap();
     assert!(!labels.contains(&&open.label.to_be_bytes()[..]));
+    let ([mut a, _relay, mut b], [mut first, _second]) = line().await;
+    a.send(text(1, 3, TEXT)).await;
+    b.next().await;
+    let again = first.take();
+    let again = again.iter().filter(sealed).map(|m| &m[20..28]);
+    assert!(again.last().is_some_and(|label| !labels.contains(&label)));
     assert!(hides_the_text(&messages));
 }
 
@@ -376,4 +390,27 @@ async fn relayed_messages_need_a_neighbour_and_an_installed_path_that_ends_here(
     assert!(!answers(&mut a, &mut tap, 6, 1, true).await);
     assert!(!answers(&mut a, &mut tap, 7, 0, true).await);
     assert!(answers(&mut a, &mut tap, 7, 1, true).await);
+}
+
+#[tokio::test]
+async fn a_link_with_only_relayed_packets_renews_its_session_in_time() {
+    let ([mut a, _relay, mut b], _taps) = line().await;
+    a.send(text(1, 3, TEXT)).await;
+    b.next().await;
+    tokio::time::pause();
+    for second in 0..430 {
+        mock_instant::thread_local::MockClock::advance(Duration::from_secs(1));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        a.send(text(1, 3, TEXT)).await;
+        let arrived = async {
+            for _ in 0..20_000 {
+                if b.delivered.try_recv().is_ok() {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+            false
+        };
+        assert!(arrived.await, "nothing arrived in second {second}");
+    }
 }

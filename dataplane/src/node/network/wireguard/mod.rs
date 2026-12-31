@@ -190,16 +190,8 @@ impl Peers {
         }
         peer.hint = hint;
         peer.allowed = allowed;
+        peer.retry = None;
         fresh
-    }
-
-    fn keep_waiting(&mut self, installed: impl Fn(Header) -> bool) {
-        for peer in self.peers.values_mut() {
-            let before = peer.waiting.len();
-            peer.waiting
-                .retain(|(_, packet)| packet.envelope.header.is_some_and(&installed));
-            self.expired += before - peer.waiting.len();
-        }
     }
 
     fn tunnel(&mut self, id: NodeId) -> &mut Tunn {
@@ -220,7 +212,9 @@ impl Peers {
     /// If tick deferred work, yield and start a new turn before ticking again.
     fn start_turn(&mut self) {
         self.incoming_budget = 1;
-        self.reply_budget = 1;
+        // Many neighbours may answer at once. Nobody else can make this costly, because an
+        // answer must name a running request by its random number.
+        self.reply_budget = 16;
         self.local_budget = 1;
     }
 
@@ -242,8 +236,13 @@ impl Peers {
             }
             p.retry = None;
             let tunnel = self.tunnel(id);
-            let result = tunnel.update_timers();
-            let active = tunnel.time_since_last_handshake().is_some();
+            let mut result = tunnel.update_timers();
+            let age = tunnel.time_since_last_handshake();
+            // The library renews only sessions with data. A link may carry just relayed messages.
+            if matches!(result, Ok(None)) && age >= Some(Duration::from_secs(165)) {
+                result = Ok(tunnel.format_handshake_initiation(false).map(Into::into));
+            }
+            let active = age.is_some();
             let p = self.peers.get_mut(&id).unwrap();
             p.confirmed &= active;
             match result {

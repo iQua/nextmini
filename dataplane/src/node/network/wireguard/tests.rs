@@ -191,13 +191,50 @@ async fn forged_replies_cannot_block_local_handshakes_or_expiry() {
         let mut sent = vec![];
         let next = a.tick(|id, p| sent.push((id, p)));
         assert!(next > Instant::now() || !sent.is_empty(), "spinning");
-        // b stays silent, so its session expires and a asks for a new one.
+        // b stays silent, so a asks for a new session before the old one ends.
         if let Some((_, init)) = sent.into_iter().find(|(id, p)| *id == 1 && p[0] == 1) {
-            assert!(!a.peers[&1].confirmed);
+            assert!(a.peers[&1].confirmed);
             reply = Some(answer(&mut b, init));
         }
     }
     assert!(a.peers[&2].retry.is_some() && a.peers[&1].confirmed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_reaches_all_neighbours_that_start_together() {
+    let mut hub = Peers::new(StaticSecret::random(), vec![LOCAL], 1280, 100);
+    let mut others = vec![];
+    for id in 0..15 {
+        let mut peer = Peers::new(StaticSecret::random(), vec![REMOTE], 1280, 100);
+        peer.install(99, hub.public, Some(addr(99)), vec![LOCAL]);
+        hub.install(id, peer.public, Some(addr(id)), vec![REMOTE]);
+        others.push(peer);
+    }
+    let mut wire = vec![];
+    for step in 0..80 {
+        advance(25).await;
+        for (id, peer) in others.iter_mut().enumerate() {
+            peer.start_turn();
+            peer.tick(|_, p| wire.push((id, p)));
+        }
+        hub.start_turn();
+        let mut back = vec![];
+        // A busy hub finds the messages of a quarter of a second in one turn.
+        let arrived = if step % 10 == 0 { wire.len() } else { 0 };
+        for (id, p) in wire.drain(..arrived) {
+            if let Some((_, TunnResult::WriteToNetwork(p))) = hub.receive(addr(id), None, p) {
+                back.push((id, p.into()));
+            }
+        }
+        hub.tick(|id, p| back.push((id, p)));
+        for (id, p) in back {
+            if let Some((_, TunnResult::WriteToNetwork(p))) = others[id].receive(addr(99), None, p)
+            {
+                wire.push((id, p.into()));
+            }
+        }
+    }
+    assert!(hub.peers.values().all(|p| p.confirmed));
 }
 
 fn batch(to: SocketAddr, n: u8) -> Vec<(SocketAddr, Packet)> {

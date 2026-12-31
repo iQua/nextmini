@@ -87,6 +87,7 @@ impl Port {
         let received = &mut self.received;
         let deliver = |from, message| received.push((from, message));
         tokio::select! {
+            biased;
             result = self.socket.receive(&mut self.buffers, deliver) => if let Err(error) = result {
                 debug!(%error, "Failed to receive WireGuard messages");
             },
@@ -232,7 +233,11 @@ impl Owner {
                 self.update(update).await;
                 let _ = done.send(());
             }
+            // Every turn reads and sends, also if the other side has always work.
             for port in 0..self.ports.len() {
+                if self.ports[port].received.is_empty() {
+                    let _ = self.ports[port].ready().now_or_never();
+                }
                 let mut received = std::mem::take(&mut self.ports[port].received);
                 for (from, message) in received.drain(..) {
                     if let Err(reason) = self.accept((port, from), message) {
@@ -245,15 +250,12 @@ impl Owner {
                 let arrived = std::mem::take(&mut self.arrived);
                 self.processors.process_packets(arrived).await;
             }
-            for _ in 0..4 {
-                let Some((hop, packets)) = batch.take() else {
+            for _ in 0..5 {
+                let ready = eligible(&self.peers, &self.ports);
+                let next = || self.hops.recv(ready).now_or_never().flatten();
+                let Some((hop, packets)) = batch.take().or_else(next) else {
                     break;
                 };
-                self.transmit(hop, packets);
-                let ready = eligible(&self.peers, &self.ports);
-                batch = self.hops.recv(ready).now_or_never().flatten();
-            }
-            if let Some((hop, packets)) = batch {
                 self.transmit(hop, packets);
             }
             if self.next_tick <= Instant::now() {
@@ -288,8 +290,10 @@ impl Owner {
             } => (id, PublicKey::from(key), allowed, neighbour),
             Update::Routes(routes) => {
                 self.routes.install_routes(routes);
-                let routes = &self.routes;
-                self.peers.keep_waiting(|header| routes.installed(header));
+                // They were sent for the old next hops.
+                for peer in self.peers.peers.values_mut() {
+                    self.peers.expired += peer.waiting.drain(..).count();
+                }
                 return;
             }
         };

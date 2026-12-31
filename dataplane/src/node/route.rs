@@ -262,10 +262,6 @@ impl RoutingTable {
         Ok(Packet::lossless_flow_id(src, dst, header.label))
     }
 
-    pub(crate) fn installed(&self, header: Header) -> bool {
-        self.lookup(header).is_ok()
-    }
-
     /// Whether a sealed packet came along an installed path that ends at this node.
     pub(crate) fn ends_here(&self, header: Header) -> bool {
         self.lookup(header).is_ok_and(|path| {
