@@ -379,6 +379,8 @@ async fn serve(
         while let Some((req, mut reply)) = calls.recv().await {
             let interactive = matches!(&req, Action::Register(r) if state.operator.is_some()
                 && r.auth.is_none() && Tailnet::is_logout(r) == Some(false));
+            let joining =
+                matches!(&req, Action::Register(r) if Tailnet::is_logout(r) == Some(false));
             if registered
                 && interactive
                 && matches!(&req, Action::Register(r) if r.followup.as_deref().is_some_and(|s| !s.is_empty()))
@@ -409,7 +411,7 @@ async fn serve(
                     }
                 } => answer,
             };
-            if interactive && matches!(answer, Answer::Busy) {
+            if joining && matches!(answer, Answer::Busy) {
                 // Retry-After makes tailscale up exit on a transient registration failure.
                 let _ = reply.send(response(StatusCode::SERVICE_UNAVAILABLE, ""));
                 continue;

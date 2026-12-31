@@ -849,6 +849,38 @@ async fn four_blocked_logins_leave_room_for_renewal(pool: PgPool) -> Result<()> 
 }
 
 #[sqlx::test]
+async fn a_busy_controller_lets_tailscale_up_retry_a_join_key(pool: PgPool) -> Result<()> {
+    let endpoint = listen(&pool).await;
+    let key = store::create_key(&pool, KeyOptions::new("alice"))
+        .await?
+        .into_string();
+    let first = client(endpoint, 1).await;
+    let mut lock = pool.begin().await?;
+    sqlx::query("LOCK TABLE tailnet_nodes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let body = serde_json::to_vec(&request(1, &key))?;
+    let saving = send(&first, "/machine/register", body.clone());
+    tokio::pin!(saving);
+    tokio::select! {
+        result = wait_for_blocked_query(&mut lock) => result?,
+        _ = &mut saving => panic!("the registration did not reach PostgreSQL"),
+    }
+    // The blocked save keeps this machine busy for every other connection.
+    let second = client(endpoint, 1).await;
+    let busy = send(&second, "/machine/register", body).await;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!busy.headers().contains_key(RETRY_AFTER));
+    let logout = json!({"NodeKey":NodeKey([1;32]),"Expiry":"1970-01-01T00:00:00Z"});
+    let busy = send(&second, "/machine/register", serde_json::to_vec(&logout)?).await;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()[RETRY_AFTER], "1");
+    lock.rollback().await?;
+    assert_eq!(saving.await.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[sqlx::test]
 async fn approval_binds_both_keys_and_retries_without_another_node(pool: PgPool) -> Result<()> {
     let endpoint = listen_with_login(&pool, MAX_CONNECTIONS, Some("https://local/login/")).await;
     let (a, b) = tokio::join!(client(endpoint, 1), client(endpoint, 2));
