@@ -5,6 +5,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use super::Peer;
+use super::link;
 use super::wire::{Answer, Opening, Record};
 use crate::node::header::{CONTROL, TEST_HEADER};
 use crate::node::network::tcp_max;
@@ -18,16 +19,39 @@ fn quic_leaves_credit_for_all_stalled_streams_and_batched_updates() {
     let w = limits.stream_limits.max_data_bidi_remote.as_u64();
     let d = limits.max_data.as_u64();
     let count = limits.max_open_remote_bidirectional_streams.as_u64();
-    assert_eq!((w, count, d), (5 << 20, 576, 3240 << 20));
+    assert_eq!((w, count, d), (40 << 20, 576, u32::MAX.into()));
     assert!(count >= super::STREAMS + count / 10);
-    // Finished streams can still hold their entire window at the receiver.
-    assert!(d > count * (w + 1500) + d / 10);
-    for block in [1, 10, 128, 8500, 1 << 20, 4 << 20] {
-        let bytes = super::flight(block);
-        let records = bytes.div_ceil(u64::from(block));
-        assert!((u64::from(block)..=4 << 20).contains(&bytes));
-        let roster = 12 + 4 * super::MAX_RECEIVERS as u64;
-        assert!(66 + roster + bytes + records * 12 + w / 10 < w);
+    // Finished streams can still hold all they were sent. On a short path, that
+    // is at most the part of the window that belongs to 4 MiB in flight.
+    assert!(d > count * (link::window(link::FLIGHT) + 1500) + d / 10);
+    for budget in [link::FLIGHT, 20 << 20, 32 << 20] {
+        let w = link::window(budget);
+        for block in [1, 10, 128, 8500, 1 << 20, 4 << 20] {
+            let bytes = super::flight(block, budget);
+            let records = bytes.div_ceil(u64::from(block));
+            assert!((u64::from(block)..=budget).contains(&bytes));
+            let roster = 12 + 4 * super::MAX_RECEIVERS as u64;
+            assert!(66 + roster + bytes + records * 12 + w / 10 < w);
+        }
+    }
+}
+
+#[test]
+fn a_hop_may_have_4_mib_in_flight_per_10_ms_of_round_trip_up_to_32_mib() {
+    for (ms, mib) in [
+        (0, 4),
+        (1, 4),
+        (10, 4),
+        (20, 8),
+        (50, 20),
+        (80, 32),
+        (600, 32),
+    ] {
+        let budget = link::budget(std::time::Duration::from_millis(ms));
+        assert_eq!(budget, mib << 20, "{ms} ms");
+        let mut open = opening(64 << 20, 8192);
+        open.trees = 3;
+        assert_eq!(open.flight(budget), budget / 3);
     }
 }
 

@@ -4,7 +4,7 @@ use super::*;
 async fn a_false_here_or_a_failed_write_ends_only_its_own_hop_at_once() {
     let mut open = group_opening();
     open.trees = 37;
-    assert!(open.total > open.flight());
+    assert!(open.total > open.flight(link::FLIGHT));
     let opts = Options {
         quic: true,
         ..Default::default()

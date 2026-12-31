@@ -60,7 +60,10 @@ pub(crate) fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits
         .with_max_send_buffer_size(window)?
         .with_bidirectional_local_data_window(window.into())?
         .with_bidirectional_remote_data_window(window.into())?
-        .with_data_window(u64::from(window) * credit(credit(local.max(remote))))?
+        // s2n accepts no more than 4 GiB for a connection.
+        .with_data_window(
+            (u64::from(window) * credit(credit(local.max(remote)))).min(u32::MAX.into()),
+        )?
         // The first ping after a packet can restart the 30 s idle timer once.
         // Waiting the default 22.5 s to ping can hide a dead relay for 52.5 s.
         .with_max_keep_alive_period(Duration::from_secs(3))?
@@ -71,6 +74,7 @@ pub(crate) fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits
 pub struct FlowLink {
     connection: connection::Handle,
     home: Home,
+    round_trip: watch::Receiver<Duration>,
 }
 
 pub(crate) fn dial(
@@ -95,10 +99,12 @@ pub(crate) fn dial_with(
             Err(error) => return warn!(%address, %error, "Failed to start a flow socket"),
         };
         home.clone().spawn(async move {
+            let (measured, round_trip) = watch::channel(Duration::ZERO);
             let connect = async {
                 let addr = address.parse::<SocketAddr>()?;
                 let limits = limits(window, count, 0)?;
-                let client = quic::client(Some(home.clone()), limits, identity.as_deref())?;
+                let home = Some(home.clone());
+                let client = quic::measured_client(home, limits, identity.as_deref(), measured)?;
                 let mut conn = quic::dial(&client, addr, peer).await?;
                 conn.keep_alive(true)?;
                 StartResult::Ok(conn)
@@ -113,6 +119,7 @@ pub(crate) fn dial_with(
             let _ = publish.send(Some(FlowLink {
                 connection: conn.handle(),
                 home,
+                round_trip,
             }));
             // Only the client opens streams. Accept therefore wakes on connection loss.
             tokio::select! {
@@ -323,6 +330,11 @@ impl Flows {
 impl FlowLink {
     pub(crate) fn runtime(&self) -> tokio::runtime::Handle {
         self.home.runtime.clone()
+    }
+
+    /// The smallest one that the connection has measured so far.
+    pub(crate) fn round_trip(&self) -> Duration {
+        *self.round_trip.borrow()
     }
 
     pub(crate) async fn stream(&mut self) -> io::Result<BidirectionalStream> {

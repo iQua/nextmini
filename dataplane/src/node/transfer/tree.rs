@@ -105,7 +105,11 @@ impl Hop {
                     Record::write_many(&[names], &mut write).await?;
                     write.flush().await?;
                 }
-                let limit = if opts.quic { open.flight() } else { u64::MAX };
+                let limit = if opts.quic {
+                    open.flight(write.budget())
+                } else {
+                    u64::MAX
+                };
                 let owned = !open.striped() && open.block_size as usize >= PLAIN_BLOCK;
                 let mut read = 0;
                 let mut pacing = target.pacing.map(TokenBucket::new);

@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
 use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex, sink};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
@@ -1239,6 +1241,67 @@ async fn two_streams(quic: bool) -> (Link, mpsc::Receiver<link::Socket>, JoinHan
         }
     });
     (Link::Quic(dial), rx, task)
+}
+
+/// Passes one client's datagrams on, in order, after `delay` in each direction.
+async fn delayed(server: SocketAddr, delay: Duration) -> SocketAddr {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let (addr, out) = (socket.local_addr().unwrap(), socket.clone());
+    let (queue, mut due) = mpsc::unbounded_channel::<(Instant, SocketAddr, Vec<u8>)>();
+    tokio::spawn(async move {
+        while let Some((at, to, bytes)) = due.recv().await {
+            tokio::time::sleep_until(at).await;
+            let _ = out.send_to(&bytes, to).await;
+        }
+    });
+    tokio::spawn(async move {
+        let (mut client, mut buf) = (server, vec![0; 65536]);
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let to = if from == server { client } else { server };
+            if from != server {
+                client = from;
+            }
+            let _ = queue.send((Instant::now() + delay, to, buf[..n].to_vec()));
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_long_path_carries_more_than_4_mib_before_the_first_report() {
+    let ca = test_signer();
+    let mut server = quic::test_server(&test_identity(&ca, 2), None, transfer::limits().unwrap());
+    let path = delayed(server.local_addr().unwrap(), Duration::from_millis(25)).await;
+    let dial = flow_stream::dial_with(
+        path.to_string(),
+        transfer::WINDOW,
+        transfer::STREAMS,
+        2,
+        Some(test_identity(&ca, 1).into()),
+    );
+    let open = opening(6 << 20, 65536);
+    let opts = Options {
+        quic: true,
+        ..Default::default()
+    };
+    let sender = tokio::spawn(transfer::send(
+        open,
+        vec![(peer(2), Link::Quic(dial))],
+        opts,
+    ));
+    timeout(8 * SECOND, async {
+        let mut conn = server.accept().await.unwrap();
+        let mut stream = conn.accept_bidirectional_stream().await.unwrap().unwrap();
+        let got = Opening::read(&mut stream, SECOND).await.unwrap();
+        Answer::Ready(2).write(&mut stream).await.unwrap();
+        for block in 0..got.blocks() {
+            let record = Record::read(&mut stream, got).await.unwrap();
+            assert_eq!(record.block, block);
+        }
+    })
+    .await
+    .expect("the sender waited for a report");
+    sender.abort();
 }
 
 #[tokio::test]

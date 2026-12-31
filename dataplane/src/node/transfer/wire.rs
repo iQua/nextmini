@@ -91,8 +91,8 @@ impl Opening {
         self.block_size.div_ceil(self.k())
     }
 
-    pub fn flight(self) -> u64 {
-        super::flight(self.record_size()).min((4 << 20) / u64::from(self.trees))
+    pub fn flight(self, budget: u64) -> u64 {
+        super::flight(self.record_size(), budget).min(budget / u64::from(self.trees))
     }
 
     pub fn check(self) -> io::Result<()> {
