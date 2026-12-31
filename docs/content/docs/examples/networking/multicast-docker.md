@@ -61,9 +61,9 @@ cd examples/multicast-docker
 docker compose down --volumes
 ```
 
-Remove generated receiver payloads and metadata if you want a fully clean workspace:
+The tensor and the two received copies take 3 GB. Remove them and the metadata when you are done:
 
 ```bash
 cd examples/multicast-docker
-rm -f artifacts/receiver-*.bin artifacts/group-info.json artifacts/tensor-metadata.json artifacts/receiver-ready-*.json
+rm -f artifacts/*.pt artifacts/*.bin artifacts/*.json
 ```
