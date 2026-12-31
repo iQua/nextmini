@@ -18,7 +18,6 @@ use crate::node::network::framing::Drops;
 use crate::node::network::hello;
 use crate::node::network::quic::{QuicClient, QuicReader, QuicWriter};
 use crate::node::network::tcp::{TcpClient, TcpReader, TcpWriter};
-use crate::node::network::udp::{UdpClient, UdpReader, UdpStream, UdpWriter};
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
@@ -33,13 +32,11 @@ pub enum LinkPeer {
 pub enum NetworkStream {
     Tcp(TcpStream),
     Quic(BidirectionalStream),
-    Udp(UdpStream),
 }
 
 pub enum ProtocolWriter {
     Tcp(TcpWriter),
     Quic(QuicWriter),
-    Udp(UdpWriter),
 }
 
 impl ProtocolWriter {
@@ -48,7 +45,6 @@ impl ProtocolWriter {
         match self {
             ProtocolWriter::Tcp(writer) => writer.write_packets(packets).await,
             ProtocolWriter::Quic(writer) => writer.write_packets(packets).await,
-            ProtocolWriter::Udp(writer) => writer.write_packets(packets).await,
         }
     }
 }
@@ -189,11 +185,8 @@ impl NetworkInterfaceHandle {
         });
 
         if let Err(error) = self.writer.write_packets(packets).await {
-            // A failed stream write may have sent part of a frame. UDP errors
-            // only affect the current datagram and do not close the socket.
-            if !matches!(self.writer, ProtocolWriter::Udp(_)) {
-                self.reader.abort();
-            }
+            // A failed stream write may have sent part of a frame.
+            self.reader.abort();
             return Err(error);
         }
 
@@ -246,7 +239,6 @@ impl NetworkInterface {
         let stream = match config.protocol {
             Protocol::Tcp => NetworkStream::Tcp(TcpClient { config }.connect(peer, addr).await),
             Protocol::Quic => NetworkStream::Quic(QuicClient { config }.connect(peer, addr).await?),
-            Protocol::Udp => NetworkStream::Udp(UdpClient { config }.connect(peer, addr).await),
             Protocol::WireGuard => return Err(std::io::ErrorKind::Unsupported.into()),
         };
         Ok(self.init(stream, Some(peer)))
@@ -287,17 +279,6 @@ impl NetworkInterface {
                     QuicReader::new(reader, processors).run().await;
                 });
                 (ProtocolWriter::Quic(QuicWriter::new(writer)), task)
-            }
-            NetworkStream::Udp(udp_stream) => {
-                let mut udp_reader = UdpReader::new(udp_stream.receiver, self.processors.clone());
-                let udp_writer = UdpWriter::new(udp_stream.socket, udp_stream.remote_addr);
-
-                let task = tokio::spawn(async move {
-                    let _receive_task = udp_stream.receive_task;
-                    udp_reader.run().await;
-                });
-
-                (ProtocolWriter::Udp(udp_writer), task)
             }
         }
     }

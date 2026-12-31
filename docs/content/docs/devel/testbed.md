@@ -10,7 +10,7 @@ The kernel WireGuard case skips with a reason if the driver is unavailable.
 
 ```bash
 ./testbed/run e2e
-./testbed/run e2e -k 'udp and killed' -v
+./testbed/run e2e -k 'wireguard and killed' -v
 ./testbed/run e2e -k test_tailnet -v --durations=0
 ./testbed/run e2e -k test_results
 ```
@@ -32,7 +32,7 @@ can cause Cargo to reuse stale binaries.
 TESTBED_NAME=nextmini-testbed-second ./testbed/run e2e
 ```
 
-The Nextmini tests run TCP, UDP, QUIC and WireGuard links, the last also without encryption, and max mode between two nodes
+The Nextmini tests run TCP, QUIC and WireGuard links, the last also without encryption, and max mode between two nodes
 and across a three-node chain. Firewall rules prevent the chain endpoints from bypassing
 the middle node. The tests use real TUN interfaces, a private Postgres cluster
 and a controller. They check ping, UDP, single and parallel TCP checksums,
@@ -59,7 +59,7 @@ node reconnects, with one control connection per node.
 The split TCP tests send checksummed data through the SOCKS5 proxy in both
 directions across one and two hops. They cover half-closed and reset
 connections, a stalled reader, nodes that die and a controller that is down.
-The namespace tests run two hops with TCP, QUIC, UDP and WireGuard links, max mode and
+The namespace tests run two hops with TCP, QUIC and WireGuard links, max mode and
 split TCP, and a ping across a QUIC ring of 60 nodes.
 
 The suite also checks NAT mappings from two outside servers, traffic shaping,
@@ -145,7 +145,7 @@ the link between hosts. Compare encrypted paths separately from plaintext paths.
 | Adapter | Encrypted on the underlay | Tunnel MTU in bytes |
 | --- | --- | ---: |
 | `direct` | No | No tunnel, 1,500-byte link |
-| `nextmini-tcp`, `nextmini-udp` | No | 1,400 |
+| `nextmini-tcp` | No | 1,400 |
 | `nextmini-quic` | Yes, QUIC | 1,400 |
 | `nextmini-wireguard` | Yes, WireGuard | 1,280 |
 | `wireguard` | Yes, WireGuard | 1,420 |

@@ -63,11 +63,26 @@ git status --short
 
 `ps` prints only the header line, and `git status` prints nothing. The memory report stays, and the next run adds to it. Remove it with `rm examples/namespace/memory-report.txt`.
 
+## Start hundreds of nodes
+
+Before you start more than about 200 nodes, raise the kernel's limit for network neighbors. It is 1,024 by default, and this ring needs four entries for each node. The script doesn't change it.
+
+```bash
+sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=32768 \
+  net.ipv4.neigh.default.gc_thresh2=65536 net.ipv4.neigh.default.gc_thresh3=131072
+```
+
+The new limit holds until the next restart of the machine. [Namespace mode](/docs/namespace-mode#before-you-start-hundreds-of-nodes) explains how to check it, keep it or undo it, and lists the settings for large runs. Then clean up as above and start more nodes.
+
+```bash
+./examples/namespace/run.sh --n-nodes 400
+```
+
 ## Repeat it or change it
 
 Clean up before each run with another number of nodes. A new database starts without the nodes of the previous run. If you only restart the controller, it keeps them.
 
-Without `--n-nodes`, the script starts the 400 nodes set in `examples/namespace/config.toml`. It gives the same number to the controller and doesn't change the files. Before you start hundreds of nodes, read [Large runs](/docs/namespace-mode#large-runs). `--no-monitor` leaves out the memory report. `./examples/namespace/run.sh --help` lists all options.
+Without `--n-nodes`, the script starts the 400 nodes set in `examples/namespace/config.toml`, so [raise the limit](#start-hundreds-of-nodes) first. It gives the same number to the controller and doesn't change the files. `--no-monitor` leaves out the memory report. `./examples/namespace/run.sh --help` lists all options.
 
 To start the parts yourself, use two terminals. In terminal 1, start the controller and the database.
 

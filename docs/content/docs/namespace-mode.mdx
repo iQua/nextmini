@@ -190,7 +190,7 @@ The [end-to-end tests](/docs/devel/testbed) run each of these in namespace mode.
 
 | Feature | How to use it |
 | --- | --- |
-| TCP, QUIC, UDP and [WireGuard](/docs/config/transport#wireguard-links) links | Set [`protocol`](/docs/config/controller#protocol-settings) in the controller file. |
+| TCP, QUIC and [WireGuard](/docs/config/transport#wireguard-links) links | Set [`protocol`](/docs/config/controller#protocol-settings) in the controller file. |
 | Applications over TUN | On by default. Start the application in the namespace of a node, as with `ping` above. |
 | [Max mode](/docs/design/dataplane#max-mode) | Set `operating_mode = "max"` for the source nodes in the controller file, with TCP links. |
 | [Split TCP](/docs/design/dataplane#split-tcp) | Set `split_tcp = "proxy"` for a node in the controller file, with QUIC or WireGuard links. The SOCKS5 proxy listens on `127.0.0.1:8081` inside that node's namespace. |
@@ -275,34 +275,75 @@ sudo ./target/release/nextmini --config-path ~/ns/nodes.toml -- sh ~/ns/run.sh
 
 ## Large runs
 
-Each node needs a process, threads, sockets and memory. For hundreds of nodes, check the following first.
+### Before you start hundreds of nodes
+
+All namespaces share one kernel limit: the number of network neighbors that the machine remembers. It is 1,024 by default, and a ring needs four entries for each node, so 256 nodes fill it. After that, the kernel drops packets to new neighbors, and the nodes take much longer to connect.
+
+Before you start more than about 200 nodes, raise the limit on the Linux machine itself, not in a container. This needs `sudo`.
+
+```bash
+sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=32768 \
+  net.ipv4.neigh.default.gc_thresh2=65536 net.ipv4.neigh.default.gc_thresh3=131072
+```
+
+Check it. The last number is the limit.
+
+```bash
+sysctl net.ipv4.neigh.default.gc_thresh1 net.ipv4.neigh.default.gc_thresh2 net.ipv4.neigh.default.gc_thresh3
+```
+
+The command prints:
+
+```text
+net.ipv4.neigh.default.gc_thresh1 = 32768
+net.ipv4.neigh.default.gc_thresh2 = 65536
+net.ipv4.neigh.default.gc_thresh3 = 131072
+```
+
+The new limits hold until the next restart of the machine. They are enough for a ring of 10,000 nodes, which used 39,977 entries. Other topologies need more if their nodes have more neighbors.
+
+To keep the limits after a restart, write them to a file that the system reads when it starts.
+
+```bash
+sudo tee /etc/sysctl.d/90-nextmini.conf <<'EOF'
+net.ipv4.neigh.default.gc_thresh1 = 32768
+net.ipv4.neigh.default.gc_thresh2 = 65536
+net.ipv4.neigh.default.gc_thresh3 = 131072
+EOF
+```
+
+To go back to the usual defaults, remove that file if you made it, and set the old values.
+
+```bash
+sudo rm -f /etc/sysctl.d/90-nextmini.conf
+sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=128 \
+  net.ipv4.neigh.default.gc_thresh2=512 net.ipv4.neigh.default.gc_thresh3=1024
+```
+
+### Settings for large runs
+
+Each node needs a process, threads, sockets and memory. Check the following too.
 
 - **Packet processors.** Set `num_packet_processors = 1`. The default, `0`, starts one worker per CPU in every node.
 - **TUN.** Set `enable_local_interface = false` if no application needs it.
 - **Pauses.** With the defaults, each node adds at least 200 ms. Use `interval_between_spawn = 1` and `child_start_delay_ms = 0`, as above.
 - **Metrics.** Set `metrics_collection_interval = 3600` so that idle nodes wake up less often.
 - **Process and file limits.** Threads count as processes. The script of the ring example sets `ulimit -u 20000` and `ulimit -n 200000` for the nodes, and the account's hard limits must allow them. The controller needs one open file per node. In the ring example, its container may open 200,000. The script changes no kernel settings.
-- **Neighbor table.** All namespaces share the kernel's limit for ARP entries, `net.ipv4.neigh.default.gc_thresh3`, which is 1,024 by default. A ring uses four entries per node, so 256 nodes fill it. After that, the kernel drops packets to new neighbors. In the table below, 500 nodes took 165 s before the limits were raised and 33 s after. To raise them until the next restart of the machine, run the following on the host.
-
-  ```bash
-  sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=32768 \
-    net.ipv4.neigh.default.gc_thresh2=65536 net.ipv4.neigh.default.gc_thresh3=131072
-  ```
-
 - **More than 1,020 nodes.** The nodes are then on several bridges. Set `auto_enable_ip_forward = true`. On a machine with Docker, also set `auto_add_forward_rules = true`.
 - **Routes.** With `[routing]`, the controller stores a path for every pair of nodes. For thousands of nodes, configure only the [routes](/docs/config/controller#custom-routes) that you need.
 - **Address range.** Each block of 1,024 addresses holds 1,020 nodes. 10,000 nodes use `172.16.8.0` to `172.16.47.255`. Set `bridge_ip` if your machine uses these addresses.
 
 ### Measured startup time and memory
 
-The [Nextmini paper](https://iqua.ece.toronto.edu/papers/nextmini.pdf) (Figure 8, page 8) reports runs with up to 10,000 nodes on a server with two 64-core AMD EPYC 9554 processors.
+These runs started a ring over TCP links on a workstation with a 24-core AMD Threadripper PRO 5965WX and 256 GB of memory. They used the settings and the kernel limit above. The nodes sent no traffic. The time runs from the start command until all links were up. The memory is what the whole machine used more than before the start.
 
-| Nodes | Startup time | Memory |
-| ---: | ---: | --- |
-| 1,000 | 166 s | 4.2 to 4.7 MB per node |
-| 10,000 | 3,332 s | 4.2 to 4.7 MB per node, less than 45 GB in total |
+| Nodes | Runs | Startup time | Memory | Per node |
+| ---: | ---: | ---: | ---: | ---: |
+| 200 | 1 | 7 s | 0.4 GB | 1.8 MB |
+| 1,000 | 3 | 39 s | 2.5 GB | 2.5 MB |
+| 10,000 | 2 | 508 s | 28 GB | 2.8 MB |
 
-Both figures grow about linearly with the number of nodes. These runs used an earlier version, so measure your own machine.
+The numbers for 1,000 nodes are the median of three runs (38.6 to 40.1 s), those for 10,000 the mean of two (507.1 and 508.4 s). From 1,000 to 10,000 nodes, the start took 13 times as long, with about the same memory for each node. The [Nextmini paper](https://iqua.ece.toronto.edu/papers/nextmini.pdf) (Figure 8, page 8) has other numbers, from an earlier version on another server.
 
 Earlier runs of the [ring example](/docs/examples/networking/namespace) on a test machine give more detail for up to 800 nodes. The time runs from the first registered node to the last. The memory is that of the whole machine, before and after the nodes joined. The controller and PostgreSQL took about 0.8 GB of it.
 
@@ -360,7 +401,6 @@ Runs with more than 1,020 nodes also have `-br1` and so on. If forwarding was of
 | `Namespace node 3 exited on signal SIGKILL` | One node is gone. The others go on without it, and the supervisor doesn't restart it. The kernel sends this signal when memory runs out. The message appears only once all nodes have started. |
 | `All namespace nodes exited` | No node is left. The launcher cleans up and returns an error. |
 | `A namespace program failed` | At least one of [your programs](#run-your-own-program) returned an error. |
-| `Failed to add address` with `No such device` | The node started before its interface arrived. It tries again, so a few of these lines are harmless. |
 | `Timed out waiting for namespace handshake` or `failed to establish carrier` | A node didn't set up its interface in time. The run stops. On a busy machine, raise `handshake_timeout_ms` or `carrier_max_wait_ms`. |
 | `Cannot run ip` or `Cannot run iptables` with `No such file or directory` | `auto_add_forward_rules` and `auto_add_nat` need this command. Install it. |
 | `No default IPv4 interface for NAT` | `auto_add_nat` needs a default IPv4 route. |
@@ -402,7 +442,7 @@ docker exec ns-nodes sh -c \
   'nsenter -t "$(pgrep -x nextmini | sed -n 3p)" -n ping -c 3 10.0.0.5'
 ```
 
-The limit of the [neighbor table](#large-runs) can't be changed inside these containers, so stay below about 250 nodes.
+The limit of the [neighbor table](#before-you-start-hundreds-of-nodes) can't be changed inside these containers, so stay below about 250 nodes.
 
 Press Ctrl+C in the terminal of the nodes to stop them. Then remove the other two containers and the database.
 

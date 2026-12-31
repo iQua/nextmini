@@ -118,7 +118,7 @@ def net():
         yield Namespaces(lab)
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic", "udp", "max", "split", "split-wireguard", "wireguard"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "max", "split", "split-wireguard", "wireguard"])
 def test_two_hops_across_controller_restart(net, mode):
     net.tun(mode)
     for restart in (False, True):

@@ -15,7 +15,7 @@ const PREFIX: usize = FRAME_LEN_BYTES + Header::LEN;
 const REUSE_HEADER: u32 = 1 << 31;
 
 /// A run with fewer packets is copied. A slice keeps a whole receive buffer of 64 KiB alive, which
-/// is as much as the buffers of seven packets that arrive over TCP or UDP.
+/// is as much as the buffers of seven packets that arrive over TCP.
 const MIN_SHARED_PACKETS: usize = 7;
 
 #[derive(Clone, Debug, Default)]
@@ -105,7 +105,7 @@ impl RecordReader {
     }
 }
 
-pub(super) fn accept_payload(header: Header, inner: &[u8], tcp: bool, drops: &mut Drops) -> bool {
+fn accept_payload(header: Header, inner: &[u8], tcp: bool, drops: &mut Drops) -> bool {
     let probe = tcp
         && header.kind == CONTROL
         && header.path == 0

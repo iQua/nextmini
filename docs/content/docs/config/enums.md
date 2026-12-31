@@ -10,7 +10,6 @@ Transport protocol for inter-node communication.
 | Value | Description |
 |-------|-------------|
 | `tcp` | TCP transport (default). |
-| `udp` | UDP transport. |
 | `wireguard` | [WireGuard](/docs/config/transport#wireguard-links) transport, encrypted unless `wireguard_encryption = false`. |
 | `quic` | QUIC transport with configurable congestion control. |
 

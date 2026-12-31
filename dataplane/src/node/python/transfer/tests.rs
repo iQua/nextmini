@@ -20,7 +20,7 @@ fn capture(expected: Option<u64>) -> (Capture, mpsc::Receiver<(Bytes, Duration, 
 }
 
 #[test]
-fn udp_and_wireguard_without_a_transfer_port_refuse_every_mode() {
+fn wireguard_without_a_transfer_port_refuses_every_mode() {
     let mut cfg = LocalConfig::default();
     for mode in [
         LosslessRuntimeSessionMode::Plain,
@@ -28,10 +28,8 @@ fn udp_and_wireguard_without_a_transfer_port_refuse_every_mode() {
         LosslessRuntimeSessionMode::Cloudcast,
     ] {
         cfg.lossless_runtime_config.session_mode = mode;
-        for (protocol, name) in [(Protocol::Udp, "UDP"), (Protocol::WireGuard, "WireGuard")] {
-            cfg.protocol = protocol;
-            assert!(cfg.check_transfers().unwrap_err().contains(name));
-        }
+        cfg.protocol = Protocol::WireGuard;
+        assert!(cfg.check_transfers().unwrap_err().contains("WireGuard"));
         cfg.transfer_port = 8082;
         cfg.check_transfers().unwrap();
         cfg.transfer_port = 0;

@@ -11,7 +11,6 @@ TUNNELS = {
     "wireguard": ("yes", "wg0"),
     "tailscale": ("yes", "tailscale0"),
     "nextmini-tcp": ("no", "nm0"),
-    "nextmini-udp": ("no", "nm0"),
     "nextmini-quic": ("yes", "nm0"),
     "nextmini-wireguard": ("yes", "nm0"),
 }

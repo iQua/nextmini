@@ -281,7 +281,6 @@ pub struct Metric {
 pub enum Protocol {
     #[default]
     Tcp,
-    Udp,
     Quic,
     #[value(name = "wireguard")]
     WireGuard,
@@ -722,6 +721,15 @@ mod tests {
             assert_eq!(bytes[0], 0x9b + extra);
             let decoded: ControllerToDataplane = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(decoded, startup);
+        }
+    }
+
+    #[test]
+    fn link_protocols_travel_as_their_names() {
+        use super::Protocol::{Quic, Tcp, WireGuard};
+        for (protocol, name) in [(Tcp, "tcp"), (Quic, "quic"), (WireGuard, "wireguard")] {
+            let bytes = rmp_serde::to_vec(&protocol).unwrap();
+            assert_eq!(bytes, rmp_serde::to_vec(name).unwrap());
         }
     }
 
