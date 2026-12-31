@@ -214,12 +214,15 @@ to the entry is always encrypted WireGuard. Clients dial this UDP port of the en
 - Relays between the nodes can also read the clients' packets, except on encrypted
   WireGuard links.
 - With TCP links or `wireguard_encryption = false`, anyone on the way between two nodes
-  can read the clients' packets, and anyone who can reach the ports of the nodes can
-  send packets to the clients in the name of a node.
+  can read the clients' packets.
+- With TCP links, anyone who can reach the port of a node can take the place of another
+  node. They can then read the clients' packets and send packets in the name of nodes
+  and clients. With `wireguard_encryption = false`, someone who forges the address of a
+  node can send such packets. Use these links only in a network that you trust.
 - A node's [split TCP](/docs/extend/node#split-tcp) proxy reaches the nodes, but not the clients.
 - The entry cannot have `operating_mode = "max"`, and the controller refuses that. Other
-  nodes can. They then use a TCP connection for each connection of a client, and close
-  it [after some silence](/docs/extend/node#max-mode).
+  nodes can. They then use a TCP connection for each connection of a client, without a
+  limit on their number, and close it [after some silence](/docs/extend/node#max-mode).
 - `entry_port` works only together with `entry`. Otherwise the controller refuses it.
 - In [namespace mode](/docs/run/namespace-mode), a client on the same machine reaches
   the entry. Clients on other machines cannot reach it yet, because its address exists
