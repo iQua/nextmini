@@ -37,7 +37,7 @@ cargo deny --locked check advisories licenses sources
 
 The default suite runs without PostgreSQL. For every pull request that changes code, CI runs these checks. It runs the suite on macOS, and on Ubuntu with the database tests. A weekly run finds new advisories.
 
-Every night, CI runs the [end-to-end tests](/docs/devel/testbed) in network namespaces. CI doesn't build the Docker images, so run the [first example](/docs/examples/local/simple) after you change a `Dockerfile`. Run the end-to-end tests yourself before you change links, transfers or the controller. A maintainer can also start them for a branch with `gh workflow run e2e.yml --ref <branch>`.
+CI doesn't run the [end-to-end tests](/docs/devel/testbed). Run them with `./testbed/run e2e` before you open a pull request that changes code. CI doesn't build the Docker images either, so run the [first example](/docs/examples/local/simple) after you change a `Dockerfile`.
 
 ### Include PostgreSQL tests
 

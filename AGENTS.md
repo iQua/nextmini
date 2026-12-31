@@ -13,7 +13,7 @@
 
 - Use Rust 1.100 or newer and CPython 3.13. See `docs/content/docs/devel/index.md` for setup.
 - Use `cargo check --locked -p nextmini` while iterating and `cargo build --locked --workspace` for all five crates.
-- Before pushing, run `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --locked --workspace` and `cargo deny --locked check advisories licenses sources`.
+- Before pushing, run `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --locked --workspace` and `cargo deny --locked check advisories licenses sources`. Before a pull request that changes code, also run `./testbed/run e2e`, because CI doesn't run the end-to-end tests.
 - On macOS, use `utils/linux-dev.sh` in place of `cargo` to check Linux code in a privileged Docker container. For example, run `utils/linux-dev.sh nextest run --locked -p nextmini`.
 - The development database helper is `./utils/start-database.sh`. The controller reads `[db]` from `config.toml` and keeps its tables by default. Use a disposable database.
 - Start the controller with `RUST_LOG=info cargo run --locked -p controller`. The dataplane package is `nextmini`. Run it in Linux for TUN or network namespaces.
