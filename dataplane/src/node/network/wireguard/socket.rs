@@ -214,12 +214,18 @@ mod linux {
             h.msg_iov = &raw mut batch.vectors[i];
             h.msg_iovlen = 1;
             h.msg_namelen = size_of::<sockaddr_in6>() as _;
-            h.msg_controllen = cmsg::MAX_LEN;
+            h.msg_controllen = cmsg::MAX_LEN as _;
         }
         let ptr = batch.messages.as_mut_ptr();
         // SAFETY: all slots point to distinct, live buffers with MAX writable bytes.
         let n = Errno::result(unsafe {
-            recvmmsg(s.as_raw_fd(), ptr, SLOTS as _, MSG_DONTWAIT, null_mut())
+            recvmmsg(
+                s.as_raw_fd(),
+                ptr,
+                SLOTS as _,
+                MSG_DONTWAIT as _,
+                null_mut(),
+            )
         })? as usize;
         for (m, buf) in batch.messages[..n].iter().zip(buffers) {
             if m.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
@@ -255,6 +261,7 @@ mod linux {
         }
         // Borrow the vectors once so later slots cannot invalidate earlier pointers.
         let vectors = h.vectors[..packets.len()].as_mut_ptr();
+        let mut counts = [0; SLOTS];
         let (mut pos, mut slots) = (0, 0);
         while pos < packets.len() && slots < SLOTS {
             let (to, first) = &packets[pos];
@@ -271,18 +278,20 @@ mod linux {
             };
             let msg = &mut h.messages[slots].msg_hdr;
             msg.msg_iov = vectors.wrapping_add(pos);
-            msg.msg_iovlen = count;
+            msg.msg_iovlen = count as _;
             msg.set_remote_address(&(*to).into());
             if count > 1 {
                 msg.set_segment_size(size);
             }
+            counts[slots] = count;
             slots += 1;
             pos += count;
         }
         let ptr = h.messages.as_mut_ptr();
         // SAFETY: the kernel reads only live packet slices and writes the sent lengths.
-        let n = Errno::result(unsafe { sendmmsg(s.as_raw_fd(), ptr, slots as _, MSG_DONTWAIT) })?
-            as usize;
-        Ok(h.messages[..n].iter().map(|m| m.msg_hdr.msg_iovlen).sum())
+        let n =
+            Errno::result(unsafe { sendmmsg(s.as_raw_fd(), ptr, slots as _, MSG_DONTWAIT as _) })?
+                as usize;
+        Ok(counts[..n].iter().sum())
     }
 }
