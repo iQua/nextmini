@@ -143,7 +143,16 @@ The node that creates a group is its only source. The controller refuses route c
 | `set_group_routes`, `set_group_routes_multi` | `wait_for_group_routes` for the same group |
 | `leave_group` | No wait. The node logs a warning, as it does for every refusal. |
 
-`group_is_ready` returns or raises once for each `create_group`, in the order of the calls. Repeating a join or a route call for a group discards the refusals of earlier ones that have already arrived. The controller sends refusals only to nodes that can read them. For an older node they stay in the controller log.
+`wait_for_group_routes` also returns for routes that arrived before the call, for example when another member joined. To wait for the answer to your own call, take the earlier ones first:
+
+```python
+while dp.wait_for_group_routes(group_id, source_node_id, timeout_ms=0):
+    pass
+dp.set_group_routes(group_id, edges)
+installed = dp.wait_for_group_routes(group_id, source_node_id, timeout_ms=30_000)
+```
+
+`group_is_ready` returns or raises once for each `create_group`, in the order of the calls. A wait that reaches its limit does not take back the call, so the late answer goes to the next `group_is_ready`. Repeating a join or a route call for a group discards the refusals of earlier ones that have already arrived. The controller sends refusals only to nodes that can read them. For an older node they stay in the controller log.
 
 `wait_for_topology_ready(timeout_ms=None)` gates control-plane readiness before traffic start.
 
