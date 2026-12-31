@@ -1412,7 +1412,6 @@ mod tests {
             routes,
         };
 
-        let base_route_nonce = processors.sync_snapshot_for_test().0;
         receiver
             .process_control_msg(ControllerToDataplane::InstallRoutes {
                 routes: vec![RoutingTableEntry {
@@ -1424,15 +1423,10 @@ mod tests {
                 }],
             })
             .await;
-        let (installed_nonce, installed_ack_count, worker_count) =
-            processors.sync_snapshot_for_test();
+        // A message leaves the broadcast channel once every worker has taken it.
         assert!(
-            installed_nonce > base_route_nonce,
-            "base topology readiness must include a worker route-ACK barrier"
-        );
-        assert_eq!(
-            installed_ack_count, worker_count,
-            "base routes were marked installed before every worker acknowledged them"
+            processors.broadcast_sender().is_empty(),
+            "base routes were marked installed before every worker had them"
         );
         for message in [
             ControllerToDataplane::InstallGroupDirectory {
@@ -1460,23 +1454,19 @@ mod tests {
             processors.process_packet(parked.clone()).await;
         }
 
-        let baseline_nonce = processors.sync_snapshot_for_test().0;
         let message = update(routes);
         let update_task = tokio::spawn(async move {
             receiver.process_control_msg(message).await;
             receiver
         });
         timeout(Duration::from_secs(2), async {
-            loop {
-                let (nonce, ack_count, worker_count) = processors.sync_snapshot_for_test();
-                if nonce > baseline_nonce && ack_count + 1 == worker_count {
-                    break;
-                }
+            // The routes are the same as before. Only the request to confirm waits for the worker.
+            while processors.broadcast_sender().is_empty() {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("route update should reach a real N-1/N worker barrier");
+        .expect("the route update did not reach the workers");
         sleep(Duration::from_millis(100)).await;
         assert!(
             !update_task.is_finished(),
@@ -1491,10 +1481,9 @@ mod tests {
             .await
             .expect("route update should finish after the parked worker resumes")
             .expect("route update task should not panic");
-        let (_, ack_count, worker_count) = processors.sync_snapshot_for_test();
-        assert_eq!(
-            ack_count, worker_count,
-            "route update returned before the last ACK"
+        assert!(
+            processors.broadcast_sender().is_empty(),
+            "the route update returned before the last worker had it"
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

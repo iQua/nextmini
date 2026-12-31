@@ -8,12 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ahash::AHashMap;
-use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::SendError;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant, timeout};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use nextmini_messages::{
     GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, OperatingMode, RoutingTableEntry,
@@ -41,35 +40,6 @@ use crate::node::{FlowId, FlowIdExt, NodeId};
 
 const PROCESSOR_CONTROL_BROADCAST_CAPACITY: usize = 1024;
 const FANOUT_STATS_LOG_MASK: u64 = (1 << 12) - 1;
-
-#[derive(Debug)]
-struct SyncTracker {
-    current_nonce: AtomicU64,
-    ack_count: AtomicUsize,
-    notify: Notify,
-}
-
-impl SyncTracker {
-    fn new() -> Self {
-        Self {
-            current_nonce: AtomicU64::new(0),
-            ack_count: AtomicUsize::new(0),
-            notify: Notify::new(),
-        }
-    }
-
-    fn begin(&self, nonce: u64) {
-        self.ack_count.store(0, Ordering::Release);
-        self.current_nonce.store(nonce, Ordering::Release);
-    }
-
-    fn note_ack(&self, nonce: u64) {
-        if self.current_nonce.load(Ordering::Acquire) == nonce {
-            self.ack_count.fetch_add(1, Ordering::AcqRel);
-            self.notify.notify_waiters();
-        }
-    }
-}
 
 // Message types for the processor actor.
 #[derive(Debug)]
@@ -118,7 +88,8 @@ pub enum ProcessorMessage {
     SetFlowStatsReporter(Box<FlowStatsReporterHandle>),
     #[cfg(feature = "python-extension")]
     ConnectPythonInterface(PythonInterfaceHandle),
-    Sync(u64),
+    /// Every worker confirms on the channel of the caller that it has handled what came before.
+    Sync(mpsc::UnboundedSender<()>),
 }
 
 #[derive(Clone, Debug)]
@@ -158,8 +129,6 @@ impl ProcessorHandle {
             drops: Drops::default(),
             connector_packet_sender,
             connector_message_sender,
-            sync_tracker: Arc::new(SyncTracker::new()),
-            next_sync_nonce: Arc::new(AtomicU64::new(1)),
         };
 
         (ProcessorHandle::Sequential(handle), packet_receiver)
@@ -344,27 +313,26 @@ impl ProcessorHandle {
         }
     }
 
+    /// Waits until every worker has handled the messages sent before this call.
     pub async fn sync_workers(&self) {
-        match self {
-            ProcessorHandle::Sequential(handle) => handle.sync_workers().await,
-            ProcessorHandle::Concurrent(handle) => handle.sync_workers().await,
+        let (done, mut confirmed) = mpsc::unbounded_channel();
+        let workers = self.config().num_packet_processors;
+        let _ = self.broadcast_sender().send(ProcessorMessage::Sync(done));
+        let mut waiting = workers;
+        while waiting > 0 {
+            match timeout(Duration::from_millis(200), confirmed.recv()).await {
+                Ok(Some(())) => waiting -= 1,
+                Ok(None) => {
+                    error!(
+                        waiting,
+                        workers, "Processor workers ended before they confirmed"
+                    );
+                    return;
+                }
+                Err(_) => warn!(waiting, workers, "Still waiting for processor workers"),
+            }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sync_snapshot_for_test(&self) -> (u64, usize, usize) {
-        match self {
-            ProcessorHandle::Sequential(handle) => (
-                handle.sync_tracker.current_nonce.load(Ordering::Acquire),
-                handle.sync_tracker.ack_count.load(Ordering::Acquire),
-                handle.packet_senders.len(),
-            ),
-            ProcessorHandle::Concurrent(handle) => (
-                handle.sync_tracker.current_nonce.load(Ordering::Acquire),
-                handle.sync_tracker.ack_count.load(Ordering::Acquire),
-                handle.worker_count,
-            ),
-        }
+        debug!(workers, "Synchronized the processor workers");
     }
 
     /// The link and the transfers to a neighbor have separate buckets. The rate also holds for a
@@ -601,8 +569,6 @@ pub struct SequentialProcHandle {
     packet_senders: Vec<mpsc::Sender<ProcessorPacket>>,
     connector_packet_sender: mpsc::Sender<ProcessorPacket>,
     connector_message_sender: mpsc::Sender<ConnectorMessage>,
-    sync_tracker: Arc<SyncTracker>,
-    next_sync_nonce: Arc<AtomicU64>,
 }
 
 impl SequentialProcHandle {
@@ -613,16 +579,6 @@ impl SequentialProcHandle {
                 .max(PROCESSOR_CONTROL_BROADCAST_CAPACITY),
         );
         let mut packet_senders = Vec::with_capacity(config.num_packet_processors);
-        let (sync_ack_sender, mut sync_ack_receiver) = mpsc::unbounded_channel();
-        let sync_tracker = Arc::new(SyncTracker::new());
-        let next_sync_nonce = Arc::new(AtomicU64::new(1));
-        let sync_tracker_task = sync_tracker.clone();
-        tokio::spawn(async move {
-            while let Some(nonce) = sync_ack_receiver.recv().await {
-                sync_tracker_task.note_ack(nonce);
-            }
-        });
-
         let homes = home::channel(&config);
         for _ in 0..config.num_packet_processors {
             // creates an mpsc channel for each processor
@@ -632,7 +588,6 @@ impl SequentialProcHandle {
             let proc = Processor::new(
                 PacketReceiver::Sequential(packet_receiver),
                 broadcast_sender.subscribe(),
-                sync_ack_sender.clone(),
                 config.clone(),
             );
 
@@ -667,46 +622,7 @@ impl SequentialProcHandle {
             packet_senders,
             connector_packet_sender,
             connector_message_sender,
-            sync_tracker,
-            next_sync_nonce,
         }
-    }
-
-    async fn sync_workers(&self) {
-        let worker_count = self.packet_senders.len();
-        if worker_count == 0 {
-            return;
-        }
-
-        let nonce = self.next_sync_nonce.fetch_add(1, Ordering::Relaxed);
-        info!(
-            nonce,
-            worker_count, "Starting sequential processor worker sync"
-        );
-        self.sync_tracker.begin(nonce);
-        if let Err(e) = self.broadcast_sender.send(ProcessorMessage::Sync(nonce)) {
-            error!("Error sending the Sync message to the processors: {}", e);
-            return;
-        }
-
-        while self.sync_tracker.ack_count.load(Ordering::Acquire) < worker_count {
-            let notified = self.sync_tracker.notify.notified();
-            if self.sync_tracker.ack_count.load(Ordering::Acquire) >= worker_count {
-                break;
-            }
-            if timeout(Duration::from_millis(200), notified).await.is_err() {
-                warn!(
-                    nonce,
-                    ack_count = self.sync_tracker.ack_count.load(Ordering::Acquire),
-                    worker_count,
-                    "Still waiting for sequential processor worker sync acknowledgements"
-                );
-            }
-        }
-        info!(
-            nonce,
-            worker_count, "Finished sequential processor worker sync"
-        );
     }
 
     pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
@@ -807,9 +723,6 @@ pub struct ConcurrentProcHandle {
     packet_sender: flume::Sender<ProcessorPacket>,
     connector_packet_sender: mpsc::Sender<ProcessorPacket>,
     connector_message_sender: mpsc::Sender<ConnectorMessage>,
-    worker_count: usize,
-    sync_tracker: Arc<SyncTracker>,
-    next_sync_nonce: Arc<AtomicU64>,
 }
 
 impl ConcurrentProcHandle {
@@ -819,24 +732,12 @@ impl ConcurrentProcHandle {
                 .channel_capacity
                 .max(PROCESSOR_CONTROL_BROADCAST_CAPACITY),
         );
-        let worker_count = config.num_packet_processors;
         let (packet_sender, packet_receiver) = flume::bounded(config.channel_capacity);
-        let (sync_ack_sender, mut sync_ack_receiver) = mpsc::unbounded_channel();
-        let sync_tracker = Arc::new(SyncTracker::new());
-        let next_sync_nonce = Arc::new(AtomicU64::new(1));
-        let sync_tracker_task = sync_tracker.clone();
-        tokio::spawn(async move {
-            while let Some(nonce) = sync_ack_receiver.recv().await {
-                sync_tracker_task.note_ack(nonce);
-            }
-        });
-
         let homes = home::channel(&config);
         for _ in 0..config.num_packet_processors {
             let proc = Processor::new(
                 PacketReceiver::Concurrent(packet_receiver.clone()),
                 broadcast_sender.subscribe(),
-                sync_ack_sender.clone(),
                 config.clone(),
             );
 
@@ -867,48 +768,7 @@ impl ConcurrentProcHandle {
             packet_sender,
             connector_packet_sender,
             connector_message_sender,
-            worker_count,
-            sync_tracker,
-            next_sync_nonce,
         }
-    }
-
-    async fn sync_workers(&self) {
-        if self.worker_count == 0 {
-            return;
-        }
-
-        let nonce = self.next_sync_nonce.fetch_add(1, Ordering::Relaxed);
-        info!(
-            nonce,
-            worker_count = self.worker_count,
-            "Starting concurrent processor worker sync"
-        );
-        self.sync_tracker.begin(nonce);
-        if let Err(e) = self.broadcast_sender.send(ProcessorMessage::Sync(nonce)) {
-            error!("Error sending the Sync message to the processors: {}", e);
-            return;
-        }
-
-        while self.sync_tracker.ack_count.load(Ordering::Acquire) < self.worker_count {
-            let notified = self.sync_tracker.notify.notified();
-            if self.sync_tracker.ack_count.load(Ordering::Acquire) >= self.worker_count {
-                break;
-            }
-            if timeout(Duration::from_millis(200), notified).await.is_err() {
-                warn!(
-                    nonce,
-                    ack_count = self.sync_tracker.ack_count.load(Ordering::Acquire),
-                    worker_count = self.worker_count,
-                    "Still waiting for concurrent processor worker sync acknowledgements"
-                );
-            }
-        }
-        info!(
-            nonce,
-            worker_count = self.worker_count,
-            "Finished concurrent processor worker sync"
-        );
     }
 
     pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
@@ -1182,14 +1042,12 @@ struct Processor {
     // optional in-process Python delivery path
     #[cfg(feature = "python-extension")]
     python_interface: Option<PythonInterfaceHandle>,
-    sync_ack_sender: mpsc::UnboundedSender<u64>,
 }
 
 impl Processor {
     pub fn new(
         packet_receiver: PacketReceiver,
         broadcast_receiver: broadcast::Receiver<ProcessorMessage>,
-        sync_ack_sender: mpsc::UnboundedSender<u64>,
         config: LocalConfig,
     ) -> Self {
         Self {
@@ -1207,7 +1065,6 @@ impl Processor {
             config,
             #[cfg(feature = "python-extension")]
             python_interface: None,
-            sync_ack_sender,
         }
     }
 
@@ -1353,8 +1210,8 @@ impl Processor {
             ProcessorMessage::ConnectPythonInterface(interface) => {
                 self.python_interface = Some(interface);
             }
-            ProcessorMessage::Sync(nonce) => {
-                let _ = self.sync_ack_sender.send(nonce);
+            ProcessorMessage::Sync(done) => {
+                let _ = done.send(());
             }
         }
     }
@@ -1615,8 +1472,6 @@ mod tests {
             packet_senders,
             connector_packet_sender,
             connector_message_sender,
-            sync_tracker: Arc::new(SyncTracker::new()),
-            next_sync_nonce: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -1760,6 +1615,34 @@ mod tests {
         assert_eq!(last_rate(&mut late), None);
     }
 
+    #[tokio::test]
+    async fn synchronizing_waits_for_every_worker_and_ends_when_one_is_gone() {
+        let (processors, _packets) = ProcessorHandle::new_sequential_stub_for_test(LocalConfig {
+            num_packet_processors: 2,
+            ..base_config(OperatingMode::Normal)
+        });
+        let mut workers = [(); 2].map(|()| processors.broadcast_sender().subscribe());
+        let confirm = async |worker: &mut broadcast::Receiver<_>| {
+            let Ok(ProcessorMessage::Sync(done)) = worker.recv().await else {
+                panic!("expected a request to confirm");
+            };
+            let _ = done.send(());
+        };
+        {
+            let mut sync = std::pin::pin!(processors.sync_workers());
+            assert!(futures_util::poll!(&mut sync).is_pending());
+            confirm(&mut workers[0]).await;
+            assert!(futures_util::poll!(&mut sync).is_pending());
+            confirm(&mut workers[1]).await;
+            timeout(Duration::from_secs(1), sync).await.unwrap();
+        }
+        let mut sync = std::pin::pin!(processors.sync_workers());
+        assert!(futures_util::poll!(&mut sync).is_pending());
+        confirm(&mut workers[0]).await;
+        drop(workers);
+        timeout(Duration::from_secs(1), sync).await.unwrap();
+    }
+
     async fn multicast_processor(
         mut config: LocalConfig,
         group_ip: Ipv4Addr,
@@ -1773,11 +1656,9 @@ mod tests {
         config.local_netmask = Ipv4Addr::new(255, 255, 255, 0);
         let (_packet_sender, packet_receiver) = mpsc::channel(1);
         let (_broadcast_sender, broadcast_receiver) = broadcast::channel(8);
-        let (sync_ack_sender, _sync_ack_receiver) = mpsc::unbounded_channel();
         let mut processor = Processor::new(
             PacketReceiver::Sequential(packet_receiver),
             broadcast_receiver,
-            sync_ack_sender,
             config,
         );
 
@@ -1812,7 +1693,6 @@ mod tests {
         let mut lane = Processor::new(
             PacketReceiver::Sequential(rx),
             updates,
-            mpsc::unbounded_channel().0,
             LocalConfig::default(),
         );
         let mut running = std::pin::pin!(lane.run(std::future::pending()));
@@ -2042,11 +1922,9 @@ mod tests {
         let next_hop = 3;
         let (_packet_sender, packet_receiver) = mpsc::channel(1);
         let (broadcast_sender, broadcast_receiver) = broadcast::channel(8);
-        let (sync_ack_sender, _sync_ack_receiver) = mpsc::unbounded_channel();
         let mut processor = Processor::new(
             PacketReceiver::Sequential(packet_receiver),
             broadcast_receiver,
-            sync_ack_sender,
             config.clone(),
         );
         let (processor_sender, _processor_receiver) = mpsc::channel(1);
@@ -2239,11 +2117,9 @@ mod tests {
         let config = base_config(OperatingMode::Normal);
         let (_packet_sender, packet_receiver) = mpsc::channel(1);
         let (_broadcast_sender, broadcast_receiver) = broadcast::channel(1);
-        let (sync_ack_sender, _sync_ack_receiver) = mpsc::unbounded_channel();
         let mut processor = Processor::new(
             PacketReceiver::Sequential(packet_receiver),
             broadcast_receiver,
-            sync_ack_sender,
             config,
         );
 
@@ -2295,9 +2171,6 @@ mod tests {
             packet_sender,
             connector_packet_sender,
             connector_message_sender,
-            worker_count: 1,
-            sync_tracker: Arc::new(SyncTracker::new()),
-            next_sync_nonce: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -2503,7 +2376,6 @@ mod tests {
         let mut worker = Processor::new(
             PacketReceiver::Sequential(mpsc::channel(1).1),
             broadcast::channel(1).1,
-            mpsc::unbounded_channel().0,
             config,
         );
         worker.routing_table.install_routes(routes);
