@@ -1,6 +1,6 @@
 """Exercise the real namespace manager in a privileged Linux test container.
 
-Run with Python 3.13+, iproute2 and iptables installed and NEXTMINI_BIN set.
+Run with Python 3.13+, iproute2, iptables and ping installed and NEXTMINI_BIN set.
 Each case unshares its network before changing any links, routes or settings.
 No controller, PostgreSQL or external connectivity is needed.
 """
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -25,13 +26,17 @@ def links():
     return {link["ifname"]: link["ifindex"] for link in json.loads(command("ip", "-j", "link"))}
 
 
+def children(pid):
+    return [int(child) for child in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+
+
 class Namespace(unittest.TestCase):
     def setUp(self):
         os.unshare(os.CLONE_NEWNET)
         command("ip", "link", "set", "lo", "up")
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
 
-    def start(self, *, reserve_veth=None, nohup=False, **options):
+    def start(self, *, reserve_veth=None, nohup=False, tools=os.environ["PATH"], **options):
         with socket.socket() as sock:
             sock.bind(("", 0))
             port = sock.getsockname()[1]
@@ -41,7 +46,7 @@ class Namespace(unittest.TestCase):
         config.update(options)
         path = Path(self.directory) / "config.toml"
         path.write_text("".join(f"{key} = {json.dumps(value)}\n" for key, value in config.items()))
-        args = [os.environ["NEXTMINI_BIN"], "--config-path", str(path)]
+        args = [shutil.which(os.environ["NEXTMINI_BIN"]), "--config-path", str(path)]
         if nohup:
             args.insert(0, "nohup")
         if reserve_veth:
@@ -51,7 +56,7 @@ class Namespace(unittest.TestCase):
                     reserve_veth, *args]
         process = subprocess.Popen(
             args,
-            env=dict(os.environ, RUST_LOG="info"), start_new_session=True,
+            env=dict(os.environ, RUST_LOG="info", PATH=tools), start_new_session=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         self.addCleanup(self.stop, process)
@@ -232,6 +237,14 @@ class Namespace(unittest.TestCase):
         self.finish(process, failure=f"nm{process.pid:x}-1a".encode())
         self.assertEqual(forwarding.read_text().strip(), "0")
 
+    def test_missing_command_is_named(self):
+        tools = Path(self.directory) / "bin"
+        tools.mkdir()
+        for name in ("ip", "iptables"):
+            self.finish(self.start(tools=str(tools), auto_add_forward_rules=True),
+                        failure=f"Cannot run {name}: No such file".encode())
+            (tools / name).symlink_to(shutil.which(name))
+
     def test_nat_still_requires_a_default_route(self):
         process = self.start(auto_add_forward_rules=True, auto_add_nat=True)
         self.finish(process, failure=b"No default IPv4")
@@ -255,6 +268,26 @@ class Namespace(unittest.TestCase):
         self.assertEqual(forwarding.read_text().strip(), "0")
         self.assertEqual(command("iptables", "-S", "FORWARD"), original)
         self.assertEqual(command("iptables", "-t", "nat", "-S", "POSTROUTING"), nat)
+
+    def test_nodes_on_two_bridges_reach_each_other_with_a_drop_policy(self):
+        command("iptables", "-P", "FORWARD", "DROP")
+        original = command("iptables", "-S", "FORWARD")
+        process = self.start(auto_enable_ip_forward=True, auto_add_forward_rules=True,
+                             interval_between_spawn=2000)
+        self.wait_for(process, count=1)
+        supervisor, = children(process.pid)
+        os.kill(supervisor, signal.SIGSTOP)
+        # A bridge has 1,023 ports, one of them for the first node. The full bridge sends the second node to the next one.
+        subprocess.run(["ip", "-batch", "-"], check=True, timeout=30, text=True, input="".join(
+            f"link add port{i} master nm{process.pid:x}-br0 type dummy\n" for i in range(1022)))
+        os.kill(supervisor, signal.SIGCONT)
+        self.wait_for(process, count=1)
+        self.assertIn(f"nm{process.pid:x}-br1", links())
+        first, second = children(supervisor)
+        for node, peer in ((first, "172.16.12.2"), (second, "172.16.8.2")):
+            command("nsenter", "-t", str(node), "-n", "ping", "-c", "1", "-W", "2", peer)
+        self.finish(process, signal.SIGTERM)
+        self.assertEqual(command("iptables", "-S", "FORWARD"), original)
 
 
 if __name__ == "__main__":

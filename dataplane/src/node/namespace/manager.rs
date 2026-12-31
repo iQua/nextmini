@@ -352,6 +352,9 @@ impl NamespaceManager {
                         }
                         if self.config.auto_add_forward_rules {
                             network.add_forward_rules(&name, outbound)?;
+                            if shard == 1 {
+                                network.add_bridge_forward_rule()?;
+                            }
                         }
                         if shard == 0
                             && let Some(interface) = nat

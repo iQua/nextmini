@@ -78,7 +78,7 @@ The script forwards `DATABASE_URL` when set. For the database above, use `host.d
 
 ### Check namespace shutdown on Linux
 
-In a disposable privileged Linux container with Python 3.13 or later, iproute2 and iptables, build the binary and run the lifecycle tests. Each case unshares its network before creating links. These tests require no controller or database.
+In a disposable privileged Linux container with Python 3.13 or later, iproute2, iptables and ping, build the binary and run the lifecycle tests. Each case unshares its network before creating links. These tests require no controller or database.
 
 ```bash
 cargo build --locked -p nextmini
