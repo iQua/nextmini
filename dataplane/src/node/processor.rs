@@ -367,8 +367,8 @@ impl ProcessorHandle {
         }
     }
 
-    /// The link and the transfers to a neighbor have separate buckets. A new or
-    /// replacement scheduler needs a fresh rate update.
+    /// The link and the transfers to a neighbor have separate buckets. The rate also holds for a
+    /// link that comes later or replaces the present one.
     pub async fn limit_rate(&self, node_id: NodeId, spec: TokenBucketSpec) {
         let _ = self
             .connector_message_sender()
@@ -1173,6 +1173,9 @@ struct Processor {
     // the scheduler of each neighbor's link
     schedulers: AHashMap<NodeId, SchedulerHandle>,
 
+    // the last rate for each neighbor, which can arrive before the link and outlives it
+    rates: AHashMap<NodeId, TokenBucketSpec>,
+
     // the pending lane in front of each scheduler
     fanout_dispatchers: AHashMap<NodeId, FanoutDispatcher>,
 
@@ -1199,6 +1202,7 @@ impl Processor {
             drops: Drops::default(),
             flowstats_reporter: None,
             schedulers: AHashMap::new(),
+            rates: AHashMap::new(),
             fanout_dispatchers: AHashMap::new(),
             config,
             #[cfg(feature = "python-extension")]
@@ -1305,6 +1309,9 @@ impl Processor {
                     // connection, matching pre-dispatcher replacement semantics.
                     replaced.abort();
                 }
+                if let Some(rate) = self.rates.get(&node_id) {
+                    scheduler.limit_rate(rate.clone());
+                }
                 self.schedulers.insert(node_id, scheduler);
             }
             ProcessorMessage::ConnectLocalInterface(local_interface) => {
@@ -1318,8 +1325,9 @@ impl Processor {
             }
             ProcessorMessage::RateLimit(node_id, spec) => {
                 if let Some(scheduler) = self.schedulers.get(&node_id) {
-                    scheduler.limit_rate(spec);
+                    scheduler.limit_rate(spec.clone());
                 }
+                self.rates.insert(node_id, spec);
             }
             ProcessorMessage::ConnectServerHandle(user_space_server) => {
                 self.server = Some(user_space_server);
@@ -1711,6 +1719,45 @@ mod tests {
             .chain(run.into_packets())
             .chain([last]);
         assert!(packets.map(|p| packet_sequence(&p)).eq(0..=10));
+    }
+
+    #[tokio::test]
+    async fn a_link_gets_the_last_rate_also_when_it_comes_later_or_is_replaced() {
+        use crate::node::scheduler::sched::SchedulerUpdate;
+
+        let processors = ProcessorHandle::new(LocalConfig {
+            num_packet_processors: 2,
+            ..base_config(OperatingMode::Normal)
+        });
+        let link = |id| {
+            let (updates, rates) = mpsc::unbounded_channel();
+            let scheduler = SchedulerHandle::from_channels(mpsc::channel(1).0, updates);
+            processors.add_node(id, scheduler).unwrap();
+            rates
+        };
+        let last_rate = |updates: &mut mpsc::UnboundedReceiver<SchedulerUpdate>| {
+            std::iter::from_fn(|| updates.try_recv().ok())
+                .map(|update| match update {
+                    SchedulerUpdate::RateLimit(spec) => spec.rate,
+                    _ => panic!("expected only rates"),
+                })
+                .last()
+        };
+        for rate in [1_000, 2_000] {
+            let bucket_size = 500;
+            let spec = TokenBucketSpec { rate, bucket_size };
+            processors.limit_rate(2, spec).await;
+        }
+        let mut late = link(2);
+        let mut other = link(3);
+        processors.sync_workers().await;
+        assert_eq!(last_rate(&mut late), Some(2_000));
+        assert_eq!(last_rate(&mut other), None);
+
+        let mut replacement = link(2);
+        processors.sync_workers().await;
+        assert_eq!(last_rate(&mut replacement), Some(2_000));
+        assert_eq!(last_rate(&mut late), None);
     }
 
     async fn multicast_processor(

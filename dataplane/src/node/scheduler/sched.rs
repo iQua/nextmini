@@ -111,7 +111,7 @@ impl SchedulerHandle {
     }
 
     /// The worker behind these channels ends by itself, once its link is gone.
-    pub(super) fn from_channels(
+    pub(crate) fn from_channels(
         packets: mpsc::Sender<SchedulerMessage>,
         updates: mpsc::UnboundedSender<SchedulerUpdate>,
     ) -> Self {
