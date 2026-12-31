@@ -87,8 +87,7 @@ fn connect(cfg: &LocalConfig, dst: usize, port: u16) -> Option<(FlowId, Endpoint
     let server = cfg.user_space_server_port;
     let id = Packet::flow_id_from_parts(ip.into(), server, cfg.user_space_address, port);
     let (local, peer) = addresses(id);
-    let mtu = cfg.mtu.try_into().ok()?;
-    Some((id, Endpoint::connect(local, peer, mtu)?))
+    Some((id, Endpoint::connect(local, peer, cfg.mtu())?))
 }
 
 fn addresses(id: FlowId) -> (SocketAddrV4, SocketAddrV4) {
@@ -123,7 +122,7 @@ impl UserSpaceServer {
             return None;
         }
         let (local, peer) = addresses(id);
-        let tcp = Endpoint::listen(local, peer, self.config.mtu.try_into().ok()?)?;
+        let tcp = Endpoint::listen(local, peer, self.config.mtu())?;
         if !tcp.accepts_syn(packet.bytes()) {
             return None;
         }

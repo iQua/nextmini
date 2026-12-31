@@ -270,11 +270,11 @@ pub struct LocalConfig {
     #[arg(long)]
     pub tun_interface_name: String,
 
-    /// The MTU of the tun interface, from 68 to 65535. A larger value reduces CPU load when transmitting
-    /// large files, but increases the cost of retransmission.
-    #[default(1400)]
+    /// The MTU of the tun interface, from 68 to 65535, and 1400 without a value. A larger value reduces
+    /// CPU load when transmitting large files, but increases the cost of retransmission.
+    #[default(None)]
     #[arg(long)]
-    pub mtu: i32,
+    pub mtu: Option<i32>,
 
     /// Maximum microseconds to hold a flow waiting for a missing TCP segment before emitting newer data.
     #[default(500)]
@@ -479,10 +479,17 @@ impl LocalConfig {
     /// The TUN device takes a `u16`, so another value would silently become a different MTU.
     fn check_mtu(&self) -> Result<(), String> {
         // The smallest and largest IPv4 packet sizes.
-        if (68..=i32::from(u16::MAX)).contains(&self.mtu) {
-            return Ok(());
+        match self.mtu {
+            Some(mtu) if !(68..=i32::from(u16::MAX)).contains(&mtu) => {
+                Err(format!("mtu = {mtu} is outside 68 to 65535"))
+            }
+            _ => Ok(()),
         }
-        Err(format!("mtu = {} is outside 68 to 65535", self.mtu))
+    }
+
+    /// The default depends on the link protocol, which the controller chooses.
+    pub fn mtu(&self) -> u16 {
+        self.mtu.map_or(1400, |mtu| mtu as u16)
     }
 
     #[cfg(feature = "python-extension")]
@@ -1207,8 +1214,9 @@ mod tests {
         }
         for mtu in [68, 65_535] {
             let config = LocalConfig::parse_file(&format!("mtu = {mtu}")).unwrap();
-            assert_eq!(config.mtu, mtu);
+            assert_eq!(i32::from(config.mtu()), mtu);
         }
+        assert_eq!(LocalConfig::parse_file("").unwrap().mtu(), 1400);
         // The flag replaces the file's value after the file has been read.
         let args = Args::try_parse_from(["nextmini", "--mtu", "66936", "localhost"]).unwrap();
         let error = LocalConfig::from_args(args).unwrap_err();

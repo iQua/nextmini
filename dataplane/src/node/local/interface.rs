@@ -195,7 +195,7 @@ impl LocalInterfaceHandle {
 
         let dev = DeviceBuilder::new()
             .ipv4(config.local_address, ipv4_prefix, None)
-            .mtu(config.mtu as u16)
+            .mtu(config.mtu())
             .build_async()
             .expect("Failed to create tun device");
 
@@ -225,7 +225,7 @@ impl LocalInterfaceHandle {
         let dev = DeviceBuilder::new()
             .name(&if_name)
             .ipv4(config.local_address, ipv4_prefix, None)
-            .mtu(config.mtu as u16)
+            .mtu(config.mtu())
             .multi_queue(true) // enables multi-queue support
             .offload(true) // enables TSO support
             .build_sync()
