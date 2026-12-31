@@ -251,6 +251,214 @@ def packet_two_paths():
     return p
 
 
+@drawing("design")
+def design():
+    p = Page()
+    p.box(-12, -170, 180, 56, "Your description\nof the network")
+    p.box(290, -170, 180, 56, "Controller", BLUE, 20)
+    p.box(592, -170, 180, 56, "Database", BLUE, 20)
+    p.arrow((172, -142), (285, -142))
+    p.arrow((475, -142), (587, -142), both=True)
+    p.box(-12, -36, 784, 338, "", (CLEAR, GREEN[1]), dashed=True)
+    p.arrow((380, -109), (380, -41), color=BLUE[1], width=3, both=True)
+    p.text(394, -98, "settings, neighbors and routes down,\nready signals and results up", 16, BLUE[1], "left")
+    network(p)
+    p.text(4, -24, "Packets stay down here", 16, GREEN[1], "left")
+    return p
+
+
+@drawing("controller-start")
+def controller_start():
+    p = Page()
+    two, c, one = 90, 400, 710
+    steps = (
+        (two, c, "I am node 2"), (c, two, "your settings and routes"),
+        (one, c, "I am node 1"), (c, one, "your settings and routes,\nand where node 2 is"),
+        (c, two, "where node 1 is"), None,
+        (two, c, "my part is ready"), (one, c, "my part is ready"),
+        "all are ready",
+    )
+    p.box(two - 75, 0, 150, 48, "Node 2", GREEN, 18)
+    p.box(c - 75, 0, 150, 48, "Controller", BLUE, 18)
+    p.box(one - 75, 0, 150, 48, "Node 1", GREEN, 18)
+    bottom = 104 + 52 * len(steps) - 14
+    for x in (two, c, one):
+        p.line((x, 48), (x, bottom), color=MUTED, dashed=True)
+    y = 104
+    for step in steps:
+        if step is None:
+            p.arrow((one - 4, y), (two + 5, y), color=GREEN[1], width=4)
+            p.text((c + one) / 2, y - 26, "opens the link to node 2", 16, GREEN[1])
+        elif isinstance(step, str):
+            for x in (two, one):
+                p.arrow((c, y), (x + (5 if x < c else -5), y), color=BLUE[1], width=3)
+                p.text((c + x) / 2, y - 26, step, 16, BLUE[1])
+        else:
+            a, b, words = step
+            sign = 1 if b > a else -1
+            down = a == c
+            p.arrow((a, y), (b - 5 * sign, y), color=BLUE[1] if down else INK)
+            p.text((a + b) / 2, y - 6 - 20 * (words.count("\n") + 1), words)
+        y += 52
+    return p
+
+
+@drawing("links-who-reads")
+def links_who_reads():
+    p = Page()
+    x = {1: 180, 2: 440, 4: 700}
+    r = 30
+    for row, (name, what) in enumerate((
+        ("TCP", "readable everywhere"), ("QUIC", "encrypted on each link,\nreadable in node 2"),
+        ("WireGuard", "encrypted from end to end,\nunreadable in node 2"),
+    )):
+        y = 40 + row * 122
+        p.text(0, y - 12, name, 18, INK, "left")
+        if name == "TCP":
+            for a, b in ((1, 2), (2, 4)):
+                p.line((x[a] + r, y), (x[b] - r, y), color=MUTED)
+        elif name == "QUIC":
+            for a, b in ((1, 2), (2, 4)):
+                p.box(x[a] + r + 8, y - 15, x[b] - x[a] - 2 * r - 16, 30, "locked", BLUE)
+        else:
+            p.box(x[1] + r + 8, y - 15, x[4] - x[1] - 2 * r - 16, 30, "", BLUE)
+            for middle in ((x[1] + x[2]) / 2, (x[2] + x[4]) / 2):
+                p.text(middle, y - 10, "locked")
+        for n, at in x.items():
+            p.circle(at, y, r, str(n), GREEN, 20)
+        p.text(x[2], y + 34, what.replace("\n", " "), 16, MUTED)
+    return p
+
+
+def slots(p, x, y, n, full, size=34, look=PURPLE, words=()):
+    """A queue with n places. The first to leave is on the right."""
+    for i in range(n):
+        taken = i >= n - full
+        p.box(x + i * size, y, size, size, look=look if taken else PLAIN, round=False, dashed=not taken)
+    for i, word in enumerate(words):
+        p.text(x + (n - 1 - i) * size + size / 2, y + size / 2 - 10, word)
+
+
+@drawing("queue-full")
+def queue_full():
+    p = Page()
+    p.circle(32, 160, R, "1")
+    p.box(190, 0, 390, 316, "", GREEN)
+    p.text(206, 10, "Node 2", 18, GREEN[1], "left")
+    p.circle(764, 100, R, "4")
+    p.circle(764, 238, R, "5")
+    p.arrow((70, 160), (182, 160), color=BLUE[1], width=6)
+    p.text(122, 100, "20 MB/s\nfor node 4", 16)
+    slots(p, 296, 83, 7, 7)
+    slots(p, 296, 221, 7, 1)
+    p.text(415, 56, "Queue for node 4, full", 16, PURPLE[1])
+    p.text(415, 194, "Queue for node 5", 16, PURPLE[1])
+    p.arrow((210, 150), (244, 100), (290, 100), color=BLUE[1], width=4)
+    p.arrow((210, 170), (244, 238), (290, 238), color=MUTED)
+    p.arrow((541, 100), (725, 100), color=BLUE[1], width=3)
+    p.arrow((541, 238), (725, 238), color=MUTED)
+    p.text(660, 70, "10 MB/s", 16)
+    p.text(660, 208, "free", 16)
+    p.box(296, 135, 34, 34, look=(PAPER, ORANGE[1]), round=False, dashed=True)
+    p.line((301, 140), (325, 164), color=ORANGE[1], width=3)
+    p.line((325, 140), (301, 164), color=ORANGE[1], width=3)
+    p.text(342, 142, "no place left: dropped", 16, ORANGE[1], "left")
+    return p
+
+
+@drawing("queue-waiting")
+def queue_waiting():
+    p = Page()
+    for x, w, name in ((0, 330, "Node 1"), (424, 206, "Node 2")):
+        p.box(x, 0, w, 172, "", GREEN)
+        p.text(x + 14, 10, name, 18, GREEN[1], "left")
+    p.circle(768, 88, R, "4")
+    p.box(14, 65, 100, 46, "Program")
+    p.arrow((118, 88), (160, 88), color=BLUE[1], width=4)
+    slots(p, 165, 71, 4, 4)
+    p.arrow((305, 88), (450, 88), color=BLUE[1], width=4)
+    slots(p, 456, 71, 4, 4)
+    p.arrow((596, 88), (731, 88), color=BLUE[1], width=3)
+    p.text(680, 58, "10 MB/s")
+    p.text(233, 42, "full", 16, PURPLE[1])
+    p.text(524, 42, "full", 16, PURPLE[1])
+    y = 146
+    for number, a, b in (("1", 524, 377), ("2", 361, 233), ("3", 217, 64)):
+        p.arrow((a, y), (b, y), color=ORANGE[1], width=3, dashed=True)
+    for number, x in (("1", 524), ("2", 369), ("3", 225), ("4", 56)):
+        p.circle(x, y, 13, number, (PAPER, ORANGE[1]), 16)
+    p.text(377, 186, "waiting travels back to the source", 16, ORANGE[1])
+    return p
+
+
+@drawing("lossless-stream")
+def lossless_stream():
+    p = Page()
+    for x, w, name, role in ((0, 236, "Node 1", "source"), (290, 220, "Node 2", "relay"), (564, 236, "Node 4", "receiver")):
+        p.box(x, 0, w, 176, "", GREEN)
+        p.text(x + 14, 10, name, 18, GREEN[1], "left")
+        p.text(x + w - 14, 12, role, 16, MUTED, "right")
+    p.text(63, 50, "to send", 16, MUTED)
+    slots(p, 12, 76, 3, 3, look=PLAIN, words=("7", "8", "9"))
+    p.text(180, 50, "queue", 16, PURPLE[1])
+    slots(p, 146, 76, 2, 2, words=("5", "6"))
+    p.arrow((117, 93), (142, 93))
+    p.text(400, 50, "queue", 16, PURPLE[1])
+    slots(p, 366, 76, 2, 2, words=("3", "4"))
+    p.arrow((218, 93), (361, 93), color=BLUE[1], width=4)
+    p.arrow((438, 93), (612, 93), color=BLUE[1], width=4)
+    p.text(652, 50, "written", 16, MUTED)
+    slots(p, 618, 76, 2, 2, look=BLUE, words=("1", "2"))
+    p.arrow((682, 150), (118, 150), color=ORANGE[1], width=3, dashed=True)
+    p.box(292, 137, 216, 26, "at the end: I have all", (PAPER, ORANGE[1]))
+    return p
+
+
+@drawing("trees-two")
+def trees_two():
+    p = Page()
+    network(p)
+    for a, b in ((1, 2), (2, 4), (2, 5)):
+        path(p, (a, b), BLUE)
+    for a, b in ((1, 3), (3, 4), (3, 5)):
+        path(p, (a, b), ORANGE)
+    p.text(198, 56, "tree 0", 18, BLUE[1])
+    p.text(198, 214, "tree 1", 18, ORANGE[1])
+    return p
+
+
+@drawing("trees-block")
+def trees_block():
+    p = Page()
+    s = 40
+
+    def piece(x, y, word, look, dashed=False):
+        p.box(x, y, s, s, word, look, 18, dashed=dashed, round=False)
+
+    p.box(0, 40, 130, 230, "", GREEN)
+    p.text(65, 50, "Node 1", 18, GREEN[1])
+    for i, (word, look) in enumerate((("1", BLUE), ("2", ORANGE), ("3", BLUE), ("4", ORANGE))):
+        piece(20 + (i % 2) * 50, 92 + (i // 2) * 50, word, look)
+    p.text(65, 208, "one block,\nfour pieces", 16, MUTED)
+    p.box(640, 40, 160, 230, "", GREEN)
+    p.text(720, 50, "Node 4", 18, GREEN[1])
+    for i, (word, look) in enumerate((("1", BLUE), ("2", ORANGE), ("3", BLUE), ("+", BLUE))):
+        piece(675 + (i % 2) * 50, 92 + (i // 2) * 50, word, look)
+    p.text(720, 208, "any four pieces\ngive the block", 16, MUTED)
+    p.arrow((138, 90), (632, 90), color=BLUE[1], width=4)
+    p.arrow((138, 210), (632, 210), color=ORANGE[1], width=4)
+    p.text(150, 38, "tree 0, over node 2", 16, BLUE[1], "left")
+    p.text(150, 238, "tree 1, over node 3", 16, ORANGE[1], "left")
+    piece(480, 70, "1", BLUE)
+    piece(400, 70, "3", BLUE)
+    piece(210, 70, "+", BLUE)
+    p.text(262, 38 + 78, "extra piece for the lost one", 16, INK, "left")
+    piece(480, 190, "2", ORANGE)
+    piece(300, 190, "4", (PAPER, ORANGE[1]), True)
+    p.text(320, 238, "lost", 16, INK)
+    return p
+
+
 if __name__ == "__main__":
     wanted = sys.argv[1] if len(sys.argv) > 1 else ""
     for name, draw in DRAWINGS.items():

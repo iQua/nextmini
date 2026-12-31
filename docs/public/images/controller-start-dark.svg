@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="782" height="570" viewBox="0 0 782 570">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="6.00" width="150.00" height="48.00" rx="12.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="81.00" y="36.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Node 2</text>
+<rect x="316.00" y="6.00" width="150.00" height="48.00" rx="12.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="391.00" y="36.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Controller</text>
+<rect x="626.00" y="6.00" width="150.00" height="48.00" rx="12.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="701.00" y="36.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Node 1</text>
+<path d="M 81.00 54.00 L 81.00 564.00" fill="none" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="7 6"/>
+<path d="M 391.00 54.00 L 391.00 564.00" fill="none" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="7 6"/>
+<path d="M 701.00 54.00 L 701.00 564.00" fill="none" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="7 6"/>
+<path d="M 81.00 110.00 L 378.00 110.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 386.00 110.00 L 372.00 114.80 L 372.00 105.20 Z" fill="#ececec" stroke="none"/>
+<text x="236.00" y="99.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">I am node 2</text>
+<path d="M 391.00 162.00 L 94.00 162.00" fill="none" stroke="#74aef2" stroke-width="2.00"/><path d="M 86.00 162.00 L 100.00 157.20 L 100.00 166.80 Z" fill="#74aef2" stroke="none"/>
+<text x="236.00" y="151.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">your settings and routes</text>
+<path d="M 701.00 214.00 L 404.00 214.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 396.00 214.00 L 410.00 209.20 L 410.00 218.80 Z" fill="#ececec" stroke="none"/>
+<text x="546.00" y="203.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">I am node 1</text>
+<path d="M 391.00 266.00 L 688.00 266.00" fill="none" stroke="#74aef2" stroke-width="2.00"/><path d="M 696.00 266.00 L 682.00 270.80 L 682.00 261.20 Z" fill="#74aef2" stroke="none"/>
+<text x="546.00" y="235.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">your settings and routes,</text>
+<text x="546.00" y="255.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">and where node 2 is</text>
+<path d="M 391.00 318.00 L 94.00 318.00" fill="none" stroke="#74aef2" stroke-width="2.00"/><path d="M 86.00 318.00 L 100.00 313.20 L 100.00 322.80 Z" fill="#74aef2" stroke="none"/>
+<text x="236.00" y="307.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">where node 1 is</text>
+<path d="M 697.00 370.00 L 94.00 370.00" fill="none" stroke="#58b46b" stroke-width="4.00"/><path d="M 86.00 370.00 L 105.00 362.40 L 105.00 377.60 Z" fill="#58b46b" stroke="none"/>
+<text x="546.00" y="359.60" font-size="16.00" fill="#58b46b" text-anchor="middle" dominant-baseline="alphabetic">opens the link to node 2</text>
+<path d="M 81.00 422.00 L 378.00 422.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 386.00 422.00 L 372.00 426.80 L 372.00 417.20 Z" fill="#ececec" stroke="none"/>
+<text x="236.00" y="411.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">my part is ready</text>
+<path d="M 701.00 474.00 L 404.00 474.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 396.00 474.00 L 410.00 469.20 L 410.00 478.80 Z" fill="#ececec" stroke="none"/>
+<text x="546.00" y="463.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">my part is ready</text>
+<path d="M 391.00 526.00 L 94.00 526.00" fill="none" stroke="#74aef2" stroke-width="3.00"/><path d="M 86.00 526.00 L 102.50 519.80 L 102.50 532.20 Z" fill="#74aef2" stroke="none"/>
+<text x="236.00" y="515.60" font-size="16.00" fill="#74aef2" text-anchor="middle" dominant-baseline="alphabetic">all are ready</text>
+<path d="M 391.00 526.00 L 688.00 526.00" fill="none" stroke="#74aef2" stroke-width="3.00"/><path d="M 696.00 526.00 L 679.50 532.20 L 679.50 519.80 Z" fill="#74aef2" stroke="none"/>
+<text x="546.00" y="515.60" font-size="16.00" fill="#74aef2" text-anchor="middle" dominant-baseline="alphabetic">all are ready</text>
+</g></svg>

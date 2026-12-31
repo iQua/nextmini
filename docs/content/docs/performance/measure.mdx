@@ -1,0 +1,150 @@
+---
+title: "Measure your own machine"
+description: "Compare Nextmini with a direct link, WireGuard and Tailscale on your machine, and learn what makes a number worthless."
+---
+
+The numbers of this chapter come from five machines, and yours is none of them. The same trick doubled the speed on one machine and [lowered it on another](/docs/performance/threads#one-thread-for-each-quic-socket). So how fast is Nextmini on yours?
+
+The repository has a program that answers this. It starts two nodes in a container, sends data between them, and does the same with a direct link, with WireGuard and with Tailscale.
+
+## What you need
+
+- Linux, or macOS with Docker. The nodes run in one container that needs full rights (`privileged`), so run only code that you trust.
+- Bash, Git and Docker, and a copy of the repository in `~/nextmini` as in [Install](/docs/install).
+- A quiet machine. Close everything else, and plug in a laptop.
+
+## A small comparison first
+
+Take one question: what does the tunnel cost with eight connections at once? Run this in `~/nextmini`:
+
+```bash
+./testbed/run bench --adapter direct --adapter nextmini-quic --scenario tcp8
+```
+
+`--adapter` chooses the kind of link and `--scenario` the traffic. You can repeat both. The first start takes longer, because it builds the nodes. After that, each kind of link is measured five times for five seconds, always in turns.
+
+If you leave out both options, you get everything:
+
+```bash
+./testbed/run bench
+```
+
+That is six kinds of links with six kinds of traffic, five times each, so 180 measurements. On the laptop VM, a run with as many measurements took 23 minutes. If your Linux has no driver for WireGuard, the program says so and leaves this link out.
+
+| Link | Encrypted | Packet size in the tunnel |
+| --- | --- | ---: |
+| `direct` | No | No tunnel, 1,500 bytes on the link |
+| `nextmini-tcp` | No | 1,400 bytes |
+| `nextmini-quic` | Yes | 1,400 bytes |
+| `nextmini-wireguard` | Yes | 1,280 bytes |
+| `wireguard` | Yes | 1,420 bytes |
+| `tailscale` | Yes | 1,280 bytes |
+
+| Traffic | What it does |
+| --- | --- |
+| `tcp1`, `tcp8` | One or eight TCP connections, as fast as they can |
+| `udp` | UDP at 1 Gbit/s |
+| `small` | Very small UDP packets, as many as possible |
+| `idle` | 250 pings and nothing else |
+| `loaded` | The same pings beside one TCP connection |
+
+## Read the result
+
+At the end, the program prints its tables. These lines are from a full run on the laptop VM, with an earlier version from December 2026:
+
+```text
+Adapter        Scenario  N  Metric         Median [min..max]
+direct         tcp8      5  rx_mbps        7.244e+05 [4.155e+05..7.646e+05]
+nextmini-quic  tcp8      5  rx_mbps        5863 [5324..5911]
+nextmini-tcp   tcp8      5  rx_mbps        8024 [7397..8399]
+tailscale      tcp8      5  rx_mbps        8744 [7528..8851]
+
+Adapter        Scenario  N  Process          CPU s/GB                   RSS MiB
+nextmini-quic  tcp8      5  whole VM         3.731 [3.681..4.165]       -
+nextmini-quic  tcp8      5  node1            1.178 [1.161..1.321]       28.81 [27.2..30.13]
+nextmini-quic  tcp8      5  node2            1.92 [1.87..2.147]         35.39 [33.98..39.42]
+tailscale      tcp8      5  whole VM         3.166 [3.11..3.68]         -
+
+180 accepted, 0 failed, 0 disturbed
+```
+
+- **`rx_mbps`** is the speed at the receiver, in Mbit/s. 5863 are 5.86 Gbit/s. The first number is the median of the five runs. The brackets hold the lowest and the highest one.
+- **`CPU s/GB`** is the CPU time for each gigabyte. At 5.86 Gbit/s, a gigabyte takes 1.36 seconds. In this time, the machine used 3.73 seconds of CPU time, so 2.7 cores were busy.
+- **`RSS MiB`** is the memory that a program uses.
+- **`whole VM`** is the line for comparing. It counts all work of the machine, also the work of the operating system. WireGuard runs inside the operating system, so its programs alone would look almost free.
+- **`disturbed`** counts the runs in which other programs in the same Linux took at least half a core. They are repeated, and only good runs enter the table.
+
+Look at the brackets before you look at the medians. For `direct`, the highest run is almost twice the lowest. A difference of 10% would mean nothing there.
+
+Each run also leaves a file in `testbed/artifacts/` with everything that was counted, the version of the code and the kind of machine. If you want the files in another directory, put `TESTBED_OUTPUT` with its full path in front of the command.
+
+## What makes a number worthless
+
+All examples are from our own measurements.
+
+### A single run
+
+On the cloud VM, the same program sent the same transfer twice in one session: 1.68 and 3.26 Gbit/s. Each of the two runs alone would have told a story, and both stories would have been wrong. We still don't know the reason for the difference.
+
+**Do this:** at least five runs. The program refuses fewer. Give the median with the lowest and the highest run.
+
+### Take turns
+
+You measure version A five times and then version B five times. In the meantime, the machine gets warm, or a backup starts. Now B looks slow.
+
+<Figure
+  name="perf-in-turns"
+  width={794}
+  height={188}
+  alt="If A is measured four times and then B four times, other work on the machine hits only B. If A and B are measured in turns, it hits both alike."
+>
+  The same disturbance in both rows. In the upper one, only B is hit.
+</Figure>
+
+**Do this:** A, B, A, B. Then compare the two runs of each round with each other. For the same reason, don't put numbers from different days in one table. The table above has 5.86 Gbit/s for eight connections over QUIC. A few days and some changes later, the same machine reached about 9.
+
+### Something else is running
+
+A WireGuard link with a queue of 1,000 places carried 7.36 and 7.00 Gbit/s on the quiet laptop. With almost the same version, but with other work on the laptop, it was 5.36, 5.06 and 5.33.
+
+**Do this:** look at the load before you begin. In a container on macOS, the program can't see what the rest of the Mac is doing. You have to look yourself.
+
+### Different packets, different protection
+
+A packet of 1,400 bytes carries 9% more than one of 1,280, and it needs about the same work outside the cipher. And a link that doesn't encrypt has less to do than one that does.
+
+**Do this:** compare encrypted links with encrypted ones, and write the packet size beside the number. The table of links above has both.
+
+### The clock of the processor
+
+Many machines save power and lower their clock when a core isn't busy all the time. On our Xeon server, the same work ran at 1.27 or 1.93 GHz, depending on [how it was spread over the cores](/docs/performance/threads#one-thread-for-wireguard). On the cloud VM, it takes almost three times as long after a pause of a quarter of a millisecond.
+
+**Do this:** write down the machine and its power setting. Don't carry a small difference over from one machine to another.
+
+### All nodes on one machine
+
+Both nodes, the programs that send and receive, and the network between them share the same cores and the same memory. With eleven nodes, our cloud VM used 20 of its 24 cores. Such a number says more about the machine than about the network.
+
+**Do this:** use it to compare two versions, not to predict the speed between two real machines. Loss, long ways and network cards are missing. This holds for every number of this chapter.
+
+## Write it down
+
+A number that you want to use later needs its circumstances. Take this list as a form:
+
+1. Machine, number of cores, virtual or not, power setting
+2. Version of Nextmini, for example from `git rev-parse HEAD`
+3. Kind of link and packet size
+4. Number of connections and of nodes on the way
+5. Number of runs, median, lowest and highest
+
+## Go on from here
+
+- [Linux network testbed](/docs/extend/testbed#run-the-matrix) describes all options and files, and how to add your own traffic.
+- [Startup time and memory](/docs/run/namespace-mode#measured-startup-time-and-memory) has the measured numbers for up to 10,000 nodes on one machine.
+- [Splice throughput](/docs/links/splice) lets you watch max mode on your machine.
+
+## What to remember
+
+- One run is no result. Take five, in turns, and look at the spread.
+- Compare like with like: same packet size, same protection, same machine, same day.
+- A number without its machine and its version can't be used later.

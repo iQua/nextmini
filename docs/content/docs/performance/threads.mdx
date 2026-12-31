@@ -1,0 +1,183 @@
+---
+title: "Which thread does what"
+description: "How the work of a node is spread over the cores, why some work gets a thread of its own, and when that is a mistake."
+---
+
+Your machine has 18 cores, and node 1 sends data to node 4 as fast as it can. How many cores should work on it? As many as possible, one would think. For a single connection this turned out to be wrong.
+
+## Tasks and workers
+
+A node consists of many **tasks**. One task reads from the TUN interface, each processor is one, and each link has one that reads and one that writes. A task that has nothing to do waits and costs nothing.
+
+A **thread** is what the operating system runs on a core. Nextmini uses the Rust library Tokio, which starts one thread for each core, the **workers**. A task that has something to do runs on any worker that is free. This is convenient: hundreds of tasks share a few threads, and no core rests while there is work.
+
+The [five nodes](/docs/own-experiment) work like this, because they use TCP links. With other links on Linux, some tasks leave the workers:
+
+| Links | On Linux | On macOS |
+| --- | --- | --- |
+| TCP | All on the workers | All on the workers |
+| QUIC | A thread for each socket and one for the TUN interface | All on the workers |
+| WireGuard | One thread for all links, the rest on the workers | All on the workers |
+
+[Lossless transfers](/docs/reference/lossless) don't take part in this table. They have [threads of their own](#threads-for-lossless-transfers).
+
+## The price of a hand-over
+
+What is wrong with a free worker? A packet that goes from one task to the next may change the core. The bytes of the packet then have to come from the cache of the other core. If the next thread sleeps, the operating system has to wake it as well.
+
+In an early version, a QUIC link did this all the time. For each gigabyte, the cores of the Threadripper switched from one thread to another 150,000 to 200,000 times. A gigabyte has about 750,000 packets, so there was one switch for every four or five of them.
+
+## One thread for each QUIC socket
+
+**The idea.** All work for one socket stays on one thread. A packet that has arrived there finds the next task on the same core, with its bytes still at hand.
+
+<Figure
+  name="perf-quic-threads"
+  width={804}
+  height={294}
+  alt="Before, the TUN reader, the processor, the queue, the writer, the QUIC library and the UDP socket each ran on another core. Now only the TUN reader has a thread of its own, and all others share the thread quic."
+>
+  Node 1 sends a packet. Count the arrows that lead from one core to another: at worst five before, now one.
+</Figure>
+
+**How it works.** When a node dials a neighbor over QUIC, it starts a thread with the name `quic`. The thread runs the QUIC library for this socket, the task that reads the link, the task that writes it and the queue between processor and link. Links that the node did not dial but accepted all came in through one socket, so they share one thread.
+
+Which end dials? The one that joined the controller later. If the five nodes start in the order of their numbers, node 2 has three links and these threads:
+
+<Figure
+  name="perf-link-threads"
+  width={788}
+  height={280}
+  alt="Node 2 dialed node 1, so this link has a thread. Nodes 4 and 5 dialed node 2, so their two links share a thread. A third thread serves the TUN interface when there is much to do."
+>
+  Three links, but only two threads for them. The arrows show who dialed.
+</Figure>
+
+**What it brought.** The same program with both layouts, one / eight connections:
+
+| Machine | All on the workers | A thread for each socket | |
+| --- | ---: | ---: | --- |
+| Cloud VM | 1.66 / 2.15 Gbit/s | **4.35 / 4.26 Gbit/s** | 2.6 / 2.0 times as fast |
+| Laptop VM | **9.17 / 10.77 Gbit/s** | 8.66 / 9.12 Gbit/s | Slower, but the workers used 9 / 20% more CPU time |
+
+*Median of six rounds, December 2026, an earlier version. The threads of the next two sections are part of the layout.*
+
+**Where it hurts.** The second row is no mistake. On the laptop VM, the workers are faster, and we don't know why. The cloud VM has a peculiarity that probably adds to its gain: after a pause of a quarter of a millisecond, the same work takes it almost three times as long. That punishes a layout with many short pauses.
+
+- **One thread is one core.** When it is full, the link can't get faster, however many cores are free.
+- **Accepted links share the limit.** A node on the cloud VM sent to three neighbors at once. If it had dialed them, it sent 8.9 Gbit/s in total. If it had accepted their links, 4.2 (five rounds, an earlier version).
+- **Many neighbors mean many threads.** A node that dials 64 neighbors has 64 of them.
+
+Could one thread do everything for all links? On the Threadripper, we tried this with a relay between two nodes. It was 28 / 27% slower than one thread for each socket (six rounds, an earlier version).
+
+*In the code:* `home.rs` starts the threads. `NetworkInterfaceHandle::connect` in `network/interface.rs` puts the tasks of a link on them.
+
+## Processors move to the link
+
+**The problem.** The processors choose the route of each packet. If they stayed on the workers, a packet from the TUN interface would still go to another core for its route and to a third one for its link.
+
+**The idea.** The processors move to the thread where the packets are needed. There is one processor for each core by default, and all of them move.
+
+**How it works.** A new QUIC link announces its thread to the processors. Each processor finishes the packet or run in its hands and goes on as a task of that thread. It takes its waiting packets and its routes along, so the packets of a connection stay in order. With several links, the processors are with the newest one.
+
+**What it brought.** Not measured on its own. It is part of the layout above.
+
+**What it costs.** All routes are now chosen on one core. That sounds worse than it is, because the choice is the [cheapest part](/docs/performance/time-budget#what-nextminis-own-part-costs). On the cloud VM, a node with a single processor was as fast as one with a processor for each core, as far as six rounds can tell. A neighbor on another link pays a little: on the cloud VM, a ping to it took about 0.3 ms longer than before (six rounds, an earlier version).
+
+*In the code:* `Processor::spawn` and `Processor::run` in `processor.rs`.
+
+## A thread for TUN, but only under load
+
+**The problem.** To read and write the TUN interface takes time that the thread of the link needs for itself. A second thread would take over this part. But for a single ping, a second thread is only one more sleeper to wake. With TUN threads that were always on, a ping on the cloud VM took 2.92 instead of 1.40 ms (five rounds, an earlier version).
+
+**The idea.** The work moves only while packets come fast.
+
+<Figure
+  name="perf-tun-moves"
+  width={804}
+  height={198}
+  alt="Single pings are handled on the thread quic. When 64 packets come within one millisecond, reading and writing TUN moves to the thread tun. When fewer than 64 have come within 100 milliseconds, it moves back."
+>
+  Follow the orange blocks, the work for the TUN interface. During the download, it moves to the lower thread.
+</Figure>
+
+**How it works.** Reading and writing start on the thread of the link. As soon as 64 packets have come within 1 ms, which is about 0.7 Gbit/s with packets of 1,400 bytes, they move to the thread `tun`. They return when fewer than 64 have come within 100 ms. The second time is much longer than the first, so that a short pause doesn't send them back and forth.
+
+**What it brought.** Mostly less effort. Without this thread, the nodes needed more CPU time for each gigabyte: 20 / 17% more on the Threadripper and 23 / 20% more on the cloud VM. The speed changed little: 3% less with one connection on the Threadripper, and no clear difference otherwise (nine rounds, an earlier version).
+
+**What it costs.** One more thread for each node.
+
+*In the code:* `Window` and `Movement` in `local/socket.rs`.
+
+## One thread for WireGuard
+
+**The problem.** On WireGuard links, one task holds the keys of all neighbors, and it does all the encryption. On the workers, it runs now here, now there. Many CPUs lower the clock of a core that is only partly busy. Our Xeon server is set to save power, and its busy cores ran at 1.27 GHz.
+
+**The idea.** The task gets a thread of its own. The system then has one core that is always busy, and raises its clock.
+
+<Figure
+  name="perf-busy-core"
+  width={780}
+  height={228}
+  alt="On the workers, the work is spread in small pieces over four cores, which run at 1.27 GHz. On a thread of its own, it fills one core, and the busy cores run at 1.93 GHz."
+>
+  The same task twice. On the left no core is busy for long, on the right one never rests. The clock is that of the Xeon server.
+</Figure>
+
+**How it works.** The thread `wireguard` runs this task, its sockets and the queue of each neighbor. In each turn, the task reads what has arrived, takes waiting packets from the queues, encrypts them where they lie, and sends them. Processors and TUN interface stay on the workers.
+
+**What it brought.** Two runs each, in Gbit/s:
+
+| Machine | Connections | On the workers | On its own thread |
+| --- | ---: | ---: | ---: |
+| Xeon server | 1 | 1.25 | **4.13** |
+| | 8 | 1.52 | **4.02** |
+| Laptop VM | 1 | 5.04 and 5.06 | 6.09 and 5.45 |
+| | 8 | 5.95 and 6.07 | 6.07 and 5.86 |
+
+*December 2026, an earlier version. For the Xeon server, the average of both runs.*
+
+The clock alone doesn't explain the first row. It rose by half, and the speed more than tripled. We haven't found out where the rest comes from.
+
+**Where it hurts.** One core does all the encryption, so further cores and further links can't raise the [limit of about 10 Gbit/s](/docs/performance/time-budget#an-example-encryption) that the laptop VM has. On macOS itself, outside a virtual machine, the thread made things worse: 0.85, 0.84 and 0.90 Gbit/s against 1.09, 1.08 and 1.12. That is why the task stays on the workers there.
+
+*In the code:* `Owner::run` in `network/wireguard/owner.rs`.
+
+## Threads for lossless transfers
+
+A lossless transfer doesn't use processors and packet queues. Node 2 reads a block from node 1 and writes it to node 4. This gives two further places where the choice of the thread matters.
+
+### Two writers for TCP
+
+**The problem.** At node 2, one task reads and another writes. Tokio likes to run a task on the worker that has just woken it. So reader and writer often took turns on one core, while others were free.
+
+<Figure
+  name="perf-relay-writer"
+  width={786}
+  height={212}
+  alt="On one thread, node 2 reads block 1, writes block 1, reads block 2 and so on. On two threads, it reads block 2 while it writes block 1, and is done much earlier."
+>
+  Four blocks at node 2, if reading and writing take equally long. On two threads they overlap.
+</Figure>
+
+**How it works.** The first TCP transfer that a node passes on starts two threads with the name `tcp-relay`. They write to the next nodes, and new connections get them in turn. The reader stays on the workers. Here, the hand-over pays off, because a block is far larger than a packet.
+
+**What it brought.** A trial with one such thread raised the speed on the cloud VM from 4.98 to 5.82 Gbit/s. In the four rounds, the gain was between 4 and 29% (an earlier version). The final form with two threads was not measured on its own.
+
+**What it costs.** Two threads for each node that passes on TCP transfers, and more CPU time there.
+
+### One place for all tasks of a QUIC stream
+
+With QUIC it is the other way round. The library keeps the state of a connection behind one lock. A task on another thread that only sends short replies has to wait for this lock and wakes a second core each time. So everything that touches the stream runs on the thread of its connection: the readers, the writers and also the task that replies.
+
+This was the cause of a large loss in an earlier version. We found it with a program that also counted events and was slowed by it, so we give no number.
+
+**What it costs.** A node that receives several trees through one socket does all of it on one core.
+
+*In the code:* `relay_writer` in `connector.rs` for TCP, `pump` and `Output::runtime` in `transfer/link.rs` for QUIC.
+
+## What to remember
+
+- Work that follows a packet stays on one thread, because each change of the core costs time.
+- A second thread pays off when it has enough to do: a TUN interface under load, or large blocks at a relay.
+- The best layout depends on the machine. The thread for each QUIC socket at least doubles the speed on one of ours and lowers it on another.

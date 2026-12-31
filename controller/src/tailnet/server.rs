@@ -26,10 +26,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use super::TailnetConfig;
 use super::address::user_id;
+use super::entry::Entry;
 use super::frame;
 use super::keys::{MachineKey, NodeKey, ServerKey};
 use super::messages::{
@@ -169,12 +170,21 @@ impl Server {
         })
     }
 
-    pub async fn start(mut self, pool: PgPool) -> Result<()> {
+    pub async fn start(mut self, pool: PgPool, entry: Option<Entry>) -> Result<()> {
+        if let Some(entry) = &entry {
+            let user = &entry.network.user;
+            if !store::has_user(&pool, user).await? {
+                warn!(
+                    "Nobody can use the entry node yet. Run `controller tailnet-key --user {user:?}`"
+                );
+            }
+        }
         let state = Tailnet::start(
             pool.clone(),
             std::mem::take(&mut self.relays),
             self.policy.take(),
             self.key_days,
+            entry,
         )
         .await?;
         info!(address = %self.listener.local_addr()?, "Listening for Tailscale clients");
@@ -490,6 +500,7 @@ async fn answer_for(answer: Answer, state: &Tailnet) -> Reply {
         Answer::Link(_)
             | Answer::Refused
             | Answer::MissingKey
+            | Answer::Full
             | Answer::NotFound
             | Answer::Invalid
             | Answer::Failed
@@ -534,6 +545,9 @@ async fn answer_for(answer: Answer, state: &Tailnet) -> Reply {
         }),
         Answer::MissingKey => json(&RegisterResponse::Refused {
             error: "This server needs an auth key".into(),
+        }),
+        Answer::Full => json(&RegisterResponse::Refused {
+            error: "The network has no number left for another machine. Remove one first".into(),
         }),
         Answer::Invalid => response(StatusCode::BAD_REQUEST, "Invalid registration"),
         Answer::NotFound => response(StatusCode::NOT_FOUND, ""),

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="778" height="170" viewBox="0 0 778 170">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<text x="6.00" y="31.55" font-size="18.00" fill="#1e1e1e" text-anchor="start" dominant-baseline="alphabetic">One by one</text>
+<text x="6.00" y="51.60" font-size="16.00" fill="#5f6367" text-anchor="start" dominant-baseline="alphabetic">8 messages, 8 places</text>
+<rect x="206.00" y="6.00" width="62.00" height="54.00" rx="13.50" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<rect x="215.00" y="20.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="278.00" y="6.00" width="62.00" height="54.00" rx="13.50" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<rect x="287.00" y="20.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="350.00" y="6.00" width="62.00" height="54.00" rx="13.50" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<rect x="359.00" y="20.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="422.00" y="6.00" width="62.00" height="54.00" rx="13.50" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<rect x="431.00" y="20.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="494.00" y="6.00" width="62.00" height="54.00" rx="13.50" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<rect x="503.00" y="20.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="566.00" y="6.00" width="62.00" height="54.00" rx="13.50" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<rect x="575.00" y="20.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="638.00" y="6.00" width="62.00" height="54.00" rx="13.50" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<rect x="647.00" y="20.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="710.00" y="6.00" width="62.00" height="54.00" rx="13.50" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<rect x="719.00" y="20.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="6.00" y="127.55" font-size="18.00" fill="#1e1e1e" text-anchor="start" dominant-baseline="alphabetic">As a run</text>
+<text x="6.00" y="147.60" font-size="16.00" fill="#5f6367" text-anchor="start" dominant-baseline="alphabetic">1 message, 1 place</text>
+<rect x="206.00" y="92.00" width="404.00" height="72.00" rx="14.00" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<rect x="218.00" y="128.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="266.00" y="128.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="314.00" y="128.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="362.00" y="128.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="410.00" y="128.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="458.00" y="128.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="506.00" y="128.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<rect x="554.00" y="128.00" width="44.00" height="26.00" rx="0.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="218.00" y="115.60" font-size="16.00" fill="#7b5cc4" text-anchor="start" dominant-baseline="alphabetic">same flow, same route</text>
+<rect x="620.00" y="102.00" width="62.00" height="54.00" rx="13.50" fill="#fffffe" stroke="#5f6367" stroke-width="2.00" stroke-dasharray="10 7"/>
+<text x="651.00" y="134.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">free</text>
+<rect x="692.00" y="102.00" width="62.00" height="54.00" rx="13.50" fill="#fffffe" stroke="#5f6367" stroke-width="2.00" stroke-dasharray="10 7"/>
+<text x="723.00" y="134.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">free</text>
+</g></svg>

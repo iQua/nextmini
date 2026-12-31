@@ -9,12 +9,10 @@ use serde::{Deserialize, Serialize};
 
 mod ip_ser;
 
-fn yes() -> bool {
-    true
-}
-
-fn is_true(value: &bool) -> bool {
-    *value
+/// The first number that belongs to a Tailscale client on a network with an entry node.
+/// It lies in the middle of the subnet. The nodes have the numbers below it.
+pub fn first_client(net_mask: Ipv4Addr) -> usize {
+    (!net_mask.to_bits() >> 1) as usize + 1
 }
 
 /// Report a TOML error without printing a source line, which can contain credentials.
@@ -546,9 +544,14 @@ pub enum ControllerToDataplane {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transfer_port: Option<u16>,
         /// Older nodes refuse the extra field, so they can't join with encryption by mistake.
-        /// Fields travel by position. Whoever sends `false` must send a `transfer_port`, even 0.
-        #[serde(default = "yes", skip_serializing_if = "is_true")]
-        wireguard_encryption: bool,
+        /// Without a value, links are encrypted. Fields travel by position. Whoever sends one
+        /// must send a `transfer_port`, even 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wireguard_encryption: Option<bool>,
+        /// The node through which Tailscale clients reach the others. Every number from
+        /// `first_client` on belongs to a client. Whoever sends one must send both fields above.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<usize>,
     },
     AddNode {
         remote_node_id: usize,
@@ -596,6 +599,11 @@ pub enum ControllerToDataplane {
         src_node_id: usize,
         routes: Vec<GroupRoutingTableEntry>,
     },
+    /// All Tailscale clients that may use the entry node. A client that is missing has lost
+    /// its access.
+    SetClients {
+        clients: Vec<TailnetClient>,
+    },
     /// Instructs a node to send probe traffic to a neighbor and measure bandwidth.
     ProbeLink {
         remote_node_id: usize,
@@ -603,6 +611,16 @@ pub enum ControllerToDataplane {
         /// Total bytes of probe data to push through the link.
         probe_bytes: usize,
     },
+}
+
+/// A Tailscale client as the entry node sees it.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+pub struct TailnetClient {
+    pub number: usize,
+    pub node_key: String,
+    /// A new one means that the client has restarted and lost its sessions.
+    pub disco_key: Option<String>,
+    pub endpoint: Option<String>,
 }
 
 /// Routing table entry: route_id → next_hop, with source and destination node IDs.
@@ -692,11 +710,12 @@ mod tests {
     #[test]
     fn a_startup_reply_with_encryption_and_no_transfer_port_looks_as_before() {
         use super::*;
-        for (transfer_port, wireguard_encryption, extra) in [
-            (None, true, 0),
-            (Some(8082), true, 1),
-            (Some(0), false, 2),
-            (Some(8082), false, 2),
+        for (transfer_port, wireguard_encryption, entry, extra) in [
+            (None, None, None, 0),
+            (Some(8082), None, None, 1),
+            (Some(0), Some(false), None, 2),
+            (Some(8082), Some(false), None, 2),
+            (Some(0), Some(true), Some(7), 3),
         ] {
             let startup = ControllerToDataplane::StartUp {
                 node_id: 1,
@@ -715,6 +734,7 @@ mod tests {
                 quic: None,
                 transfer_port,
                 wireguard_encryption,
+                entry,
             };
             let bytes = rmp_serde::to_vec(&startup).unwrap();
             // The type and ten fields, as before the new ones.
