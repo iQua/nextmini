@@ -15,7 +15,7 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError};
 use pyo3::prelude::PyModuleMethods;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
-use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
+use pyo3_async_runtimes::tokio::get_runtime;
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing_subscriber::EnvFilter;
@@ -40,6 +40,8 @@ pub use crate::buffer::{PacketBuilder, PacketView};
 static PROCESS: OnceLock<u32> = OnceLock::new();
 /// Each stopping node holds a receiver until its ports are free.
 static STOPPING: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+/// Each awaited call holds a receiver until it is done. `true` says that Python exits.
+static EXIT: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 static TRACING: OnceLock<()> = OnceLock::new();
 
 type Order = (u64, oneshot::Sender<Vec<Transfer>>);
@@ -226,6 +228,53 @@ impl Drop for NodeRuntime {
             .name("nextmini-stop".into())
             .spawn(stop);
     }
+}
+
+/// Every awaited call. Its answer must not reach for an interpreter that is shutting down,
+/// because Python then ends the thread and with it the process. So none answers after `EXIT`.
+fn future_into_py<T>(
+    py: Python<'_>,
+    work: impl Future<Output = PyResult<T>> + Send + 'static,
+) -> PyResult<Bound<'_, PyAny>>
+where
+    T: for<'py> IntoPyObject<'py> + Send + 'static,
+{
+    let mut exit = EXIT.subscribe();
+    if *exit.borrow() {
+        return Err(PyRuntimeError::new_err("Python is exiting"));
+    }
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        tokio::select! {
+            biased;
+            _ = exit.wait_for(|exit| *exit) => {}
+            result = work => return result,
+        }
+        drop(exit);
+        std::future::pending().await
+    })
+}
+
+/// Python calls this just before it shuts down, while other threads can still enter it.
+/// The time limit is only for safety: nothing here waits for a node or for a peer.
+#[pyfunction]
+fn finish_calls(py: Python<'_>) {
+    if PROCESS.get() != Some(&std::process::id()) {
+        return;
+    }
+    EXIT.send_replace(true);
+    py.detach(|| {
+        let runtime = get_runtime();
+        runtime.block_on(async {
+            // A call that has just ended hands over its answer before the only worker gets to
+            // this task, and the only blocking thread delivers the answers in order.
+            let last = async {
+                EXIT.closed().await;
+                let flush = async { runtime.spawn_blocking(|| ()).await };
+                let _ = runtime.spawn(flush).await;
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(1), last).await;
+        })
+    });
 }
 
 /// Keep the same future alive across signal checks so a pending send or a timeout
@@ -1188,8 +1237,15 @@ fn multicast_session_id(group_id: u64, source_node_id: usize) -> u64 {
 }
 
 #[pymodule]
-fn nextmini_py(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn nextmini_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     init_tracing_subscriber();
+
+    // It only passes on answers, one at a time because of the GIL. `finish_calls` needs the order.
+    let mut calls = tokio::runtime::Builder::new_multi_thread();
+    calls.enable_all().worker_threads(1).max_blocking_threads(1);
+    pyo3_async_runtimes::tokio::init(calls);
+    py.import("atexit")?
+        .call_method1("register", (wrap_pyfunction!(finish_calls, m)?,))?;
 
     m.add_class::<Dataplane>()?;
     m.add_class::<PacketReceiver>()?;
