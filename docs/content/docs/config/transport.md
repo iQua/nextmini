@@ -14,7 +14,7 @@ scheduler_type = "fifo"
 
 The link protocol defaults to `tcp`. Use `udp` for datagrams, `wireguard` for [encrypted datagrams](#wireguard-links) or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
 
-[Max mode](/docs/design/dataplane#max-mode) and SOCKS5 for external clients and servers require `tcp`. With `quic`, [split TCP](/docs/design/dataplane#split-tcp) offers a local SOCKS5 proxy for connections to nodes' virtual IPv4 addresses. Enable it with [`split_tcp = "proxy"`](/docs/config/controller#node-specifications). Each hop uses a separate QUIC connection on UDP `max_server_port` for these streams.
+[Max mode](/docs/design/dataplane#max-mode) and SOCKS5 for external clients and servers require `tcp`. With `quic` or `wireguard`, [split TCP](/docs/design/dataplane#split-tcp) offers a local SOCKS5 proxy for connections to nodes' virtual IPv4 addresses. Enable it with [`split_tcp = "proxy"`](/docs/config/controller#node-specifications). Each hop uses a separate QUIC connection on UDP `max_server_port` for these streams.
 
 ## WireGuard links
 
@@ -37,13 +37,34 @@ Limits:
 - The controller needs a [topology](/docs/config/controller#topology-configuration) with at most 512 nodes. It counts them from a preset or from the edges. If you have neither, set `topology.n_nodes`. All nodes need the same Nextmini release.
 - Neighbors must reach each other over UDP on `private_network_port` or `public_network_port`, 8080 by default.
 - The MTU defaults to 1,280 bytes. The network below must carry 60 bytes more on a direct link and 88 bytes more behind a relay. Nodes never fragment these messages. If one is too long, the node drops it and logs a warning. You can set `mtu` up to 9,000, with the same value on all nodes. A node refuses packets above its own `mtu`.
-- [Lossless transfers](/docs/config/lossless) are not available yet. The controller refuses `flow_transport = "lossless_unicast"`, and Python transfer calls raise an error. Ordinary multicast, max mode, split TCP, link probes and `channel_backpressure = true` do not work on these links either.
+- Ordinary multicast, max mode, link probes and `channel_backpressure = true` do not work on these links.
 - A packet that arrives more than 8,000 packets behind the newest one of the same two nodes is lost. Use paths of similar delay between two nodes.
 - After 90 seconds without an answer from a neighbor, a node drops the packets for it and tries again after 30 seconds.
 
+### Transfers and split TCP beside WireGuard
+
+[Lossless transfers](/docs/config/lossless) and [split TCP](/docs/design/dataplane#split-tcp) don't travel in WireGuard messages. They use separate QUIC connections between neighbors, as on QUIC links. Both are off by default.
+
+```toml
+protocol = "wireguard"
+transfer_port = 8082  # lossless transfers
+
+[[nodes]]
+node_id = 1
+split_tcp = "proxy"   # split TCP, on max_server_port (8081 by default)
+```
+
+**Relays can read this data.** QUIC encrypts it on each hop, but every relay on the path decrypts it and could change it. Only ordinary traffic is hidden from relays. Encrypt the data yourself if a relay must not see it.
+
+- Every node listens on UDP `transfer_port`, and with split TCP also on UDP `max_server_port`. Neighbors must reach each other there. A port that is off opens no socket.
+- A node dials a neighbor when the first transfer or split TCP flow needs it, and then keeps the connection.
+- The link ports of each node, `transfer_port` and `max_server_port` must all differ. A node that can't open one of them refuses to start. For several nodes on one host, use [namespace mode](/docs/namespace-mode).
+- Without `transfer_port`, the controller refuses `flow_transport = "lossless_unicast"`, and Python transfer calls raise an error.
+- The connections use [QUIC certificates](#quic-certificates) from the controller.
+
 ## Dataplane settings
 
-Both ordinary QUIC links and QUIC connections for split TCP use CUBIC by default. The `quic_congestion_control` setting applies only to the side that accepts the connection. The dialing side always uses the library's default, CUBIC.
+Ordinary QUIC links and the QUIC connections for split TCP and transfers use CUBIC by default. The `quic_congestion_control` setting applies only to the side that accepts the connection. The dialing side always uses the library's default, CUBIC.
 
 To use BBR on links a node accepts, put the following in the node's configuration file or pass `--quic-congestion-control bbr` to `nextmini`.
 
@@ -59,7 +80,7 @@ On Linux, QUIC can send up to 44 datagrams together using UDP segmentation offlo
 
 Each node generates a P-256 key at startup and keeps the private key in memory. The [controller](/docs/config/controller#protocol-settings) signs the public key after registration. A certificate has one name, such as `node-7`. Both ends of a QUIC connection trust only certificates issued by that controller. Nodes built separately can connect.
 
-The dialer checks the next hop's number. On packet links, both peers also compare the number in the hello with the certificate. A split TCP listener checks membership only. A relay can read what it forwards. The certificate does not authenticate the original source of a packet or flow.
+The dialer checks the next hop's number. On packet links, both peers also compare the number in the hello with the certificate. A listener for split TCP or transfers checks membership only. A relay can read what it forwards. The certificate does not authenticate the original source of a packet or flow.
 
 **Use [node invites](/docs/config/controller#node-invites) or keep the controller on a trusted network.** Without invites, registration uses plain WebSocket. Anyone who can reach it can claim a free number, and someone on the path can replace the signer in the reply. Set `require_invite = true` on the controller and `invite` on each node to protect that connection with TLS 1.3.
 

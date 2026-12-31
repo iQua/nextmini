@@ -7,6 +7,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use tokio::io::Result;
 
+use nextmini_messages::Protocol;
 use s2n_quic::provider::event::{ConnectionInfo, ConnectionMeta, Subscriber, events};
 use s2n_quic::provider::{congestion_controller, io, limits::Limits, tls::default as tls};
 use s2n_quic::stream::BidirectionalStream;
@@ -47,6 +48,24 @@ fn socket_io(addr: SocketAddr, home: Option<Home>) -> Result<impl io::Provider> 
         let _ = home;
         io::Default::builder().with_rx_socket(socket)?.build()
     }
+}
+
+/// Names a port that is taken before the node reports that it is ready. The listeners start later.
+/// Call this while the sockets of the links are open, because their ports count as well.
+pub(crate) fn check_side_ports(config: &LocalConfig) -> std::result::Result<(), String> {
+    let mut open = Vec::new();
+    for (name, port) in [
+        ("transfer_port", config.transfer_port),
+        ("max_server_port", config.max_server_port),
+    ] {
+        if port != 0 {
+            let socket = std::net::UdpSocket::bind(("0.0.0.0", port)).map_err(|e| {
+                format!("cannot open UDP port {port}, the controller's {name}: {e}. The ports of this node's links must differ from it")
+            })?;
+            open.push(socket);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) type StartResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -179,14 +198,19 @@ impl QuicServer {
     pub async fn start_listening(&mut self, addr: &str) {
         let links = self.0.clone();
         let address = addr.to_owned();
-        let result = home::on_socket(self.0.processors.homes(), move |socket| async move {
+        let listen = move |socket| async move {
             let listener = Self(links, socket);
             match listener.bind(&address) {
                 Ok(server) => listener.serve(server).await,
                 Err(error) => startup_failed("QUIC", &address, error),
             }
-        })
-        .await;
+        };
+        // Beside WireGuard links, this socket carries transfers only.
+        let result = if self.0.config.protocol == Protocol::WireGuard {
+            home::listen(listen(None)).await
+        } else {
+            home::on_socket(self.0.processors.homes(), listen).await
+        };
         if let Err(error) = result {
             startup_failed("QUIC", addr, error);
         }

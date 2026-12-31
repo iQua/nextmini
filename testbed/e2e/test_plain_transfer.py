@@ -6,7 +6,7 @@ from testbed.adapters import Nextmini
 from testbed.lab import until
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic", "max"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "max", "wireguard"])
 def test_relay_and_two_leaves_receive_a_plain_file(mode, tmp_path):
     payload = tmp_path / "payload.bin"
     data = bytes(range(251)) * 18_001

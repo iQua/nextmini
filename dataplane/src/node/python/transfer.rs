@@ -6,12 +6,12 @@ use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use nextmini_messages::{MAX_WIRE_ID, Protocol, TokenBucketSpec};
+use nextmini_messages::{MAX_WIRE_ID, TokenBucketSpec};
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
-use crate::node::config::{LocalConfig, LosslessRuntimeSessionMode};
+use crate::node::config::LosslessRuntimeSessionMode;
 use crate::node::connector::ConnectorMessage;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
@@ -35,14 +35,6 @@ pub struct SenderRequest {
     pub total_bytes: u64,
     /// Without bytes, the receivers get a pattern that they can check.
     pub source_buffer: Bytes,
-}
-
-pub fn check_transport(cfg: &LocalConfig) -> Result<(), String> {
-    match cfg.protocol {
-        Protocol::Udp => Err("lossless transfers are unavailable on UDP".into()),
-        Protocol::WireGuard => Err("lossless transfers are not available on WireGuard links yet. Use protocol = \"tcp\" or \"quic\"".into()),
-        Protocol::Tcp | Protocol::Quic => Ok(()),
-    }
 }
 
 #[derive(Clone, Default)]
@@ -102,7 +94,7 @@ pub async fn send(
     req: SenderRequest,
     previous: Option<oneshot::Receiver<Vec<Transfer>>>,
 ) -> Result<Transfer, String> {
-    check_transport(p.config())?;
+    p.config().check_transfers()?;
     let cfg = &p.config().lossless_runtime_config;
     let id = rand::random();
     let flow = Packet::lossless_flow_id(req.src_ip, req.dst_ip, id);
@@ -193,7 +185,7 @@ pub async fn receive(
     file: Option<std::fs::File>,
     synthetic: Option<u64>,
 ) -> Result<Transfer, String> {
-    check_transport(p.config())?;
+    p.config().check_transfers()?;
     let (tx, rx) = oneshot::channel();
     p.connector_message_sender()
         .send(ConnectorMessage::TransferActor(tx))

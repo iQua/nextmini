@@ -313,7 +313,7 @@ let local_interface: LocalInterfaceHandle = LocalInterfaceHandle::new(
 processors.connect_local_interface(local_interface.clone());
 ```
 
-All link and flow listeners bind to `0.0.0.0`. The SOCKS5 proxy for split TCP binds to `127.0.0.1`. With TCP and UDP links, the conductor starts one listener if the public and private ports are equal and two otherwise. QUIC links follow the same rule. With them, the conductor also listens for [split TCP](/docs/design/dataplane#split-tcp) flow streams when the controller sent a max port. Port 0 turns the max port off. If a listener returns, the conductor shuts the local interface down.
+All link and flow listeners bind to `0.0.0.0`. The SOCKS5 proxy for split TCP binds to `127.0.0.1`. With TCP and UDP links, the conductor starts one listener if the public and private ports are equal and two otherwise. QUIC links follow the same rule. With them, the conductor also listens for [split TCP](/docs/design/dataplane#split-tcp) flow streams when the controller sent a max port. Port 0 turns the max port off. WireGuard links have their sockets in the task that owns the sessions. Next to them, the conductor starts a QUIC listener for transfers on `transfer_port` and the one for split TCP, each only if its port is not 0. If a listener returns, the conductor shuts the local interface down.
 
 Python programs use the same `Conductor`. They fetch handles to the processors and the controller interface from it.
 
@@ -409,7 +409,7 @@ Start in `dataplane/src/node/`. The files below trace a QUIC link in normal mode
 
 The dialer sends the [eight-byte hello](/docs/design/dataplane#link-hello) from `network/hello.rs`. The listener in `network/listener.rs` answers before checking the version. The dialer's reader in `network/interface.rs` checks the answer while the writer can already send records.
 
-On Linux, `home.rs` starts one thread per QUIC socket for both standalone and namespace nodes. Dialing 64 neighbors adds 64 threads. Each listener adds one thread shared by all links it accepts. The socket, reader, writer and scheduler run together. The controller and sessions stay on the ordinary Tokio workers. macOS, TCP, UDP and concurrent mode with `enforce_tcp_order` keep their existing workers. On Linux, all WireGuard links of a node share [one thread](/docs/design/dataplane#wireguard-thread-on-linux).
+On Linux, `home.rs` starts one thread per QUIC socket for both standalone and namespace nodes. Dialing 64 neighbors adds 64 threads. Each listener adds one thread shared by all links it accepts. The socket, reader, writer and scheduler run together. The controller and sessions stay on the ordinary Tokio workers. macOS, TCP, UDP and concurrent mode with `enforce_tcp_order` keep their existing workers. On Linux, all WireGuard links of a node share [one thread](/docs/design/dataplane#wireguard-thread-on-linux). QUIC sockets for transfers and split TCP beside them have their own.
 
 In `processor.rs`, a watch channel belongs to one node. The newest established link picks the thread for all its lanes. Losing that link leaves the lanes running there until the next link opens. Each lane moves between messages. In `local/socket.rs`, readers and writers follow the lanes and move independently to the node's one TUN thread at 64 packets in 1 ms. An actor returns to the lanes when it handles fewer than 64 packets in 100 ms. See [QUIC threads on Linux](/docs/design/dataplane#quic-threads-on-linux).
 

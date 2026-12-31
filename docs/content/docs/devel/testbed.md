@@ -43,10 +43,10 @@ After a controller restart, all nodes must reconnect within 15 seconds and pass
 a ping. The three-node restart tests keep checksummed transfers running while
 the controller is down. They check delivery counts and recorded flow times for
 a long flow, one that ends during the outage and one inserted after reconnect.
-The suite also runs this check with lossless unicast over TCP.
+The suite also runs this check with lossless unicast over TCP and beside WireGuard links.
 
 The four-node lossless tests run through two relays in ordinary and namespace
-mode over TCP, QUIC and TCP with max mode enabled. They check 15 overlapping
+mode over TCP, QUIC, TCP with max mode enabled and beside WireGuard links. They check 15 overlapping
 flows, a receiver limited to 5 kB/s and a controller restart. When a relay
 dies, the sender must name the missing receiver within 15 seconds and leave
 the finish time empty.

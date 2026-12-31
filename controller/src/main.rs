@@ -138,7 +138,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> AnyResult<()> {
         let signer = Signer::load_or_create()?;
         let tls = signer.acceptor()?;
         (Some(signer), Some(tls))
-    } else if config.protocol == nextmini_messages::Protocol::Quic {
+    } else if config.uses_quic() {
         (Some(Signer::load_or_create()?), None)
     } else {
         (None, None)
@@ -325,7 +325,7 @@ async fn serve(
     let quic = context
         .signer
         .as_ref()
-        .filter(|_| context.config.protocol == nextmini_messages::Protocol::Quic)
+        .filter(|_| context.config.uses_quic())
         .map(|s| s.sign(session.key.id, &point))
         .transpose()?;
     timeout_at(deadline, send_initial_state(socket, context, session, quic)).await??;
@@ -379,6 +379,7 @@ async fn send_initial_state(
         scheduler_type: config.scheduler_type,
         node_spec,
         quic,
+        transfer_port: config.transfer_port,
     });
     // Registration precedes these writes. Concurrent updates stay queued until
     // the node has received StartUp and its initial state, in that order.

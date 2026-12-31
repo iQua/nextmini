@@ -139,7 +139,7 @@ impl Default for Options {
 impl Options {
     pub fn new(cfg: &crate::node::config::LocalConfig) -> Self {
         Self {
-            quic: cfg.protocol == nextmini_messages::Protocol::Quic,
+            quic: cfg.uses_quic(),
             queue_records: cfg.lossless_runtime_config.queue_records,
             ready: Duration::from_millis(cfg.lossless_runtime_config.ready_grace_ms),
             ..Default::default()

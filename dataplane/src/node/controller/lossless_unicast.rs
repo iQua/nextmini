@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use tracing::{error, info, warn};
 
-use nextmini_messages::{Flow, FlowLen, Protocol, TokenBucketSpec};
+use nextmini_messages::{Flow, FlowLen, TokenBucketSpec};
 
 use crate::node::config::LocalConfig;
 use crate::node::connector::ConnectorMessage;
@@ -45,15 +45,9 @@ impl LosslessUnicastFlowManager {
             };
             let key = session_id_for_flow(&flow);
             let sender = flow.src_node_id == self.cfg.node_id;
-            if matches!(self.cfg.protocol, Protocol::Udp | Protocol::WireGuard) {
+            if let Err(reason) = self.cfg.check_transfers() {
                 if sender {
-                    let controller_id = flow.controller_id;
-                    let protocol = &self.cfg.protocol;
-                    error!(
-                        controller_id,
-                        ?protocol,
-                        "Lossless transfers need TCP or QUIC links"
-                    );
+                    error!(controller_id = flow.controller_id, "{reason}");
                 }
                 continue;
             }

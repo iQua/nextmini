@@ -108,8 +108,9 @@ The node rejects the following fields in its configuration file. It also rejects
 | `operating_mode` | Updated from controller node specifications. |
 | `protocol`, `scheduler_type` | Received from the [controller configuration](/docs/config/controller#protocol-settings). |
 | `quic` | Holds the node's QUIC key and the certificates signed by the controller. |
-| `split_tcp` | Set per node in the [controller configuration](/docs/config/controller#node-specifications). The node rejects `proxy` unless the links use QUIC. |
+| `split_tcp` | Set per node in the [controller configuration](/docs/config/controller#node-specifications). The node rejects `proxy` unless the links use QUIC or WireGuard. |
 | `max_server_port` | The controller sends `0` to disable the listeners. With [split TCP](/docs/design/dataplane#split-tcp) enabled, every node accepts QUIC flow streams on this UDP port. Nodes set to `proxy` also accept SOCKS5 on loopback over TCP. |
+| `transfer_port` | Received from the [controller configuration](/docs/config/controller#server-settings). With WireGuard links, the node accepts lossless transfers on this UDP port. `0` turns them off. |
 
 ## TCP reordering configuration
 

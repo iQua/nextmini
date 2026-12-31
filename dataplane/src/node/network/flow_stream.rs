@@ -17,7 +17,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout, timeout_at};
-use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use super::listener::{serve_tcp, startup_failed};
@@ -29,7 +28,7 @@ use crate::node::connector::FlowRoute;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::Header;
-use crate::node::home::Home;
+use crate::node::home::{self, Home};
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 use crate::node::{FlowId, FlowIdExt, NodeId};
@@ -160,9 +159,7 @@ impl Flows {
     }
 
     async fn serve(self: Arc<Self>, addr: SocketAddr) -> StartResult<()> {
-        // The listener owns the runtime. Dropping it stops accepted flows as well.
-        let home = Home::flow()?;
-        let task = home.runtime.spawn(async move {
+        home::listen(async move {
             let mut server = quic::server(
                 addr,
                 None,
@@ -180,8 +177,8 @@ impl Flows {
                 });
             }
             Ok(())
-        });
-        AbortOnDropHandle::new(task).await?
+        })
+        .await?
     }
 
     async fn proxy(self: Arc<Self>, listener: TcpListener) {

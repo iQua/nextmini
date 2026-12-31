@@ -1,4 +1,6 @@
 use super::*;
+use crate::node::config::LocalConfig;
+use nextmini_messages::Protocol;
 use tokio::io::AsyncWriteExt;
 
 fn capture(expected: Option<u64>) -> (Capture, mpsc::Receiver<(Bytes, Duration, u64)>) {
@@ -18,7 +20,7 @@ fn capture(expected: Option<u64>) -> (Capture, mpsc::Receiver<(Bytes, Duration, 
 }
 
 #[test]
-fn udp_and_wireguard_refuse_every_mode() {
+fn udp_and_wireguard_without_a_transfer_port_refuse_every_mode() {
     let mut cfg = LocalConfig::default();
     for mode in [
         LosslessRuntimeSessionMode::Plain,
@@ -28,8 +30,11 @@ fn udp_and_wireguard_refuse_every_mode() {
         cfg.lossless_runtime_config.session_mode = mode;
         for (protocol, name) in [(Protocol::Udp, "UDP"), (Protocol::WireGuard, "WireGuard")] {
             cfg.protocol = protocol;
-            assert!(check_transport(&cfg).unwrap_err().contains(name));
+            assert!(cfg.check_transfers().unwrap_err().contains(name));
         }
+        cfg.transfer_port = 8082;
+        cfg.check_transfers().unwrap();
+        cfg.transfer_port = 0;
     }
 }
 

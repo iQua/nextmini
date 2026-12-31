@@ -85,7 +85,7 @@ The source chooses the path and sets the hop limit to 255. A relay checks the pa
 
 ### Lossless transfer streams
 
-Form 4 opens a controller-managed, Python or integration lossless transfer on the link port. It gets no link hello. The max and split TCP listeners reject this form. TCP opens a fresh connection per transfer, tree and hop. Over QUIC each sending node keeps a separate connection to each neighbor with up to 512 concurrent transfer streams. A stream waits at most 10 seconds to open. A broken connection loses its running transfers. The next transfer dials again.
+Form 4 opens a controller-managed, Python or integration lossless transfer on the link port, or on `transfer_port` beside WireGuard links. There the listener refuses the hello of a packet link, which would replace the WireGuard link. The opening gets no link hello. The max and split TCP listeners reject this form. TCP opens a fresh connection per transfer, tree and hop. Over QUIC each sending node keeps a separate connection to each neighbor with up to 512 concurrent transfer streams. A stream waits at most 10 seconds to open. A broken connection loses its running transfers. The next transfer dials again.
 
 The opening is 66 bytes. Offsets below start at zero in each message. All integers use network byte order.
 
@@ -110,7 +110,7 @@ QUIC stream readers, data writers and reply writers all run on the connection wo
 
 A QUIC writer limits outstanding payload to 4 MiB divided by the tree count, or less if the record headers need more room in its 5 MiB stream window. A record larger than this share is sent in parts. QUIC announces credit in batches. For 512 active streams the listener allows 576 bidirectional streams. A finished stream can still hold unread data, so the connection window allows another eighth on top of those 576 windows, or 648 × 5 MiB = 3,240 MiB.
 
-QUIC negotiates credit before the listener can read the form. The link listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. The send buffer per stream is 3,750,000 bytes on an ordinary client, 4 MiB on the link listener and 5 MiB on a transfer client. Split TCP uses a separate listener.
+QUIC negotiates credit before the listener can read the form. The listener therefore advertises the same receive limits to ordinary and transfer clients. In the other direction, ordinary clients still advertise the library defaults. The send buffer per stream is 3,750,000 bytes on an ordinary client, 4 MiB on the link listener and 5 MiB on a transfer client. Split TCP uses a separate listener.
 
 The receiver matches by key and, when known, length. The source waits up to `ready_grace_ms` (15 seconds by default) for `Ready`. A receiver omitted from the first record waits for the next opening. Each reader sends `Here` every second and on QUIC after each quarter of the outstanding byte limit. A slow child does not stop these reports. After 10 seconds of silence the parent drops the branch and reports its lost receivers. A relay that also receives can abandon a stalled local write after 10 seconds and keep forwarding.
 
@@ -129,6 +129,8 @@ Nodes on macOS, TCP and UDP links, and concurrent processing with `enforce_tcp_o
 ### WireGuard thread on Linux
 
 On Linux, a node with WireGuard links has one additional thread, however many neighbors and ports it has. This thread runs the task that owns the sessions and sockets, and the scheduler of each neighbor. Processor lanes, TUN readers and TUN writers stay on the ordinary Tokio workers. The thread ends with the node. Standalone nodes, namespace nodes and nodes in Python programs all use it. On macOS everything stays on the ordinary workers.
+
+[Transfers and split TCP](/docs/config/transport#transfers-and-split-tcp-beside-wireguard) never run on this thread. On Linux and macOS, their listeners and every neighbor dialed for them have threads of their own, like the [flow sockets](#split-tcp) on QUIC links.
 
 ### Packet runs and queue limits
 
@@ -219,7 +221,7 @@ The proxy allows ten seconds to connect and receive the form 2 answer before rep
 
 ## Split TCP
 
-With QUIC links, an application can use its node's [SOCKS5 proxy](/docs/config/controller#node-specifications) to reach a server at a node's virtual IPv4 address. The proxy accepts unauthenticated `CONNECT` requests on loopback. Other traffic stays on the ordinary links.
+With QUIC or WireGuard links, an application can use its node's [SOCKS5 proxy](/docs/config/controller#node-specifications) to reach a server at a node's virtual IPv4 address. The proxy accepts unauthenticated `CONNECT` requests on loopback. Other traffic stays on the ordinary links. Every relay can read these streams, also on a network with WireGuard links.
 
 The first node terminates the application's TCP connection and selects the path. Each relay follows the path and label in the form 2 opening. Flows to the same neighbor share a separate QUIC connection. Each gets its own bidirectional stream. Replies follow the same streams in reverse. The last node connects only to its own virtual address. **The server sees the last node's address.** Firewall rules on the TUN interface do not see this local connection.
 

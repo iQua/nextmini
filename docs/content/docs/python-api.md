@@ -150,7 +150,7 @@ installed = dp.wait_for_group_routes(group_id, source_node_id, timeout_ms=30_000
 
 ## Lossless sessions
 
-A transfer uses a [dedicated stream](/docs/design/dataplane#lossless-transfer-streams) per tree and hop. A relay can also receive the data. Plain transfers use one tree. FEC sends coded symbols across trees and Cloudcast stripes whole blocks. All three modes require TCP or QUIC.
+A transfer uses a [dedicated stream](/docs/design/dataplane#lossless-transfer-streams) per tree and hop. A relay can also receive the data. Plain transfers use one tree. FEC sends coded symbols across trees and Cloudcast stripes whole blocks. All three modes require TCP or QUIC links, or WireGuard links with [`transfer_port`](/docs/config/transport#transfers-and-split-tcp-beside-wireguard) on the controller. Otherwise the calls raise `RuntimeError`. Relays can read the data, also beside WireGuard links.
 
 **Breaking change.** Remove `src_port` and `dst_port` from calls to `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`. Passing either keyword raises `TypeError`. The packet methods `send_to_node`, `register_receiver_from_node` and `register_receiver_for_group` still accept both ports.
 

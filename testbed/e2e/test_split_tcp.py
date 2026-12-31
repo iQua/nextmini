@@ -11,11 +11,13 @@ from pathlib import Path
 import pytest
 
 from testbed.adapters import MAX_PORT, Nextmini
+from testbed.lab import until
 
 
-@pytest.fixture(scope="module", params=[2, 3])
+@pytest.fixture(scope="module", params=[("quic", 2), ("quic", 3), ("wireguard", 3)],
+                ids=lambda p: f"{p[0]}-{p[1]}")
 def network(request):
-    with Nextmini("quic", request.param, split=True) as net:
+    with Nextmini(*request.param, split=True, flow_transport="lossless_unicast") as net:
         yield net
 
 
@@ -144,7 +146,7 @@ def test_proxy_reports_refusal_and_rejects_nonvirtual_addresses(network):
             assert connect(network, client, ("127.0.0.1", network.max_port)) == 2
 
 
-def test_stalled_reader_leaves_other_flows_and_the_tunnel_running(network):
+def test_stalled_reader_leaves_other_flows_transfers_and_the_tunnel_running(network):
     with pair(network, slow=True) as (src, stalled):
         src.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 128 * 1024)
         src.setblocking(False)
@@ -156,6 +158,9 @@ def test_stalled_reader_leaves_other_flows_and_the_tunnel_running(network):
         with pair(network) as other:
             exchange(*other)
         assert network.hosts[0].ping(network.address(-1))
+        network.query("INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes) "
+                      f"VALUES (1, {network.size}, 'bytes', 50000000)")
+        until(lambda: network.query("SELECT is_finished FROM flows") == "t", "transfer beside a stalled flow")
         src.shutdown(socket.SHUT_WR)
         assert read_exact(stalled, sent) == payload[:sent]
         assert stalled.recv(1) == b""
@@ -202,8 +207,9 @@ def test_endpoint_death_resets_the_receiving_application(size, kill, node):
             receiver.recv(1)
 
 
-def test_relay_death_resets_both_ends_then_a_new_flow_works():
-    with Nextmini("quic", 3, split=True) as net:
+@pytest.mark.parametrize("protocol", ["quic", "wireguard"])
+def test_relay_death_resets_both_ends_then_a_new_flow_works(protocol):
+    with Nextmini(protocol, 3, split=True) as net:
         with pair(net) as endpoints:
             exchange(*endpoints)
             deadline = time.monotonic() + 35
@@ -219,8 +225,9 @@ def test_relay_death_resets_both_ends_then_a_new_flow_works():
             exchange(*fresh)
 
 
-def test_restarting_a_relay_at_the_same_address_replaces_the_old_dial():
-    with Nextmini("quic", 3, split=True) as net, pair(net) as old:
+@pytest.mark.parametrize("protocol", ["quic", "wireguard"])
+def test_restarting_a_relay_at_the_same_address_replaces_the_old_dial(protocol):
+    with Nextmini(protocol, 3, split=True) as net, pair(net) as old:
         exchange(*old)
         address = "SELECT private_network_addr FROM nodes WHERE id = 2"
         before = net.query(address)
@@ -313,14 +320,17 @@ def test_reports_keep_the_virtual_source_and_count_each_hop(network):
     check_reports(network, network.size, 1, dst_port, src_port, len(response))
 
 
-@pytest.mark.parametrize("size", [2, 3])
-def test_split_off_adds_no_listeners_or_threads(size, monkeypatch):
+@pytest.mark.parametrize(("protocol", "size"), [("quic", 2), ("quic", 3), ("wireguard", 3)])
+def test_ports_that_are_off_add_no_sockets_or_threads(protocol, size, monkeypatch):
     monkeypatch.setenv("TOKIO_WORKER_THREADS", "2")
-    with Nextmini("quic", size) as net:
+    with Nextmini(protocol, size, transfer_port=0) as net:
         for i, (host, node) in enumerate(zip(net.hosts, net.nodes)):
             assert not host.run("ss", "-Hlnut", "sport", "=", f":{MAX_PORT}")
             tasks = Path(f"/proc/{node.process.pid}/task")
             names = [path.read_text().strip() for path in tasks.glob("*/comm")]
-            # Main, two Tokio workers, TUN, one listener and a dial to the preceding node.
-            assert 0 < len(names) <= 5 + (i > 0), names
+            dials = protocol == "quic" and i > 0
+            assert len(host.run("ss", "-Hlnu").splitlines()) == 1 + dials
+            # Main, two Tokio workers, TUN, one thread for WireGuard or a QUIC listener, and
+            # on QUIC links a dial to the preceding node.
+            assert 0 < len(names) <= 5 + dials, names
             assert "quic-flow" not in names

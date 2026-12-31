@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 
 use nextmini_messages::{
     ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupDirectoryEntry,
-    GroupRoutingTableEntry, RoutingTableEntry, TunnelPeer,
+    GroupRoutingTableEntry, Protocol, RoutingTableEntry, TunnelPeer,
 };
 
 use crate::node::config::LocalConfig;
@@ -20,6 +20,7 @@ use crate::node::flow::UserSpaceFlows;
 use crate::node::header::{CONTROL, Header, PROBE};
 use crate::node::home::Home;
 use crate::node::network::interface::NetworkInterfaceHandle;
+use crate::node::network::quic;
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::network::wireguard::owner::{self, Tunnel, Update};
 use crate::node::packet::Packet;
@@ -76,6 +77,7 @@ impl ControllerInterfaceHandle {
         let links = match secret {
             Some(secret) => {
                 let sockets = owner::bind(&config)?;
+                quic::check_side_ports(&config)?;
                 let (config, processors) = (config.clone(), processors.clone());
                 // macOS carried a quarter more on the node's workers than on one thread.
                 let home = if cfg!(target_os = "linux") {
@@ -255,7 +257,11 @@ impl ControllerToDataplaneReceiver {
             } => {
                 if self.tunnel.is_some() {
                     let address = Some(remote_addr.as_str());
-                    return self.set_tunnel_peer(remote_node_id, tunnel, address).await;
+                    self.set_tunnel_peer(remote_node_id, tunnel, address).await;
+                    if self.config.uses_quic() {
+                        self.set_node_address(remote_node_id, remote_addr).await;
+                    }
+                    return;
                 }
                 self.set_node_address(remote_node_id, remote_addr.clone())
                     .await;
@@ -592,21 +598,25 @@ impl ControllerToDataplaneReceiver {
         });
     }
 
-    /// The connector needs the link port even on a network without a max port.
-    /// All nodes use the same max port.
+    /// The connector needs the port for transfers even on a network without a max port.
+    /// All nodes use the same max port, and beside WireGuard links the same transfer port.
     async fn set_node_address(&mut self, remote_node_id: usize, remote_addr: String) {
         if let Some(previous) = self.neighbor_addrs.get(&remote_node_id) {
             if previous != &remote_addr {
                 self.connected.remove(&remote_node_id);
-            } else if self.config.protocol != nextmini_messages::Protocol::Quic {
+            } else if !self.config.uses_quic() {
                 return;
             }
             // A restarted flow peer can have exactly the same address.
         }
         if let Some((host, _)) = remote_addr.rsplit_once(':') {
             let max_addr = format!("{host}:{}", self.config.max_server_port);
+            let transfer_addr = match self.config.protocol {
+                Protocol::WireGuard => format!("{host}:{}", self.config.transfer_port),
+                _ => remote_addr.clone(),
+            };
             self.processors
-                .add_node_address(remote_node_id, max_addr, remote_addr.clone())
+                .add_node_address(remote_node_id, max_addr, transfer_addr)
                 .await;
         }
         self.neighbor_addrs.insert(remote_node_id, remote_addr);

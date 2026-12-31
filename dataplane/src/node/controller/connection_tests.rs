@@ -90,6 +90,7 @@ fn startup(max_server_port: u16, quic: Option<nextmini_messages::QuicCertificate
             operating_mode: OperatingMode::Normal,
             split_tcp: Default::default(),
         },
+        transfer_port: 0,
     }
 }
 
@@ -120,6 +121,43 @@ async fn an_unparseable_quic_address_leaves_the_controller_connection_alive() {
     )
     .await;
     install(&mut socket).await;
+}
+
+#[tokio::test]
+async fn a_side_port_that_is_taken_ends_a_wireguard_node_at_its_start() {
+    let taken = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let taken = taken.local_addr().unwrap().port();
+    let free = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let link = free.local_addr().unwrap().port();
+    drop(free);
+    for (transfer, max, name) in [
+        (taken, 0, "transfer_port"),
+        (link, 0, "transfer_port"),
+        (0, taken, "max_server_port"),
+        (0, link, "max_server_port"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config(&listener);
+        cfg.private_network_port = link.to_string();
+        cfg.public_network_port = link.to_string();
+        let mut reply = startup(max, Some(test_identity(&test_signer(), 1).chain));
+        let Down::StartUp {
+            protocol,
+            transfer_port,
+            ..
+        } = &mut reply
+        else {
+            unreachable!()
+        };
+        (*protocol, *transfer_port) = (Protocol::WireGuard, transfer);
+        let (node, _socket) = tokio::join!(ControllerInterfaceHandle::new(cfg), async {
+            let mut socket = accept(&listener).await;
+            send(&mut socket, reply).await;
+            socket
+        });
+        let error = node.err().expect("the node started");
+        assert!(error.contains(name), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -465,6 +503,13 @@ async fn a_silent_controller_gets_a_ping_after_ten_seconds_then_is_replaced() {
 async fn a_changed_startup_setting_is_identified_even_for_an_invalid_new_subnet() {
     let (listener, mut socket, node) = start().await;
     let mut changed = startup(0, None);
+    if let Down::StartUp { transfer_port, .. } = &mut changed {
+        *transfer_port = 1;
+    }
+    assert_eq!(
+        super::connection::changed_setting(&node.config, &changed),
+        "transfer_port"
+    );
     let Down::StartUp { net_mask, .. } = &mut changed else {
         unreachable!()
     };

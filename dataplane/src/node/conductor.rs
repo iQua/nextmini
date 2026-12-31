@@ -135,6 +135,29 @@ impl Conductor {
         let private_port = self.config.private_network_port.clone();
         let max_server_port = self.config.max_server_port;
 
+        let quic = |port: &String| {
+            let addr = format!("0.0.0.0:{port}");
+            async move {
+                QuicServer::new(
+                    self.config.clone(),
+                    self.processors.clone(),
+                    self.reporter.clone(),
+                )
+                .start_listening(&addr)
+                .await
+            }
+        };
+        let flows = async {
+            Flows {
+                config: self.config.clone(),
+                processors: self.processors.clone(),
+                stats: self.flowstats.clone(),
+                metrics: self.reporter.clone(),
+            }
+            .listen()
+            .await
+        };
+
         match self.config.protocol {
             Protocol::Tcp => {
                 // uses TcpMaxServer to handle the connections for max operating mode and the SOCKS5
@@ -180,34 +203,21 @@ impl Conductor {
                 }
             }
             Protocol::Quic => {
-                let links = |port| async move {
-                    QuicServer::new(
-                        self.config.clone(),
-                        self.processors.clone(),
-                        self.reporter.clone(),
-                    )
-                    .start_listening(&format!("0.0.0.0:{port}"))
-                    .await
-                };
-                let flows = async {
-                    Flows {
-                        config: self.config.clone(),
-                        processors: self.processors.clone(),
-                        stats: self.flowstats.clone(),
-                        metrics: self.reporter.clone(),
-                    }
-                    .listen()
-                    .await
-                };
                 tokio::select! {
-                    _ = links(public_port) => {},
-                    _ = links(private_port), if public_port != private_port => {},
+                    _ = quic(&public_port) => {},
+                    _ = quic(&private_port), if public_port != private_port => {},
                     _ = flows, if max_server_port != 0 => {},
                 }
             }
             Protocol::WireGuard => {
                 if let Some((tunnel, _)) = &self.links {
-                    tunnel.closed().await;
+                    // Lossless transfers and split TCP use QUIC connections beside the links.
+                    let transfer_port = self.config.transfer_port.to_string();
+                    tokio::select! {
+                        _ = tunnel.closed() => {},
+                        _ = quic(&transfer_port), if self.config.transfer_port != 0 => {},
+                        _ = flows, if max_server_port != 0 => {},
+                    }
                 }
             }
             Protocol::Udp => {

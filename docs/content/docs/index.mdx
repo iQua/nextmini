@@ -55,9 +55,9 @@ Nextmini has three core features:
 
 The controller reads the topology from its configuration file and keeps routes, flows and multicast groups in PostgreSQL. It sends each node its part over a WebSocket connection. New flows and changes to routes or group members in the database reach the running nodes at once. An experiment survives a restart of the controller, and the nodes reconnect by themselves.
 
-- **Links.** Nodes connect over TCP, UDP, WireGuard or QUIC. WireGuard and QUIC links are encrypted. TCP and UDP links are not. See [transport configuration](/docs/config/transport).
+- **Links.** Nodes connect over TCP, UDP, WireGuard or QUIC. WireGuard and QUIC links are encrypted. TCP and UDP links are not. Only WireGuard hides ordinary traffic from relays. Lossless transfers and split TCP run over QUIC beside it, and relays can read them. See [transport configuration](/docs/config/transport).
 - **Forwarding.** In normal mode each node forwards packets in user space with a scheduler and optional rate limits per link. [Max mode](/docs/design/dataplane#max-mode) gives each application flow its own TCP connection along the path and uses zero-copy `splice` on Linux relays. It needs TCP links.
-- **Split TCP.** With QUIC links, an application can use a [local SOCKS5 proxy](/docs/design/dataplane#split-tcp) that carries each TCP connection on its own QUIC stream.
+- **Split TCP.** With QUIC or WireGuard links, an application can use a [local SOCKS5 proxy](/docs/design/dataplane#split-tcp) that carries each TCP connection on its own QUIC stream.
 - **Controller-managed flows.** The controller can start flows of a given size or duration and pace them in bytes per second. The default is user-space TCP, using the Netstack3 state machine from Fuchsia. A `lossless_unicast` flow uses its own TCP or QUIC stream on each hop. Both report completion only after the receiver has confirmed the data.
 - **Multicast.** One source sends to several receivers over one or more [explicit trees](/docs/design/multicast-groups). Lossless sessions can add RaptorQ forward error correction.
 - **Python.** [`nextmini_py`](/docs/python-api) runs a node inside a Python program for direct sends, multicast groups and lossless sessions.

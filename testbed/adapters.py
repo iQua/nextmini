@@ -101,6 +101,7 @@ Endpoint = {self.underlay[peer]}:{port}
 
 
 MAX_PORT = 8081
+TRANSFER_PORT = 8082  # Used beside WireGuard links only.
 
 
 class Nextmini(Direct):
@@ -112,13 +113,15 @@ class Nextmini(Direct):
 
     def __init__(
         self, protocol, size=2, *, mesh=False, delay_ms=0, flow_transport="tcp", split=False,
-        modes=None, extra_node_config="", require_invite=False
+        modes=None, extra_node_config="", require_invite=False,
+        transfer_port=TRANSFER_PORT,
     ):
         self.require_invite = require_invite
         self.flow_transport = flow_transport
         self.extra_node_config = extra_node_config
         self.split = split
         self.max_port = MAX_PORT
+        self.transfer_port = transfer_port
         self.protocol = "tcp" if protocol == "max" else protocol
         if modes is None:
             modes = ("max",) * size if protocol == "max" else ()
@@ -155,6 +158,7 @@ class Nextmini(Direct):
         admission = "require_invite = true\n" if self.require_invite else ""
         (self.lab.path / "config.toml").write_text(f"""{admission}port = {self.port}
 max_server_port = {self.max_port}
+transfer_port = {self.transfer_port}
 protocol = "{self.protocol}"
 flow_transport = "{self.flow_transport}"
 [topology]

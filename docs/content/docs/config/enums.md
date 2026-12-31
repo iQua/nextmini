@@ -66,7 +66,7 @@ Set `split_tcp` in the controller's [node specifications](/docs/config/controlle
 | Value | Description |
 |-------|-------------|
 | `off` | No local split TCP proxy (default). The node can still relay or receive flows from other nodes. |
-| `proxy` | Serve SOCKS5 on loopback for applications that choose [split TCP](/docs/design/dataplane#split-tcp). Requires QUIC links. |
+| `proxy` | Serve SOCKS5 on loopback for applications that choose [split TCP](/docs/design/dataplane#split-tcp). Requires QUIC or WireGuard links. |
 
 ## CongestionControl
 

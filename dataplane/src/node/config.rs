@@ -189,6 +189,12 @@ pub struct LocalConfig {
     #[serde(skip)]
     pub max_server_port: u16,
 
+    /// UDP port for lossless transfers beside WireGuard links. Zero turns them off.
+    #[default(0)]
+    #[arg(skip)]
+    #[serde(skip)]
+    pub transfer_port: u16,
+
     #[default(0)]
     #[arg(long)]
     pub node_id: NodeId,
@@ -488,6 +494,26 @@ impl LocalConfig {
             Some(mtu) if !(68..=i32::from(u16::MAX)).contains(&mtu) => {
                 Err(format!("mtu = {mtu} is outside 68 to 65535"))
             }
+            _ => Ok(()),
+        }
+    }
+
+    /// Beside WireGuard links, only transfers and split TCP use QUIC.
+    pub(crate) fn uses_quic(&self) -> bool {
+        match self.protocol {
+            Protocol::Quic => true,
+            Protocol::WireGuard => self.transfer_port != 0 || self.max_server_port != 0,
+            Protocol::Tcp | Protocol::Udp => false,
+        }
+    }
+
+    /// Says what is missing if this network can't carry lossless transfers.
+    pub fn check_transfers(&self) -> Result<(), String> {
+        match self.protocol {
+            Protocol::Udp => Err("Lossless transfers need TCP or QUIC links, not UDP".into()),
+            Protocol::WireGuard if self.transfer_port == 0 => Err(
+                "Lossless transfers beside WireGuard links need `transfer_port` in the controller's configuration".into(),
+            ),
             _ => Ok(()),
         }
     }
@@ -798,6 +824,7 @@ impl LocalConfig {
                         protocol,
                         scheduler_type,
                         node_spec,
+                        transfer_port,
                         ..
                     } => {
                         if node_spec.operating_mode == OperatingMode::Max
@@ -807,9 +834,11 @@ impl LocalConfig {
                                 "the controller asks for max mode with {protocol:?} links. Max mode needs protocol = \"tcp\"."
                             ));
                         }
-                        if node_spec.split_tcp == SplitTcp::Proxy && protocol != Protocol::Quic {
+                        if node_spec.split_tcp == SplitTcp::Proxy
+                            && !matches!(protocol, Protocol::Quic | Protocol::WireGuard)
+                        {
                             return Err(format!(
-                                "the controller asks for split TCP with {protocol:?} links. Split TCP needs protocol = \"quic\"."
+                                "the controller asks for split TCP with {protocol:?} links. Split TCP needs protocol = \"quic\" or \"wireguard\"."
                             ));
                         }
                         if protocol == Protocol::WireGuard {
@@ -833,6 +862,7 @@ impl LocalConfig {
                         self.local_address = node_id.ip_addr(virtual_base_addr, net_mask);
                         self.user_space_address = node_id.ip_addr(user_space_base_addr, net_mask);
                         self.max_server_port = max_server_port;
+                        self.transfer_port = transfer_port;
                         self.scheduler_type = scheduler_type;
                         self.operating_mode = node_spec.operating_mode;
                         self.split_tcp = node_spec.split_tcp;
@@ -1139,6 +1169,7 @@ mod tests {
             scheduler_type: SchedulingDiscipline::Fifo,
             node_spec,
             quic: None,
+            transfer_port: 8082,
         };
         let reply = Message::binary(rmp_serde::to_vec(&reply).unwrap());
         config.update(Ok(reply))?;
@@ -1188,18 +1219,19 @@ mod tests {
     }
 
     #[test]
-    fn accepts_split_tcp_only_with_quic_in_the_startup_reply() {
+    fn accepts_split_tcp_only_with_quic_or_wireguard_in_the_startup_reply() {
         use super::*;
 
         let proxy = toml::from_str("node_id = 1\nsplit_tcp = 'proxy'").unwrap();
-        for protocol in [Protocol::Tcp, Protocol::Udp, Protocol::WireGuard] {
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
             let error = start(protocol, proxy).unwrap_err();
             assert!(error.contains("protocol = \"quic\""), "{error}");
         }
-        assert_eq!(
-            start(Protocol::Quic, proxy).unwrap().split_tcp,
-            SplitTcp::Proxy
-        );
+        for protocol in [Protocol::Quic, Protocol::WireGuard] {
+            let config = start(protocol, proxy).unwrap();
+            assert_eq!(config.split_tcp, SplitTcp::Proxy);
+            assert_eq!(config.transfer_port, 8082);
+        }
     }
 
     #[test]
@@ -1229,6 +1261,7 @@ mod tests {
             "operating_mode = 'max'",
             "split_tcp = 'proxy'",
             "max_server_port = 0",
+            "transfer_port = 8082",
             "flow = []",
             "local_address = '10.0.0.1'",
             "virtual_base_addr = '10.0.0.0'",

@@ -669,7 +669,9 @@ impl Dataplane {
         let sid = multicast_session_id(group_id, source_node_id);
         #[cfg(feature = "python-extension")]
         {
-            transfer::check_transport(&node.cfg).map_err(PyRuntimeError::new_err)?;
+            node.cfg
+                .check_transfers()
+                .map_err(PyRuntimeError::new_err)?;
             let output_path = output_path.to_owned();
             let file = file_io(py, &node.runtime, move || {
                 let path = std::path::Path::new(&output_path);

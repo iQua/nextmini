@@ -62,7 +62,7 @@ pub(super) async fn start(
     let (original, chain) = startup_reply(&frame)?;
     validate_subnet(&original)?;
     config.update(Ok(frame))?;
-    if config.protocol == Protocol::Quic {
+    if config.uses_quic() {
         config.quic = Some(
             QuicIdentity {
                 key: key.serialize_pem(),
@@ -157,6 +157,7 @@ pub(super) fn changed_setting(config: &LocalConfig, reply: &ControllerToDataplan
         StartUp {
             max_server_port, ..
         } if *max_server_port != config.max_server_port => "max_server_port",
+        StartUp { transfer_port, .. } if *transfer_port != config.transfer_port => "transfer_port",
         StartUp { protocol, .. } if *protocol != config.protocol => "protocol",
         StartUp { quic, .. }
             if quic.as_ref().map(|q| &q.signer)
