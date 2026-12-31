@@ -74,6 +74,10 @@ def main():
             break
         content_before_nodes.append(line)
 
+    # Each generated service starts with an empty line.
+    while content_before_nodes and not content_before_nodes[-1].strip():
+        content_before_nodes.pop()
+
     if not node1_found:
         print("Warning: 'node1:' service not found in the original docker-compose.yml. The script will append nodes to the end.")
     

@@ -68,10 +68,10 @@ For high node counts, also inspect a late node (example shown for 100):
 docker compose logs --tail 50 node100
 ```
 
-Optional: inspect one container directly:
+When the controller log says `Broadcasting topology-ready signal`, every node is connected. Reach the last node from the first one:
 
 ```bash
-docker compose exec node1 ifconfig
+docker compose exec node1 ping -c 3 10.0.0.100
 ```
 
 ## Tear down
