@@ -8,7 +8,6 @@ import { baseOptions } from '@/lib/layout.shared';
 import { useFumadocsLoader } from 'fumadocs-core/source/client';
 import { Suspense } from 'react';
 import defaultMdxComponents from 'fumadocs-ui/mdx';
-import { Mermaid } from '@/components/mdx/mermaid';
 
 export const Route = createFileRoute('/docs/$')({
   component: Page,
@@ -47,12 +46,7 @@ const clientLoader = browserCollections.docs.createClientLoader({
         <DocsTitle>{frontmatter.title}</DocsTitle>
         <DocsDescription>{frontmatter.description}</DocsDescription>
         <DocsBody>
-          <MDX
-            components={{
-              ...defaultMdxComponents,
-              Mermaid,
-            }}
-          />
+          <MDX components={defaultMdxComponents} />
         </DocsBody>
       </DocsPage>
     );
