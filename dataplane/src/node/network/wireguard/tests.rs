@@ -222,6 +222,36 @@ fn neighbours_that_start_together_all_connect_in_one_turn() {
     assert!(hub.peers.values().all(|p| p.confirmed));
 }
 
+#[test]
+fn crossed_requests_with_lost_answers_leave_the_link_down_for_seconds_only() {
+    let (mut a, mut b) = pair();
+    let (x, y) = (tick(&mut a).pop().unwrap(), tick(&mut b).pop().unwrap());
+    let _lost = (answer(&mut b, x), answer(&mut a, y));
+    let mut requests = 0;
+    // Afterwards the link is idle, so nobody has a reason to ask again.
+    for step in 0..640 {
+        MockClock::advance(Duration::from_millis(250));
+        // Both ends renew at the same moment, before either sees the other's request.
+        let mut wire = [tick(&mut b), tick(&mut a)];
+        while wire.iter().any(|w| !w.is_empty()) {
+            for to in [0, 1] {
+                for packet in std::mem::take(&mut wire[to]) {
+                    requests += usize::from(packet[0] == 1);
+                    let peers = if to == 0 { &mut a } else { &mut b };
+                    peers.start_turn();
+                    if let Some((_, TunnResult::WriteToNetwork(reply))) =
+                        peers.receive(addr(1), None, packet)
+                    {
+                        wire[1 - to].push(reply.into());
+                    }
+                }
+            }
+        }
+        assert!(step < 40 || a.peers[&1].confirmed && b.peers[&1].confirmed);
+    }
+    assert_eq!(requests, 2);
+}
+
 fn batch(to: SocketAddr, n: u8) -> Vec<(SocketAddr, Packet)> {
     (0..n)
         .map(|i| (to, Packet::copy_from(&[i; 40][..])))

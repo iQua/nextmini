@@ -226,11 +226,13 @@ impl Peers {
                 continue;
             }
             p.retry = None;
+            // The answers to crossed requests may all get lost. Then nobody has a session to use.
+            let limit = Duration::from_secs(if p.confirmed { 165 } else { 5 });
             let tunnel = self.tunnel(id);
             let mut result = tunnel.update_timers();
             let age = tunnel.time_since_last_handshake();
             // The library renews only sessions with data. A link may carry just relayed messages.
-            if matches!(result, Ok(None)) && age >= Some(Duration::from_secs(165)) {
+            if matches!(result, Ok(None)) && age >= Some(limit) {
                 result = Ok(tunnel.format_handshake_initiation(false).map(Into::into));
             }
             let active = age.is_some();
