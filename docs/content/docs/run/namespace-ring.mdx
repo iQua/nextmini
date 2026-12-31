@@ -1,0 +1,211 @@
+---
+title: "Thousands of nodes"
+description: "Start a ring of eight nodes with one script, then hundreds or thousands, and see what gets scarce."
+---
+
+How large can your network get on one machine? A node without traffic needs about 2.5 MB of memory. So 1,000 nodes take 2.5 GB, and 10,000 take less than 30. Many machines have that.
+
+But long before the memory is full, other things get scarce, and the first of them is easy to miss. On this page, you start eight nodes with one script. Then you raise a limit of Linux and go on to 1,000.
+
+The nodes form a ring over TCP links: node 1 is linked with node 2, node 2 with node 3, and the last one with node 1. There is no interface `utun`, and there are no routes, so the nodes carry no traffic. That leaves two things to measure: how long the start takes, and how much memory the nodes need.
+
+## What you need
+
+- The [steps before you start](/docs/install#before-you-start), on a Linux machine where you can use `sudo`. The controller listens on port `3000` of the host, so use a trusted network.
+- `ip`, `iptables`, `tmux`, `nc` and `free`. On Debian and Ubuntu: `sudo apt-get install -y iproute2 iptables tmux netcat-openbsd procps`.
+- [Rust](https://rustup.rs) 1.100 or newer, a C compiler and the OpenSSL headers, because this example builds on the machine itself. On Debian and Ubuntu: `sudo apt-get install -y build-essential pkg-config libssl-dev`.
+
+Check them:
+
+```bash
+rustc --version
+tmux -V
+ip -V
+sudo iptables --version
+command -v nc free
+```
+
+## Run it
+
+1. In terminal 1, start eight nodes as your normal user, not with `sudo`.
+
+   ```bash
+   cd ~/nextmini
+   ./examples/namespace/run.sh --n-nodes 8
+   ```
+
+   The script opens a `tmux` session with three panes. One runs Compose with the controller and PostgreSQL. One builds Nextmini and starts the nodes with `sudo`. Enter your password there if it asks. One records the memory before and after the nodes register.
+
+2. Wait until the pane of the controller shows `All dataplane nodes have connected`, with the time since the first node registered. After that, the nodes still connect to their neighbors. `Broadcasting topology-ready signal` marks the end.
+
+## Check the result
+
+In terminal 2, count the registered nodes in the database.
+
+```bash
+cd ~/nextmini
+docker compose -f examples/namespace/docker-compose.yml exec postgres \
+  psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
+```
+
+It prints `8`. Then read the memory report. It covers the whole host, including other programs, so its numbers differ from machine to machine.
+
+```bash
+cat examples/namespace/memory-report.txt
+```
+
+## Clean up
+
+Go to the pane of the nodes: press Ctrl+B, then an arrow key. Press Ctrl+C there and wait until the command ends. In terminal 2, close the session, remove the controller and the database, and check that nothing is left.
+
+```bash
+./examples/namespace/cleanup.sh
+docker compose -f examples/namespace/docker-compose.yml ps --all
+ip -brief link | grep "^nm" || echo "No Nextmini devices are left."
+git status --short
+```
+
+`ps` prints only the header line, and `git status` prints nothing. The memory report stays, and the next run adds to it. Remove it with `rm examples/namespace/memory-report.txt`.
+
+## Large runs
+
+### Before you start hundreds of nodes
+
+Each machine in a network remembers its neighbors: which address belongs to which network card. Linux keeps this in the **neighbor table**, and all namespaces of a machine share the limit for it. The limit is 1,024 entries.
+
+How many does a ring need? Each node needs four. **4 × 256 = 1,024**, so 256 nodes fill the table. After that, the kernel drops packets to new neighbors, and the nodes take much longer to connect. The start of 500 nodes took 165 seconds with this limit, and 33 seconds with a higher one.
+
+Before you start more than about 200 nodes, raise the limit on the Linux machine itself, not in a container. This needs `sudo`.
+
+```bash
+sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=32768 \
+  net.ipv4.neigh.default.gc_thresh2=65536 net.ipv4.neigh.default.gc_thresh3=131072
+```
+
+Check it. The last number is the limit.
+
+```bash
+sysctl net.ipv4.neigh.default.gc_thresh1 net.ipv4.neigh.default.gc_thresh2 net.ipv4.neigh.default.gc_thresh3
+```
+
+The command prints:
+
+```text
+net.ipv4.neigh.default.gc_thresh1 = 32768
+net.ipv4.neigh.default.gc_thresh2 = 65536
+net.ipv4.neigh.default.gc_thresh3 = 131072
+```
+
+The new limits hold until the next restart of the machine. They are enough for a ring of 10,000 nodes, which used 39,977 entries. Other topologies need more if their nodes have more neighbors.
+
+### Start 1,000 nodes
+
+Clean up as above, then start again with another number:
+
+```bash
+cd ~/nextmini
+./examples/namespace/run.sh --n-nodes 1000
+```
+
+All links are up when the pane of the controller shows `Broadcasting topology-ready signal to 1000 dataplane nodes`. For 10,000 nodes, write `--n-nodes 10000` and use a machine with at least 48 GB of free memory.
+
+### Measured startup time and memory
+
+These runs started a ring over TCP links on a workstation with a 24-core AMD Threadripper PRO 5965WX and 256 GB of memory. They used the settings and the kernel limit above. The nodes sent no traffic. The time runs from the start command until all links were up. The memory is what the whole machine used more than before the start.
+
+| Nodes | Runs | Startup time | Memory | Per node |
+| ---: | ---: | ---: | ---: | ---: |
+| 200 | 1 | 7 s | 0.4 GB | 1.8 MB |
+| 1,000 | 3 | 39 s | 2.5 GB | 2.5 MB |
+| 10,000 | 2 | 508 s | 28 GB | 2.8 MB |
+
+The numbers for 1,000 nodes are the median of three runs (38.6 to 40.1 s), those for 10,000 the mean of two (507.1 and 508.4 s). From 1,000 to 10,000 nodes, the start took 13 times as long, with about the same memory for each node. The [Nextmini paper](https://iqua.ece.toronto.edu/papers/nextmini.pdf) (Figure 8, page 8) has other numbers, from an earlier version on another server.
+
+Earlier runs of this example on a test machine give more detail for up to 800 nodes. The time runs from the first registered node to the last. The memory is that of the whole machine, before and after the nodes joined. The controller and PostgreSQL took about 0.8 GB of it.
+
+| Nodes | Time | Memory before | Memory after | Per node | Neighbor table |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 100 | 5.87 s | 1.5 GB | 1.8 GB | about 3 MB | |
+| 400 | 77.63 s | 1.5 GB | 2.5 GB | about 2.5 MB | |
+| 500 | 165.30 s | 1.6 GB | 2.7 GB | about 2.2 MB | Default limits |
+| 500 | 32.64 s | 1.5 GB | 2.8 GB | about 2.6 MB | Raised limits |
+| 800 | 55.40 s | 1.6 GB | 3.3 GB | about 2.1 MB | Raised limits |
+
+The two rows with 500 nodes show the neighbor table at work. They differ only in this limit.
+
+## More than one bridge
+
+The virtual switch between the nodes has a limit too. A bridge of Linux takes 1,024 cables, and Nextmini puts at most 1,020 nodes on one. What happens with node 1,021?
+
+<Figure
+  name="run-bridges"
+  width={792}
+  height={316}
+  alt="Nodes 1 to 1020 are on the first bridge with the address 172.16.8.1, nodes 1021 to 2040 on the second with 172.16.12.1. The machine passes packets between the bridges."
+>
+  Follow the blue arrow from node 3 to node 1023. Between two bridges, the machine works as a router.
+</Figure>
+
+It gets a second bridge with addresses of its own. Two nodes on different bridges can still be neighbors in your topology, but now the machine must pass their packets on. By default, Linux doesn't. So for more than 1,020 nodes, set `auto_enable_ip_forward = true`, and on a machine with Docker also `auto_add_forward_rules = true`. The example has both.
+
+## Settings for large runs
+
+For a large network of your own, take the two commands of the [first run](/docs/run/namespace-mode#first-run) and write the same number of nodes in both files. Run `ulimit -n 200000` in both terminals first. Then go through this list. The ring example already has all of it.
+
+- **Packet processors.** Set `num_packet_processors = 1`. The default, `0`, starts one worker per CPU in every node.
+- **TUN.** Set `enable_local_interface = false` if no application needs it.
+- **Pauses.** With the defaults, each node adds at least 200 ms. Use `interval_between_spawn = 1` and `child_start_delay_ms = 0`.
+- **Metrics.** Set `metrics_collection_interval = 3600` so that idle nodes wake up less often.
+- **Process and file limits.** Threads count as processes. The script of the ring example sets `ulimit -u 20000` and `ulimit -n 200000` for the nodes, and the account's hard limits must allow them. The controller needs one open file per node. In the ring example, its container may open 200,000.
+- **More than 1,020 nodes.** Turn on forwarding, as [above](#more-than-one-bridge).
+- **Routes.** With `[routing]`, the controller stores a path for every pair of nodes. For 1,000 nodes, these are 999,000 paths. Leave `[routing]` out of `config.toml` and list only the [routes](/docs/reference/controller#custom-routes) that you need.
+- **Address range.** Each block of 1,024 addresses holds 1,020 nodes. 10,000 nodes use `172.16.8.0` to `172.16.47.255`. Set `bridge_ip` if your machine uses these addresses.
+
+## Keep or undo the new limit
+
+The new limits are gone after a restart of the machine. To keep them, write them to a file that the system reads when it starts.
+
+```bash
+sudo tee /etc/sysctl.d/90-nextmini.conf <<'EOF'
+net.ipv4.neigh.default.gc_thresh1 = 32768
+net.ipv4.neigh.default.gc_thresh2 = 65536
+net.ipv4.neigh.default.gc_thresh3 = 131072
+EOF
+```
+
+To go back to the usual defaults, remove that file if you made it, and set the old values.
+
+```bash
+sudo rm -f /etc/sysctl.d/90-nextmini.conf
+sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=128 \
+  net.ipv4.neigh.default.gc_thresh2=512 net.ipv4.neigh.default.gc_thresh3=1024
+```
+
+## Repeat it or change it
+
+Clean up before each run with another number of nodes. A new database starts without the nodes of the previous run. If you only restart the controller, it keeps them.
+
+Without `--n-nodes`, the script starts the 400 nodes set in `examples/namespace/config.toml`, so [raise the limit](#before-you-start-hundreds-of-nodes) first. It gives the same number to the controller and doesn't change the files. `--no-monitor` leaves out the memory report. `./examples/namespace/run.sh --help` lists all options.
+
+To start the parts yourself, use two terminals. In terminal 1, start the controller and the database.
+
+```bash
+cd ~/nextmini
+NEXTMINI_NAMESPACE_NODES=8 docker compose -f examples/namespace/docker-compose.yml up --build
+```
+
+Wait until the controller logs that it listens on port `3000`. In terminal 2, start the nodes.
+
+```bash
+cd ~/nextmini
+cargo build --locked -p nextmini --release
+sudo RUST_LOG=info ./target/release/nextmini --config-path examples/namespace/config.toml --n-nodes 8
+```
+
+To stop, press Ctrl+C in terminal 2, wait until the command ends, press Ctrl+C in terminal 1, and use the cleanup above.
+
+## What to remember
+
+- Above 200 nodes, raise the limit of the neighbor table first. Otherwise the start takes several times as long.
+- An idle node takes about 2.5 MB, and 1,000 nodes start in 40 seconds.
+- Above 1,020 nodes there are several bridges, and the machine must forward between them.

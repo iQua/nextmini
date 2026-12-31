@@ -1,0 +1,156 @@
+---
+title: "Measure a link"
+description: "Send a short burst from one node to its neighbor and see how much really fits through."
+---
+
+You have put nodes on several machines. How fast is the network between nodes 2 and 4? You could start `iperf3` on both. But for a plan with 20 links in both directions, that would be 40 programs to start and stop.
+
+A node can measure its own link. You ask for it in the database, and the answer comes back there. This is called a **probe**. [Spring](/docs/studies/spring-machines) measures all links of a wide-area network like this before it plans.
+
+## How it works
+
+<Figure
+  name="run-probe"
+  width={792}
+  height={132}
+  alt="Node 2 sends 1,000 records to node 1 over their link. Node 1 measures the time from the arrival of the first record to the arrival of the last."
+>
+  The receiver holds the clock. The time before the first record doesn't count.
+</Figure>
+
+Say that node 2 measures its link to node 1.
+
+1. You insert a row into the table `probe_requests`: from node 2, to node 1.
+2. PostgreSQL tells the controller, and the controller tells node 2.
+3. Node 2 writes about 1,000 records of 1,360 bytes to the link that is already there, one directly after the other.
+4. Node 1 notes when the first and the last one arrive, and divides the bits by this time.
+5. It reports the result, and the controller writes it into the table `probe_results`.
+
+With numbers: 1,360,000 bytes are 10.9 million bits. If they arrive within 113 milliseconds, the link carries 96 Mbit/s. The format of the records is [below](#what-a-probe-looks-like-on-the-wire).
+
+## Try it with the five nodes
+
+You need [Docker and the code](/docs/install#before-you-start), on Linux or macOS.
+
+1. Start the five nodes.
+
+   ```bash
+   cd ~/nextmini/examples/five-nodes
+   docker compose up --build --wait --wait-timeout 90
+   ```
+
+2. Ask for two links: from node 2 to node 4, and from node 1 to node 2.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c \
+     "INSERT INTO probe_requests (from_node_id, to_node_id) VALUES (2, 4), (1, 2);"
+   ```
+
+3. After a second, read the results.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c \
+     "SELECT probe_id, from_node_id, to_node_id, round(bandwidth_mbps) AS mbit_per_s FROM probe_results;"
+   ```
+
+```text
+ probe_id | from_node_id | to_node_id | mbit_per_s
+----------+--------------+------------+------------
+        1 |            2 |          4 |      61095
+        2 |            1 |          2 |      19518
+(2 rows)
+```
+
+Something is strange here. The description limits the link from node 1 to node 2 to 80 Mbit/s, and the probe found many thousands.
+
+**A probe doesn't see your `link_rates`.** They hold back packets in the queue of the node, and a probe goes past this queue. It measures the network below: the cable, the Internet, or here only the memory of your machine. That is its purpose. You know your own limits already.
+
+The numbers also vary a lot from probe to probe. A burst of 1.4 MB is over in a fraction of a millisecond on such a fast link, and one short interruption changes the result. On a real network, it takes longer and the result is steadier.
+
+Remove the network when you are done:
+
+```bash
+docker compose down --volumes
+```
+
+## A slower cable
+
+What does a probe say about a real limit? We ran the five nodes in [namespace mode](/docs/run/namespace-mode) and limited the cable to node 4 with `tc` to 100 Mbit/s. Then we probed from node 2 to node 4:
+
+| Size of the probe | Without the limit | With 100 Mbit/s |
+| ---: | ---: | ---: |
+| 1.36 MB | 38,081 Mbit/s | 95.9 Mbit/s |
+| 5 MB | 35,870 Mbit/s | 95.5 Mbit/s |
+
+The missing 4% are the headers that Ethernet, IP and TCP put around the data.
+
+## Use the tool
+
+`tools/probe/probe_link.py` does the same three steps: it inserts the row, waits and prints the result. It must reach the database from the machine where you run it. The five nodes in Docker keep their database to themselves, but in [namespace mode](/docs/run/namespace-mode#first-run) and on the controller's machine of a [network over several machines](/docs/run/several-machines) it listens on port 5432.
+
+Start one of these two networks. Then create a Python environment in your home folder.
+
+```bash
+cd ~/nextmini
+uv venv --python 3.13 ~/nextmini-probe
+source ~/nextmini-probe/bin/activate
+uv pip install psycopg2-binary
+```
+
+Measure from node 2 to node 4:
+
+```bash
+python tools/probe/probe_link.py --from 2 --to 4
+```
+
+```text
+probe_request id=6: node 2 -> node 4, 1360000 bytes
+Waiting up to 30s for result ...
+OK: node 2 -> node 4 = 95.86 Mbps  (2026-12-31 22:08:26.910987+00:00)
+```
+
+Three variations. The first sends 5 MB, which is better on a fast network. The second uses another port for the database. The third doesn't wait for the result.
+
+```bash
+python tools/probe/probe_link.py --from 2 --to 4 --bytes 5000000
+python tools/probe/probe_link.py --from 2 --to 4 --db-port 15432
+python tools/probe/probe_link.py --from 2 --to 4 --no-wait
+```
+
+### Options
+
+| Flag | Default | Description |
+|---|---|---|
+| `--from` | required | Sender node ID |
+| `--to` | required | Receiver node ID |
+| `--bytes` | 1360000 | Total probe payload (\~1000 packets at 1360 B each) |
+| `--timeout` | 30 | Seconds to wait for a result |
+| `--no-wait` | off | Insert the request and exit immediately |
+| `--db-host` | localhost | PostgreSQL host |
+| `--db-port` | 5432 | PostgreSQL port |
+| `--db-name` | nextmini | Database name |
+| `--db-user` | pgusr | Database user |
+| `--db-pass` | pgpwrd | Database password |
+
+Afterwards, remove the environment:
+
+```bash
+deactivate
+rm -r ~/nextmini-probe
+```
+
+## What a probe looks like on the wire
+
+You need this only if you change the code. The insert fires `pg_notify('probe_requested', ...)`, and the controller sends the message `ProbeLink` to the sender. Each record has a four-byte length and a payload of 1,360 bytes. The first record of the probe carries a [28-byte header](/docs/extend/node#link-records) of kind `0x88B6` with path zero, and the others set the high bit of the length to use that header again. The receiver reads form 1, a one-byte flag (1 for the last record, otherwise 0), an eight-byte probe ID and an eight-byte sender node ID. The rest is padding.
+
+## Limitations
+
+- **Only TCP links.** With `protocol = "wireguard"` or `"quic"`, PostgreSQL refuses the row with an error that says so. The tool prints it after `FAIL:` and exits with status 1.
+- **Only neighbors.** A probe from node 1 to node 4 gets no answer and no error, because there is no link between them. The tool gives up after 30 seconds.
+- **The link must be up.** It doesn't matter which of the two nodes opened it. Each direction can be measured on its own.
+- **It takes part in the traffic.** What else runs on the same cable makes the result smaller. For the full speed, probe a quiet network.
+
+## What to remember
+
+- A probe measures the network below a link, in one direction. It doesn't see your `link_rates`.
+- The receiver measures from the first to the last record. On a fast network, use a larger probe.

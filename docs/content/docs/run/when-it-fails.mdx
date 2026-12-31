@@ -1,0 +1,142 @@
+---
+title: "When something fails"
+description: "Five questions, asked in the right order, find the place where a run is stuck."
+---
+
+You start the five nodes, and `ping` gets no answer. Or the flow never ends. Is it a setting, a route, the firewall or your program?
+
+Don't guess. A packet can only arrive if five things are true, one after the other. Ask for them in this order, and stop at the first "no".
+
+<Figure
+  name="run-checks"
+  width={800}
+  height={120}
+  alt="Five questions from left to right: registered, look into the table nodes. Linked, look for topology-ready in the log. A route, look into the table routes for both directions. Sent, look into the table metrics link by link. Lost, look for the word dropped in the logs of the nodes."
+>
+  Go from left to right. Under each question is the place that has the answer.
+</Figure>
+
+The commands below are for the [five nodes](/docs/own-experiment) in Docker, in the folder of the example. In [namespace mode](/docs/run/namespace-mode), look into the two terminals instead of `docker compose logs`, and use `docker exec nextmini-database psql` for the questions to the database.
+
+## 1. Has every node registered?
+
+We started the network without node 5. The controller lists who has come:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id FROM nodes ORDER BY id;"
+```
+
+```text
+ id
+----
+  1
+  2
+  3
+  4
+(4 rows)
+```
+
+If a node is missing, its own log says why: `docker compose logs node5`. Usually it can't reach the controller, and the line is `Cannot register with the controller, retrying`. The node keeps trying, so you can repair the cause while it runs.
+
+The table remembers every node that ever came. Whether node 5 is still there, you see in the log of the controller. A line `Connection closed for node 5.` means that it has gone.
+
+## 2. Are all links up?
+
+One line of the controller answers this for the whole network:
+
+```bash
+docker compose logs controller | grep "topology-ready"
+```
+
+```text
+Broadcasting topology-ready signal to 5 dataplane nodes.
+```
+
+Without node 5, the line didn't come. The path from node 1 to node 4 worked all the same, and `ping` got its answers. But the flow of the controller didn't start, because the controller waits until the network is complete. When we started node 5, the line appeared, and the flow ran.
+
+So if your flows never start, count the nodes. The number in the description and the number of nodes that you start must be equal. If all have registered and the line is still missing, a link doesn't come up. The nodes then log `Timed out connecting to node address`. The usual cause is a firewall between them.
+
+## 3. Is there a route, in both directions?
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT * FROM routes;"
+```
+
+We removed the route back from node 4 to node 1. After that, `ping` reported 100% loss. Which way was missing? The nodes say it:
+
+```bash
+docker compose logs | grep "No route ids"
+```
+
+```text
+node4-1  | WARN Dropped packet drops=1 reason="No route ids available for route key"
+```
+
+The line comes from node 4. So the packet did arrive there, and only the answer had no way.
+
+## 4. How far did the packets get?
+
+If the routes are there, look at the links. The nodes count what they send every five seconds. Send something, wait, and ask for the last ten seconds:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT local_node_id AS node, remote_node_id AS next, sum(bytes) FROM metrics
+   WHERE time_read > now() - interval '10 seconds' GROUP BY 1, 2 ORDER BY 1;"
+```
+
+```text
+ node | next | sum
+------+------+-----
+    1 |    2 | 420
+    2 |    4 | 420
+(2 rows)
+```
+
+This is the same broken `ping`. Five packets of 84 bytes went from node 1 to node 2 and on to node 4. Nothing came back. If the row from node 2 to node 4 were missing, the place would be node 2.
+
+## 5. Did a queue drop them?
+
+If data arrives but too little of it, search all logs for packets that were dropped:
+
+```bash
+docker compose logs | grep -i "dropped"
+```
+
+`Fifo: dropped 80 packets in the last 500ms (queue len: 1000/1000, total dropped: 81)` means that a link got more than it can carry. A few such lines are normal with TCP, which finds its speed in this way. Many of them mean that the sender is too fast. [When a queue is full](/docs/how-it-works/queues) explains what you can do.
+
+## It works, but with old settings
+
+You changed a route or a flow in the file, and nothing happened. The controller has [kept the old experiment](/docs/run/results#why-the-old-results-are-still-there) in its database. Remove it with `docker compose down --volumes`, or start the controller once with `--reset-db`.
+
+## Messages in Docker
+
+| Message or sign | Meaning |
+| --- | --- |
+| `port is already allocated`, `Pool overlaps with other one on this address space` | Another example or program is still running. See [Install](/docs/install#when-a-run-doesnt-start). |
+| A node restarts, or it has no `utun` | It has no access to `/dev/net/tun`. Look at `docker compose logs node1`. |
+
+## Messages in namespace mode
+
+| Message or sign | Meaning |
+| --- | --- |
+| The controller never logs `Broadcasting topology-ready signal` | Compare `n_nodes` in both files. If all nodes have registered, their links don't come up. The nodes then log `Timed out connecting to node address`. Turn on [`auto_add_forward_rules`](/docs/reference/namespace#settings). |
+| `Could not create link 'nm…-br0'` with `Operation not permitted` | The launcher needs root. |
+| `Could not create link` with `File exists` | An interface with this name exists. Choose another `bridge_name` or remove the interface. |
+| `Cannot register with the controller, retrying` | The controller isn't running or not reachable. The nodes keep trying, so you can start it later. |
+| `Namespace node 3 exited on signal SIGKILL` | One node is gone. The others go on without it, and the supervisor doesn't restart it. The kernel sends this signal when memory runs out. The message appears only once all nodes have started. |
+| `All namespace nodes exited` | No node is left. The launcher cleans up and returns an error. |
+| `A namespace program failed` | At least one of [your programs](/docs/run/own-program) returned an error. |
+| `Timed out waiting for namespace handshake` or `failed to establish carrier` | A node didn't set up its interface in time. The run stops. On a busy machine, raise `handshake_timeout_ms` or `carrier_max_wait_ms`. |
+| `Cannot run ip` or `Cannot run iptables` with `No such file or directory` | `auto_add_forward_rules` and `auto_add_nat` need this command. Install it. |
+| `No default IPv4 interface for NAT` | `auto_add_nat` needs a default IPv4 route. |
+| `Cannot reserve /proc/sys/net/ipv4/ip_forward` | Another run on this machine uses `auto_enable_ip_forward`. |
+| `Invalid /22 gateway` | `bridge_ip` is the first or last address of its `/22` network. |
+| `is a node option. With --, set it in the configuration file.` | Move the option into the node file. |
+
+If the network of a node can't be set up, the supervisor stops the whole run and removes what it created. The last line is then always `namespace supervisor exited unsuccessfully`. The reason is in the line above it.
+
+## What to remember
+
+- Registered, linked, routed, sent, dropped: ask in this order and stop at the first "no".
+- A flow of the controller starts only when all nodes of the description are there.
+- `ping` needs a route in both directions. The log line comes from the node where a route is missing.
