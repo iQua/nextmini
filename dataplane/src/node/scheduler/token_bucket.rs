@@ -18,10 +18,10 @@ pub struct TokenBucket {
 impl TokenBucket {
     pub fn new(mut spec: TokenBucketSpec) -> Self {
         let tokens = spec.bucket_size;
-        // A sleep takes at least one timer step of a millisecond and often two. What the rate
-        // gives meanwhile has to fit on top of the burst, or it is lost.
+        // A sleep ends up to a few milliseconds late. What the rate gives meanwhile has to fit on
+        // top of the burst, or it is lost.
         if spec.bucket_size > 0 {
-            spec.bucket_size = spec.bucket_size.saturating_add(spec.rate / 500);
+            spec.bucket_size = spec.bucket_size.saturating_add(spec.rate / 200);
         }
         TokenBucket {
             tokens,
