@@ -241,10 +241,12 @@ impl Owner {
                 self.update(update).await;
                 let _ = done.send(());
             }
-            if let Some(request) = self.requests.pop_front()
-                && let Err(reason) = self.open(request)
+            while self.peers.incoming_budget > 0
+                && let Some(request) = self.requests.pop_front()
             {
-                self.drops.record(reason, None);
+                if let Err(reason) = self.open(request) {
+                    self.drops.record(reason, None);
+                }
             }
             // Every turn reads and sends, also if the other side has always work.
             for port in 0..self.ports.len() {

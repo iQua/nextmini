@@ -411,18 +411,22 @@ async fn a_link_with_only_relayed_packets_renews_its_session_in_time() {
     }
 }
 
+/// A request that a new neighbour of the hub sends from this address.
+async fn request(hub: &Node, id: NodeId, from: SocketAddr) -> Packet {
+    let mut peer = super::Peers::new(StaticSecret::random(), vec![address(id)], 1280, 100);
+    hub.know(id, peer.public.to_bytes(), Some(from)).await;
+    peer.install(1, hub.key.into(), None, vec![address(1)]);
+    let request = peer.tunnel(1).format_handshake_initiation(true);
+    Packet::from(request.unwrap())
+}
+
 #[tokio::test]
 async fn requests_that_arrive_together_are_all_answered() {
     let hub = Node::new(1, &direct(1)).await;
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut requests = vec![];
     for id in 2..12 {
-        let mut peer = super::Peers::new(StaticSecret::random(), vec![address(id)], 1280, 100);
-        hub.know(id, peer.public.to_bytes(), udp.local_addr().ok())
-            .await;
-        peer.install(1, hub.key.into(), None, vec![address(1)]);
-        let request = peer.tunnel(1).format_handshake_initiation(true).unwrap();
-        requests.push(Packet::from(request));
+        requests.push(request(&hub, id, udp.local_addr().unwrap()).await);
     }
     for request in requests {
         udp.send_to(&request, hub.socket).await.unwrap();
@@ -438,4 +442,37 @@ async fn requests_that_arrive_together_are_all_answered() {
     timeout(Duration::from_secs(5), answers)
         .await
         .expect("no answer");
+}
+
+#[tokio::test]
+async fn rubbish_does_not_hold_up_the_requests_behind_it() {
+    let hub = Node::new(1, &direct(1)).await;
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let from = udp.local_addr().unwrap();
+    let mut requests = vec![];
+    for id in 2..5 {
+        requests.push(request(&hub, id, from).await);
+    }
+    let mut rubbish = requests[0][..].to_vec();
+    rubbish[147] ^= 1;
+    rubbish[120] ^= 1;
+    // The hub reads these 16 in one turn, and that turn affords only the first.
+    udp.try_send_to(&requests[0], hub.socket).unwrap();
+    for _ in 0..14 {
+        udp.try_send_to(&rubbish, hub.socket).unwrap();
+    }
+    udp.try_send_to(&requests[1], hub.socket).unwrap();
+    let answers = async {
+        for (i, request) in requests.iter().enumerate() {
+            let mut answer = [0; 200];
+            while answer[0] != 2 {
+                udp.recv(&mut answer).await.unwrap(); // The hub sends requests too.
+            }
+            assert_eq!(answer[8..12], request[4..8], "answer {i}");
+            if i == 0 {
+                udp.send_to(&requests[2], hub.socket).await.unwrap();
+            }
+        }
+    };
+    timeout(Duration::from_secs(5), answers).await.unwrap();
 }
