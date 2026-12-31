@@ -5,13 +5,12 @@
 //! including transit traffic, and two peers can end up waiting on each other.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ahash::AHashMap;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::SendError;
 use tokio::sync::mpsc;
-use tokio::time::{Duration, Instant, timeout};
+use tokio::time::{Duration, timeout};
 use tracing::{debug, error, warn};
 
 use nextmini_messages::{
@@ -39,7 +38,6 @@ use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 const PROCESSOR_CONTROL_BROADCAST_CAPACITY: usize = 1024;
-const FANOUT_STATS_LOG_MASK: u64 = (1 << 12) - 1;
 
 // Message types for the processor actor.
 #[derive(Debug)]
@@ -175,7 +173,6 @@ impl ProcessorHandle {
         let config = self.config();
         let dispatcher = config.channel_backpressure.then(|| {
             FanoutDispatcher::new(
-                node_id,
                 scheduler.clone(),
                 config.effective_fanout_pending_capacity(),
             )
@@ -888,70 +885,12 @@ impl PacketReceiver {
 #[derive(Clone, Debug)]
 pub struct FanoutDispatcher {
     sender: mpsc::Sender<Packet>,
-    stats: Arc<FanoutDispatcherStats>,
     abort_handle: tokio::task::AbortHandle,
 }
 
-#[derive(Debug)]
-struct FanoutDispatcherStats {
-    node_id: NodeId,
-    admitted_packets: AtomicU64,
-    stall_entries: AtomicU64,
-    pending_high_water: AtomicUsize,
-    cumulative_blocked_nanos: AtomicU64,
-}
-
-impl FanoutDispatcherStats {
-    fn new(node_id: NodeId) -> Self {
-        Self {
-            node_id,
-            admitted_packets: AtomicU64::new(0),
-            stall_entries: AtomicU64::new(0),
-            pending_high_water: AtomicUsize::new(0),
-            cumulative_blocked_nanos: AtomicU64::new(0),
-        }
-    }
-
-    fn record_admitted(&self, pending: usize) {
-        self.pending_high_water
-            .fetch_max(pending, Ordering::Relaxed);
-        let admitted = self.admitted_packets.fetch_add(1, Ordering::Relaxed) + 1;
-        if admitted & FANOUT_STATS_LOG_MASK == 0 {
-            self.log();
-        }
-    }
-
-    fn record_stall_entry(&self) {
-        let stall_entries = self.stall_entries.fetch_add(1, Ordering::Relaxed) + 1;
-        // Report the first park immediately so a lane that never unblocks is still visible.
-        if stall_entries == 1 || stall_entries & FANOUT_STATS_LOG_MASK == 0 {
-            self.log();
-        }
-    }
-
-    fn record_blocked(&self, duration: Duration) {
-        let nanos = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
-        self.cumulative_blocked_nanos
-            .fetch_add(nanos, Ordering::Relaxed);
-    }
-
-    fn log(&self) {
-        debug!(
-            remote_node_id = self.node_id,
-            admitted_packets = self.admitted_packets.load(Ordering::Relaxed),
-            stall_entries = self.stall_entries.load(Ordering::Relaxed),
-            pending_high_water = self.pending_high_water.load(Ordering::Relaxed),
-            cumulative_blocked_ms =
-                self.cumulative_blocked_nanos.load(Ordering::Relaxed) / 1_000_000,
-            "Fan-out dispatcher statistics"
-        );
-    }
-}
-
 impl FanoutDispatcher {
-    fn new(node_id: NodeId, mut scheduler: SchedulerHandle, capacity: usize) -> Self {
+    fn new(mut scheduler: SchedulerHandle, capacity: usize) -> Self {
         let (sender, mut receiver) = mpsc::channel(capacity);
-        let stats = Arc::new(FanoutDispatcherStats::new(node_id));
         let drain_task = tokio::spawn(async move {
             while let Some(packet) = receiver.recv().await {
                 // Closed schedulers retain the pre-existing SchedulerHandle log-and-drop behavior.
@@ -963,7 +902,6 @@ impl FanoutDispatcher {
 
         Self {
             sender,
-            stats,
             abort_handle,
         }
     }
@@ -973,34 +911,9 @@ impl FanoutDispatcher {
     }
 
     async fn send(&self, packet: Packet) {
-        match self.sender.try_send(packet) {
-            Ok(()) => {
-                self.record_pending();
-            }
-            Err(mpsc::error::TrySendError::Full(packet)) => {
-                self.stats.record_stall_entry();
-                let blocked_at = Instant::now();
-                let result = self.sender.send(packet).await;
-                self.stats.record_blocked(blocked_at.elapsed());
-                match result {
-                    Ok(()) => self.record_pending(),
-                    Err(e) => {
-                        error!("FanoutDispatcher: channel closed; dropping packet: {e}");
-                    }
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                error!("FanoutDispatcher: channel closed; dropping packet");
-            }
+        if let Err(e) = self.sender.send(packet).await {
+            error!("FanoutDispatcher: channel closed; dropping packet: {e}");
         }
-    }
-
-    fn record_pending(&self) {
-        self.stats.record_admitted(
-            self.sender
-                .max_capacity()
-                .saturating_sub(self.sender.capacity()),
-        );
     }
 }
 
@@ -1786,7 +1699,6 @@ mod tests {
                 ProcessorMessage::AddNode {
                     node_id: BLOCKED_CHILD,
                     dispatcher: Some(FanoutDispatcher::new(
-                        BLOCKED_CHILD,
                         scheduler.clone(),
                         FANOUT_PENDING_CAPACITY,
                     )),
@@ -1802,7 +1714,6 @@ mod tests {
                 ProcessorMessage::AddNode {
                     node_id: HEALTHY_CHILD,
                     dispatcher: Some(FanoutDispatcher::new(
-                        HEALTHY_CHILD,
                         scheduler.clone(),
                         FANOUT_PENDING_CAPACITY,
                     )),
@@ -1872,46 +1783,34 @@ mod tests {
             )))
             .expect("failed to prefill scheduler channel");
         let scheduler = SchedulerHandle::new_for_test(scheduler_sender, true);
-        let dispatcher = FanoutDispatcher::new(3, scheduler, 1);
+        let dispatcher = FanoutDispatcher::new(scheduler, 1);
 
         dispatcher.send(make_numbered_packet(dst_ip, 0)).await;
         wait_for_dispatcher_capacity(&dispatcher, 1).await;
         dispatcher.send(make_numbered_packet(dst_ip, 1)).await;
 
-        let parked_dispatcher = dispatcher.clone();
-        let parked_send = tokio::spawn(async move {
-            parked_dispatcher
-                .send(make_numbered_packet(dst_ip, 2))
-                .await;
-        });
-        timeout(COMPLETION_BOUND, async {
-            while dispatcher.stats.stall_entries.load(Ordering::Relaxed) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("producer did not park after exhausting pending capacity");
-        assert!(!parked_send.is_finished());
+        let mut parked_send = std::pin::pin!(dispatcher.send(make_numbered_packet(dst_ip, 2)));
+        assert!(
+            futures_util::poll!(&mut parked_send).is_pending(),
+            "the producer did not wait after the pending capacity was used up"
+        );
 
         assert_eq!(
             recv_scheduler_sequence(&mut scheduler_receiver).await,
             SENTINEL
         );
-        let mut sequences = Vec::new();
-        for _ in 0..3 {
-            sequences.push(
-                timeout(
-                    COMPLETION_BOUND,
-                    recv_scheduler_sequence(&mut scheduler_receiver),
-                )
-                .await
-                .expect("backpressured packet was dropped"),
-            );
-        }
-        timeout(COMPLETION_BOUND, parked_send)
-            .await
-            .expect("parked producer did not resume")
-            .expect("parked producer task panicked");
+        let receive = async {
+            let mut sequences = Vec::new();
+            for _ in 0..3 {
+                sequences.push(recv_scheduler_sequence(&mut scheduler_receiver).await);
+            }
+            sequences
+        };
+        let ((), sequences) = timeout(COMPLETION_BOUND, async {
+            tokio::join!(parked_send, receive)
+        })
+        .await
+        .expect("the waiting packet was dropped or its producer did not resume");
         assert_eq!(sequences, vec![0, 1, 2]);
     }
 
@@ -2082,7 +1981,7 @@ mod tests {
             .expect("failed to prefill scheduler channel");
         let scheduler = SchedulerHandle::new_for_test(scheduler_sender, true);
         let dispatcher =
-            FanoutDispatcher::new(3, scheduler, config.effective_fanout_pending_capacity());
+            FanoutDispatcher::new(scheduler, config.effective_fanout_pending_capacity());
 
         dispatcher.send(make_numbered_packet(dst_ip, 0)).await;
         wait_for_dispatcher_capacity(&dispatcher, FANOUT_PENDING_CAPACITY).await;
@@ -2125,7 +2024,7 @@ mod tests {
 
         let (old_scheduler_sender, _old_scheduler_receiver) = mpsc::channel(1);
         let old_scheduler = SchedulerHandle::new_for_test(old_scheduler_sender, true);
-        let old_dispatcher = FanoutDispatcher::new(3, old_scheduler.clone(), 1);
+        let old_dispatcher = FanoutDispatcher::new(old_scheduler.clone(), 1);
         let shared_dispatcher = old_dispatcher.clone();
         assert!(
             old_dispatcher
@@ -2133,7 +2032,6 @@ mod tests {
                 .same_channel(&shared_dispatcher.sender),
             "dispatcher clones should share one pending lane"
         );
-        assert!(Arc::ptr_eq(&old_dispatcher.stats, &shared_dispatcher.stats));
         processor
             .handle_message(ProcessorMessage::AddNode {
                 node_id: 3,
@@ -2147,7 +2045,7 @@ mod tests {
         processor
             .handle_message(ProcessorMessage::AddNode {
                 node_id: 3,
-                dispatcher: Some(FanoutDispatcher::new(3, new_scheduler.clone(), 1)),
+                dispatcher: Some(FanoutDispatcher::new(new_scheduler.clone(), 1)),
                 scheduler: new_scheduler,
             })
             .await;
