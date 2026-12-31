@@ -1,0 +1,12 @@
+{
+  "pages": [
+    "code-tour",
+    "architecture",
+    "node",
+    "multicast-groups",
+    "python-module",
+    "build-and-test",
+    "testbed",
+    "test-multicast"
+  ]
+}

@@ -17,7 +17,7 @@ The example packs two trees at 5 and 3 Mbps. The demo sends 8 MiB four ways
 and checks every worker's SHA-256. To plan your own network, change the nodes
 and directed links in a copy of `network.json`.
 
-Read the [Spring guide](../../docs/content/docs/examples/networking/spring.md)
+Read the [Spring guide](../../docs/content/docs/studies/spring.md)
 for the paper by Xindan Zhang and Baochun Li, the measurements in `data/`,
 instructions for `replay.py` and `plot.py`, and the wide-area setup. Xindan
 Zhang wrote the planner.
