@@ -113,7 +113,7 @@ We measured only one part alone: a place for eight packets instead of a place fo
 
 **How it works.** The task takes up to 256 packets out of the queue, gives them all to the link and steps aside once. If the link has a rate limit, it takes only 32. A new limit counts from the next turn, and nobody should wait long for it.
 
-**What it brought.** No other single number in the code had a larger effect. We put it back to 32 and compared, one / eight connections over QUIC:
+**What it brought.** We put it back to 32 and compared, one / eight connections over QUIC:
 
 | Machine | Speed with 32 | CPU time for each gigabyte |
 | --- | ---: | ---: |
@@ -170,7 +170,7 @@ In the other direction, `recvmmsg` fetches up to eight messages with many packet
 
 **What it brought.** With 128 instead of 64, a packet took 0.99 instead of 1.02 µs of the thread's time on the laptop VM. The two system calls were not measured on their own.
 
-**What it costs.** Large groups need a queue that can fill them. With a queue of 3,000 packets, we saw no clear gain from 128. WireGuard links therefore have a queue of 4,000 packets. On macOS, each packet has its own call.
+**What it costs.** Large groups need a queue that can fill them. With a queue of 3,000 packets, we saw no clear gain from 128. WireGuard links therefore have [a queue of 4,000 packets](/docs/performance/queues#4000-places-for-wireguard). On macOS, each packet has its own call.
 
 *In the code:* `network/wireguard/socket.rs`, and `QUOTA` in `scheduler/wireguard.rs`.
 

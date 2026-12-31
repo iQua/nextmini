@@ -12,6 +12,12 @@ Read the pages in order:
 1. [Where the time goes](/docs/performance/time-budget) gives a packet one microsecond and looks at how it is spent.
 2. [Which thread does what](/docs/performance/threads) follows a packet over the cores of a machine.
 3. [Many packets at a time](/docs/performance/batches) shows how one system call moves forty packets.
+4. [Copy less](/docs/performance/copy-less) leaves out copies, and finds one that is worth its time.
+5. [Queues of the right length](/docs/performance/queues) computes how long a packet waits, and how much data a long link needs on the way.
+6. [Many flows, many cores](/docs/performance/many-flows) divides the work and makes each decision only once.
+7. [Fast error correction](/docs/performance/error-correction) computes as little as possible.
+8. [What didn't help](/docs/performance/what-didnt-help) has the good ideas that we left out.
+9. [Measure your own machine](/docs/performance/measure) compares Nextmini with others where you work.
 
 ## How to read the numbers
 
@@ -29,11 +35,3 @@ A speed says little without its machine. The pages use these names:
 - We measured most tricks when we added them, in December 2026. If the code around a trick has changed since, the page says "an earlier version".
 - Gbit/s counts the data that arrived, without headers. "One / eight" stands for one and eight TCP connections at the same time.
 - "Not measured on its own" means that the trick came together with others, and we don't know its share.
-
-## Measure your own machine
-
-Before you trust a number for your own work, measure it where you work.
-
-- [Run the matrix](/docs/extend/testbed#run-the-matrix) compares Nextmini's links with a direct link, WireGuard and Tailscale on your machine.
-- [Interpret a laptop run](/docs/extend/testbed#interpret-a-laptop-run) says what such numbers can and can't show.
-- [Startup time and memory](/docs/run/namespace-mode#measured-startup-time-and-memory) has the measured numbers for up to 10,000 nodes on one machine.

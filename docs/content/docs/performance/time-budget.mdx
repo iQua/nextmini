@@ -26,7 +26,7 @@ Everything that a node does for a packet belongs to one of three kinds. They are
 | --- | --- | --- |
 | **For each call** | A read from the TUN interface, a write to a socket, a look into the routes | [Do it for many packets at once](/docs/performance/batches) |
 | **For each hand-over** | One thread gives a packet to another and wakes it | [Keep the work on one thread](/docs/performance/threads) |
-| **For each byte** | Encryption, copies | Copy less. Encryption stays |
+| **For each byte** | Encryption, copies | [Copy less](/docs/performance/copy-less). Encryption stays |
 
 The first two shrink when packets travel together. Forty packets in one call cost little more than one. The third doesn't: forty packets have forty times as many bytes to encrypt.
 

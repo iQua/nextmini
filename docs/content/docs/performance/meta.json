@@ -1,1 +1,1 @@
-{ "pages": ["time-budget", "threads", "batches"] }
+{ "pages": ["time-budget", "threads", "batches", "copy-less", "queues", "many-flows", "error-correction", "what-didnt-help", "measure"] }
