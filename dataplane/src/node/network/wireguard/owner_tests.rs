@@ -13,6 +13,7 @@ use super::owner::{Tunnel, Update, bind, start};
 use crate::node::controller::{
     interface::ControllerInterfaceHandle, reporter::ControllerReporterHandle,
 };
+use crate::node::home::Home;
 use crate::node::local::interface::{LocalInterfaceHandle, LocalInterfaceMessage};
 use crate::node::{NodeId, config::LocalConfig, packet, processor::ProcessorHandle};
 
@@ -34,11 +35,16 @@ struct Node {
     processors: ProcessorHandle,
     delivered: mpsc::Receiver<LocalInterfaceMessage>,
     reports: mpsc::UnboundedReceiver<DataplaneToController>,
-    _task: AbortOnDropHandle<()>,
+    task: AbortOnDropHandle<()>,
 }
 
 impl Node {
+    /// Shares the test's thread, and with it a clock that the test can move.
     async fn new(id: NodeId, routes: &[RoutingTableEntry]) -> Self {
+        Self::on(Home::workers(), id, routes).await
+    }
+
+    async fn on(home: Home, id: NodeId, routes: &[RoutingTableEntry]) -> Self {
         let config = LocalConfig {
             node_id: id,
             local_address: address(id),
@@ -59,7 +65,8 @@ impl Node {
         processors.connect_local_interface(writer);
         let (controller, reports) = ControllerInterfaceHandle::test_handle();
         let reporter = ControllerReporterHandle::new(controller, 1);
-        let (updates, _task) = start(config, secret, udp, processors.clone(), reporter).unwrap();
+        let (updates, task) =
+            start(home, config, secret, udp, processors.clone(), reporter).unwrap();
         processors.update_routing_table(routes.to_vec()).await;
         updates.update(Update::Routes(routes.to_vec())).await;
         processors.sync_workers().await;
@@ -71,7 +78,7 @@ impl Node {
             processors,
             delivered,
             reports,
-            _task,
+            task,
         }
     }
 
@@ -475,4 +482,75 @@ async fn rubbish_does_not_hold_up_the_requests_behind_it() {
         }
     };
     timeout(Duration::from_secs(5), answers).await.unwrap();
+}
+
+fn own_thread() -> Home {
+    Home::start_until("wireguard", std::future::pending()).unwrap()
+}
+
+/// Returns when the thread's runtime is gone.
+async fn ended(thread: tokio::runtime::Handle) {
+    let task = thread.spawn(std::future::pending::<()>());
+    let result = timeout(Duration::from_secs(5), task).await.unwrap();
+    assert!(result.unwrap_err().is_cancelled());
+}
+
+#[test]
+fn the_owner_has_its_own_thread_and_frees_its_port_with_the_node() {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().build().unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = udp.local_addr().unwrap();
+    let (hub, request) = runtime.block_on(async {
+        let hub = Node::on(own_thread(), 1, &direct(1)).await;
+        let request = request(&hub, 2, from).await;
+        (hub, request)
+    });
+    // Nothing runs the node's own tasks now.
+    udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    udp.send_to(&request, hub.socket).unwrap();
+    let mut answer = [0; 200];
+    while answer[0] != 2 {
+        udp.recv(&mut answer).expect("no answer");
+    }
+    drop(runtime);
+    UdpSocket::bind(("0.0.0.0", hub.socket.port())).unwrap();
+}
+
+#[tokio::test]
+async fn the_thread_ends_with_its_owner() {
+    for aborted in [true, false] {
+        let home = own_thread();
+        let thread = home.runtime.clone();
+        let hub = Node::on(home, 1, &direct(1)).await;
+        if aborted {
+            drop(hub.task);
+        } else {
+            drop(hub.updates);
+        }
+        ended(thread).await;
+        UdpSocket::bind(("0.0.0.0", hub.socket.port())).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_socket_that_cannot_be_set_up_is_an_error_and_ends_the_thread() {
+    let file = std::fs::File::open("Cargo.toml").unwrap();
+    let not_a_socket = UdpSocket::from(std::os::fd::OwnedFd::from(file));
+    let config = LocalConfig::default();
+    let processors = ProcessorHandle::new(config.clone());
+    let reporter = ControllerReporterHandle::new(ControllerInterfaceHandle::test_handle().0, 1);
+    let home = own_thread();
+    let thread = home.runtime.clone();
+    let secret = StaticSecret::random();
+    let result = start(
+        home,
+        config,
+        secret,
+        vec![not_a_socket],
+        processors,
+        reporter,
+    );
+    assert!(result.err().unwrap().starts_with("cannot set up WireGuard"));
+    ended(thread).await;
 }

@@ -19,6 +19,7 @@ use super::{Endpoint, Peer, Peers, charge, socket::Socket, well_formed};
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::{Header, WIREGUARD};
+use crate::node::home::Home;
 use crate::node::network::framing::Drops;
 use crate::node::packet::{Envelope, Packet as IpPacket, PacketBuf};
 use crate::node::processor::ProcessorHandle;
@@ -148,8 +149,11 @@ pub(crate) fn bind(config: &LocalConfig) -> Result<Vec<UdpSocket>, String> {
     ports.into_iter().map(open).collect()
 }
 
-/// The task ends when its handle or the last sender of updates is dropped.
+/// The task ends when its handle or the last sender of updates is dropped, and a thread that was
+/// started for it ends too. Linux needs one: on the node's workers the task would move from core
+/// to core, and none of them would be busy enough to raise its clock.
 pub(crate) fn start(
+    home: Home,
     config: LocalConfig,
     secret: StaticSecret,
     sockets: Vec<UdpSocket>,
@@ -157,6 +161,7 @@ pub(crate) fn start(
     reporter: ControllerReporterHandle,
 ) -> Result<(Tunnel, AbortOnDropHandle<()>), String> {
     let (sender, updates) = mpsc::channel(64);
+    let context = home.runtime.enter(); // The sockets register with the thread that polls them.
     let mut ports = Vec::new();
     for socket in sockets {
         ports.push(Port {
@@ -186,10 +191,9 @@ pub(crate) fn start(
         processors,
         reporter,
     };
-    Ok((
-        Tunnel(sender),
-        AbortOnDropHandle::new(tokio::spawn(owner.run())),
-    ))
+    drop(context);
+    let task = AbortOnDropHandle::new(home.spawn(owner.run()));
+    Ok((Tunnel(sender), task))
 }
 
 struct Owner {
