@@ -42,10 +42,12 @@ All numbers are from December 2026 and from the versions of that time.
 
 | Machine | Connections | Without helpers | With helpers |
 | --- | ---: | ---: | ---: |
+| Laptop VM, two runs | 1 | 4.13 and 4.23 Gbit/s | **7.93 and 6.14 Gbit/s** |
+| | 8 | 5.06 and 5.54 Gbit/s | **6.97 and 6.40 Gbit/s** |
 | Xeon server, average of two runs | 1 | **4.13 Gbit/s** | 3.27 Gbit/s |
 | | 8 | **4.02 Gbit/s** | 3.90 Gbit/s |
 
-On the laptop VM, the helpers were faster. With eight connections, they reached 10.02, 9.55 and 8.68 Gbit/s, and Tailscale, measured in turns with them, 7.68, 8.02 and 7.33.
+*The laptop VM ran an older version than the Xeon server, so compare only within a row. Without helpers, its link carries more today.*
 
 **What we learned.** The gain on one machine was the loss on another. It would also have meant four more threads for each node, and a changed copy of the encryption library with 4,400 lines that we would have to maintain. So it isn't built in.
 
@@ -54,6 +56,10 @@ On the laptop VM, the helpers were faster. With eight connections, they reached 
 The other direction didn't work either. A relay with a [single thread for all its links](/docs/performance/threads#one-thread-for-each-quic-socket) was 28 / 27% slower on the Threadripper than one with a thread for each socket (one / eight connections, six rounds).
 
 And when we moved only the queues of WireGuard from its thread to the workers, eight connections fell from 9.74 and 9.56 to 8.53 and 8.38 Gbit/s (laptop VM, two runs). The queue and the task that empties it belong together.
+
+## Fewer copies
+
+To send packets over QUIC without a copy sounds like a sure gain. It was 21 / 20% slower on the Threadripper. The page on copies explains [when one more copy is faster](/docs/performance/copy-less#when-one-more-copy-is-faster).
 
 ## More on the way
 
@@ -111,7 +117,7 @@ This one did help the speed, and we still didn't take it. The page on queues has
 
 **What we learned.** The queues take turns packet by packet and tear the runs apart. Afterwards nearly every packet travels alone. The [reserve for small flows](/docs/performance/queues#a-reserve-for-small-flows) solves the same problem and keeps the runs. If you need [weights](/docs/traffic/weighted-flows), remember this price.
 
-## No difference at all
+## Little or no difference
 
 | Idea | Machine | Result |
 | --- | --- | --- |
@@ -131,7 +137,7 @@ So an idea that failed once may be worth another try when the code around it has
 
 ## How we decide
 
-- **Two runs at least,** and always in turns with the version without the change. The next page explains [why in turns](/docs/performance/measure#take-turns).
+- **Two runs at least,** and if possible in turns with the version without the change. The next page explains [why in turns](/docs/performance/measure#take-turns).
 - **More than one machine,** if the gain depends on cores, caches or the clock.
 - **Speed is not everything.** The slowest 1% of small requests, the CPU time and the amount of code count as well.
 

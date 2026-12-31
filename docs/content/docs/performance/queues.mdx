@@ -47,7 +47,7 @@ What does a longer queue cost? The time that the last packet waits, and we can c
 
 From 1,000 to 3,000 places, the speed rises by 25 to 35%. From 3,000 to 10,000, it rises by another 2 to 3%, and the ping takes three times as long. We chose 4,000, because [batches of 128 packets](/docs/performance/batches#128-packets-for-wireguard) need a little more.
 
-**What it costs.** Delay. On the Xeon server, the speed rose only from 4.39 to 4.57 Gbit/s with one connection, and a typical ping beside it from 2.1 to 5.2 ms (three runs, an earlier version). If the link has a rate limit, the queue goes back to 1,000, because then it would fill up and stay full.
+**What it costs.** Delay. On the Xeon server, the longer queue came together with two smaller changes. The speed rose only from 4.39 to 4.57 Gbit/s with one connection, and a typical ping beside it from 2.1 to 5.2 ms (three runs, an earlier version). If the link has a rate limit, the queue goes back to 1,000, because then it would fill up and stay full.
 
 *In the code:* `queue_capacity` in `config.rs`.
 

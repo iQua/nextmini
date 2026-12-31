@@ -145,6 +145,8 @@ But the header itself wasn't free. When it was introduced, QUIC links on the clo
 
 **What it brought.** Without this limit, the Threadripper needed 6% more CPU time for each gigabyte with one connection, at the same speed (12 rounds, an earlier version).
 
+**What it costs.** Nothing that we are sure of. In a first test, the speed was even 5% higher without the limit (nine rounds), but the second test didn't confirm it.
+
 *In the code:* `controller/flowstats.rs`.
 
 ## A stream for each lossless transfer

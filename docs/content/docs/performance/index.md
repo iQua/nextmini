@@ -5,7 +5,7 @@ description: "What keeps a node from carrying more, and the tricks that make it 
 
 How much traffic can a node carry, and what keeps it from carrying more? This chapter looks inside a node under full load. It explains the tricks that make Nextmini fast, what each one brought when we measured it, and what it costs.
 
-Afterwards you can say where the time of a packet goes, which part of a node sets the speed, and why the same trick helps on one machine and hurts on another. You need [the way of a packet](/docs/how-it-works/packet) for it, but no command.
+Afterwards you can say where the time of a packet goes, which part of a node sets the speed, and why the same trick helps on one machine and hurts on another. You need [the way of a packet](/docs/how-it-works/packet) for it. Only the last page has commands.
 
 Read the pages in order:
 
@@ -31,7 +31,7 @@ A speed says little without its machine. The pages use these names:
 | Desktop | Intel Core i7-13700K, no virtualization |
 | Xeon server | Two Intel Xeon Silver 4210R, 20 threads of one processor used, power-saving clock, no virtualization |
 
-- In each test, all nodes ran on the same machine. No packet crossed a real network.
+- In each test, all nodes ran on the same machine. No packet crossed a real network. The page on the testbed says [what such numbers can and can't show](/docs/extend/testbed#interpret-a-laptop-run).
 - We measured most tricks when we added them, in December 2026. If the code around a trick has changed since, the page says "an earlier version".
 - Gbit/s counts the data that arrived, without headers. "One / eight" stands for one and eight TCP connections at the same time.
 - "Not measured on its own" means that the trick came together with others, and we don't know its share.
