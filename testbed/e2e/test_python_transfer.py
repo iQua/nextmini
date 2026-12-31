@@ -85,7 +85,7 @@ asyncio.run(run())
 """
 
 
-@pytest.mark.parametrize("protocol", ["tcp", "quic"])
+@pytest.mark.parametrize("protocol", ["tcp", "quic", "wireguard"])
 def test_named_receivers_and_a_late_leaf_in_python_namespaces(protocol):
     with Lab() as lab:
         net = Namespaces(lab)

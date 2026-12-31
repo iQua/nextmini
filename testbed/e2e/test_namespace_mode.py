@@ -10,6 +10,7 @@ from threading import Barrier
 
 import pytest
 
+from testbed.adapters import TRANSFER_PORT
 from testbed.e2e.test_nextmini import transfer
 from testbed.e2e.test_split_tcp import exchange, pair
 from testbed.lab import Host, Lab, run, until
@@ -43,7 +44,7 @@ class Namespaces:
         if require_invite:
             controller = "require_invite = true\n" + controller
         (self.path / "config.toml").write_text(
-            f"port = {self.port}\nmax_server_port = {self.max_port}\n{controller}\n{self.db.config}"
+            f"port = {self.port}\nmax_server_port = {self.max_port}\ntransfer_port = {TRANSFER_PORT}\n{controller}\n{self.db.config}"
         )
         if require_invite:
             invite = self.host.run("controller", "invite", cwd=self.path)
@@ -60,7 +61,7 @@ class Namespaces:
             self.ready()
 
     def tun(self, mode, count=3):
-        protocol = {"max": "tcp", "split": "quic"}.get(mode, mode)
+        protocol = {"max": "tcp", "split": "quic", "split-wireguard": "wireguard"}.get(mode, mode)
         topology = 'n_nodes = 3\nedges = [[1, 2], [2, 3]]'
         if count != 3:
             topology = f'type = "ring"\nring_config = {{ n_nodes = {count} }}'
@@ -74,7 +75,7 @@ protocol = "shortest_path"
         if mode == "max":
             for node in (1, 2, 3):
                 controller += f'[[nodes]]\nnode_id = {node}\noperating_mode = "max"\n'
-        if mode == "split":
+        if mode.startswith("split"):
             controller += '[[nodes]]\nnode_id = 1\nsplit_tcp = "proxy"\n'
         self.start(controller, f'''n_nodes = {count}
 controller_addr = "127.0.0.1:{self.port}"
@@ -117,7 +118,7 @@ def net():
         yield Namespaces(lab)
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic", "udp", "max", "split", "wireguard"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "udp", "max", "split", "split-wireguard", "wireguard"])
 def test_two_hops_across_controller_restart(net, mode):
     net.tun(mode)
     for restart in (False, True):
@@ -126,7 +127,7 @@ def test_two_hops_across_controller_restart(net, mode):
             net.start_controller()
             net.ready()
         until(lambda: net.hosts[0].ping(net.address(-1)), "ping over node 2")
-        if mode == "split":
+        if mode.startswith("split"):
             with pair(net) as endpoints:
                 exchange(*endpoints)
         else:
@@ -136,7 +137,7 @@ def test_two_hops_across_controller_restart(net, mode):
             assert any(p.read_text().strip() == "quic" for p in Path(f"/proc/{pid}/task").glob("*/comm"))
 
 
-@pytest.mark.parametrize("protocol", ["tcp", "quic"])
+@pytest.mark.parametrize("protocol", ["tcp", "quic", "wireguard"])
 def test_python_program_transfers_buffer_through_relay(net, protocol):
     extension = Path(shutil.which("nextmini")).with_name("libnextmini_py.so")
     (net.path / "nextmini_py.so").symlink_to(extension)
@@ -217,7 +218,7 @@ ready_grace_ms = 3000
     assert not directory.exists()
 
 
-@pytest.mark.parametrize("protocol", ["tcp", "quic"])
+@pytest.mark.parametrize("protocol", ["tcp", "quic", "wireguard"])
 @pytest.mark.parametrize("trees", [1, 2])
 def test_lossless_without_default_route(net, protocol, trees):
     case, mode, block, size = (

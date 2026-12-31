@@ -60,7 +60,7 @@ def verify(path, data, *, missing=False):
         assert (path / f"receiver-{n}.bin").read_bytes() == data
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic", "max"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "max", "wireguard"])
 def test_cloudcast_keeps_weighted_stripes_on_sparse_tree_ids(mode, tmp_path, monkeypatch):
     monkeypatch.setenv("RUST_LOG", "info")
     monkeypatch.setenv("NO_COLOR", "1")
@@ -72,14 +72,14 @@ def test_cloudcast_keeps_weighted_stripes_on_sparse_tree_ids(mode, tmp_path, mon
         assert sorted(stats) == [("3", "21", "0"), ("7", "10", "0")]
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "wireguard"])
 def test_coded_group_reports_the_only_reachable_receiver(mode, tmp_path):
     config, data = setup_transfer(tmp_path, missing=True, trees=(3,))
     with Nextmini(mode, 5, mesh=True, extra_node_config=config):
         verify(tmp_path, data, missing=True)
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "wireguard"])
 def test_coded_transfer_survives_the_death_of_an_active_relay(mode, tmp_path):
     config, data = setup_transfer(tmp_path, paced=True)
     with Nextmini(mode, 5, mesh=True, extra_node_config=config) as net:
@@ -92,7 +92,7 @@ def test_coded_transfer_survives_the_death_of_an_active_relay(mode, tmp_path):
         verify(tmp_path, data)
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "wireguard"])
 def test_namespace_coded_transfer_uses_the_faster_tree(mode, tmp_path):
     config, data = setup_transfer(tmp_path, paced=True)
     with Lab() as lab:

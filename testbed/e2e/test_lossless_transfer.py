@@ -57,7 +57,7 @@ def net(request, mode, monkeypatch):
             yield network
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "wireguard"])
 def test_transfer_after_restarting_a_relay_at_the_same_address(mode, monkeypatch):
     monkeypatch.setenv("RUST_LOG", "info")
     monkeypatch.setenv("NO_COLOR", "1")
@@ -69,14 +69,21 @@ def test_transfer_after_restarting_a_relay_at_the_same_address(mode, monkeypatch
             sender.wait_for(lambda: net.query("SELECT count(*) FROM flows WHERE NOT is_finished") == "0",
                             "transfer finish")
 
+        def udp_sockets():
+            return len(net.hosts[0].run("ss", "-Hlnu").splitlines())
+
+        # The first transfer dials. Before it, only the listeners are open.
+        idle = udp_sockets()
+        assert idle == {"tcp": 0, "quic": 1, "wireguard": 2}[mode]
         send(100_001)
+        assert udp_sockets() == idle + (mode != "tcp")
         address = "SELECT private_network_addr FROM nodes WHERE id = 2"
         before = net.query(address)
-        announcements = sender.log.read_bytes().count(b"AddNodeAddress")
+        announcements = sender.log.read_bytes().count(b"AddNode")
         start = time.monotonic()
         net.restart_node(1, port=int(before.rsplit(":", 1)[1]))
         assert net.query(address) == before
-        sender.wait_for(lambda: sender.log.read_bytes().count(b"AddNodeAddress") > announcements,
+        sender.wait_for(lambda: sender.log.read_bytes().count(b"AddNode") > announcements,
                         "relay address announcement")
         send(100_002)
         assert time.monotonic() - start < 15  # Well before the old QUIC connection times out.
@@ -84,7 +91,7 @@ def test_transfer_after_restarting_a_relay_at_the_same_address(mode, monkeypatch
                           "both transfers delivered")
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic", "max"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "max", "wireguard"])
 def test_lossless_through_two_relays(net):
     namespace = isinstance(net, Namespaces)
     if namespace:
