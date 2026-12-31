@@ -136,7 +136,7 @@ Run each command in terminal 1 from the same folder. The times are from a machin
 
 | Command | What it does | Time |
 | --- | --- | ---: |
-| `python -m unittest discover` | 46 tests of the planner, the workers and the published numbers | seconds |
+| `python -m unittest discover` | 44 tests of the planner, the workers and the published numbers | seconds |
 | `plot.py` | five SVG files in `figures/`, drawn from the measurements in `data/` | seconds |
 | `replay.py planner` | solves the 200 networks of Figure 3 | 2 minutes |
 | `replay.py fig4` | Figure 4 with three buffer sizes, 18 transfers | 6 minutes |
@@ -198,7 +198,7 @@ The tests need neither Docker nor a commercial solver. The following paths are r
 | Section V F, Figure 6 | `data/fig6-wan-settings.csv`, `inventory.example.toml` | Wide-area pruning and relay counts. |
 | Section V F, Figure 7 | `data/fig7-wan-delivery.csv`, `wan.py` | Fixed topologies, Cloudcast and delivery of a policy version. |
 
-`test_results.py` checks the paper's numbers. `plot.py` draws each measured figure from its matching CSV. Empty cells indicate an inapplicable or unrecorded quantity. Throughput is the file size in bits divided by the longest worker payload interval, from the first accepted symbol to reconstruction of all blocks. Setup and SHA-256 verification fall outside that interval. The demo and the replays time each worker's output file instead, from its first complete block to its last, and don't count that first block.
+`test_results.py` checks the paper's numbers. `plot.py` draws each measured figure from its matching CSV. Empty cells indicate an inapplicable or unrecorded quantity. Throughput is the file size in bits divided by the longest worker payload interval, from the first accepted symbol to reconstruction of all blocks. Setup and SHA-256 verification fall outside that interval. The demo and the replays take each worker's `receiver_mbps` from Nextmini's log instead. It covers the time from the first block written to the file until the file is complete, and doesn't count that first block.
 
 ### Planner study
 
@@ -363,7 +363,7 @@ docker run -d --rm --name spring-example-peer --network host \
 docker logs -f spring-example-peer
 ```
 
-Leave peers running until the trainer and every worker print the same `SPRING SHA256`. Each worker prints `receiver_mbps` in `docker logs spring-example-peer` at completion. Use the lowest value because the transfer ends when the last worker finishes. Ctrl-C exits the log viewer. To retain the file, run `docker cp spring-example-peer:/output.bin "$TRIAL/received.bin"` on each worker before stopping its container.
+Leave peers running until the trainer and every worker print the same `SPRING SHA256`. Each worker's `docker logs spring-example-peer` shows `receiver_mbps` at completion. Use the lowest value because the transfer ends when the last worker finishes. Ctrl-C exits the log viewer. To retain the file, run `docker cp spring-example-peer:/output.bin "$TRIAL/received.bin"` on each worker before stopping its container.
 
 Run `docker stop spring-example-peer` on every host. To reuse a probe round for another method or threshold, restart the controller to reset readiness, regenerate the transfer files and repeat delivery. When finished, run `docker stop spring-example-controller spring-example-db` and `docker network rm spring-example-lab` on the controller host. Start the next probe round with a fresh disposable database.
 

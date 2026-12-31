@@ -1,6 +1,7 @@
 """Start a Python sender, two leaves and a relay that also receives."""
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -51,6 +52,8 @@ async def run():
         assert dp.lossless_receivers(two) == names
         for peer in names:
             Path(f"end-{peer}").write_text("ok")
+        three = dp.send_data(group, ip, names, nm.PacketView(second), block_size=131072)
+        assert dp.lossless_wait(three, timeout_ms=10000)
     else:
         group = int(Path(f"group-{node}").read_text())
         dp.join_group(group)
@@ -73,6 +76,10 @@ async def run():
         assert dp.get_data_buffer(two, consume=False).read() == second
         assert dp.get_data_buffer(two).read() == second
         assert Path(f"end-{node}").read_text() == "ok"
+        three = dp.receive_data_to_file(group, 1, f"file-{node}")
+        assert dp.lossless_wait(three, timeout_ms=10000)
+        assert Path(f"file-{node}").read_bytes() == second
+        Path(f"session-{node}").write_text(str(three))
 
 asyncio.run(run())
 """
@@ -108,3 +115,9 @@ ready_grace_ms = 1000
 queue_records = 1
 ''', program=(sys.executable, "worker.py"))
         assert net.launcher.process.wait(timeout=40) == 0, net.logs()
+        # A receiver that writes a file says how fast its bytes came in.
+        log = re.sub(r"\x1b\[[0-9;]*m", "", net.launcher.log.read_text(errors="replace"))
+        for peer in (2, 3, 4):
+            session = (net.path / f"session-{peer}").read_text()
+            rate = re.search(rf"transfer={session} receiver_mbps=([0-9.]+)", log)
+            assert rate and float(rate[1]) > 0, net.logs()

@@ -1,13 +1,15 @@
 use super::*;
 use tokio::io::AsyncWriteExt;
 
-fn capture(expected: Option<u64>) -> (Capture, mpsc::Receiver<(Bytes, Duration)>) {
+fn capture(expected: Option<u64>) -> (Capture, mpsc::Receiver<(Bytes, Duration, u64)>) {
     let (tx, rx) = mpsc::channel(1);
     (
         Capture {
+            file: None,
             expected,
             tx,
             start: None,
+            first: 0,
             data: Vec::new(),
             offset: 0,
         },
@@ -37,8 +39,9 @@ async fn an_interrupted_buffer_keeps_the_exact_prefix() {
     sink.write_all(b"some").await.unwrap();
     sink.write_all(b" data").await.unwrap();
     drop(sink);
-    let (buf, _) = data.recv().await.unwrap();
+    let (buf, _, timed) = data.recv().await.unwrap();
     assert_eq!(buf.as_ref(), b"some data");
+    assert_eq!(timed, 5);
 }
 
 #[tokio::test]

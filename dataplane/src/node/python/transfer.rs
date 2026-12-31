@@ -2,7 +2,7 @@
 use std::io;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -201,18 +201,19 @@ pub async fn receive(
         .map_err(|_| "connector stopped")?;
     let actor = rx.await.map_err(|_| "connector stopped")?;
     let (tx, mut data) = mpsc::channel(1);
-    let end = if let Some(file) = file {
-        drop(tx);
-        let writer = tokio::fs::File::from_std(file);
-        actor.register(key, 0, writer).await
+    let to_file = file.is_some();
+    let sink = Capture {
+        file: file.map(tokio::fs::File::from_std),
+        expected: synthetic,
+        tx,
+        start: None,
+        first: 0,
+        data: Vec::new(),
+        offset: 0,
+    };
+    let end = if to_file {
+        actor.register(key, 0, sink).await
     } else {
-        let sink = Capture {
-            expected: synthetic,
-            tx,
-            start: None,
-            data: Vec::new(),
-            offset: 0,
-        };
         actor.register_with(key, 0, sink, Capture::reserve).await
     };
     let mut end = end.map_err(|e| e.to_string())?;
@@ -231,9 +232,15 @@ pub async fn receive(
                 sweep.await;
             }
         }
-        if let Some((bytes, elapsed)) = data.recv().await {
-            receipt.buffer = Some(bytes);
+        if let Some((bytes, elapsed, timed)) = data.recv().await {
+            receipt.buffer = (!to_file).then_some(bytes);
             receipt.elapsed = elapsed;
+            if receipt.complete {
+                // The first write starts the clock, so its bytes don't count.
+                let seconds = elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
+                let mbps = timed as f64 * 8e-6 / seconds;
+                tracing::info!(transfer = id, receiver_mbps = %format_args!("{mbps:.6}"), "Lossless receiver payload interval");
+            }
         }
         receipt
     }))
@@ -241,11 +248,16 @@ pub async fn receive(
 
 // The stream owns its buffer. Return the prefix on every exit, including cancellation.
 struct Capture {
+    /// Takes the bytes in place of the buffer.
+    file: Option<tokio::fs::File>,
     data: Vec<u8>,
     expected: Option<u64>,
     offset: u64,
     start: Option<Instant>,
-    tx: mpsc::Sender<(Bytes, Duration)>,
+    /// The bytes of the first write.
+    first: u64,
+    /// The buffer, the time since the first write and the bytes after it.
+    tx: mpsc::Sender<(Bytes, Duration, u64)>,
 }
 
 impl Capture {
@@ -287,18 +299,22 @@ impl Drop for Capture {
     fn drop(&mut self) {
         let elapsed = self.start.map_or(Duration::ZERO, |t| t.elapsed());
         let data = std::mem::take(&mut self.data);
-        let _ = self.tx.try_send((data.into(), elapsed));
+        let timed = self.offset - self.first;
+        let _ = self.tx.try_send((data.into(), elapsed, timed));
     }
 }
 
 impl AsyncWrite for Capture {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.start.get_or_insert_with(Instant::now);
-        if let Some(total) = self.expected {
+        let mut taken = buf.len();
+        if let Some(file) = &mut self.file {
+            taken = ready!(Pin::new(file).poll_write(cx, buf))?;
+        } else if let Some(total) = self.expected {
             // The pattern repeats every 256 bytes. Comparing whole runs keeps the check cheap.
             let pattern: [u8; 256] =
                 std::array::from_fn(|i| synthetic_payload_byte(self.offset + i as u64));
@@ -310,18 +326,27 @@ impl AsyncWrite for Capture {
         } else {
             self.data.extend_from_slice(buf);
         }
-        self.offset += buf.len() as u64;
-        Poll::Ready(Ok(buf.len()))
+        if self.offset == 0 {
+            self.first = taken as u64;
+        }
+        self.offset += taken as u64;
+        Poll::Ready(Ok(taken))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(file) = &mut self.file {
+            return Pin::new(file).poll_flush(cx);
+        }
         if self.expected.is_some_and(|n| n != self.offset) {
             return Poll::Ready(Err(io::Error::other("synthetic payload length mismatch")));
         }
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(file) = &mut self.file {
+            return Pin::new(file).poll_shutdown(cx);
+        }
         self.poll_flush(cx)
     }
 }
