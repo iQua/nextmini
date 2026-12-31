@@ -348,10 +348,11 @@ pub struct LocalConfig {
     #[serde(skip)]
     pub scheduler_type: SchedulingDiscipline,
 
-    /// The capacity of each scheduler queue.
-    #[default(1000)]
+    /// The capacity of each scheduler queue. Without a value it is 4000 packets on WireGuard links
+    /// and 1000 on others.
+    #[default(None)]
     #[arg(long)]
-    pub queue_capacity: usize,
+    pub queue_capacity: Option<usize>,
 
     /// The drop strategy for the scheduler.
     #[default(DropStrategy::TailDrop)]
@@ -498,6 +499,15 @@ impl LocalConfig {
             (None, Protocol::WireGuard) => 1280,
             (None, _) => 1400,
         }
+    }
+
+    /// A WireGuard link has no send buffer or stream behind its queue, so the bursts of all
+    /// flows must fit into the queue.
+    pub fn queue_capacity(&self) -> usize {
+        self.queue_capacity.unwrap_or(match self.protocol {
+            Protocol::WireGuard => 4000,
+            _ => 1000,
+        })
     }
 
     #[cfg(feature = "python-extension")]
@@ -1150,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    fn wireguard_has_its_own_mtu_and_refuses_what_its_links_cannot_do() {
+    fn wireguard_has_its_own_defaults_and_refuses_what_its_links_cannot_do() {
         use super::*;
         let normal = toml::from_str("node_id = 1").unwrap();
         let start = |settings: &str, protocol| {
@@ -1158,6 +1168,14 @@ mod tests {
         };
         assert_eq!(start("", Protocol::WireGuard).unwrap().mtu(), 1280);
         assert_eq!(start("", Protocol::Quic).unwrap().mtu(), 1400);
+        for (toml, protocol, capacity) in [
+            ("", Protocol::WireGuard, 4000),
+            ("", Protocol::Quic, 1000),
+            ("queue_capacity = 5", Protocol::WireGuard, 5),
+        ] {
+            let config = start(toml, protocol).unwrap();
+            assert_eq!(config.queue_capacity(), capacity);
+        }
         for (settings, reason) in [
             ("mtu = 9001", "9000"),
             ("channel_backpressure = true", "channel_backpressure"),

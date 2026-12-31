@@ -137,7 +137,7 @@ impl TcpMaxClient {
 
     /// Creates the queue for `carry`.
     pub fn queue(&self) -> (mpsc::Sender<Packet>, mpsc::Receiver<Packet>) {
-        mpsc::channel(self.config.queue_capacity.max(1))
+        mpsc::channel(self.config.queue_capacity().max(1))
     }
 
     /// Carries the packets of one flow over a connection of its own, in both directions, until the
