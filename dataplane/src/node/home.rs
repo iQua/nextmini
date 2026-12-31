@@ -1,10 +1,10 @@
 //! A node's newest established QUIC socket hosts its lanes. None ends the node.
 use std::io;
-use std::thread::JoinHandle;
 
 use nextmini_messages::Protocol;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::config::{Feature, LocalConfig};
@@ -22,7 +22,7 @@ pub(crate) struct Home {
 /// Ends a socket's thread together with the runtime that started it. That runtime
 /// waits for the thread, so the node's ports are free once its shutdown returns.
 /// Start threads only from the node's runtime, because another socket's can end early.
-struct Owner(Option<(mpsc::Sender<()>, JoinHandle<()>)>);
+struct Owner(Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>);
 
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -37,16 +37,18 @@ pub(super) fn channel(config: &LocalConfig) -> Option<Homes> {
     (cfg!(target_os = "linux")
         && config.protocol == Protocol::Quic
         && !(config.feature == Feature::Concurrent && config.enforce_tcp_order))
-        .then(|| {
-            let workers = Home {
-                runtime: Handle::current(),
-                alive: None,
-            };
-            watch::channel(Some(workers)).0
-        })
+        .then(|| watch::channel(Some(Home::workers())).0)
 }
 
 impl Home {
+    /// The runtime that runs this call.
+    pub(super) fn workers() -> Self {
+        Self {
+            runtime: Handle::current(),
+            alive: None,
+        }
+    }
+
     pub(super) fn start(name: &str, mut changes: Changes) -> io::Result<Self> {
         Self::start_until(name, async move {
             let _ = changes.wait_for(Option::is_none).await;
@@ -111,11 +113,11 @@ impl Home {
         });
     }
 
-    pub(super) fn spawn(self, task: impl Future<Output = ()> + Send + 'static) {
+    pub(super) fn spawn(self, task: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
         self.runtime.spawn(async move {
             let _alive = self.alive;
             task.await;
-        });
+        })
     }
 }
 

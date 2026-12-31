@@ -11,6 +11,9 @@
 //! scheduler without redialing. A link that a newer one replaces stops sending
 //! but receives until the peer closes it. Max mode requires TCP. Each of its flows
 //! has a connection of its own, which closes with the flow.
+use std::{io, net::UdpSocket};
+
+use tracing::warn;
 
 pub(crate) mod flow_stream;
 pub(crate) mod framing;
@@ -28,3 +31,37 @@ pub mod udp;
 #[cfg(test)]
 mod tests;
 pub(crate) mod wireguard;
+
+/// Leaves a larger buffer alone. A refusal is only logged, because the link works without it.
+fn raise_receive_buffer(socket: &UdpSocket, minimum: usize) -> io::Result<()> {
+    let options = socket2::SockRef::from(socket);
+    if options.recv_buffer_size()? >= minimum {
+        return Ok(());
+    }
+
+    // A node that may configure the network can exceed the limit for ordinary processes.
+    #[cfg(target_os = "linux")]
+    let forced = {
+        use nix::sys::socket::{setsockopt, sockopt};
+        setsockopt(socket, sockopt::RcvBufForce, &minimum).is_ok()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let forced = false;
+
+    let addr = socket.local_addr()?;
+    if !forced && let Err(error) = options.set_recv_buffer_size(minimum) {
+        warn!(%addr, %error, "Could not set the receive buffer");
+    }
+
+    // Linux caps a request without an error, so only the size in use tells.
+    let granted = options.recv_buffer_size()?;
+    if granted < minimum {
+        warn!(
+            %addr,
+            granted,
+            requested = minimum,
+            "The host limits the receive buffer. Bursts may lose packets"
+        );
+    }
+    Ok(())
+}

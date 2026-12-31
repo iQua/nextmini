@@ -51,7 +51,7 @@ To use BBR on links a node accepts, put the following in the node's configuratio
 quic_congestion_control = "bbr"
 ```
 
-To absorb bursts, each QUIC socket requests a 4 MiB receive buffer if the host default is smaller. On Linux, a node with `CAP_NET_ADMIN` can request more than `net.core.rmem_max`. If the socket reports less than 4 MiB, the node logs the available size and keeps using the socket.
+To absorb bursts, each QUIC socket requests a 4 MiB receive buffer if the host default is smaller, and each WireGuard socket 7 MiB. On Linux, a node with `CAP_NET_ADMIN` can request more than `net.core.rmem_max`. If the socket reports less than it requested, the node logs the available size and keeps using the socket.
 
 On Linux, QUIC can send up to 44 datagrams together using UDP segmentation offload. At 1,472 bytes per datagram, the group fits within the 65,507-byte UDP payload limit. The internal send queue stays at 128 KiB. On macOS, QUIC uses the library's default socket provider.
 
