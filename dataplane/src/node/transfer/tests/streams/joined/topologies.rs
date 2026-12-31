@@ -33,7 +33,12 @@ async fn exercise(trees: &[Vec<(u32, u32)>], names: &[u32], dead: &[u32], early:
         let mut outgoing = BTreeMap::<_, Vec<_>>::new();
         let mut listeners = vec![];
         for &(from, to) in edges {
-            let (link, accept) = hop(from as usize, to as usize, quic).await;
+            let (mut link, accept) = hop(from as usize, to as usize, quic).await;
+            // QUIC repeats a lost handshake packet only after about a second.
+            // `ready` is for the transfer, not for the handshake.
+            if let Link::Quic(dial) = &mut link {
+                dial.wait_for(Option::is_some).await.unwrap();
+            }
             accepts.push(accept.abort_handle());
             outgoing.entry(from).or_default().push((peer(to), link));
             listeners.push((to, accept));
