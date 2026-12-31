@@ -342,7 +342,7 @@ impl RunNetwork {
         let Some(outbound) = outbound else {
             warn!(
                 bridge,
-                "No default IPv4 route, forwarding only within the bridge"
+                "No default IPv4 route, forwarding only between the nodes"
             );
             return Ok(());
         };
@@ -363,6 +363,25 @@ impl RunNetwork {
                 "state",
                 "--state",
                 "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT",
+            ],
+        )
+    }
+
+    // The run's links share a group, so one rule covers every pair of its bridges.
+    pub(super) fn add_bridge_forward_rule(&mut self) -> Result<(), NetworkError> {
+        let group = self.group.to_string();
+        self.add_rule(
+            "filter",
+            "FORWARD",
+            &[
+                "-m",
+                "devgroup",
+                "--src-group",
+                &group,
+                "--dst-group",
+                &group,
                 "-j",
                 "ACCEPT",
             ],

@@ -147,7 +147,7 @@ Put these in the node file. Unknown keys stop startup. `n_nodes`, `node_id_offse
 | `bridge_ip` | `String` | `"172.16.8.1"` | IPv4 address of the first bridge. The nodes get the other addresses of the `/22` network around it. |
 | `subnet` | `u8` | `16` | Prefix length of the source range for the NAT rule, counted from `bridge_ip`. Used only with `auto_add_nat`. The bridges always use `/22`. |
 | `auto_enable_ip_forward` | `bool` | `false` | Enable IPv4 forwarding on the host during the run. |
-| `auto_add_forward_rules` | `bool` | `false` | Add `iptables` rules that accept traffic within each bridge, and between each bridge and the interface of the default IPv4 route. |
+| `auto_add_forward_rules` | `bool` | `false` | Add `iptables` rules that accept traffic within each bridge, between the bridges of the run, and between each bridge and the interface of the default IPv4 route. |
 | `auto_add_nat` | `bool` | `false` | Add a `MASQUERADE` rule for addresses beyond the host. Without a default IPv4 route, startup fails. |
 | `interval_between_spawn` | `u64` | `50` | Pause after each node, in milliseconds. |
 | `child_start_delay_ms` | `u64` | `150` | Pause after starting a node's process before waiting for its network, in milliseconds. |
@@ -157,7 +157,7 @@ Put these in the node file. Unknown keys stop startup. `n_nodes`, `node_id_offse
 
 All other [node settings](/docs/config/dataplane) apply to every node. The supervisor sets `node_id`, `private_network_addr` and `public_network_addr` for each node and ignores your values.
 
-The three `auto_*` settings change the network of the host, so they are off by default. Use a test machine. The supervisor removes the rules that it added and turns forwarding off again if it turned it on. Only one run at a time can use `auto_enable_ip_forward`. The two rule settings need the `ip` and `iptables` commands. Without a default IPv4 route, `auto_add_forward_rules` warns and adds only the rule within each bridge. For nodes that reach addresses beyond the host, turn on all three.
+The three `auto_*` settings change the network of the host, so they are off by default. Use a test machine. The supervisor removes the rules that it added and turns forwarding off again if it turned it on. Only one run at a time can use `auto_enable_ip_forward`. The two rule settings need the `ip` and `iptables` commands. Without a default IPv4 route, `auto_add_forward_rules` warns and adds only the rules within and between the bridges. For nodes that reach addresses beyond the host, turn on all three.
 
 **Turn on `auto_add_forward_rules` on a machine with Docker.** Docker can make the host drop forwarded packets, and with `net.bridge.bridge-nf-call-iptables = 1` this includes packets within a bridge. The nodes then register, but their links don't come up.
 
@@ -289,12 +289,7 @@ Each node needs a process, threads, sockets and memory. For hundreds of nodes, c
     net.ipv4.neigh.default.gc_thresh2=65536 net.ipv4.neigh.default.gc_thresh3=131072
   ```
 
-- **More than 1,020 nodes.** The nodes are then on several bridges. Set `auto_enable_ip_forward = true`. `auto_add_forward_rules` doesn't accept traffic between two bridges, so on a machine with Docker, also add a rule for the address range. After the run, delete it with `-D` in place of `-I`.
-
-  ```bash
-  sudo iptables -I FORWARD -s 172.16.0.0/16 -d 172.16.0.0/16 -j ACCEPT
-  ```
-
+- **More than 1,020 nodes.** The nodes are then on several bridges. Set `auto_enable_ip_forward = true`. On a machine with Docker, also set `auto_add_forward_rules = true`.
 - **Routes.** With `[routing]`, the controller stores a path for every pair of nodes. For thousands of nodes, configure only the [routes](/docs/config/controller#custom-routes) that you need.
 - **Address range.** Each block of 1,024 addresses holds 1,020 nodes. 10,000 nodes use `172.16.8.0` to `172.16.47.255`. Set `bridge_ip` if your machine uses these addresses.
 

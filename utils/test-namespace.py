@@ -1,6 +1,6 @@
 """Exercise the real namespace manager in a privileged Linux test container.
 
-Run with Python 3.13+, iproute2 and iptables installed and NEXTMINI_BIN set.
+Run with Python 3.13+, iproute2, iptables and ping installed and NEXTMINI_BIN set.
 Each case unshares its network before changing any links, routes or settings.
 No controller, PostgreSQL or external connectivity is needed.
 """
@@ -23,6 +23,10 @@ def command(*args):
 
 def links():
     return {link["ifname"]: link["ifindex"] for link in json.loads(command("ip", "-j", "link"))}
+
+
+def children(pid):
+    return [int(child) for child in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
 
 
 class Namespace(unittest.TestCase):
@@ -255,6 +259,26 @@ class Namespace(unittest.TestCase):
         self.assertEqual(forwarding.read_text().strip(), "0")
         self.assertEqual(command("iptables", "-S", "FORWARD"), original)
         self.assertEqual(command("iptables", "-t", "nat", "-S", "POSTROUTING"), nat)
+
+    def test_nodes_on_two_bridges_reach_each_other_with_a_drop_policy(self):
+        command("iptables", "-P", "FORWARD", "DROP")
+        original = command("iptables", "-S", "FORWARD")
+        process = self.start(auto_enable_ip_forward=True, auto_add_forward_rules=True,
+                             interval_between_spawn=2000)
+        self.wait_for(process, count=1)
+        supervisor, = children(process.pid)
+        os.kill(supervisor, signal.SIGSTOP)
+        # A bridge has 1,023 ports, one of them for the first node. The full bridge sends the second node to the next one.
+        subprocess.run(["ip", "-batch", "-"], check=True, timeout=30, text=True, input="".join(
+            f"link add port{i} master nm{process.pid:x}-br0 type dummy\n" for i in range(1022)))
+        os.kill(supervisor, signal.SIGCONT)
+        self.wait_for(process, count=1)
+        self.assertIn(f"nm{process.pid:x}-br1", links())
+        first, second = children(supervisor)
+        for node, peer in ((first, "172.16.12.2"), (second, "172.16.8.2")):
+            command("nsenter", "-t", str(node), "-n", "ping", "-c", "1", "-W", "2", peer)
+        self.finish(process, signal.SIGTERM)
+        self.assertEqual(command("iptables", "-S", "FORWARD"), original)
 
 
 if __name__ == "__main__":
