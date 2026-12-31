@@ -2,7 +2,8 @@ private_network_interface = "eth0"
 private_network_name = "net1"
 n_nodes = 400
 num_tun_queues = 1
-num_packet_processors = 8
+# One worker thread in each node. More would only cost memory here.
+num_packet_processors = 1
 channel_capacity = 4000
 queue_capacity = 3000
 feature = "concurrent"
@@ -11,6 +12,8 @@ enable_local_interface = false
 controller_addr = "127.0.0.1:3000"
 # Docker can make the host drop packets between the nodes.
 auto_add_forward_rules = true
+# More than 1,020 nodes are on several bridges, and the host forwards between them.
+auto_enable_ip_forward = true
 
 # Faster startup/memory-footprint experiments:
 # stretches metrics reporting interval to reduce timer wakeups

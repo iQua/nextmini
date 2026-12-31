@@ -72,11 +72,14 @@ sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=32768 \
   net.ipv4.neigh.default.gc_thresh2=65536 net.ipv4.neigh.default.gc_thresh3=131072
 ```
 
-The new limit holds until the next restart of the machine. [Namespace mode](/docs/namespace-mode#before-you-start-hundreds-of-nodes) explains how to check it, keep it or undo it, and lists the settings for large runs. Then clean up as above and start more nodes.
+The new limit holds until the next restart of the machine. [Namespace mode](/docs/namespace-mode#before-you-start-hundreds-of-nodes) explains how to check it, keep it or undo it. Then clean up as above and start more nodes, for example 1,000.
 
 ```bash
-./examples/namespace/run.sh --n-nodes 400
+cd ~/nextmini
+./examples/namespace/run.sh --n-nodes 1000
 ```
+
+All links are up when the pane of the controller shows `Broadcasting topology-ready signal to 1000 dataplane nodes`. The example already has the [settings for large runs](/docs/namespace-mode#settings-for-large-runs). For 10,000 nodes, write `--n-nodes 10000` and use a machine with at least 32 GB of free memory. See [how long the start took](/docs/namespace-mode#measured-startup-time-and-memory) on our machine.
 
 ## Repeat it or change it
 

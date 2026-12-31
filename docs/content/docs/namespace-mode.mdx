@@ -333,6 +333,17 @@ Each node needs a process, threads, sockets and memory. Check the following too.
 - **Routes.** With `[routing]`, the controller stores a path for every pair of nodes. For thousands of nodes, configure only the [routes](/docs/config/controller#custom-routes) that you need.
 - **Address range.** Each block of 1,024 addresses holds 1,020 nodes. 10,000 nodes use `172.16.8.0` to `172.16.47.255`. Set `bridge_ip` if your machine uses these addresses.
 
+### Start the nodes
+
+The [ring example](/docs/examples/networking/namespace#start-hundreds-of-nodes) has all of these settings. Its script starts the controller, the database and the nodes. After you have raised the kernel's limit, start 1,000 nodes:
+
+```bash
+cd ~/nextmini
+./examples/namespace/run.sh --n-nodes 1000
+```
+
+For your own network, use the two commands of the [first run](#first-run) with these settings in `nodes.toml`, and write the same number of nodes in both files.
+
 ### Measured startup time and memory
 
 These runs started a ring over TCP links on a workstation with a 24-core AMD Threadripper PRO 5965WX and 256 GB of memory. They used the settings and the kernel limit above. The nodes sent no traffic. The time runs from the start command until all links were up. The memory is what the whole machine used more than before the start.
