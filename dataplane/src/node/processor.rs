@@ -4,8 +4,6 @@
 //! With backpressure enabled a full egress queue can stall a whole lane,
 //! including transit traffic, and two peers can end up waiting on each other.
 
-use std::sync::Arc;
-
 use ahash::AHashMap;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::SendError;
@@ -23,7 +21,7 @@ use crate::node::connector::Connector;
 use crate::node::connector::ConnectorMessage;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::flow::{UserSpaceSender, UserSpaceServer};
+use crate::node::flow::UserSpaceSender;
 use crate::node::header::{Header, IPV4};
 use crate::node::home::{self, Changes, Homes};
 use crate::node::local::interface::LocalInterfaceHandle;
@@ -74,7 +72,7 @@ pub enum ProcessorMessage {
         dispatcher: Option<FanoutDispatcher>,
     },
     ConnectLocalInterface(LocalInterfaceHandle),
-    ConnectServerHandle(Arc<UserSpaceServer>),
+    ConnectServer(mpsc::Sender<Packet>),
     ConnectUserSpaceSender {
         flow_id: FlowId,
         sender: UserSpaceSender,
@@ -443,13 +441,14 @@ impl ProcessorHandle {
         }
     }
 
-    pub fn connect_server(&self, server: Arc<UserSpaceServer>) {
+    /// Connects the task that starts a user-space TCP server for each new flow.
+    pub fn connect_server(&self, server: mpsc::Sender<Packet>) {
         if let Err(e) = self
             .broadcast_sender()
-            .send(ProcessorMessage::ConnectServerHandle(server))
+            .send(ProcessorMessage::ConnectServer(server))
         {
             error!(
-                "Error sending the ConnectServerHandle message to the processors: {}",
+                "Error sending the ConnectServer message to the processors: {}",
                 e
             );
         };
@@ -933,8 +932,8 @@ struct Processor {
     // channel senders for packets in user-space TCP flows
     user_space_senders: AHashMap<FlowId, UserSpaceSender>,
 
-    // the user-space TCP server handle
-    server: Option<Arc<UserSpaceServer>>,
+    // the task that takes packets of user-space TCP flows which this worker doesn't know
+    server: Option<mpsc::Sender<Packet>>,
 
     // the routing table
     routing_table: RoutingTable,
@@ -1099,7 +1098,7 @@ impl Processor {
                 }
                 self.rates.insert(node_id, spec);
             }
-            ProcessorMessage::ConnectServerHandle(user_space_server) => {
+            ProcessorMessage::ConnectServer(user_space_server) => {
                 self.server = Some(user_space_server);
             }
             ProcessorMessage::SetFlowWeight(flow_id, weight) => {
@@ -1222,20 +1221,28 @@ impl Processor {
         self.send_packet(packet, last).await;
     }
 
-    /// Locates a channel sender for delivering packets in user-space flows, based on the flow ID.
-    fn user_space_sender(&mut self, packet: &Packet) -> Option<UserSpaceSender> {
-        let id = packet.flow_id;
-        if let Some(sender) = self.user_space_senders.get(&id)
-            && !sender.is_closed()
-        {
-            return Some(sender.clone());
+    /// Finds where a packet of a user-space flow goes: to the flow, or to the task that starts one.
+    fn user_space_sender(&self, id: FlowId) -> Option<&UserSpaceSender> {
+        let config = &self.config;
+        let served = id.dst_port() == config.user_space_server_port
+            && id.dst_ip() == config.user_space_address;
+        let known = self.user_space_senders.get(&id);
+        known
+            .filter(|sender| !sender.is_closed())
+            .or(self.server.as_ref().filter(|_| served))
+    }
+
+    /// Takes the registrations and other updates that wait while packets keep this worker busy.
+    async fn handle_waiting_messages(&mut self) {
+        loop {
+            match self.broadcast_receiver.try_recv() {
+                Ok(message) => self.handle_message(message).await,
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    warn!(skipped, "Processor control broadcast lagged");
+                }
+                Err(_) => return,
+            }
         }
-        if id.dst_port() != self.config.user_space_server_port {
-            return None;
-        }
-        let sender = self.server.as_ref()?.add_server(packet)?;
-        self.user_space_senders.insert(id, sender.clone());
-        Some(sender)
     }
 
     /// Sends a packet to its destined next hop, including local delivery to the TUN interface,
@@ -1287,8 +1294,11 @@ impl Processor {
                     }
                 }
 
-                let dest = self.user_space_sender(&packet);
-                if let Some(sender) = dest
+                let known = self.user_space_senders.get(&packet.flow_id);
+                if known.is_none_or(|sender| sender.is_closed()) {
+                    self.handle_waiting_messages().await;
+                }
+                if let Some(sender) = self.user_space_sender(packet.flow_id)
                     && let Err(err) = sender.try_send(packet)
                 {
                     let packet = err.into_inner();
@@ -2315,6 +2325,44 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         worker.user_space_senders.insert(id, tx);
         rx
+    }
+
+    #[tokio::test]
+    async fn packets_of_an_unknown_flow_go_to_the_server_task_until_the_flow_is_registered() {
+        let mut worker = worker(2, vec![path(1, &[2])]);
+        let (messages, updates) = broadcast::channel(8);
+        worker.broadcast_receiver = updates;
+        let (server, mut unknown) = mpsc::channel(8);
+        worker.server = Some(server);
+        worker.config.user_space_server_port = 5200;
+        worker.config.user_space_address = [192, 168, 0, 9].into();
+        worker.process_packet(ip(1, 2)).await;
+        assert!(
+            unknown.try_recv().is_err(),
+            "the server has another address"
+        );
+        worker.config.user_space_address = [192, 168, 0, 2].into();
+        worker.process_packet(ip(1, 2)).await;
+        assert!(unknown.try_recv().is_ok());
+
+        // The registrations still wait in the channel when the next packets arrive.
+        let flow_id = ip(1, 2).flow_id;
+        let (old, mut first) = mpsc::channel(8);
+        let connect = |sender| ProcessorMessage::ConnectUserSpaceSender { flow_id, sender };
+        assert!(messages.send(connect(old)).is_ok());
+        worker.process_packet(ip(1, 2)).await;
+        assert!(first.try_recv().is_ok());
+
+        let disconnect = ProcessorMessage::DisconnectUserSpaceSender(flow_id);
+        assert!(messages.send(disconnect).is_ok());
+        drop(first);
+        let (new, mut second) = mpsc::channel(8);
+        assert!(messages.send(connect(new)).is_ok());
+        for _ in 0..2 {
+            worker.process_packet(ip(1, 2)).await;
+            assert!(second.try_recv().is_ok());
+        }
+        assert!(unknown.try_recv().is_err());
     }
 
     #[tokio::test]

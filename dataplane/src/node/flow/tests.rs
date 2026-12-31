@@ -59,6 +59,10 @@ impl Client {
         }
     }
 
+    fn servers(&self) -> Servers {
+        Servers::new(self.flows.node.clone())
+    }
+
     async fn sender(&mut self) -> (FlowId, UserSpaceSender) {
         let ProcessorMessage::ConnectUserSpaceSender { flow_id, sender } =
             self.events.recv().await.unwrap()
@@ -162,7 +166,7 @@ async fn running_flow_survives_controller_disconnect() {
     let mut server = Client::new(config(2), vec![]);
     let (_, to_client) = client.sender().await;
     let syn = client.packet().await;
-    let to_server = server.flows.server.add_server(&syn).unwrap();
+    let to_server = server.servers().add_server(&syn).unwrap();
     to_server.send(syn).await.unwrap();
     to_client.send(server.packet().await).await.unwrap();
     assert!(matches!(
@@ -206,7 +210,9 @@ async fn a_server_outlives_the_link_thread_that_hosted_its_lane() {
         let workers = homes.borrow().clone().unwrap();
         let link = Home::start("quic", homes.subscribe()).unwrap();
         let stopped = link.runtime.spawn(std::future::pending::<()>());
-        lane.connect_server(server.flows.server.clone());
+        let (unknown, input) = mpsc::channel(8);
+        tokio::spawn(server.servers().run(input));
+        lane.connect_server(unknown);
         lane.update_routing_table(vec![RoutingTableEntry {
             route_id: 1,
             next_hops: vec![2],
@@ -236,7 +242,6 @@ async fn a_server_outlives_the_link_thread_that_hosted_its_lane() {
                 p = server.packet() => to_client.send(p).await.unwrap(),
             }
         }
-        assert!(server.flows.server.senders.lock().unwrap().is_empty());
         assert!(matches!(
             client.reports.recv().await,
             Some(DataplaneToController::UserFlowStart { .. })
@@ -288,22 +293,21 @@ fn syn(port: u16) -> Packet {
 async fn expired_server_releases_its_port() {
     let mut c = Client::new(config(2), vec![]);
     let packet = syn(4001);
-    let handle = c.flows.server.clone();
-    let first = handle.add_server(&packet).unwrap();
+    let mut servers = c.servers();
+    let first = servers.add_server(&packet).unwrap();
     advance(Duration::from_secs(1)).await;
     assert!(
         !first.is_closed(),
         "listener exited before the SYN was queued"
     );
-    let duplicate = handle.add_server(&packet).unwrap();
+    let duplicate = servers.add_server(&packet).unwrap();
     assert!(first.same_channel(&duplicate));
     first.send(packet).await.unwrap();
     assert!(c.packet().await.is_tcp_syn());
     timeout(Duration::from_secs(101), first.closed())
         .await
         .unwrap();
-    assert!(handle.senders.lock().unwrap().is_empty());
-    let second = handle.add_server(&syn(4001)).unwrap();
+    let second = servers.add_server(&syn(4001)).unwrap();
     assert!(
         !first.same_channel(&second),
         "dead server retained the port"
@@ -313,11 +317,12 @@ async fn expired_server_releases_its_port() {
 #[tokio::test(start_paused = true)]
 async fn graceful_server_teardown_allows_another_handshake_on_the_same_port() {
     let mut server = Client::new(config(2), vec![]);
+    let mut servers = server.servers();
     for _ in 0..2 {
         let mut client = Client::new(config(1), vec![flow()]);
         let (_, to_client) = client.sender().await;
         let syn = client.packet().await;
-        let to_server = server.flows.server.add_server(&syn).unwrap();
+        let to_server = servers.add_server(&syn).unwrap();
         to_server.send(syn).await.unwrap();
         timeout(Duration::from_secs(5), async {
             loop {
@@ -330,7 +335,6 @@ async fn graceful_server_teardown_allows_another_handshake_on_the_same_port() {
         })
         .await
         .unwrap();
-        assert!(server.flows.server.senders.lock().unwrap().is_empty());
         assert!(matches!(
             client.reports.recv().await,
             Some(DataplaneToController::UserFlowStart { .. })
@@ -343,24 +347,71 @@ async fn graceful_server_teardown_allows_another_handshake_on_the_same_port() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn invalid_syns_do_not_claim_capacity_and_servers_are_bounded() {
-    let node = Client::new(config(2), vec![]);
-    let server = &node.flows.server;
-    let mut malformed = syn(4001).bytes().to_vec();
-    malformed[36] ^= 1;
-    assert!(server.add_server(&Packet::from_vec(malformed)).is_none());
-    for i in 0..MAX_SERVERS {
-        assert!(server.add_server(&syn(10000 + i as u16)).is_some());
+async fn a_port_serves_one_flow_after_another_behind_several_workers() {
+    use crate::node::config::Feature;
+    use crate::node::scheduler::sched::{SchedulerHandle, SchedulerMessage};
+    use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
+
+    let mut cfg = config(2);
+    cfg.feature = Feature::Concurrent;
+    cfg.num_packet_processors = 4;
+    let workers = ProcessorHandle::new(cfg.clone());
+    let route = |route_id, src_node_id, dst_node_id| RoutingTableEntry {
+        route_id,
+        next_hops: vec![dst_node_id],
+        src_node_id,
+        dst_node_id,
+        forward_mode: RouteForwardingMode::Unicast,
+    };
+    let routes = vec![route(1, 1, 2), route(2, 2, 1)];
+    workers.update_routing_table(routes).await;
+    let (link, mut replies) = mpsc::channel(32);
+    let link = SchedulerHandle::new_for_test(link, false);
+    workers.add_node(1, link).unwrap();
+    let (controller, _reports) = ControllerInterfaceHandle::test_handle();
+    let stats = FlowStatsReporterHandle::new(controller, cfg.clone());
+    let _server = UserSpaceFlows::new(cfg, workers.clone(), stats);
+    workers.sync_workers().await;
+
+    for _ in 0..20 {
+        // Each client starts at the same port, so that all flows have the same ID.
+        let mut client = Client::new(config(1), vec![flow()]);
+        let (_, to_client) = client.sender().await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    Some(ProcessorPacket::ProcessPacket(p)) = client.output.recv() => {
+                        workers.process_packet(p).await;
+                    }
+                    Some(SchedulerMessage::InboundPacket(p)) = replies.recv() => {
+                        let _ = to_client.send(p).await;
+                    }
+                    Some(report) = client.reports.recv() => {
+                        if matches!(report, DataplaneToController::FlowFinished { .. }) {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the port did not serve the next flow");
     }
-    assert!(server.add_server(&syn(4001)).is_none());
-    assert!(server.add_server(&syn(10000)).is_some());
-    assert_eq!(server.senders.lock().unwrap().len(), MAX_SERVERS);
 }
 
 #[tokio::test(start_paused = true)]
-async fn ignores_a_syn_addressed_to_another_node() {
-    let node = Client::new(config(3), vec![]);
-    assert!(node.flows.server.add_server(&syn(4000)).is_none());
+async fn invalid_syns_do_not_claim_capacity_and_servers_are_bounded() {
+    let node = Client::new(config(2), vec![]);
+    let mut servers = node.servers();
+    let mut malformed = syn(4001).bytes().to_vec();
+    malformed[36] ^= 1;
+    assert!(servers.add_server(&Packet::from_vec(malformed)).is_none());
+    for i in 0..MAX_SERVERS {
+        assert!(servers.add_server(&syn(10000 + i as u16)).is_some());
+    }
+    assert!(servers.add_server(&syn(4001)).is_none());
+    assert!(servers.add_server(&syn(10000)).is_some());
+    assert_eq!(servers.senders.len(), MAX_SERVERS);
 }
 
 #[tokio::test(start_paused = true)]
@@ -423,6 +474,7 @@ async fn paced_duration_stops_writing_at_the_deadline_and_drains_tcp() {
 #[ignore = "measure a fixed idle interval in an isolated test process"]
 async fn ten_established_idle_servers() {
     let mut server = Client::new(config(2), vec![]);
+    let mut servers = server.servers();
     let mut peers = Vec::new();
     for port in 4001..=4010 {
         let mut peer = Endpoint::connect(
@@ -432,7 +484,7 @@ async fn ten_established_idle_servers() {
         )
         .unwrap();
         let syn = Packet::from_vec(peer.take_packet(Duration::ZERO).unwrap().unwrap());
-        let input = server.flows.server.add_server(&syn).unwrap();
+        let input = servers.add_server(&syn).unwrap();
         input.send(syn).await.unwrap();
         assert!(peer.receive(Duration::ZERO, server.packet().await.bytes()));
         assert_eq!(peer.write(b"ready"), 5);
@@ -444,10 +496,10 @@ async fn ten_established_idle_servers() {
         }
         peers.push(peer);
     }
-    assert_eq!(server.flows.server.senders.lock().unwrap().len(), 10);
+    assert_eq!(servers.senders.len(), 10);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(server.output.is_empty());
-    assert_eq!(server.flows.server.senders.lock().unwrap().len(), 10);
+    assert_eq!(servers.senders.len(), 10);
 }
 
 #[tokio::test(start_paused = true)]
