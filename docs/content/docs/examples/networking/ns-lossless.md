@@ -74,7 +74,7 @@ Run only one sweep:
 
 The generated topology uses one source node, two relay nodes per tree, and then a shared receiver fanout. Total namespace nodes per run are `1 + (2 * trees) + receivers`.
 
-Use `--no-build` to reuse existing release binaries:
+Use `--no-build` to reuse the release binaries of an earlier run. The runner builds `nextmini` with the `python-extension` feature. A plain `cargo build --release` replaces that binary, and then every case waits until it times out, so run once without the flag:
 
 ```bash
 ./examples/ns-lossless/run.sh --case fec-2r-symbols --no-build
@@ -99,7 +99,7 @@ The generated artifact directory for that invocation is:
 examples/ns-lossless/artifacts/custom-plain-1t-5r-b8192-s32-p1-c2048-q2048
 ```
 
-For repeat runs, add `--no-build` once `target/release/controller` and `target/release/nextmini` are already current.
+For repeat runs, add `--no-build`.
 
 On success, `examples/ns-lossless/verify_hashes.py` reports matching receiver hashes and prints the receiver throughput summary. A clean pass looks like this:
 

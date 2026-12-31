@@ -74,7 +74,7 @@ Options:
   --status-timeout-seconds N Seconds to wait for status files per case (default: 300).
   --cpu-ceiling-pct N       Mark a run invalid above this host CPU utilization (default: 75).
   --calibration             Run the requested scenario unshaped to record max-throughput capability.
-  --no-build                 Skip cargo build and use the existing binaries.
+  --no-build                 Skip cargo build and use the binaries of an earlier run.
   -h, --help                 Show this help.
 EOF
 }
