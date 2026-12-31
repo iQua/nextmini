@@ -247,7 +247,8 @@ impl Registry {
     }
 
     /// Clients keep the last key and address while the entry is away. A new key waits until the
-    /// entry has its list of clients, or it would refuse their first handshake.
+    /// entry is ready. Its list of clients is then on the way and normally arrives before their
+    /// first handshake, which the entry would refuse otherwise.
     fn publish_entry(&self) {
         let Some(link) = &self.clients else {
             return;

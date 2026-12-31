@@ -543,8 +543,13 @@ mod tests {
     #[test]
     fn an_entry_needs_encrypted_wireguard_links_a_user_and_node_numbers_in_the_lower_half() {
         let load = |top: &str, tailnet: &str, rest: &str| {
+            let protocol = if top.contains("protocol") {
+                ""
+            } else {
+                "protocol = 'wireguard'"
+            };
             let settings = format!(
-                "protocol = 'wireguard'\n{top}\n[tailnet]\nlisten = '127.0.0.1:0'\n\
+                "{protocol}\n{top}\n[tailnet]\nlisten = '127.0.0.1:0'\n\
                  server_url = 'http://127.0.0.1'\nkey_file = 'tailnet.key'\n{tailnet}\n{rest}"
             );
             load("entry", &settings).map_err(|e| e.to_string())
@@ -577,6 +582,13 @@ mod tests {
                 "encrypted WireGuard links",
             ),
             (
+                "protocol = 'quic'",
+                ENTRY,
+                LINE,
+                "encrypted WireGuard links",
+            ),
+            ("protocol = 'tcp'", ENTRY, LINE, "encrypted WireGuard links"),
+            (
                 "",
                 "entry = 4\nentry_user = 'alice'",
                 LINE,
@@ -607,8 +619,6 @@ mod tests {
             let error = load(top, tailnet, rest).unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
-        let error = load("protocol = 'quic'", ENTRY, LINE).unwrap_err();
-        assert!(error.contains("duplicate"), "{error}");
         let network = load("base_addr = '100.96.0.0'", ENTRY, LINE)
             .unwrap()
             .entry()

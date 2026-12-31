@@ -183,8 +183,8 @@ from `100.96.128.1` on. They can also open connections to it.
   an error until you [remove a machine](#list-and-remove-machines).
 - A removed or expired machine loses access within seconds. If the entry has lost
   the controller, this happens when it reconnects. Until then, its connections continue.
-- After a restart of the controller, clients lose the entry for a few seconds,
-  until it has reconnected.
+- After a restart of the controller, clients can lose the entry for a few
+  seconds, until it has reconnected.
 - A node can reach a machine that has not sent anything only if no NAT is
   between it and the entry. Clients need an IPv4 path to the entry's UDP port.
   The entry has no relay yet.
