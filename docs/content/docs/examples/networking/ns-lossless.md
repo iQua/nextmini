@@ -86,8 +86,6 @@ The count is `110`. A sweep stops at the first case that fails, and the last lin
 
 Leave out one of the two options to run only the other sweep.
 
-Don't use `--no-build` after `cargo build --release`. That builds Nextmini without the feature `python-extension`, which this example needs, and each case then waits until it times out. Run once without the option to repair it.
-
 ## Change it
 
 `./examples/ns-lossless/run.sh --help` lists all options and defaults. These change what a case does:
