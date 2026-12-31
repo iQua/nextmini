@@ -18,6 +18,10 @@ def convert_to_multicast_trees(
         - sources: list of unique source node IDs (sorted, deterministic)
         - session_trees: one entry per source; each entry is a list of (tree_paths, throughput)
           where tree_paths is a list of node-paths (each a list[int]).
+
+    A tree sends at one rate over all its edges, so its throughput is that of its slowest
+    path. Slower paths join a tree too: it reaches more destinations at their rate, and what
+    the faster paths have left goes into further trees.
     """
     # all paths with nonzero throughput
     paths: list[tuple[list[int], float]] = []
@@ -39,13 +43,13 @@ def convert_to_multicast_trees(
     for src in sources:
         # Conceptual flows in session src
         current = [(path, throughput) for path, throughput in paths if path[0] == src]
-        # Sort by throughput descending
-        current = sorted(current, key=lambda x: x[1], reverse=True)
 
         trees: list[tuple[list[list[int]], float]] = []
 
         while len(current) > 0:
-            path, throughput = current.pop(0)
+            # Sort by throughput descending
+            current.sort(key=lambda x: x[1], reverse=True)
+            path, throughput = current[0]
 
             # Initialize a new tree with the base path
             # We track parents to ensure tree property (each node has exactly one parent)
@@ -58,7 +62,7 @@ def convert_to_multicast_trees(
             dst_set = {path[-1]}
             candidate_tree = [path]
 
-            for candidate_path, candidate_throughput in current:
+            for candidate_path, candidate_throughput in current[1:]:
                 # Check 1: Must NOT share destination (multicast tree delivers to unique dests)
                 if candidate_path[-1] in dst_set:
                     continue
@@ -81,6 +85,7 @@ def convert_to_multicast_trees(
                 # If compatible, add to tree
                 dst_set.add(candidate_path[-1])
                 candidate_tree.append(candidate_path)
+                throughput = candidate_throughput
 
                 # Update parent_map with new edges
                 for i in range(len(candidate_path) - 1):
@@ -90,17 +95,12 @@ def convert_to_multicast_trees(
 
             trees.append((candidate_tree, throughput))
 
-            # Pruning operation
-            # Iterate backwards to safely remove items
-            for i in range(len(current) - 1, -1, -1):
-                p, tput = current[i]
-                if p not in candidate_tree:
-                    continue
-                tput -= throughput
-                if round(tput, 5) <= 0:  # Robust check for float zero
-                    current.pop(i)
-                else:
-                    current[i] = (p, tput)
+            # Take the tree's rate from its paths and drop those with nothing left.
+            current = [
+                (p, round(tput - throughput, 5) if p in candidate_tree else tput)
+                for p, tput in current
+            ]
+            current = [(p, tput) for p, tput in current if tput > 0]
 
         session_trees.append(trees)
 
