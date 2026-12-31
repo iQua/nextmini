@@ -14,12 +14,13 @@ Invalid TOML, unknown keys, incorrect types and invalid presets stop startup bef
 | `port` | `u16` | `3000` | Port for the controller WebSocket server. |
 | `require_invite` | `bool` | `false` | Require TLS 1.3 and a valid invite on this port for every registration and reconnect. |
 | `max_server_port` | `u16` | `8081` | Port for max mode or [split TCP](#node-specifications). SOCKS5 uses the same port number over TCP. Set it to `0` to disable these listeners. |
+| `transfer_port` | `u16` | `0` | UDP port for [lossless transfers beside WireGuard links](/docs/config/transport#transfers-and-split-tcp-beside-wireguard). `0` turns them off. Other links carry transfers on their own port and ignore this setting. |
 
 With TCP links, every node opens this port to any client if a node uses max mode or a configured route reaches outside the topology. Routes stored only in the database do not count.
 
-With QUIC links, the controller keeps this port only if at least one node sets `split_tcp = "proxy"`. Every node then listens on UDP `0.0.0.0:<max_server_port>` for flow streams. Only nodes set to `proxy` also listen on TCP `127.0.0.1:<max_server_port>` for SOCKS5.
+With QUIC or WireGuard links, the controller keeps `max_server_port` only if at least one node sets `split_tcp = "proxy"`. Every node then listens on UDP `0.0.0.0:<max_server_port>` for flow streams. Only nodes set to `proxy` also listen on TCP `127.0.0.1:<max_server_port>` for SOCKS5.
 
-Choose a port distinct from the QUIC link ports. The flow listener accepts only clients with a node certificate from the same signer. Allow UDP in both directions only between trusted neighbors. A node cannot open flows toward a neighbor behind NAT that blocks this port.
+Choose a port distinct from the link ports of the nodes and from `transfer_port`. The flow listener accepts only clients with a node certificate from the same signer. Allow UDP in both directions only between trusted neighbors. A node cannot open flows toward a neighbor behind NAT that blocks this port.
 
 The optional [tailnet listener](/docs/config/tailnet) runs on a separate port.
 It lets Tailscale clients join and reach one another directly or through
@@ -63,7 +64,7 @@ Set these fields at the top of the controller file, before any TOML table. The c
 | `flow_transport` | `FlowTransport` | `tcp` | Transport for controller-managed flows: `tcp` or `lossless_unicast`. |
 | `scheduler_type` | `SchedulingDiscipline` | `fifo` | Scheduler discipline: `fifo` or `wrr` (weighted round-robin). |
 
-With `protocol = "quic"`, the controller uses `signer.pem` beside `config.toml` to sign one certificate per registered node. With [invites](#node-invites), the same file identifies the controller for any link protocol. Keep it private (mode `0600`) and keep it across restarts. The controller checks it before connecting to PostgreSQL, including with `--reset-db`. An empty or damaged file, a mismatched key or access by other users stops startup.
+With `protocol = "quic"`, and with WireGuard links if `transfer_port` or split TCP is on, the controller uses `signer.pem` beside `config.toml` to sign one certificate per registered node. With [invites](#node-invites), the same file identifies the controller for any link protocol. Keep it private (mode `0600`) and keep it across restarts. The controller checks it before connecting to PostgreSQL, including with `--reset-db`. An empty or damaged file, a mismatched key or access by other users stops startup.
 
 If the file is missing, the controller creates a new signer. Running nodes keep existing links and retry registration. Update any invites and restart every node.
 
@@ -179,7 +180,7 @@ Set `flow_transport` at the top of the controller file for all configured flows.
 
 With `flow_transport = "tcp"`, each receiving node accepts up to 256 simultaneous user-space TCP flows. The node logs a warning when it reaches the limit and ignores new connection requests until a slot opens. A sender can connect on a retry if a slot opens before it times out.
 
-With `flow_transport = "lossless_unicast"`, use TCP or QUIC links. Max mode requires TCP. On UDP the sender logs an error. With WireGuard links the controller refuses to start. The sender reports a finish only after receiver confirmation. A failed flow keeps `is_finished = false` and `finish_time` empty. The sequential flow test in `tools/insert-flow-test/sequential_flows.py` waits at most 60 seconds for each finish and stops before submitting the next flow if the first times out.
+With `flow_transport = "lossless_unicast"`, use TCP or QUIC links, or WireGuard links with `transfer_port`. Max mode requires TCP. On UDP the sender logs an error. With WireGuard links and no `transfer_port`, the controller refuses to start. The sender reports a finish only after receiver confirmation. A failed flow keeps `is_finished = false` and `finish_time` empty. The sequential flow test in `tools/insert-flow-test/sequential_flows.py` waits at most 60 seconds for each finish and stops before submitting the next flow if the first times out.
 
 ```toml
 [[flows]]
@@ -209,7 +210,7 @@ operating_mode = "max"  # normal (default) | max
 For [split TCP](/docs/design/dataplane#split-tcp), set `protocol` at the top of the file and enable the proxy on each node where an application will use it. Relays and destinations can keep the default.
 
 ```toml
-protocol = "quic"
+protocol = "quic"  # or "wireguard"
 
 [[nodes]]
 node_id = 1
@@ -218,7 +219,7 @@ split_tcp = "proxy"  # off (default) | proxy
 
 Set the application's SOCKS5 proxy to `127.0.0.1:8081` if you kept the default port. Use `CONNECT` with the destination node's virtual IPv4 address and the server's TCP port. The proxy rejects hostnames and IPv6 addresses. Any local process can use it without authentication.
 
-The controller rejects max mode on non-TCP links and split TCP on non-QUIC links. Upgrade the controller and all nodes together. The `StartUp` messages carry the node’s public keys, an optional invite proof and, for QUIC, certificates. Even a node without an invite sends the new message format.
+The controller rejects max mode on non-TCP links and split TCP on TCP and UDP links. Upgrade the controller and all nodes together. The `StartUp` messages carry the node’s public keys, an optional invite proof and, for QUIC connections, certificates. Even a node without an invite sends the new message format.
 
 ## Database configuration
 

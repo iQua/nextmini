@@ -3,13 +3,13 @@ title: "Lossless session configuration"
 description: "Configure block transfers, forward error correction and Cloudcast striping."
 ---
 
-Controller flows with `flow_transport = "lossless_unicast"` use one [transfer stream](/docs/design/dataplane#lossless-transfer-streams) per hop over TCP or QUIC. Each flow has one receiver and one path. On TCP the sender, receiver and relays can each use normal or max mode.
+Controller flows with `flow_transport = "lossless_unicast"` use one [transfer stream](/docs/design/dataplane#lossless-transfer-streams) per hop over TCP or QUIC. With WireGuard links, set [`transfer_port`](/docs/config/transport#transfers-and-split-tcp-beside-wireguard) to run transfers over QUIC beside them. Relays can read what they forward, on every kind of link. Each flow has one receiver and one path. On TCP the sender, receiver and relays can each use normal or max mode.
 
 TCP opens a new connection for each transfer, tree and hop. This costs one more round trip than QUIC, and a large transfer also waits while the window of the new connection grows. Use `protocol = "quic"` between distant sites. With a round trip of 50 ms, 10 MB took 1.4 seconds over TCP and 0.2 seconds over QUIC in our test.
 
 These flows use `default_block_size`, `queue_records`, `ready_grace_ms` and `data_bucket`. An explicit `flow_rate` replaces `data_bucket` with a per-flow bucket that starts with 50 milliseconds of credit, or one block where that is more. A block is at most 100 milliseconds of the rate. The other session settings have no effect on controller-managed flows.
 
-Python and the namespace example open one stream per tree and hop for up to 1,024 named receivers. Plain transfers follow the lowest installed tree ID. Lossless transfers require TCP or QUIC.
+Python and the namespace example open one stream per tree and hop for up to 1,024 named receivers. Plain transfers follow the lowest installed tree ID. Lossless transfers require TCP or QUIC links, or WireGuard links with `transfer_port`.
 
 Set these options in the dataplane's `[lossless_runtime_config]` table. Fields that you leave out, or the whole table, use the defaults below.
 
