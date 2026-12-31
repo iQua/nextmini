@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="772" height="116" viewBox="0 0 772 116">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<text x="127.68" y="33.55" font-size="18.00" fill="#ececec" text-anchor="end" dominant-baseline="alphabetic">Encrypted</text>
+<rect x="143.68" y="6.00" width="517.00" height="42.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="402.18" y="33.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">1.1 µs</text>
+<text x="672.68" y="33.55" font-size="18.00" fill="#a9adb1" text-anchor="start" dominant-baseline="alphabetic">8.9 Gbit/s</text>
+<text x="127.68" y="95.55" font-size="18.00" fill="#ececec" text-anchor="end" dominant-baseline="alphabetic">Not encrypted</text>
+<rect x="143.68" y="68.00" width="178.60" height="42.00" rx="0.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="232.98" y="95.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">0.4 µs</text>
+<text x="334.28" y="95.55" font-size="18.00" fill="#a9adb1" text-anchor="start" dominant-baseline="alphabetic">25.8 Gbit/s</text>
+</g></svg>

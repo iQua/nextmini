@@ -1,0 +1,103 @@
+---
+title: "Fast error correction"
+description: "Computing extra pieces is expensive. The fastest way is to compute nothing until something is missing."
+---
+
+[Several trees and coded blocks](/docs/how-it-works/trees) shows how a transfer survives a broken relay: the source computes extra pieces, and any 32 different pieces are enough for a block. That sounds like a lot of computing for each byte. How can it be fast?
+
+The answer has little to do with fast arithmetic. Almost all blocks are never computed at all.
+
+## Compute only what is missing
+
+**The problem.** Preparing a block of 32 pieces for its first extra piece takes about 250 µs, as we will see below. A gigabyte in blocks of 256 KiB has 3,800 blocks. If the source prepared each of them, that alone would take about one second, and the transfer couldn't be faster than about 8 Gbit/s.
+
+**The idea.** First send the pieces as they are. TCP and QUIC lose nothing on a link that works, so normally all of them arrive. Extra pieces are only computed when a receiver says that it lacks some.
+
+<Figure
+  name="perf-coded-block"
+  width={800}
+  height={132}
+  alt="If all 32 pieces arrive, the receiver joins them and nothing is computed. If piece 7 is lost, the source computes one extra piece and the receiver computes the block."
+>
+  The orange piece is the only computed one. In the upper row there is none.
+</Figure>
+
+**How it works.** The code is called **RaptorQ**. Its first 32 pieces are the block itself, cut into parts. The receiver collects the pieces by number. If it has numbers 0 to 31, it puts them together and is done. Only if one of them is missing and an extra piece came instead does it compute.
+
+**What it brought.** An earlier version sent many extra pieces that nobody needed. We compared it with the new one on the desktop, for 2,000 MiB over three trees to seven receivers, with nothing lost:
+
+| Links | | Speed | Extra pieces |
+| --- | --- | ---: | ---: |
+| TCP | Before | 7.0 Gbit/s | 22 and 23% |
+| | After | **8.8 Gbit/s** | 0.2 and 0.4% |
+| QUIC | Before | 3.7 Gbit/s | 27 and 29% |
+| | After | **4.4 Gbit/s** | less than 0.1% |
+
+*Two runs, December 2026, an earlier version. Between the two versions, more than the extra pieces has changed.*
+
+**What it costs.** Time, when something is missing. The receiver has to report it first, and the extra piece comes one round trip later. A source that sends extra pieces in advance would not have this wait.
+
+*In the code:* `distribute` in `transfer/striped.rs` for the source, `transfer/actor/collect.rs` for the receiver.
+
+## Keep the preparation
+
+**The problem.** A relay fails, and a receiver lacks ten pieces of the same block. Each extra piece could be computed on its own. But the first step is always the same: RaptorQ prepares the whole block, and this takes most of the time.
+
+**The idea.** Prepare once and keep the result.
+
+<Figure
+  name="perf-encoder"
+  width={737}
+  height={122}
+  alt="32 extra pieces with a preparation for each take 8,000 microseconds. With one preparation, they take 290."
+>
+  The time for 32 extra pieces of one block. Orange is the preparation, and the narrow blue strip is all the rest.
+</Figure>
+
+**How it works.** The first extra piece of a block prepares it. The source keeps the preparation until the end of the transfer. If a receiver asks for more pieces of this block, they follow from it. Each has a new number, so no receiver gets the same piece twice.
+
+**What it brought.** A small test program with 32 pieces of 8,500 bytes and 32 extra pieces: 250 µs for each extra piece if it prepares each time, and 9 µs on average if it prepares once. It was run in December 2026 with the same library, but not inside a node.
+
+**Where it doesn't help.** If a block lacks a single piece, the preparation is needed for that one piece, and it costs the full 250 µs.
+
+**What it costs.** Memory for each block that has needed an extra piece.
+
+*In the code:* `encoders` in `distribute`, `transfer/striped.rs`.
+
+## Small pieces, large groups
+
+**The problem.** Pieces are small. In our tests they have 8 KiB, so a gigabyte has 122,000 of them. One system call for each would be expensive. And while a receiver stores a finished block, it can't read the next pieces.
+
+**The idea.** Send pieces in groups, and let somebody else store the blocks.
+
+**How it works.** The task that sends takes all pieces that wait in the [queue of 512 KiB](/docs/performance/queues#count-bytes-not-pieces) and gives them to the link in one call. At the receiver, one task collects the pieces. It hands each finished block to a second task that stores it, and goes on reading. Up to four finished blocks may wait between the two, or fewer if they are large.
+
+**What it brought.** We measured the groups in two trials with a single transfer on the laptop VM. Records of 8 KiB over a QUIC link became 15% faster (ten rounds), a plain transfer over a TCP link 13% (six rounds, earlier versions). The second task was not measured on its own.
+
+**What it costs.** One more task for each transfer, and another place where data waits.
+
+*In the code:* `write_many` in `transfer/wire.rs`, `store` in `transfer/actor/collect.rs`.
+
+## The tree with room gets the next piece
+
+[The source gives each piece to a tree that has room](/docs/how-it-works/trees#who-gets-which-part). This is also a trick for speed. There is no plan, no measurement of the trees and no message about their speed. The full queue is the message.
+
+**What it brought.** With five nodes and slow links, two trees took half the time of one. On fast links, we haven't compared one tree with several.
+
+**What it costs.** With QUIC, a receiver takes in all its trees on one thread if it has accepted these links. With three trees on the cloud VM, this thread was busy for 85 to 87% of the time.
+
+*In the code:* `choose` in `transfer/striped.rs`.
+
+## What is not fast yet
+
+- **The extra pieces are computed one after another.** One task does this for a transfer, also on a machine with many free cores. Only different transfers run at the same time.
+- **We don't know the time of the receiver.** Nobody has measured how long it takes to compute a block from its pieces.
+- **We don't know the best size.** 32 pieces for each block are the default, and our tests of speed used 16. There is no fair comparison of different numbers.
+
+So what does error correction cost as a whole, if nothing is lost? One comparison is fair, because only the kind of the transfer differs. Over one link with a [round trip of 20 or 80 ms](/docs/performance/queues#data-on-a-long-way), a coded transfer was as fast as a plain one: 2.4 to 2.6 Gbit/s. There, the way is the limit and not the computing. On a short and fast link, expect a plain transfer to be faster.
+
+## What to remember
+
+- The fastest computation is the one you leave out. If nothing is lost, nothing is computed.
+- Most of the time goes into preparing a block. Keep the result for the next extra piece.
+- A full queue already tells the source which tree is slow.

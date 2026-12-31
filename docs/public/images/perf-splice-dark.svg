@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="804" height="240" viewBox="0 0 804 240">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<text x="190.00" y="23.55" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Copying</text>
+<rect x="6.00" y="38.00" width="368.00" height="84.00" rx="14.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="20.00" y="61.60" font-size="16.00" fill="#58b46b" text-anchor="start" dominant-baseline="alphabetic">node 2</text>
+<rect x="6.00" y="142.00" width="368.00" height="92.00" rx="14.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="190.00" y="165.60" font-size="16.00" fill="#a9adb1" text-anchor="middle" dominant-baseline="alphabetic">operating system</text>
+<rect x="20.00" y="178.00" width="92.00" height="44.00" rx="11.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="66.00" y="205.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">socket</text>
+<rect x="268.00" y="178.00" width="92.00" height="44.00" rx="11.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="314.00" y="205.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">socket</text>
+<rect x="144.00" y="66.00" width="92.00" height="44.00" rx="11.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="190.00" y="93.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">memory</text>
+<path d="M 66.00 174.00 L 66.00 88.00 L 132.00 88.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 140.00 88.00 L 121.00 95.60 L 121.00 80.40 Z" fill="#74aef2" stroke="none"/>
+<path d="M 240.00 88.00 L 314.00 88.00 L 314.00 166.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 314.00 174.00 L 306.40 155.00 L 321.60 155.00 Z" fill="#74aef2" stroke="none"/>
+<text x="614.00" y="23.55" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">splice</text>
+<rect x="430.00" y="38.00" width="368.00" height="84.00" rx="14.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="444.00" y="61.60" font-size="16.00" fill="#58b46b" text-anchor="start" dominant-baseline="alphabetic">node 2</text>
+<rect x="430.00" y="142.00" width="368.00" height="92.00" rx="14.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="614.00" y="165.60" font-size="16.00" fill="#a9adb1" text-anchor="middle" dominant-baseline="alphabetic">operating system</text>
+<rect x="444.00" y="178.00" width="92.00" height="44.00" rx="11.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="490.00" y="205.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">socket</text>
+<rect x="692.00" y="178.00" width="92.00" height="44.00" rx="11.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="738.00" y="205.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">socket</text>
+<rect x="568.00" y="178.00" width="92.00" height="44.00" rx="11.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="614.00" y="205.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">pipe</text>
+<path d="M 540.00 200.00 L 556.00 200.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 564.00 200.00 L 545.00 207.60 L 545.00 192.40 Z" fill="#74aef2" stroke="none"/>
+<path d="M 664.00 200.00 L 680.00 200.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 688.00 200.00 L 669.00 207.60 L 669.00 192.40 Z" fill="#74aef2" stroke="none"/>
+</g></svg>

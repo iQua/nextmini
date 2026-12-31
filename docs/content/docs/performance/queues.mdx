@@ -1,0 +1,231 @@
+---
+title: "Queues of the right length"
+description: "A queue that is too short loses packets, and one that is too long makes everybody wait. How long is right, and who decides?"
+---
+
+[When a queue is full](/docs/how-it-works/queues) shows what a queue does to a sender that is always too fast. A longer queue doesn't help there. But on a fast link another case is more important: the sender is right on average, but its packets come in bursts. How long must the queue be then?
+
+There is no single answer. This page goes through the places where something waits, and shows how each one got its length.
+
+| What waits | Limit |
+| --- | --- |
+| [Packets for a WireGuard link](#4000-places-for-wireguard) | 4,000 |
+| Packets for a TCP or QUIC link | 1,000, and [256 more for small flows](#a-reserve-for-small-flows) |
+| [Datagrams that have just arrived](#room-for-what-arrives) | 4 MiB for QUIC, 7 MiB for WireGuard |
+| [Unconfirmed data of a transfer](#data-on-a-long-way) | 4 to 32 MiB, by the round trip |
+| [Data of a transfer in front of a link](#count-bytes-not-pieces) | 512 KiB |
+| [Data of a split TCP connection](#a-window-for-each-connection) | 512 KiB |
+
+## 4,000 places for WireGuard
+
+**The problem.** With eight TCP connections over a WireGuard link, the thread that encrypts was idle for a quarter of the time. Still, packets were lost. A burst had filled the 1,000 places of its queue, the rest was dropped, and then TCP sent less for a while. The thread had nothing to do.
+
+**The idea.** Make the queue long enough for a burst. A TCP or QUIC link has further buffers behind its queue that take a part of the burst. WireGuard has none, so its queue has to do it alone.
+
+What does a longer queue cost? The time that the last packet waits, and we can compute it. On the laptop VM, the link carried 7.2 Gbit/s, and packets have 1,280 bytes.
+
+**1,000 packets × 1,280 bytes = 1.28 MB. At 7.2 Gbit/s, that takes 1.4 ms.**
+
+<Figure
+  name="perf-queue-length"
+  width={738}
+  height={176}
+  alt="A full queue with 1,000 places means 1.4 ms, with 3,000 places 3.4 ms and with 10,000 places 11.1 ms."
+>
+  The time to empty a full queue, computed with the speed that the link reached at each length.
+</Figure>
+
+**What it brought.** We measured three lengths, twice each. Compare the last column with the drawing:
+
+| Places | One connection | Eight connections | Sent again | Typical `ping` beside them |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 | 6.25 and 6.25 Gbit/s | 7.36 and 7.00 Gbit/s | 16,275 and 15,067 | 1.3 and 1.4 ms |
+| 3,000 | 8.44 and 8.49 Gbit/s | 8.96 and 8.93 Gbit/s | 1,986 and 1,838 | 3.2 and 3.3 ms |
+| 10,000 | 8.75 and 8.60 Gbit/s | 9.19 and 9.31 Gbit/s | 110 and 198 | 10.6 and 9.7 ms |
+
+*Laptop VM, December 2026, an earlier version. The last two columns are for eight connections.*
+
+From 1,000 to 3,000 places, the speed rises by 25 to 35%. From 3,000 to 10,000, it rises by another 2 to 3%, and the ping takes three times as long. We chose 4,000, because [batches of 128 packets](/docs/performance/batches#128-packets-for-wireguard) need a little more.
+
+**What it costs.** Delay. On the Xeon server, the longer queue came together with two smaller changes. The speed rose only from 4.39 to 4.57 Gbit/s with one connection, and a typical ping beside it from 2.1 to 5.2 ms (three runs, an earlier version). If the link has a rate limit, the queue goes back to 1,000, because then it would fill up and stay full.
+
+*In the code:* `queue_capacity` in `config.rs`.
+
+### Why not for QUIC?
+
+With 4,000 places, QUIC gets faster too. Eight connections, six rounds:
+
+| Places | Laptop VM | Slowest 1% of requests | Cloud VM | Slowest 1% of requests |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 | 9.1 Gbit/s | 2.6 ms | 4.14 Gbit/s | 7.8 ms |
+| 2,000 | 12.4 Gbit/s | 4.1 ms | 4.17 Gbit/s | 14.0 ms |
+| 4,000 | 17.9 Gbit/s | 6.8 ms | 4.56 Gbit/s | 20.2 ms |
+| 8,000 | 18.3 Gbit/s | 10.2 ms | 4.23 Gbit/s | 38.8 ms |
+
+*December 2026, an earlier version.*
+
+A request is a small question and its answer over TCP, while the eight connections run. On the laptop VM, the longer queue doubles the speed. On the cloud VM, it brings 10%, and the slowest requests take more than twice as long. We stayed with 1,000, so that small requests remain quick everywhere. If you only care about speed, set [`queue_capacity`](/docs/reference/node) yourself and measure.
+
+## A reserve for small flows
+
+**The problem.** A full queue drops the packet that comes last. For a large download, one lost packet hardly matters. But what if it is the only packet of a small request? No later packet shows that it is missing. TCP then waits for at least 200 ms before it sends again.
+
+**The idea.** A flow with only a few packets in the queue may still enter when it is full.
+
+<Figure
+  name="perf-reserve"
+  width={777}
+  height={168}
+  alt="All 1,000 places are taken. A ping goes into the reserve of 256 places. A packet of the large download is dropped."
+>
+  Two packets reach a full queue. The orange one gets a place in the reserve, the blue one doesn't.
+</Figure>
+
+**How it works.** The reserve has 256 places. A flow may use it as long as it has fewer than eight packets in the queue. The task that decides about a packet also keeps the count, so it doesn't have to ask anybody.
+
+**What it brought.** 1,600 requests and 800 pings in each round, beside eight connections over QUIC:
+
+| | Without the reserve | With it |
+| --- | ---: | ---: |
+| Small packets lost, cloud VM, six rounds | 17 of 14,400 | **none** |
+| Small packets lost, laptop VM, two rounds | 53 of 4,800 | **none** |
+| Slowest 1% of requests, laptop VM | 204 ms | **2.7 ms** |
+
+*December 2026, an earlier version.*
+
+You can see the 200 ms in the last row. On the cloud VM, the large connections stayed at 4.00 Gbit/s. We didn't measure it with TCP and WireGuard links.
+
+**What it costs.** Nothing that we could measure. A program with very many small flows can fill the reserve too, but never more than its 256 places. The reserve exists only for the ordinary queue, not with backpressure or [weights](/docs/traffic/weighted-flows).
+
+*In the code:* `FifoReserve` in `scheduler/`.
+
+## Room for what arrives
+
+**The problem.** While a thread encrypts or writes, new datagrams arrive. They wait in the socket. If there is no room, the operating system throws them away, and QUIC has to send them again. At 10 Gbit/s, a buffer of 208 KiB, the usual size on Linux, is full after 0.17 ms.
+
+**The idea.** A larger buffer in the socket. 4 MiB last for 3.4 ms.
+
+**How it works.** A node asks for 4 MiB for a QUIC socket and for 7 MiB in each direction for a WireGuard socket. Linux has an upper limit for this, and a node with administrator rights may go beyond it. Otherwise it says in its log that the buffer is smaller.
+
+**What it brought.** On the laptop VM, on top of other changes, with one / eight connections over QUIC: from 6.45 / 7.27 to 6.91 / 8.01 Gbit/s. Before, a run lost 6,000 to 8,000 datagrams in this place, and none after (five rounds, an earlier version). For WireGuard, it was not measured on its own.
+
+**What it costs.** Memory for each socket, and again some delay. The slowest 1% of pings took 2.77 instead of 2.55 ms.
+
+*In the code:* `network/quic.rs` and `network/wireguard/socket.rs`.
+
+## Data on a long way
+
+**The problem.** Node 1 is in Europe and node 2 in America. A bit needs 40 ms for the way, and the answer another 40. Together, that is the **round trip**, 80 ms. How fast can a [lossless transfer](/docs/how-it-works/lossless) be?
+
+The sender may be only a certain amount ahead of what the receiver has confirmed. This is the **data in flight**. In the past, it was always 4 MiB. So node 1 sends 4 MiB, stops, and gets the confirmation after 80 ms. Then it sends the next 4 MiB.
+
+**4 MiB = 33.6 million bits. In 80 ms, that makes 0.42 Gbit/s,** no matter how fast the link is.
+
+<Figure
+  name="perf-in-flight"
+  width={810}
+  height={182}
+  alt="With a round trip of 10 ms, 4 MiB fill the way. With 80 ms, they fill an eighth of it, and it takes 32 MiB to fill it."
+>
+  The dashed frame is the way there and back at 3.4 Gbit/s. In the second row, most of it is empty.
+</Figure>
+
+**The idea.** Think of a long pipe. It carries much only if it is full, and a long pipe holds more. The amount that it needs is the speed times the round trip. So the data in flight should grow with the round trip.
+
+**How it works.** The sender measures how long the opening of the QUIC connection took. For each full 10 ms, it allows 4 MiB, but at least 4 and at most 32.
+
+| Round trip | Data in flight | Highest possible speed |
+| --- | ---: | ---: |
+| 1 ms | 4 MiB | 33.6 Gbit/s |
+| 10 ms | 4 MiB | 3.4 Gbit/s |
+| 20 ms | 8 MiB | 3.4 Gbit/s |
+| 80 ms | 32 MiB | 3.4 Gbit/s |
+| 160 ms | 32 MiB | 1.7 Gbit/s |
+
+If a transfer uses several trees, they share this amount. The receiver confirms what it has after each MiB, and at least once a second.
+
+**What it brought.** On the laptop VM, over one link, with a delay that Linux added. Both values of two runs, in Gbit/s:
+
+| Round trip | Transfer | 4 MiB | By the round trip |
+| --- | --- | ---: | ---: |
+| 20 ms | Plain | 1.33 and 1.29 | **2.49 and 2.52** |
+| | With error correction | 1.11 and 1.14 | **2.54 and 2.56** |
+| 80 ms | Plain | 0.37 and 0.37 | **2.42 and 2.41** |
+| | With error correction | 0.31 and 0.31 | **2.44 and 2.43** |
+
+*December 2026, the first version of this change.*
+
+Our calculation for 80 ms said 0.42 at most, and we measured 0.37. With 32 MiB, it said 3.4, and we measured 2.4. The calculation is an upper limit, and we haven't looked for what takes the rest.
+
+**Why not always 32 MiB?** Because it hurts on a short way. A plain transfer over a relay on the cloud VM, without added delay:
+
+| Data in flight | Speed in each run |
+| --- | --- |
+| 1 MiB | 5.56 and 5.16 Gbit/s |
+| 2 MiB | 5.34 and 5.29 Gbit/s |
+| 4 MiB | 4.98, 5.01, 5.11 and 4.85 Gbit/s |
+| 12 MiB | 4.30 and 4.19 Gbit/s |
+| 64 MiB | 3.52 and 4.01 Gbit/s |
+
+*December 2026, an earlier version.*
+
+**What it costs.** Up to 32 MiB at the sender and again at the receiver, for each link. The opening is measured only once. If hundreds of links open at the same moment, it takes longer than the way does, and a short link then gets a limit that is too large. We haven't measured this case. On TCP links, the operating system decides, and it follows the round trip by itself.
+
+*In the code:* `scale` in `transfer/link.rs`, `Opening::flight` and its use in `transfer/tree.rs`.
+
+## Count bytes, not pieces
+
+**The problem.** A transfer is sent in blocks of at least 256 KiB, or with error correction in pieces that can have 8 KiB. A queue with 64 places holds 16 MiB of the first and half a MiB of the second. One number can't be right for both.
+
+**The idea.** Give the queue a size in bytes.
+
+<Figure
+  name="perf-queue-bytes"
+  width={775}
+  height={174}
+  alt="A queue of 512 KiB holds 64 pieces of 8 KiB or two blocks of 256 KiB."
+>
+  Two queues of the same size. Only the number of places differs.
+</Figure>
+
+**How it works.** In front of each link, a transfer may have 512 KiB waiting, in 2 to 64 places. If the queue is full, the sender waits. Nothing is dropped.
+
+**What it brought.** A transfer with error correction in pieces of 8 KiB, over three trees to seven receivers. The default is 64 places here:
+
+| Places | 16 | 64 | 256 | 2,048 |
+| --- | ---: | ---: | ---: | ---: |
+| TCP links | 3.40 | **3.80** | 3.68 | 3.58 |
+| QUIC links | 2.31 | **2.55** | 2.72 | 2.73 |
+
+*Gbit/s, cloud VM, average of two runs, December 2026, an earlier version.*
+
+**What it costs.** On QUIC links, four times the memory would bring 7% more. You can choose it with [`queue_records`](/docs/reference/lossless).
+
+*In the code:* `QUEUE_BYTES` in `transfer/mod.rs`.
+
+## A window for each connection
+
+**The problem.** A TCP connection through the tunnel is packed twice. Its packets go through the TUN interface and all queues of the way, and if one is lost at node 2, it has to come again from node 1.
+
+**The idea.** With [split TCP](/docs/extend/node#split-tcp), node 1 answers the program itself and passes on only the data. Each link of the way carries it in a stream of its own. If a link is slow, its buffer fills up, and the one before it waits.
+
+**How it works.** Each connection gets one QUIC stream on each link, with a **window** of 512 KiB. That is the most that may be on the way in this stream. The node copies between the streams in steps of 64 KiB. Split TCP is off by default.
+
+**What it brought.** On the cloud VM, against the tunnel of the same version, 12 rounds:
+
+| Setting | Tunnel | Split TCP |
+| --- | ---: | ---: |
+| Three nodes, one connection | 4.17 Gbit/s | **4.91 Gbit/s** |
+| Two nodes, eight connections | 4.39 Gbit/s | **5.36 Gbit/s** |
+
+*December 2026, an earlier version.*
+
+**What it costs.** This window doesn't follow the round trip. You can compute the limit as above: 512 KiB in 50 ms are 84 Mbit/s for each connection. So don't use it over long distances. And beside eight large connections, the slowest 1% of small requests took 15.0 ms, but 5.9 in the tunnel.
+
+*In the code:* `FLOW_WINDOW` in `network/flow_stream.rs`.
+
+## What to remember
+
+- The length of a queue divided by the speed of its link is the time that the last packet waits.
+- A queue has to hold a burst. More than that brings delay and little speed.
+- The data in flight must grow with the round trip: speed times round trip.
