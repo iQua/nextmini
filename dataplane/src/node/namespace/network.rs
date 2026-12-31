@@ -34,6 +34,10 @@ impl fmt::Display for NetworkError {
 
 impl std::error::Error for NetworkError {}
 
+fn cannot_run(program: &str) -> impl Fn(std::io::Error) -> NetworkError {
+    move |e| NetworkError::OperationError(format!("Cannot run {program}: {e}"))
+}
+
 // Implementing From<T> for NetworkError allows you to use '?' in functions that return Result<T, NetworkError>
 impl From<rtnetlink::Error> for NetworkError {
     fn from(err: rtnetlink::Error) -> Self {
@@ -300,7 +304,8 @@ impl RunNetwork {
             .args(["-w", "2", "-t", table, "-C", chain])
             .args(args)
             .stderr(Stdio::null())
-            .status()?;
+            .status()
+            .map_err(cannot_run("iptables"))?;
         if status.success() {
             return Ok(());
         }
@@ -422,7 +427,8 @@ impl RunNetwork {
 pub(super) fn outbound_interface() -> Result<Option<String>, NetworkError> {
     let output = Command::new("ip")
         .args(["-4", "route", "show", "default"])
-        .output()?;
+        .output()
+        .map_err(cannot_run("ip"))?;
     if !output.status.success() {
         return Err(NetworkError::OperationError(
             "Could not query the default IPv4 route".into(),

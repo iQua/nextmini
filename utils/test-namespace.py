@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -35,7 +36,7 @@ class Namespace(unittest.TestCase):
         command("ip", "link", "set", "lo", "up")
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
 
-    def start(self, *, reserve_veth=None, nohup=False, **options):
+    def start(self, *, reserve_veth=None, nohup=False, tools=os.environ["PATH"], **options):
         with socket.socket() as sock:
             sock.bind(("", 0))
             port = sock.getsockname()[1]
@@ -45,7 +46,7 @@ class Namespace(unittest.TestCase):
         config.update(options)
         path = Path(self.directory) / "config.toml"
         path.write_text("".join(f"{key} = {json.dumps(value)}\n" for key, value in config.items()))
-        args = [os.environ["NEXTMINI_BIN"], "--config-path", str(path)]
+        args = [shutil.which(os.environ["NEXTMINI_BIN"]), "--config-path", str(path)]
         if nohup:
             args.insert(0, "nohup")
         if reserve_veth:
@@ -55,7 +56,7 @@ class Namespace(unittest.TestCase):
                     reserve_veth, *args]
         process = subprocess.Popen(
             args,
-            env=dict(os.environ, RUST_LOG="info"), start_new_session=True,
+            env=dict(os.environ, RUST_LOG="info", PATH=tools), start_new_session=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         self.addCleanup(self.stop, process)
@@ -235,6 +236,14 @@ class Namespace(unittest.TestCase):
         self.wait_for(process, count=1)
         self.finish(process, failure=f"nm{process.pid:x}-1a".encode())
         self.assertEqual(forwarding.read_text().strip(), "0")
+
+    def test_missing_command_is_named(self):
+        tools = Path(self.directory) / "bin"
+        tools.mkdir()
+        for name in ("ip", "iptables"):
+            self.finish(self.start(tools=str(tools), auto_add_forward_rules=True),
+                        failure=f"Cannot run {name}: No such file".encode())
+            (tools / name).symlink_to(shutil.which(name))
 
     def test_nat_still_requires_a_default_route(self):
         process = self.start(auto_add_forward_rules=True, auto_add_nat=True)
