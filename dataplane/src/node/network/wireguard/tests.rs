@@ -874,8 +874,11 @@ fn an_unused_client_gets_no_handshake_and_a_restarted_one_gets_it_at_once() {
     // The restarted client has the same key and no session.
     let mut again = Peers::new(stock.secret.clone(), vec![number(CLIENT)], 1280, 100);
     again.install(1, entry.public, Some(addr(0)), vec![REMOTE]);
-    entry.set_clients(vec![client(&again, "b", Some(addr(0)))]);
+    // It reports its new disco key before it knows its addresses.
+    entry.set_clients(vec![client(&again, "b", None)]);
     MockClock::advance(Duration::from_millis(100));
+    assert!(tick(&mut entry).is_empty());
+    entry.set_clients(vec![client(&again, "b", Some(addr(0)))]);
     let init = tick(&mut entry).pop().expect("no handshake");
     assert!(entry.peers[&CLIENT].confirmed);
     let confirm = confirmation(&mut entry, &mut again, init);

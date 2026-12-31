@@ -197,9 +197,8 @@ def test_a_restarted_or_moved_client_is_reached_without_sending_first(network, c
     machine, far = client.host, network.hosts[FAR]
     with silence(machine, node_ip(FAR), limit=3):
         client.restart()
-    # The entry's first handshake can arrive before the client knows the entry. The next one
-    # follows after 5 s. Without the new disco key it would take 15 s.
-    with silence(far, client_ip(client), limit=8):
+    # The entry learns of the restart from the new disco key. Otherwise this takes 15 s.
+    with silence(far, client_ip(client), limit=3):
         client.restart()
 
     def move(old, new):
@@ -219,7 +218,7 @@ def test_connections_survive_a_controller_restart(network, client):
 
 
 @pytest.mark.parametrize("away", [None, "entry", "controller"])
-def test_a_removed_or_expired_client_loses_access(network, away):
+def test_a_removed_or_expired_client_loses_access(network, client, away):
     number = {None: 4, "entry": 6, "controller": 8}[away]
     removed, expired = clients = [network.client(n) for n in (number, number + 1)]
     entry = network.hosts[ENTRY]
@@ -246,5 +245,7 @@ def test_a_removed_or_expired_client_loses_access(network, away):
     ended = time.monotonic()
     until(lambda: not reaches(), "end of the access", timeout=5)
     print(f"access ended after at most {time.monotonic() - ended:.1f} s")
-    for client in clients:
-        client.stop()
+    assert client.host.ping(node_ip(FAR)) and entry.ping(client_ip(client))
+    assert not reaches()
+    for ended_client in clients:
+        ended_client.stop()

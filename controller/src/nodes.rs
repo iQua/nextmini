@@ -246,12 +246,13 @@ impl Registry {
         Ok(())
     }
 
-    /// Clients keep the last key and address while the entry is away.
+    /// Clients keep the last key and address while the entry is away. A new key waits until the
+    /// entry has its list of clients, or it would refuse their first handshake.
     fn publish_entry(&self) {
         let Some(link) = &self.clients else {
             return;
         };
-        let entry = self.active.get(&link.entry);
+        let entry = self.active.get(&link.entry).filter(|peer| peer.ready);
         let current = entry.and_then(|peer| entry_node(&peer.node));
         link.node.send_if_modified(|last| {
             let away = |last: &EntryNode| EntryNode {
@@ -710,6 +711,10 @@ mod tests {
         assert!(tailnet.node.borrow().is_none());
         let mut entry = nodes.register(keyed(1, 1)).unwrap();
         assert_eq!(queued(&mut entry), sent(5));
+        // Before that list arrives, the entry refuses the clients' handshakes.
+        nodes.publish_entry();
+        assert!(tailnet.node.borrow().is_none());
+        nodes.ready(&entry.key).unwrap();
         nodes.publish_entry();
         let seen = tailnet.node.borrow().clone().unwrap();
         assert_eq!(seen.key, keyed(1, 1).node_key.unwrap());
@@ -733,7 +738,8 @@ mod tests {
         // Without a public address, clients dial the private one.
         let mut private = keyed(1, 3);
         private.public_network_addr = "".into();
-        nodes.register(private).unwrap();
+        let session = nodes.register(private).unwrap();
+        nodes.ready(&session.key).unwrap();
         nodes.publish_entry();
         let endpoint = tailnet.node.borrow().clone().unwrap().endpoint;
         assert_eq!(endpoint.to_string(), "192.0.2.1:1");

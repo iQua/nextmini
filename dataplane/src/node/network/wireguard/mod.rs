@@ -311,7 +311,7 @@ impl Peers {
                 continue;
             }
             p.retry = None;
-            let renew = std::mem::take(&mut p.renew);
+            let renew = p.endpoint().is_some() && std::mem::take(&mut p.renew);
             // The answers to crossed requests may all get lost. Then nobody has a session to use.
             let limit = Duration::from_secs(if p.confirmed { 165 } else { 5 });
             let tunnel = self.tunnel(id);
