@@ -63,13 +63,13 @@ docker compose down --volumes
 Generate a six-node path.
 
 ```bash
-python nodes.py --nodes 6
+python3 nodes.py --nodes 6
 ```
 
 You can also use the short form:
 
 ```bash
-python nodes.py -n 6
+python3 nodes.py -n 6
 ```
 
 This command updates three files in place:
@@ -92,7 +92,7 @@ The minimum supported value is `--nodes 1`. The helper uses fixed IPv4 space (`1
 You can verify the active command path before starting:
 
 ```bash
-rg '^route = ' controller-config.toml
+grep '^route = ' controller-config.toml
 ```
 
 You can inspect logs by service:

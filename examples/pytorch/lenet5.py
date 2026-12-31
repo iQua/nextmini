@@ -63,7 +63,6 @@ def main():
     learning_rate_default = 0.001
     random_seed_default = 0
 
-    local_rank = int(os.environ["OMPI_COMM_WORLD_LOCAL_RANK"])
     world_rank = int(os.environ["OMPI_COMM_WORLD_RANK"])
 
     parser = argparse.ArgumentParser(
@@ -136,37 +135,28 @@ def main():
     optimizer = optim.Adam(ddp_model.parameters(), lr=learning_rate)
 
     for epoch in range(num_epochs):
-        print(
-            "World Rank: {}, Epoch: {}, Training...".format(world_rank, epoch)
-        )
-
-        if local_rank == 0:
-            accuracy = evaluate(
-                model=ddp_model, device=device, test_loader=test_loader
-            )
-
-            print("-" * 75)
-            print(
-                "World Rank: {}, Epoch: {}, Accuracy: {}".format(
-                    world_rank, epoch, accuracy
-                )
-            )
-            print("-" * 75)
-
+        start_time = time.time()
+        train_sampler.set_epoch(epoch)
         ddp_model.train()
 
-        for data in train_loader:
-            start_time = time.time()
-            inputs, labels = data[0].to(device), data[1].to(device)
+        for inputs, labels in train_loader:
             optimizer.zero_grad()
-            outputs = ddp_model(inputs)
-            loss = criterion(outputs, labels)
+            outputs = ddp_model(inputs.to(device))
+            loss = criterion(outputs, labels.to(device))
             loss.backward()
             optimizer.step()
-            end_time = time.time()
-            print(f"Time taken: {end_time - start_time} seconds")
-            break
-                
+
+        # Every rank has the same weights, so one of them tests the model.
+        if world_rank == 0:
+            seconds = time.time() - start_time
+            accuracy = evaluate(model=model, device=device, test_loader=test_loader)
+            print(
+                f"Epoch {epoch + 1}/{num_epochs}: test accuracy {accuracy:.4f}, "
+                f"trained in {seconds:.1f} s",
+                flush=True,
+            )
+
+    torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

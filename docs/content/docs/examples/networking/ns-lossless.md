@@ -111,8 +111,8 @@ When a run fails or times out, inspect its artifact directory. Use `RUST_LOG=deb
 
 ```bash
 case_dir=examples/ns-lossless/artifacts/custom-plain-1t-5r-b8192-s32-p1-c2048-q2048
-rg -n "^(ok|error:)" "$case_dir"/artifacts/*.status
-rg -n "Lossless transfer ended|Transfer ended|Integration test (source|receiver) finished successfully|timed out" \
+grep -nE "^(ok|error:)" "$case_dir"/artifacts/*.status
+grep -nE "Lossless transfer ended|Transfer ended|Integration test (source|receiver) finished successfully|timed out" \
   "$case_dir"/dataplane.log
 ```
 

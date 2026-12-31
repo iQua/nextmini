@@ -15,7 +15,7 @@ docker compose build
 docker compose up
 ```
 
-Confirm the topology is up:
+In another terminal, from the same directory, confirm that the topology is up:
 
 ```bash
 docker compose ps
@@ -30,10 +30,16 @@ Verify the path can carry traffic end to end:
 docker compose exec node1 ping -c 3 10.0.0.3
 ```
 
+The controller starts the flow as soon as all links are up. Check that it is finished:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, flow_len_bytes, is_finished, finish_time - start_time AS milliseconds FROM flows;"
+```
+
 If you want to confirm the active Max-mode setting directly from the example config:
 
 ```bash
-rg -n "operating_mode|route =|flow_len" controller-config.toml
+grep -nE "operating_mode|route =|flow_len" controller-config.toml
 ```
 
 Stop containers when finished:

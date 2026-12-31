@@ -19,8 +19,7 @@ In another terminal, watch client and server logs:
 
 ```bash
 cd examples/splice-test
-docker compose logs -f external_client
-docker compose logs -f external_server
+docker compose logs -f external_client external_server
 ```
 
 Successful startup is indicated by lines such as `SOCKS5 tunnel established successfully` in `external_client` logs and `Throughput:` in `external_server` logs.
@@ -30,9 +29,9 @@ To change the path length, save any results first. Remove the old project and it
 ```bash
 cd examples/splice-test
 docker compose down --volumes
-python nodes.py -n 5
-rg "^route = " controller-config.toml
-rg "target_ip" src/client.rs
+python3 nodes.py -n 5
+grep "^route = " controller-config.toml
+grep "target_ip" src/client.rs
 docker compose build
 docker compose up
 ```

@@ -15,7 +15,7 @@ docker compose build
 docker compose up
 ```
 
-When startup settles, verify that all services are running:
+Leave it running. In another terminal, from the same directory, check that all services are running:
 
 ```bash
 docker compose ps
@@ -29,11 +29,17 @@ docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS no
 
 The expected count is `4`.
 
+The controller starts the flows as soon as all links are up. The longest one takes about two seconds. Check that all three are finished:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, flow_len_bytes, is_finished, finish_time - start_time AS milliseconds FROM flows ORDER BY id;"
+```
+
 You can also verify dataplane addressing from the default `10.0.0.0/16` assignment:
 
 ```bash
-docker compose exec node1 ip addr show | rg "10\\.0\\.0\\.1"
-docker compose exec node2 ip addr show | rg "10\\.0\\.0\\.2"
+docker compose exec node1 ip addr show | grep 10.0.0.1
+docker compose exec node2 ip addr show | grep 10.0.0.2
 ```
 
 Stop the example when finished:

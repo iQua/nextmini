@@ -15,7 +15,7 @@ docker compose build
 docker compose up
 ```
 
-Check that all services are healthy and all dataplane nodes are registered:
+In another terminal, from the same directory, check that all services are healthy and all dataplane nodes are registered:
 
 ```bash
 docker compose ps
@@ -27,7 +27,7 @@ The expected node count is `3`.
 To confirm the test inputs before or after a run:
 
 ```bash
-rg -n "scheduler_type|flow_weight|rate =|bucket_size" controller-config.toml
+grep -nE "scheduler_type|flow_weight|rate =|bucket_size" controller-config.toml
 ```
 
 You can also confirm basic reachability between the two flow endpoints:
