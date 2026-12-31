@@ -346,7 +346,18 @@ def main() -> int:
             ) from exc
 
         dp = nm.Dataplane(str(node_cfg_path))
+        if not dp.wait_for_topology_ready(timeout_ms=30_000):
+            raise SystemExit("Error: the topology did not become ready within 30 seconds")
+        # Routes that the group had before have arrived by now. Don't take them for the new ones.
+        while dp.wait_for_group_routes(args.group_id, args.src, timeout_ms=0):
+            pass
         dp.set_group_routes(args.group_id, edges)
+        # The node stops when this function returns, and drops what it has not sent yet.
+        if not dp.wait_for_group_routes(args.group_id, args.src, timeout_ms=30_000):
+            raise SystemExit(
+                f"Error: the routes of group {args.group_id} were not confirmed within 30 seconds. "
+                f"Check that the group exists and that node {args.src} created it."
+            )
         print(f"Applied override: group_id={args.group_id} edges={len(edges)}")
 
     return 0

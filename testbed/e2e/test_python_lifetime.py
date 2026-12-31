@@ -170,15 +170,53 @@ asyncio.run(case()) if asyncio.iscoroutinefunction(case) else case()
 print("finished", flush=True)
 """
 
+ENDING = r"""
+import asyncio
+import signal
+import sys
 
-@pytest.mark.parametrize("protocol", ["tcp", "quic"])
-@pytest.mark.parametrize("case", ["rebuild", "pending", "relay", "fork"])
-def test_python_node_lifetime(case, protocol):
-    with Lab() as lab:
-        host = lab.host("python")
-        db = Postgres(host)
-        port, *links = (host.port() for _ in range(4))
-        (lab.path / "config.toml").write_text(f'''port = {port}
+import nextmini_py as nm
+
+signal.alarm(20)
+
+
+async def give_up(dp):
+    receiver = dp.register_receiver_from_node(2)
+    _, waiting = await asyncio.wait([receiver.recv_async()], timeout=0.05)
+    assert waiting
+
+
+async def cancelled(dp):
+    async def read():
+        await dp.register_receiver_from_node(2).recv_async()
+
+    task = asyncio.create_task(read())
+    await asyncio.sleep(0.05)
+    assert not task.done()
+
+
+async def inside():
+    await give_up(nm.Dataplane("node1.toml"))
+
+
+def around(program):
+    dp = nm.Dataplane("node1.toml")
+    asyncio.run(program(dp))
+
+
+if sys.argv[1] == "inside":
+    asyncio.run(inside())
+else:
+    around({"around": give_up, "cancelled": cancelled}[sys.argv[1]])
+"""
+
+
+def start_controller(lab, protocol):
+    """Start a controller for a chain of three Python nodes on one host."""
+    host = lab.host("python")
+    db = Postgres(host)
+    port, *links = (host.port() for _ in range(4))
+    (lab.path / "config.toml").write_text(f'''port = {port}
 max_server_port = 0
 protocol = "{protocol}"
 [topology]
@@ -187,8 +225,8 @@ edges = [[1, 2], [2, 3]]
 [routing]
 protocol = "shortest_path"
 {db.config}''')
-        for node, link in enumerate(links, 1):
-            (lab.path / f"node{node}.toml").write_text(f'''node_id = {node}
+    for node, link in enumerate(links, 1):
+        (lab.path / f"node{node}.toml").write_text(f'''node_id = {node}
 controller_addr = "ws://127.0.0.1:{port}"
 private_network_addr = "127.0.0.1"
 public_network_addr = "127.0.0.1"
@@ -199,11 +237,33 @@ num_packet_processors = 1
 [lossless_runtime_config]
 data_bucket = {{ rate = 1048576, bucket_size = 262144 }}
 ''')
-        controller = host.start("controller", "controller")
-        controller.wait_for(lambda: "now listening" in controller.logs(), "listener")
-        extension = Path(shutil.which("nextmini")).with_name("libnextmini_py.so")
-        (lab.path / "nextmini_py.so").symlink_to(extension)
+    controller = host.start("controller", "controller")
+    controller.wait_for(lambda: "now listening" in controller.logs(), "listener")
+    extension = Path(shutil.which("nextmini")).with_name("libnextmini_py.so")
+    (lab.path / "nextmini_py.so").symlink_to(extension)
+    return host, controller
+
+
+@pytest.mark.parametrize("protocol", ["tcp", "quic"])
+@pytest.mark.parametrize("case", ["rebuild", "pending", "relay", "fork"])
+def test_python_node_lifetime(case, protocol):
+    with Lab() as lab:
+        host, _ = start_controller(lab, protocol)
         (lab.path / "worker.py").write_text(WORKER)
         worker = host.start("worker", sys.executable, "worker.py", case, RUST_LOG="warn")
         assert worker.process.wait(timeout=70) == 0, worker.logs()
         assert worker.logs().endswith("finished\n"), worker.logs()
+
+
+@pytest.mark.parametrize("case", ["around", "inside", "cancelled"])
+def test_program_exits_cleanly_with_a_pending_receive(case):
+    """The node stops just before the interpreter, and its pending calls with it."""
+    with Lab() as lab:
+        host, controller = start_controller(lab, "tcp")
+        (lab.path / "ending.py").write_text(ENDING)
+        for run in range(1, 11):
+            program = host.start("ending", sys.executable, "ending.py", case, RUST_LOG="warn")
+            assert program.process.wait(timeout=25) == 0, program.logs()
+            controller.wait_for(
+                lambda: controller.log.read_text().count("Connection closed for node 1.") == run, "node 1 to leave"
+            )
