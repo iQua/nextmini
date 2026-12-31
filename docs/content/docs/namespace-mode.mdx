@@ -148,7 +148,7 @@ Put these in the node file. Unknown keys stop startup. `n_nodes`, `node_id_offse
 | `subnet` | `u8` | `16` | Prefix length of the source range for the NAT rule, counted from `bridge_ip`. Used only with `auto_add_nat`. The bridges always use `/22`. |
 | `auto_enable_ip_forward` | `bool` | `false` | Enable IPv4 forwarding on the host during the run. |
 | `auto_add_forward_rules` | `bool` | `false` | Add `iptables` rules that accept traffic within each bridge, and between each bridge and the interface of the default IPv4 route. |
-| `auto_add_nat` | `bool` | `false` | Add a `MASQUERADE` rule, so that nodes reach addresses beyond the host. Without a default IPv4 route, startup fails. |
+| `auto_add_nat` | `bool` | `false` | Add a `MASQUERADE` rule for addresses beyond the host. Without a default IPv4 route, startup fails. |
 | `interval_between_spawn` | `u64` | `50` | Pause after each node, in milliseconds. |
 | `child_start_delay_ms` | `u64` | `150` | Pause after starting a node's process before waiting for its network, in milliseconds. |
 | `handshake_timeout_ms` | `u64` | `25000` | Longest wait for a node to set up its network, in milliseconds. Must be positive. |
@@ -157,7 +157,7 @@ Put these in the node file. Unknown keys stop startup. `n_nodes`, `node_id_offse
 
 All other [node settings](/docs/config/dataplane) apply to every node. The supervisor sets `node_id`, `private_network_addr` and `public_network_addr` for each node and ignores your values.
 
-The three `auto_*` settings change the network of the host, so they are off by default. Use a test machine. The supervisor removes the rules that it added and turns forwarding off again if it turned it on. Only one run at a time can use `auto_enable_ip_forward`. The two rule settings need the `ip` and `iptables` commands. Without a default IPv4 route, `auto_add_forward_rules` warns and adds only the rule within each bridge.
+The three `auto_*` settings change the network of the host, so they are off by default. Use a test machine. The supervisor removes the rules that it added and turns forwarding off again if it turned it on. Only one run at a time can use `auto_enable_ip_forward`. The two rule settings need the `ip` and `iptables` commands. Without a default IPv4 route, `auto_add_forward_rules` warns and adds only the rule within each bridge. For nodes that reach addresses beyond the host, turn on all three.
 
 **Turn on `auto_add_forward_rules` on a machine with Docker.** Docker can make the host drop forwarded packets, and with `net.bridge.bridge-nf-call-iptables = 1` this includes packets within a bridge. The nodes then register, but their links don't come up.
 
@@ -195,8 +195,8 @@ The [end-to-end tests](/docs/devel/testbed) run each of these in namespace mode.
 | [Max mode](/docs/design/dataplane#max-mode) | Set `operating_mode = "max"` for the source nodes in the controller file, with TCP links. |
 | [Split TCP](/docs/design/dataplane#split-tcp) | Set `split_tcp = "proxy"` for a node in the controller file, with QUIC links. The SOCKS5 proxy listens on `127.0.0.1:8081` inside that node's namespace. |
 | Lossless transfers from the controller | Set [`flow_transport = "lossless_unicast"`](/docs/config/lossless), with TCP or QUIC links or in max mode. |
-| Lossless transfers over one or more trees | From Python, or with the [lossless example](/docs/examples/networking/ns-lossless), over TCP or QUIC links. |
-| Python programs | One [`nextmini_py`](/docs/python-api) node per namespace, over TCP or QUIC links. |
+| Lossless transfers over several trees | See the [lossless example](/docs/examples/networking/ns-lossless), over TCP or QUIC links. |
+| Python programs | One [`nextmini_py`](/docs/python-api) node per namespace, also for lossless transfers, over TCP or QUIC links. |
 | Restarting the controller | The nodes reconnect, and traffic continues. |
 
 QUIC links use the same [socket threads](/docs/design/dataplane#quic-threads-on-linux) as on a node without namespace mode.
@@ -282,14 +282,19 @@ Each node needs a process, threads, sockets and memory. For hundreds of nodes, c
 - **Pauses.** With the defaults, each node adds at least 200 ms. Use `interval_between_spawn = 1` and `child_start_delay_ms = 0`, as above.
 - **Metrics.** Set `metrics_collection_interval = 3600` so that idle nodes wake up less often.
 - **Process and file limits.** Threads count as processes. The script of the ring example sets `ulimit -u 20000` and `ulimit -n 200000` for the nodes, and the account's hard limits must allow them. The controller needs one open file per node. In the ring example, its container may open 200,000. The script changes no kernel settings.
-- **Neighbor table.** All namespaces share the kernel's limit for ARP entries, `net.ipv4.neigh.default.gc_thresh3`, which is 1,024 by default. When it is full, connections stall. In the table below, 500 nodes took 165 s before the limits were raised and 33 s after. To raise them until the next restart of the machine, run the following on the host.
+- **Neighbor table.** All namespaces share the kernel's limit for ARP entries, `net.ipv4.neigh.default.gc_thresh3`, which is 1,024 by default. A ring uses four entries per node, so 256 nodes fill it. After that, the kernel drops packets to new neighbors. In the table below, 500 nodes took 165 s before the limits were raised and 33 s after. To raise them until the next restart of the machine, run the following on the host.
 
   ```bash
   sudo sysctl -w net.ipv4.neigh.default.gc_thresh1=32768 \
     net.ipv4.neigh.default.gc_thresh2=65536 net.ipv4.neigh.default.gc_thresh3=131072
   ```
 
-- **More than 1,020 nodes.** The nodes are then on several bridges. Set `auto_enable_ip_forward = true`.
+- **More than 1,020 nodes.** The nodes are then on several bridges. Set `auto_enable_ip_forward = true`. `auto_add_forward_rules` doesn't accept traffic between two bridges, so on a machine with Docker, also add a rule for the address range. After the run, delete it with `-D` in place of `-I`.
+
+  ```bash
+  sudo iptables -I FORWARD -s 172.16.0.0/16 -d 172.16.0.0/16 -j ACCEPT
+  ```
+
 - **Routes.** With `[routing]`, the controller stores a path for every pair of nodes. For thousands of nodes, configure only the [routes](/docs/config/controller#custom-routes) that you need.
 - **Address range.** Each block of 1,024 addresses holds 1,020 nodes. 10,000 nodes use `172.16.8.0` to `172.16.47.255`. Set `bridge_ip` if your machine uses these addresses.
 
@@ -361,9 +366,10 @@ Runs with more than 1,020 nodes also have `-br1` and so on. If forwarding was of
 | `Could not create link 'nm…-br0'` with `Operation not permitted` | The launcher needs root. |
 | `Could not create link` with `File exists` | An interface with this name exists. Choose another `bridge_name` or remove the interface. |
 | `Cannot register with the controller, retrying` | The controller isn't running or not reachable. The nodes keep trying, so you can start it later. |
-| `Namespace node 3 exited on signal SIGKILL` | One node is gone. The others go on without it, and the supervisor doesn't restart it. The kernel sends this signal when memory runs out. |
+| `Namespace node 3 exited on signal SIGKILL` | One node is gone. The others go on without it, and the supervisor doesn't restart it. The kernel sends this signal when memory runs out. The message appears only once all nodes have started. |
 | `All namespace nodes exited` | No node is left. The launcher cleans up and returns an error. |
 | `A namespace program failed` | At least one of [your programs](#run-your-own-program) returned an error. |
+| `Failed to add address` with `No such device` | The node started before its interface arrived. It tries again, so a few of these lines are harmless. |
 | `Timed out waiting for namespace handshake` or `failed to establish carrier` | A node didn't set up its interface in time. The run stops. On a busy machine, raise `handshake_timeout_ms` or `carrier_max_wait_ms`. |
 | `No default IPv4 interface for NAT` | `auto_add_nat` needs a default IPv4 route. |
 | `Cannot reserve /proc/sys/net/ipv4/ip_forward` | Another run on this machine uses `auto_enable_ip_forward`. |
@@ -392,5 +398,20 @@ docker run -d --name ns-db -e POSTGRES_USER=pgusr -e POSTGRES_PASSWORD=pgpwrd \
 docker run -d --name ns-controller --network container:ns-db \
   -v ~/ns/config.toml:/var/nextmini/config.toml:ro nextmini-controller ./controller
 docker run --rm --name ns-nodes --privileged --network container:ns-db \
-  -v ~/ns/nodes.toml:/nodes.toml:ro nextmini ./nextmini --config-path /nodes.toml
+  -v ~/ns/nodes.toml:/nodes.toml:ro nextmini \
+  ./nextmini --config-path /nodes.toml --auto-add-forward-rules false
+```
+
+The node image has no `iptables`, so the last option turns the rules off. They aren't needed in this network. In a second terminal, wait for the topology-ready line of the controller and run a command inside node 1.
+
+```bash
+docker logs ns-controller
+docker exec ns-nodes sh -c \
+  'nsenter -t "$(pgrep -x nextmini | sed -n 3p)" -n ping -c 3 10.0.0.5'
+```
+
+Press Ctrl+C in the terminal of the nodes to stop them. Then remove the other two containers and the database.
+
+```bash
+docker rm -f -v ns-controller ns-db
 ```
