@@ -617,7 +617,7 @@ async fn random_exchange(seed: u64) {
     let (mut sides, mut wire, mut loss) = ([a, b], [vec![], vec![]], [0.0; 2]);
     // Every session a side ever stored, by its own index: its number and the last tick before it,
     // where the library starts its age. None once the side has lost all its sessions at once.
-    let mut stored = [(); 2].map(|_| HashMap::<u32, (usize, Option<Instant>)>::new());
+    let mut stored = [(); 2].map(|_| AHashMap::<u32, (usize, Option<Instant>)>::new());
     let mut ticked = [Instant::now(); 2];
     let expired = |t: Instant| t.elapsed() > Duration::from_secs(180);
     for step in 0..60 {

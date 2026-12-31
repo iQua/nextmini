@@ -1,9 +1,10 @@
 //! One owner drives the sockets and all Noise state, including the shared index table.
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ahash::AHashMap;
 use blake2::digest::{KeyInit, Mac, consts::U16};
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use gotatun_noise::errors::WireGuardError;
@@ -83,9 +84,9 @@ struct Peers {
     mac: Blake2sMac<U16>,
     limiter: Arc<RateLimiter>,
     table: IndexTable,
-    indices: HashMap<u32, (NodeId, bool)>, // peer, waiting for response
-    peers: HashMap<NodeId, Peer>,
-    neighbours: HashMap<Endpoint, NodeId>, // by learned endpoint
+    indices: AHashMap<u32, (NodeId, bool)>, // peer, waiting for response
+    peers: AHashMap<NodeId, Peer>,
+    neighbours: AHashMap<Endpoint, NodeId>, // by learned endpoint
     order: VecDeque<NodeId>,
     incoming_budget: u8,
     reply_budget: u8,
@@ -108,9 +109,9 @@ impl Peers {
             mac: Blake2sMac::new(&key),
             limiter: Arc::new(RateLimiter::new(&public, limit)),
             table: IndexTable::from_os_rng(),
-            indices: HashMap::new(),
-            peers: HashMap::new(),
-            neighbours: HashMap::new(),
+            indices: AHashMap::new(),
+            peers: AHashMap::new(),
+            neighbours: AHashMap::new(),
             order: VecDeque::new(),
             incoming_budget: 1,
             reply_budget: 1,
