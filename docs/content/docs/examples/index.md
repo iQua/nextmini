@@ -61,7 +61,7 @@ Every example page assumes these steps. You need them only once.
 
 - Run one block after the other. Text such as "terminal 2" means a second window on the same machine. A new window opens in your home folder, so its first block starts with `cd`. If your checkout isn't in `~/nextmini`, change that line.
 - The first example that you run compiles Nextmini inside Docker. The next ones reuse most of it.
-- `docker compose up` keeps running and prints the logs. `Ctrl+C` stops the containers and keeps them with their database. `docker compose down --volumes` removes them. Always do that before a second run, because the controller keeps old nodes, routes and finished flows in its database.
+- `docker compose up` keeps running and prints the logs. `Ctrl+C` stops the containers and keeps them with their database. This takes about 10 seconds per container, so wait for the prompt. `docker compose down --volumes` removes them. Always do that before a second run, because the controller keeps old nodes, routes and finished flows in its database.
 - Rates and times depend on the machine. Counts, checksums and status codes don't.
 
 ### When a run doesn't start

@@ -74,7 +74,7 @@ In terminal 2, close the `tmux` session and remove the containers and the databa
 ./examples/ns-flow/cleanup.sh
 ```
 
-The nodes stop with the session and remove their links, bridge and firewall rules. Terminal 1 is back at its prompt. After a few seconds, check that nothing is left:
+The nodes stop with the session and remove their links, bridge and firewall rules. The session in the first window ends too. In terminal 2, wait a few seconds and check that nothing is left:
 
 ```bash
 sleep 5

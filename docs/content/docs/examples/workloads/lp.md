@@ -61,12 +61,12 @@ The source reports its tree and the nodes that received the message:
 
 This computes a tree from the capacities in a configuration file, without containers.
 
-1. In terminal 2, create a Python environment in the checkout.
+1. In terminal 2, create a Python environment in your home folder.
 
    ```bash
    cd ~/nextmini
-   uv venv --python 3.13 --clear
-   source .venv/bin/activate
+   uv venv --python 3.13 ~/nextmini-lp
+   source ~/nextmini-lp/bin/activate
    uv pip install numpy cvxopt "psycopg[binary]"
    ```
 
@@ -97,7 +97,7 @@ Clean up first, because the group's label is in use until the database is gone. 
    cd ~/nextmini/examples/lp/toy
    docker compose down --volumes
    docker compose ps --all
-   rm -rf ~/nextmini/.venv
+   rm -rf ~/nextmini-lp
    ```
 
    `ps` prints only the header line.
