@@ -12,7 +12,6 @@ use s2n_quic::provider::{congestion_controller, io, limits::Limits, tls::default
 use s2n_quic::stream::BidirectionalStream;
 use s2n_quic::stream::{ReceiveStream, SendStream};
 use s2n_quic::{Client, Connection, Server, client};
-use socket2::SockRef;
 use tracing::{debug, info, warn};
 
 use crate::node::config::{CongestionControl, LocalConfig, QuicIdentity};
@@ -23,6 +22,7 @@ use crate::node::network::framing::{self, RunFinder};
 use crate::node::network::hello;
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::listener::{Handshakes, IncomingLinks, startup_failed};
+use crate::node::network::raise_receive_buffer;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 
@@ -32,34 +32,7 @@ const RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 fn bind_socket(addr: SocketAddr, minimum: usize) -> Result<std::net::UdpSocket> {
     let socket = std::net::UdpSocket::bind(addr)?;
-    let options = SockRef::from(&socket);
-    if options.recv_buffer_size()? >= minimum {
-        return Ok(socket);
-    }
-
-    // A node that may configure the network can exceed the limit for ordinary processes.
-    #[cfg(target_os = "linux")]
-    let forced = {
-        use nix::sys::socket::{setsockopt, sockopt};
-        setsockopt(&socket, sockopt::RcvBufForce, &minimum).is_ok()
-    };
-    #[cfg(not(target_os = "linux"))]
-    let forced = false;
-
-    if !forced && let Err(error) = options.set_recv_buffer_size(minimum) {
-        warn!(%addr, %error, "Could not set the QUIC receive buffer");
-    }
-
-    // Linux caps a request without an error, so only the size in use tells.
-    let granted = options.recv_buffer_size()?;
-    if granted < minimum {
-        warn!(
-            %addr,
-            granted,
-            requested = minimum,
-            "The host limits the QUIC receive buffer. Bursts may be lost and sent again"
-        );
-    }
+    raise_receive_buffer(&socket, minimum)?;
     Ok(socket)
 }
 
@@ -404,6 +377,7 @@ pub(crate) fn test_server(id: &QuicIdentity, socket: Option<Home>, limits: Limit
 #[cfg(test)]
 mod tests {
     use futures_util::stream;
+    use socket2::SockRef;
     use tokio::time::timeout;
 
     use super::*;

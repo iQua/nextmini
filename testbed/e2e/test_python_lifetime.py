@@ -277,8 +277,11 @@ data_bucket = {{ rate = 1048576, bucket_size = 262144 }}
     return host, controller
 
 
-@pytest.mark.parametrize("protocol", ["tcp", "quic"])
-@pytest.mark.parametrize("case", ["rebuild", "pending", "relay", "fork", "refused"])
+@pytest.mark.parametrize(
+    "case, protocol",
+    [(case, protocol) for case in ("rebuild", "pending", "relay", "fork", "refused") for protocol in ("tcp", "quic")]
+    + [("rebuild", "wireguard")],
+)
 def test_python_node_lifetime(case, protocol):
     with Lab() as lab:
         host, _ = start_controller(lab, protocol)

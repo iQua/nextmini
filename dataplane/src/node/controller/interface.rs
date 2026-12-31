@@ -18,6 +18,7 @@ use crate::node::controller::lossless_unicast::LosslessUnicastFlowManager;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::UserSpaceFlows;
 use crate::node::header::{CONTROL, Header, PROBE};
+use crate::node::home::Home;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::network::wireguard::owner::{self, Tunnel, Update};
@@ -76,7 +77,15 @@ impl ControllerInterfaceHandle {
             Some(secret) => {
                 let sockets = owner::bind(&config)?;
                 let (config, processors) = (config.clone(), processors.clone());
-                let links = owner::start(config, secret, sockets, processors, reporter.clone())?;
+                // macOS carried a quarter more on the node's workers than on one thread.
+                let home = if cfg!(target_os = "linux") {
+                    Home::start_until("wireguard", std::future::pending())
+                        .map_err(|e| format!("cannot start the WireGuard thread: {e}"))?
+                } else {
+                    Home::workers()
+                };
+                let reporter = reporter.clone();
+                let links = owner::start(home, config, secret, sockets, processors, reporter)?;
                 Some(links)
             }
             None => None,

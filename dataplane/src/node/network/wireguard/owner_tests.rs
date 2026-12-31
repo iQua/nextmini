@@ -13,6 +13,7 @@ use super::owner::{Tunnel, Update, bind, start};
 use crate::node::controller::{
     interface::ControllerInterfaceHandle, reporter::ControllerReporterHandle,
 };
+use crate::node::home::Home;
 use crate::node::local::interface::{LocalInterfaceHandle, LocalInterfaceMessage};
 use crate::node::{NodeId, config::LocalConfig, packet, processor::ProcessorHandle};
 
@@ -34,11 +35,16 @@ struct Node {
     processors: ProcessorHandle,
     delivered: mpsc::Receiver<LocalInterfaceMessage>,
     reports: mpsc::UnboundedReceiver<DataplaneToController>,
-    _task: AbortOnDropHandle<()>,
+    task: AbortOnDropHandle<()>,
 }
 
 impl Node {
+    /// Shares the test's thread, and with it a clock that the test can move.
     async fn new(id: NodeId, routes: &[RoutingTableEntry]) -> Self {
+        Self::on(Home::workers(), id, routes).await
+    }
+
+    async fn on(home: Home, id: NodeId, routes: &[RoutingTableEntry]) -> Self {
         let config = LocalConfig {
             node_id: id,
             local_address: address(id),
@@ -59,7 +65,8 @@ impl Node {
         processors.connect_local_interface(writer);
         let (controller, reports) = ControllerInterfaceHandle::test_handle();
         let reporter = ControllerReporterHandle::new(controller, 1);
-        let (updates, _task) = start(config, secret, udp, processors.clone(), reporter).unwrap();
+        let (updates, task) =
+            start(home, config, secret, udp, processors.clone(), reporter).unwrap();
         processors.update_routing_table(routes.to_vec()).await;
         updates.update(Update::Routes(routes.to_vec())).await;
         processors.sync_workers().await;
@@ -71,7 +78,7 @@ impl Node {
             processors,
             delivered,
             reports,
-            _task,
+            task,
         }
     }
 
@@ -411,18 +418,22 @@ async fn a_link_with_only_relayed_packets_renews_its_session_in_time() {
     }
 }
 
+/// A request that a new neighbour of the hub sends from this address.
+async fn request(hub: &Node, id: NodeId, from: SocketAddr) -> Packet {
+    let mut peer = super::Peers::new(StaticSecret::random(), vec![address(id)], 1280, 100);
+    hub.know(id, peer.public.to_bytes(), Some(from)).await;
+    peer.install(1, hub.key.into(), None, vec![address(1)]);
+    let request = peer.tunnel(1).format_handshake_initiation(true);
+    Packet::from(request.unwrap())
+}
+
 #[tokio::test]
 async fn requests_that_arrive_together_are_all_answered() {
     let hub = Node::new(1, &direct(1)).await;
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut requests = vec![];
     for id in 2..12 {
-        let mut peer = super::Peers::new(StaticSecret::random(), vec![address(id)], 1280, 100);
-        hub.know(id, peer.public.to_bytes(), udp.local_addr().ok())
-            .await;
-        peer.install(1, hub.key.into(), None, vec![address(1)]);
-        let request = peer.tunnel(1).format_handshake_initiation(true).unwrap();
-        requests.push(Packet::from(request));
+        requests.push(request(&hub, id, udp.local_addr().unwrap()).await);
     }
     for request in requests {
         udp.send_to(&request, hub.socket).await.unwrap();
@@ -438,4 +449,108 @@ async fn requests_that_arrive_together_are_all_answered() {
     timeout(Duration::from_secs(5), answers)
         .await
         .expect("no answer");
+}
+
+#[tokio::test]
+async fn rubbish_does_not_hold_up_the_requests_behind_it() {
+    let hub = Node::new(1, &direct(1)).await;
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let from = udp.local_addr().unwrap();
+    let mut requests = vec![];
+    for id in 2..5 {
+        requests.push(request(&hub, id, from).await);
+    }
+    let mut rubbish = requests[0][..].to_vec();
+    rubbish[147] ^= 1;
+    rubbish[120] ^= 1;
+    // The hub reads these 16 in one turn, and that turn affords only the first.
+    udp.try_send_to(&requests[0], hub.socket).unwrap();
+    for _ in 0..14 {
+        udp.try_send_to(&rubbish, hub.socket).unwrap();
+    }
+    udp.try_send_to(&requests[1], hub.socket).unwrap();
+    let answers = async {
+        for (i, request) in requests.iter().enumerate() {
+            let mut answer = [0; 200];
+            while answer[0] != 2 {
+                udp.recv(&mut answer).await.unwrap(); // The hub sends requests too.
+            }
+            assert_eq!(answer[8..12], request[4..8], "answer {i}");
+            if i == 0 {
+                udp.send_to(&requests[2], hub.socket).await.unwrap();
+            }
+        }
+    };
+    timeout(Duration::from_secs(5), answers).await.unwrap();
+}
+
+fn own_thread() -> Home {
+    Home::start_until("wireguard", std::future::pending()).unwrap()
+}
+
+/// Returns when the thread's runtime is gone.
+async fn ended(thread: tokio::runtime::Handle) {
+    let task = thread.spawn(std::future::pending::<()>());
+    let result = timeout(Duration::from_secs(5), task).await.unwrap();
+    assert!(result.unwrap_err().is_cancelled());
+}
+
+#[test]
+fn the_owner_has_its_own_thread_and_frees_its_port_with_the_node() {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().build().unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = udp.local_addr().unwrap();
+    let (hub, request) = runtime.block_on(async {
+        let hub = Node::on(own_thread(), 1, &direct(1)).await;
+        let request = request(&hub, 2, from).await;
+        (hub, request)
+    });
+    // Nothing runs the node's own tasks now.
+    udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    udp.send_to(&request, hub.socket).unwrap();
+    let mut answer = [0; 200];
+    while answer[0] != 2 {
+        udp.recv(&mut answer).expect("no answer");
+    }
+    drop(runtime);
+    UdpSocket::bind(("0.0.0.0", hub.socket.port())).unwrap();
+}
+
+#[tokio::test]
+async fn the_thread_ends_with_its_owner() {
+    for aborted in [true, false] {
+        let home = own_thread();
+        let thread = home.runtime.clone();
+        let hub = Node::on(home, 1, &direct(1)).await;
+        if aborted {
+            drop(hub.task);
+        } else {
+            drop(hub.updates);
+        }
+        ended(thread).await;
+        UdpSocket::bind(("0.0.0.0", hub.socket.port())).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_socket_that_cannot_be_set_up_is_an_error_and_ends_the_thread() {
+    let file = std::fs::File::open("Cargo.toml").unwrap();
+    let not_a_socket = UdpSocket::from(std::os::fd::OwnedFd::from(file));
+    let config = LocalConfig::default();
+    let processors = ProcessorHandle::new(config.clone());
+    let reporter = ControllerReporterHandle::new(ControllerInterfaceHandle::test_handle().0, 1);
+    let home = own_thread();
+    let thread = home.runtime.clone();
+    let secret = StaticSecret::random();
+    let result = start(
+        home,
+        config,
+        secret,
+        vec![not_a_socket],
+        processors,
+        reporter,
+    );
+    assert!(result.err().unwrap().starts_with("cannot set up WireGuard"));
+    ended(thread).await;
 }

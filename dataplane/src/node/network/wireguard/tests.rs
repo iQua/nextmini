@@ -284,7 +284,7 @@ fn partial_send_retries_only_the_suffix_and_isolates_a_bad_datagram() {
 #[tokio::test]
 async fn a_refused_buffer_size_does_not_prevent_socket_setup() {
     let udp = std::net::UdpSocket::bind(addr(0).1).unwrap();
-    socket::Socket::with_buffer_size(udp, 0).unwrap();
+    socket::Socket::with_buffer_size(udp, 1 << 30).unwrap();
 }
 
 #[tokio::test]

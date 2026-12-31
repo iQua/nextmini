@@ -68,7 +68,7 @@ Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/prob
 
 ### WireGuard messages
 
-One task per node, in `dataplane/src/node/network/wireguard/owner.rs`, owns the secret key, all sessions and the sockets. Each of its turns reads from every socket that has messages, sends up to five batches from the queues and runs the timers when they are due, so neither direction can hold up the other. A direct neighbor gets bare WireGuard messages. Any other node gets the same message behind the 28-byte header with kind `0x7A12`. This includes handshakes, so a relay needs paths in both directions.
+One task per node, in `dataplane/src/node/network/wireguard/owner.rs`, owns the secret key, all sessions and the sockets. On Linux it runs on [a thread of its own](#wireguard-thread-on-linux). Each of its turns reads from every socket that has messages, sends up to five batches from the queues and runs the timers when they are due, so neither direction can hold up the other. A direct neighbor gets bare WireGuard messages. Any other node gets the same message behind the 28-byte header with kind `0x7A12`. This includes handshakes, so a relay needs paths in both directions.
 
 A relay accepts this kind only from a neighbor's confirmed address and only for an installed unicast path. It lowers the hop limit and leaves the message unchanged. The destination opens the message with the session of the source in the header, and then checks that the inner source address belongs to that node.
 
@@ -125,6 +125,10 @@ Processor lanes start on the ordinary workers. Each established link, including 
 A node with TUN enabled has one additional TUN thread. Each TUN reader or writer follows the lanes until it handles 64 packets within 1 ms. It then uses the TUN thread until it has handled fewer than 64 packets in the past 100 ms. It finishes its batch before moving.
 
 Nodes on macOS, TCP and UDP links, and concurrent processing with `enforce_tcp_order` enabled keep the ordinary worker layout.
+
+### WireGuard thread on Linux
+
+On Linux, a node with WireGuard links has one additional thread, however many neighbors and ports it has. This thread runs the task that owns the sessions and sockets, and the scheduler of each neighbor. Processor lanes, TUN readers and TUN writers stay on the ordinary Tokio workers. The thread ends with the node. Standalone nodes, namespace nodes and nodes in Python programs all use it. On macOS everything stays on the ordinary workers.
 
 ### Packet runs and queue limits
 
