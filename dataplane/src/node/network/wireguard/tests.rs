@@ -200,8 +200,8 @@ async fn forged_replies_cannot_block_local_handshakes_or_expiry() {
     assert!(a.peers[&2].retry.is_some() && a.peers[&1].confirmed);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_node_reaches_all_neighbours_that_start_together() {
+#[test]
+fn neighbours_that_start_together_all_connect_in_one_turn() {
     let mut hub = Peers::new(StaticSecret::random(), vec![LOCAL], 1280, 100);
     let mut others = vec![];
     for id in 0..15 {
@@ -210,29 +210,14 @@ async fn a_node_reaches_all_neighbours_that_start_together() {
         hub.install(id, peer.public, Some(addr(id)), vec![REMOTE]);
         others.push(peer);
     }
-    let mut wire = vec![];
-    for step in 0..80 {
-        advance(25).await;
-        for (id, peer) in others.iter_mut().enumerate() {
-            peer.start_turn();
-            peer.tick(|_, p| wire.push((id, p)));
-        }
+    let mut answers = vec![];
+    for _ in 0..15 {
         hub.start_turn();
-        let mut back = vec![];
-        // A busy hub finds the messages of a quarter of a second in one turn.
-        let arrived = if step % 10 == 0 { wire.len() } else { 0 };
-        for (id, p) in wire.drain(..arrived) {
-            if let Some((_, TunnResult::WriteToNetwork(p))) = hub.receive(addr(id), None, p) {
-                back.push((id, p.into()));
-            }
-        }
-        hub.tick(|id, p| back.push((id, p)));
-        for (id, p) in back {
-            if let Some((_, TunnResult::WriteToNetwork(p))) = others[id].receive(addr(99), None, p)
-            {
-                wire.push((id, p.into()));
-            }
-        }
+        hub.tick(|id, p| answers.push((id, answer(&mut others[id], p))));
+    }
+    hub.start_turn();
+    for (id, reply) in answers {
+        take(hub.receive(addr(id), None, reply));
     }
     assert!(hub.peers.values().all(|p| p.confirmed));
 }

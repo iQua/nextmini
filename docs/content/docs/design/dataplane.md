@@ -68,7 +68,7 @@ Kind `0x88B6` carries a control record. TCP links take [probes](/docs/devel/prob
 
 ### WireGuard messages
 
-One task per node, in `dataplane/src/node/network/wireguard/owner.rs`, owns the secret key, all sessions and the sockets. A direct neighbor gets bare WireGuard messages. Any other node gets the same message behind the 28-byte header with kind `0x7A12`. This includes handshakes, so a relay needs paths in both directions.
+One task per node, in `dataplane/src/node/network/wireguard/owner.rs`, owns the secret key, all sessions and the sockets. Each of its turns reads from every socket that has messages, sends up to five batches from the queues and runs the timers when they are due, so neither direction can hold up the other. A direct neighbor gets bare WireGuard messages. Any other node gets the same message behind the 28-byte header with kind `0x7A12`. This includes handshakes, so a relay needs paths in both directions.
 
 A relay accepts this kind only from a neighbor's confirmed address and only for an installed unicast path. It lowers the hop limit and leaves the message unchanged. The destination opens the message with the session of the source in the header, and then checks that the inner source address belongs to that node.
 
@@ -205,7 +205,7 @@ Max mode has these limits:
 - In either mode, all lossless transfers use form 4 on the link port.
 - Relays do not see packets. Scheduling, packet dropping and link rates do not apply to spliced traffic, and neither do flow statistics on the relay or any hook or capture that works on packets. The source does not apply a scheduling discipline either.
 - A relay holds two sockets for each flow, and on Linux also two pipes. That is six file descriptors. Raise the limit on open files for thousands of flows.
-- The links must use TCP. The controller refuses a configuration that combines `operating_mode = "max"` with `udp` or `quic`.
+- The links must use TCP. The controller refuses a configuration that combines `operating_mode = "max"` with any other link protocol.
 
 With TCP links, nodes accept max-mode connections on `max_server_port`. The same port serves the SOCKS5 proxy, which carries traffic between a client and a server outside the topology. The port does not authenticate anyone, so a node listens on it only if the experiment has a node in max mode or a configured route whose ends lie outside the topology. Use such experiments on networks where you trust every host.
 

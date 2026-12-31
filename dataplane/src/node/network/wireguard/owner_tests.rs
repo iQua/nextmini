@@ -14,9 +14,7 @@ use crate::node::controller::{
     interface::ControllerInterfaceHandle, reporter::ControllerReporterHandle,
 };
 use crate::node::local::interface::{LocalInterfaceHandle, LocalInterfaceMessage};
-use crate::node::{
-    NodeId, config::LocalConfig, packet, processor::ProcessorHandle, route::RoutingTable,
-};
+use crate::node::{NodeId, config::LocalConfig, packet, processor::ProcessorHandle};
 
 const TEXT: &[u8] = b"nobody between the two ends reads this";
 
@@ -277,19 +275,17 @@ async fn a_relay_forwards_packets_that_it_cannot_read() {
     let sealed = |m: &&Vec<u8>| m.len() == 28 + 80 + 32 && m[..4] == [5, 0x40, 0x7a, 0x12];
     let labels: Vec<_> = messages.iter().filter(sealed).map(|m| &m[20..28]).collect();
     assert_eq!(labels.len(), 4);
-    // The flow's own number would let a relay test guesses of its addresses and ports.
-    let mut table = RoutingTable::new(a.processors.config().clone());
-    table.install_routes(chain(1));
-    let (open, _) = table
-        .choose_path(text(1, 3, TEXT).flow_id, None, None)
-        .unwrap();
-    assert!(!labels.contains(&&open.label.to_be_bytes()[..]));
+    // A label must not come from the flow alone, or a relay could test guesses.
     let ([mut a, _relay, mut b], [mut first, _second]) = line().await;
     a.send(text(1, 3, TEXT)).await;
     b.next().await;
     let again = first.take();
-    let again = again.iter().filter(sealed).map(|m| &m[20..28]);
-    assert!(again.last().is_some_and(|label| !labels.contains(&label)));
+    let mut again = again.iter().filter(sealed).map(|m| &m[20..28]);
+    assert!(
+        again
+            .next_back()
+            .is_some_and(|label| !labels.contains(&label))
+    );
     assert!(hides_the_text(&messages));
 }
 

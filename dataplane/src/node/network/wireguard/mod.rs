@@ -13,7 +13,7 @@ use gotatun_packet::{Decoder, Ipv4, Ipv4Decoder, Ipv4Options, Packet, WgKind};
 use tokio::time::Instant;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::node::header::{Header, WIREGUARD};
+use crate::node::header::WIREGUARD;
 use crate::node::{NodeId, packet::Packet as IpPacket};
 
 pub(crate) mod owner;
@@ -36,20 +36,11 @@ const OVERHEAD: usize = 32;
 /// What a packet costs its link. A relay sees only the length of the padded packet, and
 /// handshakes and keepalives are free.
 pub(crate) fn charge(packet: &IpPacket) -> usize {
-    match (packet.envelope.header, packet.bytes()) {
-        (
-            Some(Header {
-                kind: WIREGUARD, ..
-            }),
-            [4, ..],
-        ) => packet.packet_size - OVERHEAD,
-        (
-            Some(Header {
-                kind: WIREGUARD, ..
-            }),
-            _,
-        ) => 0,
-        _ => packet.packet_size,
+    let sealed = matches!(packet.envelope.header, Some(h) if h.kind == WIREGUARD);
+    match packet.bytes() {
+        _ if !sealed => packet.packet_size,
+        [4, ..] => packet.packet_size - OVERHEAD,
+        _ => 0,
     }
 }
 
@@ -212,8 +203,8 @@ impl Peers {
     /// If tick deferred work, yield and start a new turn before ticking again.
     fn start_turn(&mut self) {
         self.incoming_budget = 1;
-        // Many neighbours may answer at once. Nobody else can make this costly, because an
-        // answer must name a running request by its random number.
+        // Many neighbours may answer at once. A forger must be on the path, because an answer
+        // names a running request by its random number.
         self.reply_budget = 16;
         self.local_budget = 1;
     }

@@ -575,20 +575,18 @@ mod tests {
         assert!(nodes.conflict(&node(3), &pending).unwrap().contains("key"));
         let full = HashMap::from([(9, None)]);
         assert_eq!(nodes.conflict(&keyed(3, 3), &pending), None);
-        assert!(
-            nodes
-                .conflict(&keyed(3, 3), &full)
-                .unwrap()
-                .contains("all 3 nodes")
-        );
+        let refusal = nodes.conflict(&keyed(3, 3), &full).unwrap();
+        assert!(refusal.contains("all 3 nodes"));
 
         let third = nodes.register(keyed(3, 3)).unwrap();
         let links = |messages: &[ControllerToDataplane]| {
             let link = |m: &ControllerToDataplane| match m {
-                ControllerToDataplane::AddNode { remote_node_id, .. } => (true, *remote_node_id),
-                ControllerToDataplane::AddNodeAddress { remote_node_id, .. } => {
-                    (false, *remote_node_id)
-                }
+                ControllerToDataplane::AddNode {
+                    remote_node_id: id, ..
+                } => (true, *id),
+                ControllerToDataplane::AddNodeAddress {
+                    remote_node_id: id, ..
+                } => (false, *id),
                 _ => panic!(),
             };
             messages.iter().map(link).collect::<Vec<_>>()
@@ -598,12 +596,7 @@ mod tests {
         let heard = [queued(&mut first), queued(&mut first)];
         assert_eq!(links(&heard), [(true, 2), (false, 3)]);
         assert_eq!(links(&[queued(&mut second)]), [(true, 3)]);
-        assert!(
-            nodes
-                .conflict(&keyed(4, 4), &pending)
-                .unwrap()
-                .contains("all 3 nodes")
-        );
+        assert_eq!(nodes.conflict(&keyed(4, 4), &pending), Some(refusal));
         nodes.leave(&first.key);
         assert_eq!(nodes.conflict(&keyed(4, 4), &pending), None);
     }
