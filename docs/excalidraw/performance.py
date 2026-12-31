@@ -307,6 +307,300 @@ def wireguard_messages():
     return p
 
 
+@drawing
+def shared_buffer():
+    p = Page()
+    left, w, H = 220, 12, 44
+    p.text(0, 0, "48 packets", 18, INK, "left")
+    p.text(0, 22, "each with its own memory", 16, MUTED, "left")
+    for i in range(48):
+        p.box(left + i * w, 0, w - 4, H, "", BLUE, round=False, width=1)
+    p.text(0, 76, "One buffer", 18, INK, "left")
+    p.text(0, 98, "asked for once", 16, MUTED, "left")
+    p.box(left - 4, 72, 48 * w + 4, H + 8, "", PLAIN, round=False)
+    for i in range(48):
+        p.box(left + i * w, 76, w - 4, H, "", BLUE, round=False, width=1)
+    p.text(0, 156, "47 packets are gone", 18, INK, "left")
+    p.text(0, 178, "the buffer stays", 16, MUTED, "left")
+    p.box(left - 4, 152, 48 * w + 4, H + 8, "", PLAIN, round=False)
+    p.box(left + 30 * w, 156, w - 4, H, "", ORANGE, round=False, width=1)
+    return p
+
+
+@drawing
+def cold_memory():
+    p = Page()
+    for x, title in ((0, "Without a copy"), (424, "With a copy")):
+        p.text(x, 0, title, 18, INK, "left")
+        p.box(x, 34, 170, 200, "", PLAIN)
+        p.text(x + 85, 44, "core 1", 16, MUTED)
+        p.box(x + 250, 34, 122, 200, "", ORANGE)
+        p.text(x + 311, 44, "core 2", 16, ORANGE[1])
+        p.text(x + 311, 124, "busiest\nthread", 18, INK)
+    spots = ((18, 70), (104, 102), (52, 134), (112, 166), (26, 198))
+    for dx, y in spots:
+        p.box(dx, y, 40, 26, "", BLUE, round=False)
+        p.arrow((dx + 44, y + 13), (246, y + 13), color=INK)
+    x = 424
+    for i in range(5):
+        p.box(x + 18, 80 + i * 26, 40, 26, "", BLUE, round=False)
+        p.box(x + 112, 80 + i * 26, 40, 26, "", BLUE, round=False)
+    p.arrow((x + 62, 145), (x + 108, 145), **WAY)
+    p.arrow((x + 156, 145), (x + 246, 145), color=INK)
+    return p
+
+
+@drawing
+def pages():
+    p = Page()
+    w = 12
+    W, H, second = 32 * w, 16 * w, 32 * w + 28
+    p.text(0, 0, "512 small pages, 512 stops", 18, INK, "left")
+    p.box(0, 30, W, H, "", BLUE, round=False, width=1)
+    for i in range(1, 32):
+        p.line((i * w, 30), (i * w, 30 + H), color=BLUE[1], width=1)
+    for i in range(1, 16):
+        p.line((0, 30 + i * w), (W, 30 + i * w), color=BLUE[1], width=1)
+    p.text(second, 0, "1 large page, 1 stop", 18, INK, "left")
+    p.box(second, 30, W, H, "", BLUE, round=False)
+    return p
+
+
+@drawing
+def splice():
+    p = Page()
+    for x, title, inside in ((0, "Copying", True), (424, "splice", False)):
+        p.text(x + 184, 0, title, 18, INK)
+        p.box(x, 32, 368, 84, "", GREEN)
+        p.text(x + 14, 40, "node 2", 16, GREEN[1], "left")
+        p.box(x, 136, 368, 92, "", PLAIN)
+        p.text(x + 184, 144, "operating system", 16, MUTED)
+        p.box(x + 14, 172, 92, 44, "socket", ORANGE)
+        p.box(x + 262, 172, 92, 44, "socket", ORANGE)
+        if inside:
+            p.box(x + 138, 60, 92, 44, "memory", BLUE)
+            p.arrow((x + 60, 168), (x + 60, 82), (x + 134, 82), **WAY)
+            p.arrow((x + 234, 82), (x + 308, 82), (x + 308, 168), **WAY)
+        else:
+            p.box(x + 138, 172, 92, 44, "pipe", BLUE)
+            p.arrow((x + 110, 194), (x + 134, 194), **WAY)
+            p.arrow((x + 234, 194), (x + 258, 194), **WAY)
+    return p
+
+
+@drawing
+def queue_length():
+    p = Page()
+    left, H = 150, 40
+    for i, (places, wait) in enumerate((("1,000", 1.42), ("3,000", 3.43), ("10,000", 11.1))):
+        y, w = i * 62, wait * 46
+        p.text(left - 16, y + 9, f"{places} places", 18, INK, "right")
+        p.box(left, y, w, H, "", PURPLE, round=False)
+        p.text(left + w + 12, y + 9, f"{wait:.1f} ms", 18, PURPLE[1], "left")
+    return p
+
+
+@drawing
+def reserve():
+    p = Page()
+    w, n, H = 15, 32, 48
+    p.text(n * w / 2, 0, "1,000 places, all taken", 18, INK)
+    for i in range(n):
+        p.box(i * w, 30, w - 3, H, "", BLUE, round=False, width=1)
+    x = n * w + 14
+    p.box(x, 26, 8 * w + 5, H + 8, "", PLAIN, dashed=True, round=False)
+    p.text(x + 62, 0, "256 in reserve", 18, INK)
+    p.box(x + 4, 30, w - 3, H, "", ORANGE, round=False, width=1)
+    p.box(x + 4 + w, 30, w - 3, H, "", ORANGE, round=False, width=1)
+    p.box(664, 30, w - 3, H, "", ORANGE, round=False, width=1)
+    p.arrow((659, 54), (625, 54), color=ORANGE[1], width=4)
+    p.text(690, 44, "ping", 18, ORANGE[1], "left")
+    p.box(664, 108, w - 3, H, "", BLUE, round=False, width=1)
+    p.text(690, 122, "download", 18, BLUE[1], "left")
+    p.arrow((659, 132), (560, 132), (560, 104), color=INK, width=4)
+    p.text(548, 122, "dropped", 18, INK, "right")
+    return p
+
+
+@drawing
+def in_flight():
+    p = Page()
+    left, H, ms = 158, 40, 8
+    rows = (
+        (0, "10 ms", "4 MiB", 1, 10),
+        (64, "80 ms", "4 MiB", 1, 80),
+        (128, "80 ms", "32 MiB", 8, 80),
+    )
+    for y, trip, limit, parcels, length in rows:
+        p.text(0, y, f"{trip} round trip", 18, INK, "left")
+        p.text(0, y + 22, f"{limit} on the way", 16, MUTED, "left")
+        p.box(left, y, length * ms, H, "", PLAIN, dashed=True, round=False, width=1)
+        for i in range(parcels):
+            p.box(left + i * 10 * ms + 3, y + 5, 10 * ms - 6, H - 10, "4", BLUE, 16, round=False)
+    return p
+
+
+@drawing
+def queue_bytes():
+    p = Page()
+    left, W, H = 190, 576, 44
+    p.text(0, 0, "Pieces of 8 KiB", 18, INK, "left")
+    p.text(0, 22, "64 places", 16, MUTED, "left")
+    for i in range(64):
+        p.box(left + i * 9, 0, 6, H, "", BLUE, round=False, width=1)
+    p.text(0, 74, "Blocks of 256 KiB", 18, INK, "left")
+    p.text(0, 96, "2 places", 16, MUTED, "left")
+    for i in range(2):
+        p.box(left + i * W / 2, 74, W / 2 - 3, H, "", BLUE, round=False)
+    y = 74 + H + 16
+    p.line((left, y), (left + W - 3, y), color=MUTED)
+    for x in (left, left + W - 3):
+        p.line((x, y - 5), (x, y + 5), color=MUTED)
+    p.text(left + W / 2, y + 8, "512 KiB", 16, MUTED)
+    return p
+
+
+@drawing
+def flows_to_processors():
+    p = Page()
+    looks = (BLUE, ORANGE, PURPLE)
+    order = (0, 1, 0, 2, 1, 0, 2, 0, 1)
+    p.text(0, 66, "Packets of three flows", 18, INK, "left")
+    for i, flow in enumerate(order):
+        p.box(i * 32, 98, 26, 44, str(order[: i + 1].count(flow)), looks[flow], 16, round=False)
+    p.box(326, 90, 120, 60, "which flow?", TASK)
+    p.arrow((292, 120), (322, 120), color=INK)
+    counts = ((0,), (), (1, 2), ())
+    for i, flows in enumerate(counts):
+        y = i * 62
+        p.box(520, y, 120, 46, f"processor {i + 1}", TASK)
+        if flows:
+            p.arrow((450, 120), (516, y + 23), color=INK)
+        mine = [n for n in range(len(order)) if order[n] in flows]
+        for k, n in enumerate(mine):
+            label = str(order[: n + 1].count(order[n]))
+            p.box(654 + k * 30, y + 3, 24, 40, label, looks[order[n]], 16, round=False)
+        if not flows:
+            p.text(654, y + 12, "free", 16, MUTED, "left")
+    return p
+
+
+@drawing
+def max_mode():
+    p = Page()
+    looks = (BLUE, ORANGE, PURPLE, GREEN)
+    for x, title in ((0, "Normal mode"), (424, "Max mode")):
+        p.text(x, 0, title, 18, INK, "left")
+        p.circle(x + 26, 106, 26, "1")
+        p.circle(x + 346, 106, 26, "2")
+    p.box(68, 88, 236, 36, "", PLAIN, round=False)
+    for i in range(8):
+        p.box(76 + i * 28.5, 94, 21, 24, "", looks[i % 4], round=False, width=1)
+    p.text(186, 134, "one connection, one task", 16, MUTED)
+    for row in range(4):
+        y = 38 + row * 36
+        p.box(492, y, 236, 28, "", PLAIN, round=False)
+        for i in range(8):
+            p.box(500 + i * 28.5, y + 4, 21, 20, "", looks[row], round=False, width=1)
+    p.text(610, 186, "a connection and a task for each flow", 16, MUTED)
+    return p
+
+
+@drawing
+def ticket():
+    p = Page()
+    for x, node in ((0, "1"), (336, "2"), (672, "4")):
+        p.circle(x + 40, 106, 34, node)
+    p.text(40, 0, "which path?\nonce for each flow", 16, INK)
+    p.text(376, 0, "path 0?\nto node 4", 16, INK)
+    p.text(712, 0, "that is me", 16, INK)
+    for x in (40, 376, 712):
+        p.line((x, 46), (x, 66), color=MUTED)
+    for x in (80, 416):
+        p.arrow((x, 106), (x + 252, 106), **WAY)
+        p.box(x + 66, 78, 56, 56, "0", ORANGE, 18, round=False)
+        p.box(x + 122, 78, 76, 56, "packet", BLUE, 16, round=False)
+    return p
+
+
+@drawing
+def coded_block():
+    p = Page()
+    left, w, H = 142, 14, 44
+    whole = left + 33 * w + 16
+    p.text(0, 0, "All pieces arrive", 18, INK, "left")
+    p.text(0, 22, "join them", 16, MUTED, "left")
+    for i in range(32):
+        p.box(left + i * w, 0, w - 3, H, "", BLUE, round=False, width=1)
+    p.text(whole, 11, "nothing to compute", 18, BLUE[1], "left")
+    y = 76
+    p.text(0, y, "Piece 7 is lost", 18, INK, "left")
+    p.text(0, y + 22, "one extra piece", 16, MUTED, "left")
+    for i in range(33):
+        if i == 6:
+            p.box(left + i * w, y, w - 3, H, "", PLAIN, dashed=True, round=False, width=1)
+        else:
+            p.box(left + i * w, y, w - 3, H, "", ORANGE if i == 32 else BLUE, round=False, width=1)
+    p.text(whole, y, "compute twice:", 18, ORANGE[1], "left")
+    p.text(whole, y + 24, "at node 1, at node 4", 16, MUTED, "left")
+    return p
+
+
+@drawing
+def encoder():
+    p = Page()
+    left, us, H = 200, 0.066, 40
+    p.text(0, 0, "Prepare each time", 18, INK, "left")
+    p.text(0, 22, "8,000 µs", 16, MUTED, "left")
+    for i in range(32):
+        p.box(left + i * 250 * us, 0, 250 * us - 3, H, "", ORANGE, round=False, width=1)
+    p.text(0, 68, "Prepare once", 18, INK, "left")
+    p.text(0, 90, "290 µs", 16, MUTED, "left")
+    p.box(left, 68, 250 * us - 3, H, "", ORANGE, round=False, width=1)
+    p.box(left + 250 * us - 3, 68, 40 * us + 1, H, "", BLUE, round=False, width=1)
+    return p
+
+
+@drawing
+def dropped():
+    p = Page()
+    zero, scale, H = 610, 9.5, 30
+    rows = (
+        ("One thread for all links of a relay", -27, "27% slower"),
+        ("Packets over QUIC without a copy", -21, "21% slower"),
+        ("WireGuard's queues on the workers", -12, "12% slower"),
+        ("A message for each packet of a run", -8, "8% slower"),
+        ("Measure the round trip all the time", -6, "6% slower"),
+        ("Four receiving sockets", -4, "4% slower"),
+        ("Larger share for each tree", 0, "no change"),
+    )
+    for i, (name, change, label) in enumerate(rows):
+        y = i * 42
+        p.text(0, y + 5, name, 16, INK, "left")
+        if change:
+            p.box(zero + change * scale, y, -change * scale, H, "", ORANGE, round=False)
+        p.text(zero + 14, y + 4, label, 18, ORANGE[1] if change else MUTED, "left")
+    p.line((zero, -6), (zero, len(rows) * 42 - 6), color=INK)
+    return p
+
+
+@drawing
+def in_turns():
+    p = Page()
+    left, w, H = 190, 74, 44
+    p.box(left + 4 * w - 4, -8, 4 * w + 4, 176, "", PLAIN, dashed=True)
+    for y, title, note, order in (
+        (0, "One after the other", "B looks slower", "AAAABBBB"),
+        (76, "In turns", "both are hit alike", "ABABABAB"),
+    ):
+        p.text(0, y, title, 18, INK, "left")
+        p.text(0, y + 22, note, 16, MUTED, "left")
+        for i, name in enumerate(order):
+            p.box(left + i * w, y, w - 8, H, name, BLUE if name == "A" else ORANGE, 18, round=False)
+    p.text(left + 6 * w - 4, 134, "the machine has other work", 16, MUTED)
+    return p
+
+
 if __name__ == "__main__":
     wanted = sys.argv[1] if len(sys.argv) > 1 else ""
     for name, draw in DRAWINGS.items():
