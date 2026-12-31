@@ -447,7 +447,10 @@ if __name__ == "__main__":
     )
     sleep(1)
 
-    with Live(console=console, refresh_per_second=2) as live:
-        while True:
-            show(live)
-            sleep(0.5)
+    try:
+        with Live(console=console, refresh_per_second=2) as live:
+            while True:
+                show(live)
+                sleep(0.5)
+    except KeyboardInterrupt:
+        pass  # the documented way to stop

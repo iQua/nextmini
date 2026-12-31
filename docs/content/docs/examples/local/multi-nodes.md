@@ -7,7 +7,7 @@ This example starts 100 nodes on one machine, each in its own container, and lin
 
 ## What you need
 
-The [steps before you start](/docs/examples#before-you-start) and Python 3. TIME
+The [steps before you start](/docs/examples#before-you-start) and Python 3. The images are the same as in the [first example](/docs/examples/local/simple). When they are built, the example takes 3 minutes.
 
 ## Run it
 

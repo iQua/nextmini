@@ -7,7 +7,7 @@ description: "Runs an HTTP download from a client to a server through a multi-ho
 
 ## What you need
 
-The [steps before you start](/docs/examples#before-you-start). TCP port 8080 must be free too. The file is sparse and is not saved, so it takes no disk space. TIME
+The [steps before you start](/docs/examples#before-you-start). TCP port 8080 must be free too. The file is sparse and is not saved, so it takes no disk space. The images of the nodes are the same as in the [first example](/docs/examples/local/simple). When they are built, both runs on this page take 5 minutes.
 
 ## Run it
 

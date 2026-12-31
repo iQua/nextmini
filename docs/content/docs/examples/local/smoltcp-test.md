@@ -7,7 +7,7 @@ Two flows of 10 GB each share one link from node 1 to node 2. The link is limite
 
 ## What you need
 
-The [steps before you start](/docs/examples#before-you-start) and nothing else. TIME
+The [steps before you start](/docs/examples#before-you-start) and nothing else. The images are the same as in the [first example](/docs/examples/local/simple). When they are built, the example takes 2 minutes.
 
 ## Run it
 

@@ -7,7 +7,7 @@ This example starts PostgreSQL, the controller and three nodes in Docker. The co
 
 ## What you need
 
-The [steps before you start](/docs/examples#before-you-start) and nothing else. TIME
+The [steps before you start](/docs/examples#before-you-start) and nothing else. The first build took 6 minutes on our machine, and the images and Docker's build cache need 7 GB. The steps after it take 2 minutes.
 
 ## Run the short test
 

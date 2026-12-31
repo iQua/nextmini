@@ -7,7 +7,7 @@ Four nodes run first as a full mesh, where you measure a transfer, and then as a
 
 ## What you need
 
-The [steps before you start](/docs/examples#before-you-start) and nothing else. TIME
+The [steps before you start](/docs/examples#before-you-start) and nothing else. The images are the same as in the [first example](/docs/examples/local/simple). When they are built, the example takes 3 minutes.
 
 ## Run the full mesh
 
