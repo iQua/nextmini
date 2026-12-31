@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use smallvec::SmallVec;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use super::*;
 use crate::node::transfer::fec::{BlockParams, Decoder};
@@ -13,6 +13,9 @@ use crate::node::transfer::wire::MAX_MISSING;
 
 pub(in crate::node::transfer) enum Input {
     Path(mpsc::WeakSender<Answer>),
+    /// The source counts on this receiver. The sender keeps the inbox open for
+    /// trees that have not arrived yet, even if the path that sent it ends.
+    Admitted(mpsc::Sender<Input>),
     Data(Record),
 }
 
@@ -110,6 +113,8 @@ pub(super) async fn run(
     mut offered: oneshot::Receiver<Registration>,
 ) {
     let node = actor.node;
+    let limit = sleep(silence);
+    tokio::pin!(limit);
     let mut paths = vec![];
     let reg = loop {
         tokio::select! {
@@ -147,8 +152,28 @@ pub(super) async fn run(
                 let _ = report(&tx, Answer::Ready(node));
             }
         }
-        while let Some(input) = rx.recv().await {
+        // The source opens all trees together. Blocks already stored can't go to
+        // another collector, so wait here for the trees that open late.
+        let mut open_inbox = None;
+        loop {
+            if paths.len() >= open.trees as usize {
+                open_inbox = None;
+            }
+            let input = tokio::select! {
+                biased;
+                input = rx.recv() => input,
+                () = &mut limit, if open_inbox.is_some() => {
+                    open_inbox = None;
+                    continue;
+                }
+            };
+            let Some(input) = input else { return };
             let r = match input {
+                Input::Admitted(tx) => {
+                    admitted = true;
+                    open_inbox = Some(tx);
+                    continue;
+                }
                 Input::Path(tx) => {
                     if let Some(up) = tx.upgrade() {
                         let _ = report(&up, Answer::Ready(node));
