@@ -1,0 +1,195 @@
+---
+title: "Many packets at a time"
+description: "One system call can move forty packets. Where Nextmini collects packets, how many, and what each place brought."
+---
+
+Node 1 sends one gigabyte to node 4, in packets of 1,400 bytes. That makes 714,000 packets. If node 4 passes each one to the operating system on its own, it asks 714,000 times. What if it could hand over forty at once?
+
+A question to the operating system is a **system call**. It costs almost the same for one packet as for forty. The same holds for waking a task and for a look into the routes. This page follows a packet from node 1 to node 4 and stops wherever packets travel in groups.
+
+| Where | At most at a time | Links | System |
+| --- | --- | --- | --- |
+| [Read from and write to TUN](#large-packets-at-the-tun-interface) | 128 packets | All | Linux |
+| [From task to task](#packets-of-one-flow-travel-as-a-run) | All packets of one read | TUN, QUIC | All |
+| [Write to the link](#256-packets-in-one-turn) | 256 packets in a turn | TCP, QUIC | All |
+| [Send over QUIC](#44-datagrams-in-one-call) | 44 datagrams in a call | QUIC | Linux |
+| [Send over WireGuard](#128-packets-for-wireguard) | 128 packets in a call | WireGuard | Linux |
+| [Read from a TCP link](#a-basket-for-the-tcp-reader) | 32 KiB | TCP | All |
+
+One rule holds at all of these places: **nobody waits until a group is full.** A task takes what is there and goes. A single ping travels alone and at once. Under load, packets arrive while the task still works on the last ones, so the groups grow by themselves.
+
+## Large packets at the TUN interface
+
+**The problem.** 714,000 packets mean 714,000 writes to the TUN interface of node 4, and as many reads at node 1.
+
+**The idea.** The operating system would rather handle large pieces. A network card for servers takes a packet of up to 64 KiB and cuts it itself. The TUN interface can pretend to be such a card, and the node does the cutting. At the other end, the node joins the packets again.
+
+<Figure
+  name="perf-tun-offload"
+  width={804}
+  height={230}
+  alt="Node 1 reads one large packet of up to 64 KiB with one system call and cuts it into 48 packets, each with a header. Node 4 joins them and writes one large packet with one system call."
+>
+  Follow the packet from top to bottom. The operating system sees only the two long ones.
+</Figure>
+
+**How it works.** One read brings up to 65,535 bytes of one TCP connection. With 1,348 bytes of data in each packet, this makes 48 packets. The other end looks at up to 128 waiting packets. Those of one connection that follow each other without a gap become one large packet and leave in one write.
+
+**What it brought.** The desktop shows both directions together, the laptop VM only the joining before the write:
+
+| Setting | Without | With |
+| --- | ---: | ---: |
+| Desktop, TCP link, four connections, three runs | 7.56 Gbit/s | **16.70 Gbit/s** |
+| Laptop VM, TCP link, one / eight, five rounds | 6.00 / 7.95 Gbit/s | **8.37 / 9.33 Gbit/s** |
+| Laptop VM, QUIC link, one / eight, five rounds | 4.63 / 5.52 Gbit/s | **5.96 / 6.52 Gbit/s** |
+
+*Medians, December 2026, an earlier version. The desktop ran a special build without the trick.*
+
+The second row tells us what one write costs. With one connection, a write carried 36.6 instead of 1.4 kB, so a gigabyte needed 27,000 writes instead of 714,000. The CPU time of the whole machine fell from 2.53 to 1.64 seconds for each gigabyte. That is 1.3 µs for each write that was saved, together with all the work that followed it in the operating system. Remember that a packet has one microsecond.
+
+**What it costs.** About 10 MiB of memory for each TUN queue, most of it for the joining. Some versions of Linux refuse a joined packet. The node then writes single packets from there on and says so in its log. On macOS, there is no such interface, and each packet needs its own call.
+
+*In the code:* `local/reader_tso.rs` cuts, `local/writer_tso.rs` joins.
+
+## Packets of one flow travel as a run
+
+**The problem.** The 48 packets of one read are now single packets again. If each went to the processor in a message of its own, that would be 48 messages and 48 looks into the routes, always with the same result.
+
+**The idea.** Packets that come together, belong to the same flow and have the same header stay together. We call this a **run**.
+
+<Figure
+  name="perf-runs"
+  width={778}
+  height={170}
+  alt="One by one, eight packets take eight messages and eight places in the queue to the processor. As a run, they take one message and one place."
+>
+  The queue in front of a processor. A run of eight packets takes one place.
+</Figure>
+
+**How it works.** The task that reads the TUN interface sends the whole run as one message. The processor looks up the route once and passes the run on. At node 2, the reader of a QUIC link finds the runs again in the bytes it has received, and doesn't even take them apart. A TCP link delivers its packets one by one.
+
+A run must not hide how full a queue is. So it takes one place for every eight packets: our 48 packets take six of the 1,000 places in front of a processor.
+
+**What it brought.** In memory, without sockets, we can compare the same code with single packets and with 37 at a time. This is the cloud VM with one connection:
+
+| Time for each packet | One at a time | 37 at a time |
+| --- | ---: | ---: |
+| The processor chooses the route | 0.41 µs | **0.05 µs** |
+| Hand-over between two threads | 0.65 µs | **0.13 µs** |
+| The whole way through both nodes, on one thread | 1.93 µs | **1.15 µs** |
+
+*Ten rounds, December 2026, an earlier version.*
+
+On real links, runs came together with other changes for QUIC, above all one copy less and a larger receive buffer. All of them together, one / eight connections:
+
+| Machine | Before | After |
+| --- | ---: | ---: |
+| Threadripper | 3.40 / 3.29 Gbit/s | 5.21 / 5.11 Gbit/s |
+| Laptop VM | 5.98 / 6.70 Gbit/s | 8.08 / 9.14 Gbit/s |
+| Cloud VM | 0.89 / 0.89 Gbit/s | 1.45 / 1.47 Gbit/s |
+
+*Medians of five to eight rounds, December 2026, an earlier version.*
+
+We measured only one part alone: a place for eight packets instead of a place for each. Without it, the Threadripper was 6% slower with one connection, and the cloud VM 13% slower with eight.
+
+**What it costs.** The number of places says less than before. A queue with 1,000 places can hold up to 8,000 packets.
+
+*In the code:* `run.rs`, and `RunFinder` in `network/framing.rs`.
+
+## 256 packets in one turn
+
+**The problem.** Behind the queue of a link, one task takes out packets and sends them. After each turn, it steps aside so that the other tasks of its thread can run. The thread then looks for new messages, timers and sockets, even if nothing has happened. With 32 packets in a turn, one gigabyte takes 22,000 such pauses.
+
+**The idea.** Longer turns, fewer pauses. With 256 packets in a turn, 2,800 are left.
+
+<Figure
+  name="perf-turns"
+  width={771}
+  height={175}
+  alt="With 32 packets in a turn, 256 packets need eight turns and eight pauses. With 256 in a turn, they need one of each and are done earlier."
+>
+  The same 256 packets. The pauses are drawn as an example, not to scale.
+</Figure>
+
+**How it works.** The task takes up to 256 packets out of the queue, gives them all to the link and steps aside once. If the link has a rate limit, it takes only 32. A new limit counts from the next turn, and nobody should wait long for it.
+
+**What it brought.** No other single number in the code had a larger effect. We put it back to 32 and compared, one / eight connections over QUIC:
+
+| Machine | Speed with 32 | CPU time for each gigabyte |
+| --- | ---: | ---: |
+| Threadripper | 31 / 36% lower | 46 / 52% higher |
+| Cloud VM | 21 / 17% lower | no clear change / 21% higher |
+
+*Nine rounds, December 2026, an earlier version.*
+
+**What it costs.** The other tasks of the thread wait longer. 256 packets of 1,400 bytes take 0.29 ms at 10 Gbit/s. Even longer turns are not worth it: 512 packets brought another 2% on the Threadripper, and nothing clear on the cloud VM.
+
+*In the code:* `MAX_ROUND_PACKETS` in `scheduler/writer.rs`.
+
+## 44 datagrams in one call
+
+**The problem.** QUIC sends its data in UDP datagrams of up to 1,472 bytes. One gigabyte needs 679,000 of them. The library that we use gave 10 to the operating system in one call, which makes 68,000 calls.
+
+**The idea.** Linux accepts one long piece of data and the length of a datagram, and does the cutting itself. The limit is 65,507 bytes, the largest content of a UDP packet. 44 datagrams of 1,472 bytes fit, 45 don't.
+
+<Figure
+  name="perf-datagrams"
+  width={780}
+  height={170}
+  alt="With 10 datagrams in a call, 44 datagrams need five calls. With 44 in a call, they need one."
+>
+  44 datagrams, each a narrow blue bar. Every group is one system call.
+</Figure>
+
+**How it works.** The library has no setting for this number. So Nextmini brings its own small part that connects the library with the socket. In the other direction, the same part asks Linux to hand over several received datagrams at once. The effect of this second half was not measured on its own.
+
+**What it brought.** We put it back to 10 and compared. On the Threadripper, the speed fell by 21 / 22%, and the CPU time for each gigabyte rose by 28 / 25% (nine rounds, an earlier version).
+
+**Where it hurts.** On the cloud VM, the same test showed no clear difference. On the laptop VM, 10 datagrams were even 6% *faster* with eight connections, but took 6% more CPU time (six rounds, an earlier version). There is also a price for the developers. This part uses pieces of the library that are not meant for others, so each update of the library can break it.
+
+*In the code:* `DATAGRAMS_PER_SEND` in `network/own_io.rs`.
+
+## 128 packets for WireGuard
+
+**The problem.** The WireGuard thread needs its microsecond for the cipher. There is no room for a system call for each packet.
+
+**The idea.** The same cutting by Linux as with QUIC, and several such pieces in one call.
+
+**How it works.** An encrypted packet of a WireGuard link has 1,312 bytes, so 49 of them fit into one UDP message. The call `sendmmsg` takes up to eight messages. The thread takes up to 128 packets of one neighbor out of the queue at a time. Why 128 and not 64?
+
+<Figure
+  name="perf-wireguard-messages"
+  width={811}
+  height={124}
+  alt="Two turns with 64 packets make four UDP messages with 49, 15, 49 and 15 packets. One turn with 128 makes three, with 49, 49 and 30."
+>
+  128 packets, sent in two ways. A message holds 49, so 64 packets leave a small rest each time.
+</Figure>
+
+In the other direction, `recvmmsg` fetches up to eight messages with many packets each, at most twice in a turn. After that, it is the turn of sending again.
+
+**What it brought.** With 128 instead of 64, a packet took 0.99 instead of 1.02 µs of the thread's time on the laptop VM. The two system calls were not measured on their own.
+
+**What it costs.** Large groups need a queue that can fill them. With a queue of 3,000 packets, we saw no clear gain from 128. WireGuard links therefore have a queue of 4,000 packets. On macOS, each packet has its own call.
+
+*In the code:* `network/wireguard/socket.rs`, and `QUOTA` in `scheduler/wireguard.rs`.
+
+## A basket for the TCP reader
+
+**The problem.** On a TCP link, each packet has its length in front. The reader asked for the 4 bytes of the length and then for the packet, so each packet took two system calls.
+
+**The idea.** Go shopping with a basket. The reader fetches as much as is there, up to 32 KiB, and then takes length after length and packet after packet out of its own memory. 32 KiB hold 23 packets of 1,400 bytes with their lengths. That is one call instead of 46.
+
+**How it works.** The buffer sits between the socket and the reader, and the rest of the reader didn't change. In the other direction, the task that writes gives all packets of a turn to the system in one call, each with its length in front. This half was not measured on its own.
+
+**What it brought.** On the laptop VM, one flow of 4 GB that starts and ends inside the nodes, without a TUN interface: the reads fell from 8.9 million to 163,000, and the speed rose from 7.03 to 8.86 Gbit/s (seven rounds, an earlier version).
+
+**What it costs.** 32 KiB for each link, also when it is idle, and one more copy of each packet. The copy is cheaper than the calls.
+
+*In the code:* `TcpReader` in `network/tcp.rs`, and `write_prefixed` in `network/framing.rs`.
+
+## What to remember
+
+- System calls, wake-ups and looks into the routes cost about the same for one packet as for forty.
+- Nobody waits for a group to fill. Groups grow under load, and a single packet leaves at once.
+- A larger group is not always better. Others wait longer, and beyond some size nothing more is gained.
