@@ -11,7 +11,7 @@ use rtnetlink::{
 };
 use tokio::time::timeout;
 use tokio::time::{Duration, sleep};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[derive(Debug)]
 pub enum NetworkError {
@@ -518,8 +518,8 @@ pub async fn setup_veth_peer(veth_idx: u32, ns_ip: &str, subnet: u8) -> Result<(
     let veth_2_addr = std::net::IpAddr::V4(Ipv4Addr::from_str(ns_ip)?);
 
     // retry for a bounded amount of time; a permanent failure should not spin forever
-    const ADDR_ADD_MAX_RETRIES: u32 = 100;
-    const ADDR_ADD_RETRY_DELAY_MS: u64 = 200;
+    const ADDR_ADD_MAX_RETRIES: u32 = 1000;
+    const ADDR_ADD_RETRY_DELAY_MS: u64 = 20;
 
     for attempt in 1..=ADDR_ADD_MAX_RETRIES {
         match AddressHandle::new(handle.clone())
@@ -542,7 +542,8 @@ pub async fn setup_veth_peer(veth_idx: u32, ns_ip: &str, subnet: u8) -> Result<(
                     )));
                 }
 
-                error!(
+                // Expected while the parent has not yet moved the interface into this namespace.
+                debug!(
                     "Failed to add address {} on ifindex {} (attempt {} of {}): {}. Retrying in {} ms...",
                     ns_ip, veth_idx, attempt, ADDR_ADD_MAX_RETRIES, e, ADDR_ADD_RETRY_DELAY_MS
                 );
