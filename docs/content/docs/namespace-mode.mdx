@@ -371,6 +371,7 @@ Runs with more than 1,020 nodes also have `-br1` and so on. If forwarding was of
 | `A namespace program failed` | At least one of [your programs](#run-your-own-program) returned an error. |
 | `Failed to add address` with `No such device` | The node started before its interface arrived. It tries again, so a few of these lines are harmless. |
 | `Timed out waiting for namespace handshake` or `failed to establish carrier` | A node didn't set up its interface in time. The run stops. On a busy machine, raise `handshake_timeout_ms` or `carrier_max_wait_ms`. |
+| `Namespace manager failed: IO error: No such file or directory` | With `auto_add_forward_rules` or `auto_add_nat`, the `ip` or `iptables` command is probably missing. |
 | `No default IPv4 interface for NAT` | `auto_add_nat` needs a default IPv4 route. |
 | `Cannot reserve /proc/sys/net/ipv4/ip_forward` | Another run on this machine uses `auto_enable_ip_forward`. |
 | `Invalid /22 gateway` | `bridge_ip` is the first or last address of its `/22` network. |
@@ -409,6 +410,8 @@ docker logs ns-controller
 docker exec ns-nodes sh -c \
   'nsenter -t "$(pgrep -x nextmini | sed -n 3p)" -n ping -c 3 10.0.0.5'
 ```
+
+The limit of the [neighbor table](#large-runs) can't be changed inside these containers, so stay below about 250 nodes.
 
 Press Ctrl+C in the terminal of the nodes to stop them. Then remove the other two containers and the database.
 
