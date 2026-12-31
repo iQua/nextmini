@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nextmini_messages::Protocol;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::OwnedPermit;
@@ -159,6 +160,10 @@ impl IncomingLinks {
             let msg =
                 ConnectorMessage::InboundTransfer(open, stream, tokio::runtime::Handle::current());
             return handoff(&self.processors, msg).await;
+        }
+        if self.config.protocol == Protocol::WireGuard {
+            // A packet link over QUIC would replace the one that relays cannot read.
+            return Err(io::Error::other("only transfers may use this port"));
         }
         // Even an incompatible dialer should learn our version before the link closes.
         stream

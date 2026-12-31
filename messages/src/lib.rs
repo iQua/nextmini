@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 mod ip_ser;
 
+fn is_zero(port: &u16) -> bool {
+    *port == 0
+}
+
 /// Report a TOML error without printing a source line, which can contain credentials.
 pub fn config_diagnostic(
     source: &str,
@@ -534,6 +538,10 @@ pub enum ControllerToDataplane {
         scheduler_type: SchedulingDiscipline,
         node_spec: NodeSpec,
         quic: Option<QuicCertificates>,
+        /// The port for lossless transfers beside WireGuard links. With 0, nodes do not listen
+        /// for them. Older nodes refuse the extra field.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        transfer_port: u16,
     },
     AddNode {
         remote_node_id: usize,
@@ -671,6 +679,35 @@ mod tests {
                 DataplaneToController::StartUp { node_key: Some(_), reads_refusals, .. }
                     if reads_refusals == reads
             ));
+        }
+    }
+
+    #[test]
+    fn a_startup_reply_without_a_transfer_port_looks_as_before() {
+        use super::*;
+        for transfer_port in [0, 8082] {
+            let startup = ControllerToDataplane::StartUp {
+                node_id: 1,
+                net_mask: Ipv4Addr::new(255, 255, 0, 0),
+                virtual_base_addr: Ipv4Addr::new(10, 0, 0, 0),
+                user_space_base_addr: Ipv4Addr::new(192, 168, 0, 0),
+                external_base_addr: Ipv4Addr::new(172, 16, 8, 3),
+                max_server_port: 0,
+                protocol: Protocol::WireGuard,
+                scheduler_type: SchedulingDiscipline::Fifo,
+                node_spec: NodeSpec {
+                    node_id: 1,
+                    operating_mode: OperatingMode::Normal,
+                    split_tcp: SplitTcp::Off,
+                },
+                quic: None,
+                transfer_port,
+            };
+            let bytes = rmp_serde::to_vec(&startup).unwrap();
+            // The type and ten fields, as before the new one.
+            assert_eq!(bytes[0], 0x9b + u8::from(transfer_port != 0));
+            let decoded: ControllerToDataplane = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(decoded, startup);
         }
     }
 

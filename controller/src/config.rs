@@ -161,6 +161,9 @@ pub struct Config {
     /// Zero disables the listeners on every node.
     pub max_server_port: u16,
 
+    /// UDP port for lossless transfers beside WireGuard links. Zero, the default, turns them off.
+    pub transfer_port: u16,
+
     /// Transport used between nodes.
     pub protocol: Protocol,
 
@@ -256,17 +259,17 @@ pub fn get_config(filename: &str) -> Result<Config> {
         .iter()
         .find(|node| node.split_tcp == SplitTcp::Proxy);
     if let Some(node) = split_node
-        && config.protocol != Protocol::Quic
+        && !matches!(config.protocol, Protocol::Quic | Protocol::WireGuard)
     {
         bail!(
-            "{filename}: nodes: node {} has split_tcp = \"proxy\", which needs protocol = \"quic\"",
+            "{filename}: nodes: node {} has split_tcp = \"proxy\", which needs protocol = \"quic\" or \"wireguard\"",
             node.node_id
         );
     }
     if config.protocol == Protocol::WireGuard {
-        if config.flow_transport == FlowTransport::LosslessUnicast {
+        if config.flow_transport == FlowTransport::LosslessUnicast && config.transfer_port == 0 {
             bail!(
-                "{filename}: flow_transport = \"lossless_unicast\" is not available on WireGuard links yet. Use protocol = \"tcp\" or \"quic\"."
+                "{filename}: flow_transport = \"lossless_unicast\" needs a UDP port of its own beside WireGuard links. Set `transfer_port`."
             );
         }
         // Every node learns the key of every other node.
@@ -279,13 +282,25 @@ pub fn get_config(filename: &str) -> Result<Config> {
         }
     }
     let keep_port = match config.protocol {
-        Protocol::Quic => split_node.is_some(),
+        Protocol::Quic | Protocol::WireGuard => split_node.is_some(),
         Protocol::Tcp | Protocol::Udp => max_node.is_some() || config.uses_proxy(),
-        Protocol::WireGuard => false,
     };
     if !keep_port {
         config.max_server_port = 0;
         info!(filename, "Disabled the unused max_server_port.");
+    }
+    if config.protocol != Protocol::WireGuard && config.transfer_port != 0 {
+        config.transfer_port = 0;
+        info!(
+            filename,
+            "Disabled transfer_port, because transfers use the port of the links."
+        );
+    }
+    if config.transfer_port != 0 && config.transfer_port == config.max_server_port {
+        bail!(
+            "{filename}: transfer_port and max_server_port are both {}. Use two different ports.",
+            config.transfer_port
+        );
     }
     info!(
         filename,
@@ -296,6 +311,15 @@ pub fn get_config(filename: &str) -> Result<Config> {
 }
 
 impl Config {
+    /// Beside WireGuard links, only transfers and split TCP use QUIC.
+    pub fn uses_quic(&self) -> bool {
+        match self.protocol {
+            Protocol::Quic => true,
+            Protocol::WireGuard => self.transfer_port != 0 || self.max_server_port != 0,
+            Protocol::Tcp | Protocol::Udp => false,
+        }
+    }
+
     /// A route through the SOCKS5 proxy starts and ends outside the topology, at the external
     /// client and server.
     fn uses_proxy(&self) -> bool {
@@ -325,6 +349,7 @@ impl Default for Config {
             multicast_pool_base: Ipv4Addr::new(239, 255, 0, 0),
             multicast_pool_mask: Ipv4Addr::new(255, 255, 0, 0),
             max_server_port: 8081,
+            transfer_port: 0,
             protocol: Protocol::Tcp,
             flow_transport: FlowTransport::Tcp,
             routes: Vec::new(),
@@ -419,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn wireguard_needs_a_node_count_of_at_most_512_and_no_transfers() {
+    fn wireguard_needs_a_node_count_of_at_most_512_and_a_port_for_transfers() {
         let wireguard = |settings: &str| {
             let settings = format!("protocol = 'wireguard'\n{settings}");
             load("wireguard", &settings).map_err(|e| e.to_string())
@@ -432,7 +457,11 @@ mod tests {
             ),
             (
                 "flow_transport = 'lossless_unicast'\n[topology]\nn_nodes = 2",
-                "lossless_unicast",
+                "Set `transfer_port`.",
+            ),
+            (
+                "flow_transport = 'lossless_unicast'\ntransfer_port = 0\n[topology]\nn_nodes = 2",
+                "Set `transfer_port`.",
             ),
         ] {
             let error = wireguard(settings).unwrap_err();
@@ -444,6 +473,38 @@ mod tests {
         let ring = "[topology]\ntype = 'ring'\nring_config = { n_nodes = 3 }";
         assert_eq!(wireguard(ring).unwrap().max_server_port, 0);
         load("wireguard", "[topology]\nn_nodes = 513").unwrap();
+    }
+
+    #[test]
+    fn beside_wireguard_links_each_port_opens_only_for_what_needs_it() {
+        let ports = |protocol: &str, settings: &str| {
+            let settings = format!("protocol = '{protocol}'\n{settings}");
+            load("side-ports", &settings)
+                .map(|c| (c.transfer_port, c.max_server_port, c.uses_quic()))
+        };
+        const NODES: &str = "[topology]\nn_nodes = 2\n";
+        const PROXY: &str = "[[nodes]]\nnode_id = 1\nsplit_tcp = 'proxy'";
+        const LOSSLESS: &str = "flow_transport = 'lossless_unicast'\ntransfer_port = 8082\n";
+        for (settings, expected) in [
+            (NODES.into(), (0, 0, false)),
+            (format!("transfer_port = 0\n{NODES}"), (0, 0, false)),
+            (format!("{LOSSLESS}{NODES}"), (8082, 0, true)),
+            (format!("{NODES}{PROXY}"), (0, 8081, true)),
+            (format!("{LOSSLESS}{NODES}{PROXY}"), (8082, 8081, true)),
+            // Nothing else uses the default of max_server_port.
+            (format!("transfer_port = 8081\n{NODES}"), (8081, 0, true)),
+        ] {
+            assert_eq!(ports("wireguard", &settings).unwrap(), expected);
+        }
+        let error = ports(
+            "wireguard",
+            &format!("transfer_port = 8081\n{NODES}{PROXY}"),
+        );
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("transfer_port and max_server_port are both 8081"));
+        for (protocol, quic) in [("tcp", false), ("udp", false), ("quic", true)] {
+            assert_eq!(ports(protocol, LOSSLESS).unwrap(), (0, 0, quic));
+        }
     }
 
     #[test]
@@ -465,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_split_tcp_with_links_other_than_quic() {
+    fn refuses_split_tcp_on_tcp_and_udp_links() {
         for protocol in ["tcp", "udp"] {
             let settings =
                 format!("protocol = '{protocol}'\n[[nodes]]\nnode_id = 7\nsplit_tcp = 'proxy'");

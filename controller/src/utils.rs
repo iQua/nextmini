@@ -37,6 +37,7 @@ pub struct StartupResponseParams {
     pub scheduler_type: SchedulingDiscipline,
     pub node_spec: Option<NodeSpec>,
     pub quic: Option<QuicCertificates>,
+    pub transfer_port: u16,
 }
 
 /// Builds a startup message for the dataplane, which includes basic information about the node.
@@ -52,6 +53,7 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         scheduler_type,
         node_spec,
         quic,
+        transfer_port,
     } = params;
 
     // Set default node specification if None
@@ -73,6 +75,7 @@ pub fn build_startup_response(params: StartupResponseParams) -> ControllerToData
         scheduler_type,
         node_spec,
         quic,
+        transfer_port,
     }
 }
 
@@ -585,6 +588,7 @@ mod tests {
             protocol: Protocol::Tcp,
             scheduler_type: SchedulingDiscipline::Fifo,
             quic: None,
+            transfer_port: 0,
             node_spec: None,
         };
 
@@ -619,6 +623,7 @@ mod tests {
             protocol: Protocol::Tcp,
             scheduler_type: SchedulingDiscipline::Fifo,
             quic: None,
+            transfer_port: 0,
             node_spec: Some(NodeSpec {
                 node_id: 5,
                 operating_mode: OperatingMode::Max,

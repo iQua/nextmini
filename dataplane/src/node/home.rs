@@ -121,6 +121,16 @@ impl Home {
     }
 }
 
+/// Runs a listener that serves no packet links on a thread of its own. Dropping the future ends
+/// the thread, and with it all connections that the listener has accepted.
+pub(super) async fn listen<T: Send + 'static>(
+    listener: impl Future<Output = T> + Send + 'static,
+) -> io::Result<T> {
+    let home = Home::flow()?;
+    let task = home.runtime.spawn(listener);
+    AbortOnDropHandle::new(task).await.map_err(io::Error::other)
+}
+
 pub(super) async fn on_socket<T: Send + 'static, F>(
     homes: Option<&Homes>,
     start: impl FnOnce(Option<Home>) -> F,

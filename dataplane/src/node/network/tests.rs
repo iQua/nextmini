@@ -580,6 +580,27 @@ async fn quic_transfer_openings_free_slots_in_both_directions_without_a_hello() 
     opening_burst(Protocol::Quic).await;
 }
 
+#[tokio::test]
+async fn transfer_openings_beside_wireguard_links_free_slots_in_both_directions() {
+    opening_burst(Protocol::WireGuard).await;
+}
+
+#[tokio::test]
+async fn beside_wireguard_links_the_quic_server_refuses_a_packet_link() {
+    let (mut node, server) = Node::bind(1, Protocol::WireGuard).await;
+    let _server = AbortOnDropHandle::new(tokio::spawn(server));
+    let identity = test_identity(node.signer.as_ref().unwrap(), 7);
+    let client = quic::client(None, Default::default(), Some(&identity)).unwrap();
+    let mut conn = quic::dial(&client, node.addr, 1).await.unwrap();
+    let mut stream = conn.open_bidirectional_stream().await.unwrap();
+    let hello = Bytes::copy_from_slice(&hello::encode(7));
+    stream.send(hello).await.unwrap();
+    // The node sends no hello of its own and closes the connection.
+    let answer = timeout(WAIT, stream.receive()).await.unwrap();
+    assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
+    assert!(node.messages.try_recv().is_err(), "added a link");
+}
+
 struct Node {
     config: LocalConfig,
     processors: ProcessorHandle,
@@ -596,6 +617,7 @@ impl Node {
         let config = LocalConfig {
             node_id,
             protocol: protocol.clone(),
+            transfer_port: 8082,
             num_packet_processors: 2,
             ..Default::default()
         };
@@ -615,8 +637,8 @@ impl Node {
                 let server = UdpServer::new(config.clone(), processors.clone(), reporter());
                 (addr, Box::pin(async move { server.serve(socket).await }))
             }
-            Protocol::WireGuard => unreachable!("its links have no server"),
-            Protocol::Quic => {
+            // Beside WireGuard links, the same server takes transfers only.
+            Protocol::Quic | Protocol::WireGuard => {
                 let ca = test_signer();
                 let endpoint =
                     quic::test_server(&test_identity(&ca, node_id), None, Default::default());
