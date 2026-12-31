@@ -60,7 +60,7 @@ fn raise_receive_buffer(socket: &UdpSocket, minimum: usize) -> io::Result<()> {
             %addr,
             granted,
             requested = minimum,
-            "The host limits the receive buffer. Bursts may be lost and sent again"
+            "The host limits the receive buffer. Bursts may lose packets"
         );
     }
     Ok(())
