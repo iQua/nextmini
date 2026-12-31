@@ -328,7 +328,7 @@ Each node needs a process, threads, sockets and memory. Check the following too.
 - **TUN.** Set `enable_local_interface = false` if no application needs it.
 - **Pauses.** With the defaults, each node adds at least 200 ms. Use `interval_between_spawn = 1` and `child_start_delay_ms = 0`, as above.
 - **Metrics.** Set `metrics_collection_interval = 3600` so that idle nodes wake up less often.
-- **Process and file limits.** Threads count as processes. The script of the ring example sets `ulimit -u 20000` and `ulimit -n 200000` for the nodes, and the account's hard limits must allow them. The controller needs one open file per node. In the ring example, its container may open 200,000. The script changes no kernel settings.
+- **Process and file limits.** Threads count as processes. The script of the ring example sets `ulimit -u 20000` and `ulimit -n 200000` for the nodes, and the account's hard limits must allow them. The controller needs one open file per node. In the ring example, its container may open 200,000.
 - **More than 1,020 nodes.** The nodes are then on several bridges. Set `auto_enable_ip_forward = true`. On a machine with Docker, also set `auto_add_forward_rules = true`.
 - **Routes.** With `[routing]`, the controller stores a path for every pair of nodes. For thousands of nodes, configure only the [routes](/docs/config/controller#custom-routes) that you need.
 - **Address range.** Each block of 1,024 addresses holds 1,020 nodes. 10,000 nodes use `172.16.8.0` to `172.16.47.255`. Set `bridge_ip` if your machine uses these addresses.
@@ -342,7 +342,11 @@ cd ~/nextmini
 ./examples/namespace/run.sh --n-nodes 1000
 ```
 
-For your own network, use the two commands of the [first run](#first-run) with these settings in `nodes.toml`, and write the same number of nodes in both files.
+For your own network, use the two commands of the [first run](#first-run):
+
+- Put these settings in `nodes.toml`, and write the same number of nodes in both files.
+- For thousands of nodes, leave `[routing]` out of `config.toml` and list only the routes that you need.
+- Run `ulimit -n 200000` in both terminals first.
 
 ### Measured startup time and memory
 
@@ -453,7 +457,7 @@ docker exec ns-nodes sh -c \
   'nsenter -t "$(pgrep -x nextmini | sed -n 3p)" -n ping -c 3 10.0.0.5'
 ```
 
-The limit of the [neighbor table](#before-you-start-hundreds-of-nodes) can't be changed inside these containers, so stay below about 250 nodes.
+The limit of the [neighbor table](#before-you-start-hundreds-of-nodes) can't be changed inside these containers. With OrbStack, a ring of 1,100 nodes started without a change. We haven't tried this many with other versions of Docker, where the limit may stop a ring at about 250 nodes.
 
 Press Ctrl+C in the terminal of the nodes to stop them. Then remove the other two containers and the database.
 
