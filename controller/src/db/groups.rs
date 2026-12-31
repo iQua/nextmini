@@ -38,7 +38,14 @@ pub async fn create_group(
     .bind(src_node_id as i32)
     .bind(&group_ip_string)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    .map_err(
+        |error| match error.as_database_error().and_then(|e| e.constraint()) {
+            Some("groups_label_key") => anyhow::anyhow!("a group with this label already exists"),
+            Some("groups_group_ip_key") => anyhow::anyhow!("no multicast address is left"),
+            _ => error.into(),
+        },
+    )?;
 
     tx.commit().await?;
     Ok(group)

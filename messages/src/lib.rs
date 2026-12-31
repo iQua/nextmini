@@ -131,6 +131,26 @@ pub struct TunnelPeer {
     pub user_space_addr: Ipv4Addr,
 }
 
+/// A call from a node about a group. It shows as the Python call that sent it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum GroupCall {
+    Create(String),
+    Join(GroupId),
+    Leave(GroupId),
+    SetRoutes(GroupId),
+}
+
+impl fmt::Display for GroupCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Create(label) => write!(f, "create_group({label:?})"),
+            Self::Join(id) => write!(f, "join_group({id})"),
+            Self::Leave(id) => write!(f, "leave_group({id})"),
+            Self::SetRoutes(id) => write!(f, "set_group_routes({id})"),
+        }
+    }
+}
+
 /// Types of messages used to communicate from the dataplane to the controller.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type")]
@@ -146,6 +166,10 @@ pub enum DataplaneToController {
         /// an optional field must be the last one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node_key: Option<String>,
+        /// The node knows `GroupRefused`. An older one would drop its connection. Only a node
+        /// that also sends its `node_key` may set this, because of the order in the array.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reads_refusals: bool,
     },
     Metrics {
         metrics: Vec<Metric>,
@@ -542,6 +566,11 @@ pub enum ControllerToDataplane {
         group_ip: Ipv4Addr,
         src_node_id: usize,
     },
+    /// The controller did not carry out a group call. Only for nodes with `reads_refusals`.
+    GroupRefused {
+        call: GroupCall,
+        reason: String,
+    },
     InstallGroupDirectory {
         groups: Vec<GroupDirectoryEntry>,
     },
@@ -575,7 +604,7 @@ pub struct RoutingTableEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{ControllerToDataplane, DataplaneToController, Metric, TunnelPeer};
+    use super::{ControllerToDataplane, DataplaneToController, GroupCall, Metric, TunnelPeer};
 
     #[test]
     fn messages_without_keys_keep_their_old_bytes_and_only_new_nodes_accept_a_peer_key() {
@@ -610,6 +639,37 @@ mod tests {
         let bytes = rmp_serde::to_vec(&keyed).unwrap();
         assert_eq!(decode(&bytes).unwrap(), keyed);
         assert!(rmp_serde::from_slice::<Old>(&bytes).is_err());
+    }
+
+    #[test]
+    fn refusals_survive_the_wire_and_an_older_startup_does_not_ask_for_them() {
+        for call in [GroupCall::Create("a".into()), GroupCall::Join(7)] {
+            let reason = "no".into();
+            let refused = ControllerToDataplane::GroupRefused { call, reason };
+            let bytes = rmp_serde::to_vec(&refused).unwrap();
+            let decoded: ControllerToDataplane = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(decoded, refused);
+        }
+        for reads in [false, true] {
+            let startup = DataplaneToController::StartUp {
+                private_network_name: String::new(),
+                private_network_addr: String::new(),
+                public_network_addr: String::new(),
+                node_id: Some(1),
+                tls_key: Vec::new(),
+                invite: None,
+                node_key: Some("key".into()),
+                reads_refusals: reads,
+            };
+            let bytes = rmp_serde::to_vec(&startup).unwrap();
+            // The type and seven fields, as before the new one.
+            assert_eq!(bytes[0], 0x98 + u8::from(reads));
+            assert!(matches!(
+                rmp_serde::from_slice(&bytes).unwrap(),
+                DataplaneToController::StartUp { node_key: Some(_), reads_refusals, .. }
+                    if reads_refusals == reads
+            ));
+        }
     }
 
     #[test]

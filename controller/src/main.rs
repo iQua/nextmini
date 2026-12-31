@@ -32,10 +32,11 @@ use tokio_tungstenite::{accept_async_with_config, tungstenite::Message};
 use tokio_util::either::Either;
 use tracing::{debug, error, info, warn};
 
-use anyhow::Result as AnyResult;
+use anyhow::{Context, Result as AnyResult};
 use controller::tailnet;
 use nextmini_messages::{
-    ControllerToDataplane, DataplaneToController, GroupDirectoryEntry, GroupRouteTree, MAX_WIRE_ID,
+    ControllerToDataplane, DataplaneToController, GroupCall, GroupDirectoryEntry, GroupRouteTree,
+    MAX_WIRE_ID,
 };
 
 use crate::addr::normalize_private_network_name;
@@ -232,6 +233,7 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         tls_key,
         invite,
         node_key,
+        reads_refusals,
     }) = request
     else {
         return refuse(socket, deadline, unreadable.into()).await;
@@ -283,7 +285,15 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
     // Nodes wait for our StartUp before sending reports, so no report is buffered
     // in the registration decoder. Restore the normal limits on the same stream.
     let mut socket = Socket::from_raw_socket(socket.into_inner(), Role::Server, None).await;
-    let result = serve(&mut socket, &context, &mut session, deadline, point).await;
+    let result = serve(
+        &mut socket,
+        &context,
+        &mut session,
+        deadline,
+        point,
+        reads_refusals,
+    )
+    .await;
     context.nodes.leave(session.key).await;
     info!("Connection closed for node {node_id}.");
     result
@@ -295,6 +305,7 @@ async fn serve(
     session: &mut Session,
     mut deadline: Instant,
     point: Point<'_>,
+    reads_refusals: bool,
 ) -> AnyResult<()> {
     let quic = context
         .signer
@@ -319,7 +330,7 @@ async fn serve(
                 };
                 timeout_at(
                     deadline,
-                    handle_report(socket, context, &session.key, message),
+                    handle_report(socket, context, &session.key, reads_refusals, message),
                 )
                 .await??;
             }
@@ -429,12 +440,14 @@ async fn handle_report(
     socket: &mut Socket,
     context: &ConnectionContext,
     key: &nodes::Key,
+    reads_refusals: bool,
     message: DataplaneToController,
 ) -> AnyResult<()> {
     let config = context.config.as_ref();
     let db_pool = context.db_pool.as_ref();
     let nodes = &context.nodes;
     let node_id = key.id;
+    let mut refused = None;
     match message {
         DataplaneToController::StartUp { .. } => {
             anyhow::bail!("Repeated StartUp from node {node_id}")
@@ -469,50 +482,45 @@ async fn handle_report(
             log_update(node_id, "RouteAssigned", &assignments, result);
         }
         DataplaneToController::CreateGroup { label } => {
-            match create_group(
-                db_pool,
-                &label,
-                node_id,
-                config.multicast_pool_base,
-                config.multicast_pool_mask,
-            )
-            .await
-            {
-                Ok(group) => match group.group_ip.parse::<Ipv4Addr>() {
-                    Ok(group_ip) => {
-                        let response = ControllerToDataplane::GroupCreated {
-                            group_id: group.id as usize,
-                            group_ip,
-                            src_node_id: group.src_node_id as usize,
-                        };
+            let (base, mask) = (config.multicast_pool_base, config.multicast_pool_mask);
+            let created = async {
+                let group = create_group(db_pool, &label, node_id, base, mask).await?;
+                let group_ip = group.group_ip.parse::<Ipv4Addr>()?;
+                AnyResult::Ok((group, group_ip))
+            };
+            match created.await {
+                Ok((group, group_ip)) => {
+                    let response = ControllerToDataplane::GroupCreated {
+                        group_id: group.id as usize,
+                        group_ip,
+                        src_node_id: group.src_node_id as usize,
+                    };
 
-                        let sent = socket.send(encode(&response)?).await;
-                        broadcast_group_directory(db_pool, nodes).await?;
-                        sent?;
-                    }
-                    Err(e) => error!(
-                        "Invalid group IP {} stored for group {}: {}",
-                        group.group_ip, group.id, e
-                    ),
-                },
-                Err(e) => error!(
-                    "Failed to create multicast group \"{}\" for node {}: {}",
-                    label, node_id, e
-                ),
+                    let sent = socket.send(encode(&response)?).await;
+                    broadcast_group_directory(db_pool, nodes).await?;
+                    sent?;
+                }
+                Err(error) => refused = Some((GroupCall::Create(label), error)),
             }
         }
         DataplaneToController::JoinGroup { group_id } => {
-            if let Err(e) = add_group_member(db_pool, group_id as i32, node_id).await {
-                error!("Node {} failed to join group {}: {}", node_id, group_id, e);
-            } else {
-                info!("Node {} joined multicast group {}.", node_id, group_id);
+            let joined = async {
+                let group = find_group(db_pool, group_id).await?;
+                add_group_member(db_pool, group.id, node_id).await
+            };
+            match joined.await {
+                Ok(()) => info!("Node {} joined multicast group {}.", node_id, group_id),
+                Err(error) => refused = Some((GroupCall::Join(group_id), error)),
             }
         }
         DataplaneToController::LeaveGroup { group_id } => {
-            if let Err(e) = remove_group_member(db_pool, group_id as i32, node_id).await {
-                error!("Node {} failed to leave group {}: {}", node_id, group_id, e);
-            } else {
-                info!("Node {} left multicast group {}.", node_id, group_id);
+            let left = async {
+                let group = find_group(db_pool, group_id).await?;
+                remove_group_member(db_pool, group.id, node_id).await
+            };
+            match left.await {
+                Ok(()) => info!("Node {} left multicast group {}.", node_id, group_id),
+                Err(error) => refused = Some((GroupCall::Leave(group_id), error)),
             }
         }
         DataplaneToController::SetGroupRoutes { group_id, edges } => {
@@ -521,38 +529,16 @@ async fn handle_report(
                 weight: None,
                 edges,
             }];
-            if let Err(e) = handle_set_group_routes_update(
-                db_pool,
-                &context.events,
-                node_id,
-                group_id,
-                trees,
-                "SetGroupRoutes",
-            )
-            .await
-            {
-                error!(
-                    "SetGroupRoutes: failed to update routes for group {}: {}",
-                    group_id, e
-                );
-            }
+            refused = set_group_routes(db_pool, &context.events, node_id, group_id, trees)
+                .await
+                .err()
+                .map(|error| (GroupCall::SetRoutes(group_id), error));
         }
         DataplaneToController::SetGroupRoutesMulti { group_id, trees } => {
-            if let Err(e) = handle_set_group_routes_update(
-                db_pool,
-                &context.events,
-                node_id,
-                group_id,
-                trees,
-                "SetGroupRoutesMulti",
-            )
-            .await
-            {
-                error!(
-                    "SetGroupRoutesMulti: failed to update routes for group {}: {}",
-                    group_id, e
-                );
-            }
+            refused = set_group_routes(db_pool, &context.events, node_id, group_id, trees)
+                .await
+                .err()
+                .map(|error| (GroupCall::SetRoutes(group_id), error));
         }
 
         DataplaneToController::ProbeLinkResult {
@@ -579,7 +565,36 @@ async fn handle_report(
             }
         }
     }
+    if let Some((call, error)) = refused {
+        // The node need not see the errors of the database.
+        let reason = if error.is::<sqlx::Error>() {
+            error!(node_id, %call, %error, "Failed to carry out a group call");
+            "the controller cannot store it, see the controller log".into()
+        } else {
+            warn!(node_id, %call, %error, "Refused a group call");
+            error.to_string()
+        };
+        if reads_refusals {
+            // On the same path as GroupCreated, so the answers keep the order of the calls.
+            let refusal = ControllerToDataplane::GroupRefused { call, reason };
+            socket.send(encode(&refusal)?).await?;
+        }
+    }
     Ok(())
+}
+
+async fn find_group(db_pool: &Pool<Postgres>, group_id: usize) -> AnyResult<Group> {
+    let query = "SELECT id, src_node_id, group_ip FROM groups WHERE id = $1";
+    let group = match i32::try_from(group_id) {
+        Ok(id) => {
+            sqlx::query_as(query)
+                .bind(id)
+                .fetch_optional(db_pool)
+                .await?
+        }
+        Err(_) => None,
+    };
+    group.with_context(|| format!("group {group_id} does not exist"))
 }
 
 async fn broadcast_group_directory(db_pool: &Pool<Postgres>, nodes: &Nodes) -> AnyResult<()> {
@@ -610,44 +625,20 @@ fn group_directory_entries(groups: &[Group]) -> Vec<GroupDirectoryEntry> {
     entries
 }
 
-async fn handle_set_group_routes_update(
+async fn set_group_routes(
     db_pool: &Pool<Postgres>,
     events: &mpsc::Sender<DbEvent>,
     requester_node_id: usize,
     group_id: usize,
     trees: Vec<GroupRouteTree>,
-    label: &str,
 ) -> AnyResult<()> {
-    let group = sqlx::query_as::<_, crate::models::Group>(
-        "SELECT id, src_node_id, group_ip FROM groups WHERE id = $1",
-    )
-    .bind(group_id as i32)
-    .fetch_optional(db_pool)
-    .await?;
-
-    let Some(group) = group else {
-        warn!("{}: unknown group id {}; ignoring.", label, group_id);
-        return Ok(());
-    };
-
-    if group.src_node_id as usize != requester_node_id {
-        warn!(
-            "{}: node {} attempted to set routes for group {} owned by node {}. Ignoring.",
-            label, requester_node_id, group_id, group.src_node_id
-        );
-        return Ok(());
-    }
-
-    let trees = match canonicalize_group_route_trees(group_id, &trees) {
-        Ok(trees) => trees,
-        Err(e) => {
-            warn!(
-                "{}: invalid trees payload for group {}: {}",
-                label, group_id, e
-            );
-            return Ok(());
-        }
-    };
+    let group = find_group(db_pool, group_id).await?;
+    let source = group.src_node_id;
+    anyhow::ensure!(
+        source as usize == requester_node_id,
+        "only node {source}, the source of group {group_id}, can set its routes"
+    );
+    let trees = canonicalize_group_route_trees(group_id, &trees).map_err(anyhow::Error::msg)?;
 
     let previous_trees = load_group_route_trees_for_group(db_pool, group.id).await?;
     replace_group_route_trees(db_pool, group.id, group.src_node_id, &trees).await?;
@@ -666,8 +657,7 @@ async fn handle_set_group_routes_update(
 
     let total_edges = trees.iter().map(|tree| tree.edges.len()).sum::<usize>();
     info!(
-        "{}: stored {} tree(s) ({} total edges) for group {} (src {}).",
-        label,
+        "Stored {} tree(s) ({} total edges) for group {} (src {}).",
         trees.len(),
         total_edges,
         group_id,
@@ -1075,6 +1065,7 @@ mod tests {
                 tls_key: key.public_key_raw().to_vec(),
                 invite: invite.clone(),
                 node_key: None,
+                reads_refusals: false,
             };
             if let Some(secret) = invite {
                 assert!(!format!("{request:?}").contains(&secret.0));
@@ -1119,6 +1110,7 @@ mod tests {
             tls_key: key,
             invite: None,
             node_key,
+            reads_refusals: false,
         };
         let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
         node.send(request).await.unwrap();

@@ -359,6 +359,16 @@ impl ControllerToDataplaneReceiver {
                 }
             }
 
+            ControllerToDataplane::GroupRefused { call, reason } => {
+                warn!(node_id = self.config.node_id, %call, reason, "The controller refused a group call");
+                #[cfg(feature = "python-extension")]
+                if let Some(py_if) = self.python_handle() {
+                    py_if
+                        .publish_event(PythonEvent::GroupRefused { call, reason })
+                        .await;
+                }
+            }
+
             ControllerToDataplane::InstallGroupDirectory { groups } => {
                 if self.directory.as_ref() != Some(&groups) {
                     self.processors.update_group_directory(groups.clone()).await;
@@ -774,6 +784,7 @@ fn controller_msg_name(msg: &ControllerToDataplane) -> &'static str {
         ControllerToDataplane::AddFlows { .. } => "AddFlows",
         ControllerToDataplane::TopologyReady => "TopologyReady",
         ControllerToDataplane::GroupCreated { .. } => "GroupCreated",
+        ControllerToDataplane::GroupRefused { .. } => "GroupRefused",
         ControllerToDataplane::InstallGroupDirectory { .. } => "InstallGroupDirectory",
         ControllerToDataplane::InstallGroupRoutes { .. } => "InstallGroupRoutes",
         ControllerToDataplane::ProbeLink { .. } => "ProbeLink",
@@ -837,6 +848,30 @@ mod tests {
         };
         let processors = ProcessorHandle::new(config.clone());
         test_receiver(config, processors)
+    }
+
+    #[tokio::test]
+    async fn a_node_without_python_logs_the_refusal_of_a_group_call() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let mut receiver = state();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let call = nextmini_messages::GroupCall::Join(5);
+        let reason = "group 5 does not exist".into();
+        receiver
+            .process_control_msg(ControllerToDataplane::GroupRefused { call, reason })
+            .await;
+        drop(guard);
+        let log = std::io::read_to_string(reader).unwrap();
+        assert!(
+            log.contains("WARN") && log.contains("join_group(5)"),
+            "{log}"
+        );
+        assert!(log.contains("group 5 does not exist"), "{log}");
     }
 
     #[tokio::test]

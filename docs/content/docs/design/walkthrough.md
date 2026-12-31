@@ -44,7 +44,7 @@ resolver = "3"
 rg -n -A 60 'pub enum DataplaneToController' messages/src/lib.rs
 ```
 
-The first message from a node is `StartUp`. It names the node, gives its addresses and carries its public TLS key, the proof made from its invite if the controller requires one, and its public `node_key`. The node makes the `node_key` pair in memory at every start and repeats the public key when it reconnects. No link protocol uses these keys yet, so the node discards the secret at once.
+The first message from a node is `StartUp`. It names the node, gives its addresses and carries its public TLS key, the proof made from its invite if the controller requires one, and its public `node_key`. The node makes the `node_key` pair in memory at every start and repeats the public key when it reconnects. No link protocol uses these keys yet, so the node discards the secret at once. `reads_refusals` tells the controller that the node knows `GroupRefused`. An older node would drop its connection at an unknown message.
 
 ```rust
 StartUp {
@@ -55,6 +55,7 @@ StartUp {
     tls_key: Vec<u8>,
     invite: Option<InviteProof>,
     node_key: Option<String>,
+    reads_refusals: bool,
 },
 ```
 
@@ -108,6 +109,7 @@ rg -n -A 65 'pub enum ControllerToDataplane' messages/src/lib.rs
 | `InstallRoutes`, `SetLinkRate`, `AddFlows` | The routing table, link rates and flows for this node. |
 | `TopologyReady` | Every expected node has reported ready. |
 | `GroupCreated`, `InstallGroupDirectory`, `InstallGroupRoutes` | The reply to a new group, the addresses of all groups and the trees of one group. |
+| `GroupRefused` | The refused group call and the reason. |
 | `ProbeLink` | A request to send probe traffic to a neighbor. |
 
 Each entry of a routing table has one or more next hops.
@@ -534,7 +536,7 @@ fn create_group(&self, py: Python<'_>, label: String) -> PyResult<()> {
 rg -n -A 12 'fn (create_group|join_group|leave_group|set_group_routes|set_group_routes_multi|group_is_ready|wait_for_\w+)\b' python-api/src/lib.rs
 ```
 
-`leave_group` also publishes a local `LocalMemberLeft` event so that the program need not wait for the controller. `group_is_ready`, `wait_for_local_membership`, `wait_for_group_routes` and `wait_for_topology_ready` all call `wait_for_event_matching`, which looks in the event stash before it waits.
+`leave_group` also publishes a local `LocalMemberLeft` event so that the program need not wait for the controller. `group_is_ready`, `wait_for_local_membership`, `wait_for_group_routes` and `wait_for_topology_ready` all call `wait_for_event_matching`, which looks in the event stash before it waits and raises if the controller refused the call.
 
 The buffer types are in `python-api/src/buffer.rs`.
 

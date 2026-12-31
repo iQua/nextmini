@@ -22,7 +22,7 @@ The controller maps each group to two logical artifacts:
 - `group_id`: numeric identifier of the group.
 - `group_ip`: virtual destination IP used by applications.
 
-The node that creates the group becomes its source and the only node that can set its routes. Each group also has a label, which must be unique in the database. Creating a second group with the same label fails with an error in the controller log, and the requesting node gets no reply.
+The node that creates the group becomes its source and the only node that can set its routes. Each group also has a label, which must be unique in the database. The controller refuses a second group with the same label and tells the requesting node why with `GroupRefused`.
 
 Group identity is synchronized as directory state across nodes, while actual forwarding state is stored as per-node routes derived from `(src_node_id, group_id)` combinations. That split is what allows membership and topology updates to be localized without changing every node’s policy at once.
 

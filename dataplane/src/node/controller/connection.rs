@@ -213,6 +213,7 @@ async fn attempt(config: &LocalConfig, keys: &PublicKeys) -> Result<(Socket, Mes
         tls_key: keys.tls.clone(),
         invite: config.invite.as_ref().map(|invite| invite.proof.clone()),
         node_key: Some(keys.node.clone()),
+        reads_refusals: true,
     };
     let bytes = rmp_serde::to_vec(&startup).map_err(|e| e.to_string())?;
     let reply = timeout(FRAME_TIMEOUT, async {

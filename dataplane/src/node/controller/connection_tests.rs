@@ -37,6 +37,7 @@ async fn accept_keyed(listener: &TcpListener) -> (Socket, String) {
         let Up::StartUp {
             node_id: Some(1),
             node_key: Some(key),
+            reads_refusals: true,
             ..
         } = receive(&mut socket).await
         else {

@@ -35,7 +35,7 @@ That boundary is channel based, so `channel_backpressure` controls whether full 
 
 ## How control operations flow
 
-Group and multicast calls (`create_group`, `join_group`, `leave_group`, `set_group_routes`) are RPC messages sent through `controller.send`. The controller responds over websocket with events such as `GroupCreated`, `GroupRoutesInstalled`, `LocalMemberJoined`, and `TopologyReady`.
+Group and multicast calls (`create_group`, `join_group`, `leave_group`, `set_group_routes`) are RPC messages sent through `controller.send`. The controller responds over websocket with events such as `GroupCreated`, `GroupRefused`, `GroupRoutesInstalled`, `LocalMemberJoined`, and `TopologyReady`.
 
 `PythonInterfaceHandle` receives those events, but `Dataplane::wait_for_event_matching` does more than just block on the next event. It first checks an in-memory `event_stash` for an already-arrived event and, if none matches, polls the socket-facing stream and stashes unmatched events. This is what makes timeout-aware waiting methods stable under bursts.
 
