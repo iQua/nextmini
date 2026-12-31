@@ -3,79 +3,81 @@ title: "Many nodes on one machine"
 description: "Generates and runs a large Docker Compose topology (default 100 dataplane nodes) for scale testing on a single machine."
 ---
 
-`examples/multi-nodes` is a single-host scale test. It does not use Docker Swarm manager/worker roles. Instead, `generate_compose.py` rewrites `docker-compose.yml` with a long chain of dataplane services (`node1` through `nodeN`).
+This example starts 100 nodes on one machine, each in its own container, and links all of them with each other.
 
-The default generator value is `NUM_NODES = 100`.
+## What you need
 
-## Prerequisites
+The [steps before you start](/docs/examples#before-you-start) and Python 3. TIME
 
-- One Linux machine with enough CPU, RAM, and file descriptors for many containers.
-- Docker and Docker Compose.
-- Python 3 for `generate_compose.py`.
+## Run it
 
-## Deployment order
+1. In terminal 1, check that the generator and the controller use the same number of nodes, 100.
 
-### 1. Set desired node count and generate compose file
+   ```bash
+   cd ~/nextmini/examples/multi-nodes
+   grep "^NUM_NODES" generate_compose.py
+   grep "n_nodes" controller-config.toml
+   ```
 
-From the example directory:
+2. Write `docker-compose.yml` and count its nodes. The count is `100`.
 
-```bash
-cd /path/to/nextmini/examples/multi-nodes
-grep '^NUM_NODES' generate_compose.py
+   ```bash
+   python3 generate_compose.py
+   grep -cE "^    node[0-9]+:" docker-compose.yml
+   ```
+
+3. Build the images.
+
+   ```bash
+   docker compose build
+   ```
+
+4. Start everything in the background. The nodes start one after the other.
+
+   ```bash
+   docker compose up -d
+   ```
+
+5. Follow the controller.
+
+   ```bash
+   docker compose logs -f controller
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`. Then every node is linked. Press `Ctrl+C` in terminal 1 to leave the log. The containers keep running.
+
+6. Ping the last node from the first one.
+
+   ```bash
+   docker compose exec node1 ping -c 3 10.0.0.100
+   ```
+
+7. Count the running nodes and look at the log of the last one.
+
+   ```bash
+   docker compose ps --services | grep -c "^node"
+   docker compose logs --tail 5 node100
+   ```
+
+## Check the result
+
+The ping has 0% packet loss, and 100 nodes are running:
+
+```text
+3 packets transmitted, 3 received, 0% packet loss, time 2045ms
 ```
 
-Before changing the node count, save any results and run `docker compose down --volumes` with the old Compose file. This removes the old services and disposable database so the controller can generate new routes.
+## Repeat it or change it
 
-Set `NUM_NODES` in `generate_compose.py` and `full_mesh_config.n_nodes` in `controller-config.toml` to the same value. Regenerate `docker-compose.yml`.
+Clean up before you change the number, because the old file is needed to remove the old containers. Then set the new number in two places, `NUM_NODES` in `generate_compose.py` and `n_nodes` in `controller-config.toml`, and begin again with step 1. The addresses are in one `/24` network, so stay below 250 nodes. To restore the files, run `git checkout -- .` in this folder.
 
-```bash
-python3 generate_compose.py
-```
+## Clean up
 
-Verify how many node services were generated:
-
-```bash
-grep -cE '^    node[0-9]+:' docker-compose.yml
-```
-
-### 2. Build and launch
-
-```bash
-docker compose build
-docker compose up -d
-```
-
-The generated file starts `postgres`, then `controller`, then dataplane nodes in sequence (`node2` depends on `node1`, `node3` depends on `node2`, and so on).
-
-## Verify
-
-Check service status:
-
-```bash
-docker compose ps
-```
-
-Check controller and a dataplane node log:
-
-```bash
-docker compose logs --tail 100 controller
-docker compose logs --tail 50 node1
-```
-
-For high node counts, also inspect a late node (example shown for 100):
-
-```bash
-docker compose logs --tail 50 node100
-```
-
-When the controller log says `Broadcasting topology-ready signal`, every node is connected. Reach the last node from the first one:
-
-```bash
-docker compose exec node1 ping -c 3 10.0.0.100
-```
-
-## Tear down
+In terminal 1, remove the containers, the network and the database:
 
 ```bash
 docker compose down --volumes
+docker compose ps --all
 ```
+
+The last command prints only the header line.

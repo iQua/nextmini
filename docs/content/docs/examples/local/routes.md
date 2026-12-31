@@ -3,45 +3,129 @@ title: "Network topology and routes"
 description: "Shows how to encode topology and route definitions in controller configuration."
 ---
 
+Four nodes run first as a full mesh, where you measure a transfer, and then as a ring, where you read the routes that the controller computed.
 
-The example in `examples/routes` shows how the network topology and routes can be defined in the controller's configuration file.
+## What you need
 
-To build and run this example, from the repository root:
+The [steps before you start](/docs/examples#before-you-start) and nothing else. TIME
 
-```bash
-cd examples/routes
-docker compose build; docker compose up
+## Run the full mesh
+
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/routes
+   docker compose build
+   ```
+
+2. Start the network and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`.
+
+3. In terminal 2, start an `iperf3` server on node 4.
+
+   ```bash
+   cd ~/nextmini/examples/routes
+   docker compose exec node4 iperf3 -s
+   ```
+
+   Wait until it prints `Server listening on 5201`.
+
+4. In terminal 3, send data from node 1 to node 4 for ten seconds.
+
+   ```bash
+   cd ~/nextmini/examples/routes
+   docker compose exec node1 iperf3 -c 10.0.0.4
+   ```
+
+   It prints one line per second and ends with `iperf Done.` The rate depends on your machine.
+
+5. Press `Ctrl+C` in terminal 2 to stop the server.
+6. Press `Ctrl+C` in terminal 1 to stop the network.
+
+## Run the ring
+
+1. In terminal 1, remove the first network and its database. A controller that finds old routes in its database keeps them.
+
+   ```bash
+   docker compose down --volumes
+   ```
+
+2. Replace the configuration with the one for a ring.
+
+   ```bash
+   cp ring-controller-config.toml controller-config.toml
+   cat controller-config.toml
+   ```
+
+3. Start the network in the background.
+
+   ```bash
+   docker compose up -d
+   ```
+
+4. Follow the controller.
+
+   ```bash
+   docker compose logs -f controller
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`. Press `Ctrl+C` in terminal 1 to leave the log.
+
+5. Read the routes.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT * FROM routes ORDER BY src_node_id, dst_node_id;"
+   ```
+
+## Check the result
+
+The ring has 12 routes, one for each pair of nodes in each direction. Neighbours have one hop. Opposite nodes have two:
+
+```text
+ route_id | src_node_id | dst_node_id |      edges
+----------+-------------+-------------+------------------
+        1 |           1 |           2 | [[1, 2]]
+        2 |           1 |           3 | [[1, 2], [2, 3]]
+        3 |           1 |           4 | [[1, 4]]
+        4 |           2 |           1 | [[2, 1]]
+        5 |           2 |           3 | [[2, 3]]
+        6 |           2 |           4 | [[2, 3], [3, 4]]
+        7 |           3 |           1 | [[3, 2], [2, 1]]
+        8 |           3 |           2 | [[3, 2]]
+        9 |           3 |           4 | [[3, 4]]
+       10 |           4 |           1 | [[4, 1]]
+       11 |           4 |           2 | [[4, 1], [1, 2]]
+       12 |           4 |           3 | [[4, 3]]
+(12 rows)
 ```
 
-Leave it running. In a second terminal in the same directory, run an `iperf3` server in `node4`:
+Two paths between opposite nodes are equally short, and the controller picks one. Your two-hop routes can therefore go the other way round.
 
-```bash
-docker compose exec node4 /bin/bash
-```
+## Repeat it or change it
 
-```bash
-node4:/var/nextmini# iperf3 -s
-```
+Before each change, clean up as below, so that the controller reads the new file. Then edit `controller-config.toml` with the settings in the next two sections, and start again with step 2 of the full mesh.
 
-In a third terminal, run the `iperf3` client in `node1` to connect to `node4`, with its Nextmini IP address `10.0.0.4`:
+## Clean up
 
-```bash
-docker compose exec node1 /bin/bash
-```
-
-```bash
-node1:/var/nextmini# iperf3 -c 10.0.0.4
-```
-
-Before changing the topology or routes, save any results you need. Remove the project and its disposable database so the next launch uses the new routes. Restarting just the controller keeps the old routes.
+In terminal 1, remove the containers, the network and the database, and restore the configuration:
 
 ```bash
 docker compose down --volumes
+docker compose ps --all
+git checkout -- controller-config.toml
+git status --short .
 ```
 
-### Defining the network topology
+`ps` prints only the header line, and `git status` prints nothing.
 
-The network topology is defined in the `[topology]` section of the configuration file. Four preset topologies are supported: `full_mesh`, `ring`, `fat_tree`, and `torus`, each with its own configuration parameters:
+## Define the topology
+
+The `[topology]` section of `controller-config.toml` says which nodes are linked. Use one of four presets, `full_mesh`, `ring`, `fat_tree` or `torus`, with its own parameters:
 
 ```toml
 [topology]
@@ -74,86 +158,29 @@ You can also list the edges yourself. The controller then counts distinct node I
 edges = [[1, 2], [2, 4], [1, 3], [3, 4]]
 ```
 
-Nextmini's controller uses the network topology to determine which neighboring nodes a new node should connect with when it joins. The dataplane only sets up links (TCP, UDP, WireGuard or QUIC) between neighboring nodes in the network topology.
+When a node joins, the controller tells it its neighbours. Nodes set up links (TCP, UDP, WireGuard or QUIC) only with these.
 
-### Defining the routing protocol or custom routes
+## Define the routes
 
-So far, the shortest path routing protocol is supported by Nextmini's controller to compute the routes between any source-destination pair:
+The controller can compute the shortest path between every pair of nodes:
 
 ```toml
 [routing]
 protocol = "shortest_path"
 ```
 
-If the routing protocol is not defined, one can choose to define all the routes using the configuration file instead. There are two different alternatives to define custom routes between a source node and a destination node using the controller's configuration file (typically named `controller-config.toml`). If the route is a simple path with a sequence of nodes, it can be defined as follows:
+Without a routing protocol, define the routes yourself. A path is a list of nodes:
 
 ```toml
 [[routes]]
 route = [1, 2, 3, 4]
 ```
 
-Alternatively, if the route is a Directed Acyclic Graph (that may involve multiple paths), it can be defined as:
+A route over several paths is a list of edges without cycles (a directed acyclic graph):
 
 ```toml
 [[routes]]
 route = [[1, 2], [2, 4], [1, 3], [3, 4]]
 ```
 
-Nextmini's controller will read these routes, and automatically compute the node IDs for the source and destination.
-
-### Defining a ring with the shortest path protocol
-
-After taking down the previous run, replace the contents of `examples/routes/controller-config.toml` with the following configuration. The same settings are in `examples/routes/ring-controller-config.toml`.
-
-```toml
-protocol = "tcp"
-
-[topology]
-type = "ring"
-ring_config = { n_nodes = 4 }
-
-[routing]
-protocol = "shortest_path"
-```
-
-From `examples/routes`, start the four nodes with a fresh database and wait for the controller to finish loading routes.
-
-```bash
-docker compose up -d
-docker compose logs -f controller
-```
-
-When the controller reports that it is listening, press `Ctrl+C` to leave the log viewer. The ring has 12 routes between distinct nodes. Opposite nodes have two paths of equal length, and the controller can choose either one each time it fills an empty database. Your two-hop routes can therefore differ from the ones below.
-
-Query the routes from the same directory.
-
-```bash
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT * FROM routes ORDER BY src_node_id, dst_node_id;"
-```
-
-Example output you can see in the terminal:
-
-```shell
- route_id | src_node_id | dst_node_id |      edges
-----------+-------------+-------------+------------------
-        1 |           1 |           2 | [[1, 2]]
-        2 |           1 |           3 | [[1, 2], [2, 3]]
-        3 |           1 |           4 | [[1, 4]]
-        4 |           2 |           1 | [[2, 1]]
-        5 |           2 |           3 | [[2, 3]]
-        6 |           2 |           4 | [[2, 3], [3, 4]]
-        7 |           3 |           1 | [[3, 2], [2, 1]]
-        8 |           3 |           2 | [[3, 2]]
-        9 |           3 |           4 | [[3, 4]]
-       10 |           4 |           1 | [[4, 1]]
-       11 |           4 |           2 | [[4, 1], [1, 2]]
-       12 |           4 |           3 | [[4, 3]]
-(12 rows)
-```
-
-When finished, remove the project and restore the configuration.
-
-```bash
-docker compose down --volumes
-git checkout controller-config.toml
-```
+The controller finds the source and the destination of each route by itself.

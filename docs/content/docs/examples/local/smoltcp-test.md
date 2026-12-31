@@ -3,47 +3,80 @@ title: "User-space TCP scheduling"
 description: "Exercise weighted flows and link-rate limits in a three-node local Docker topology."
 ---
 
-This scenario runs three dataplane nodes and uses controller-defined TCP flows to test scheduling behavior. The example keeps its original directory name. `examples/smoltcp-test/controller-config.toml` sets `scheduler_type = "wrr"`, applies a link rate from node 1 to node 2, and defines two long flows from node 1 to node 2 with weights `1` and `2`.
+Two flows of 10 GB each share one link from node 1 to node 2. The link is limited to 100 MB/s (800 Mbps), and the flows have the weights 1 and 2. The example shows that the scheduler divides the link by these weights. Its folder keeps the name `smoltcp-test`.
 
-To repeat the experiment, save any results and run `docker compose down --volumes` from the example directory first. The next launch gets a fresh database. A controller restart keeps registered nodes and completed flows.
+## What you need
 
-From the repository root:
+The [steps before you start](/docs/examples#before-you-start) and nothing else. TIME
 
-```bash
-cd examples/smoltcp-test
-docker compose build
-docker compose up
+## Run it
+
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/smoltcp-test
+   docker compose build
+   ```
+
+2. Start the network and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`. The controller then starts both flows.
+
+3. In terminal 2, look at the settings: the scheduler is `wrr` (weighted round robin), the link has `rate = 100_000_000` and the flows have `flow_weight = 1` and `flow_weight = 2`. Lines with `#` are not active.
+
+   ```bash
+   cd ~/nextmini/examples/smoltcp-test
+   grep -nE "scheduler_type|flow_weight|rate =|bucket_size" controller-config.toml
+   ```
+
+4. Check that all three nodes registered. The count is `3`.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
+   ```
+
+5. Ping node 2 from node 1 while the flows are running.
+
+   ```bash
+   docker compose exec node1 ping -c 3 10.0.0.2
+   ```
+
+6. The nodes write the bytes of each flow into the database every five seconds. Give them half a minute, then compare the average rates.
+
+   ```bash
+   sleep 30
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT encode(flow_id, 'hex') AS flow, round(avg(bytes) * 8 / 5 / 1000000) AS mbps FROM metrics WHERE local_node_id = 1 GROUP BY flow_id ORDER BY mbps;"
+   ```
+
+## Check the result
+
+```text
+               flow               | mbps
+----------------------------------+------
+ 0a0000010a0000020000000000000000 |    0
+ c0a80001c0a80002b1e022b800000000 |  232
+ c0a80001c0a80002b1e122b800000000 |  508
+(3 rows)
 ```
 
-In another terminal, from the same directory, check that all services are healthy and all dataplane nodes are registered:
+The first row is the ping. The last row is about twice the row before it, and together they stay just below 800 Mbps. The flows end after a few minutes, so measure before that.
 
-```bash
-docker compose ps
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
-```
+## Repeat it or change it
 
-The expected node count is `3`.
+Clean up first, because the controller doesn't repeat finished flows. The weights, the length and the link rate are in `controller-config.toml`. If you raise `rate`, raise `bucket_size` too: a bucket smaller than a few milliseconds of the rate keeps the link below it. `git checkout -- controller-config.toml` restores the file.
 
-Each flow sends 10 GB, so the run takes a few minutes. The nodes report the bytes of each flow every five seconds. After half a minute, compare the two flows. The one with weight `2` should get about twice the rate of the other, and together they should stay just below the link rate of 800 Mbps.
+## Clean up
 
-```bash
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT encode(flow_id, 'hex') AS flow, round(avg(bytes) * 8 / 5 / 1000000) AS mbps FROM metrics WHERE local_node_id = 1 GROUP BY flow_id;"
-```
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network and the database:
 
-To confirm the test inputs before or after a run:
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   ```
 
-```bash
-grep -nE "scheduler_type|flow_weight|rate =|bucket_size" controller-config.toml
-```
-
-You can also confirm basic reachability between the two flow endpoints:
-
-```bash
-docker compose exec node1 ping -c 3 10.0.0.2
-```
-
-Stop the containers when done:
-
-```bash
-docker compose down --volumes
-```
+   The last command prints only the header line.

@@ -3,123 +3,112 @@ title: "HTTP throughput with curl"
 description: "Runs an HTTP download from a client to a server through a multi-hop Nextmini dataplane."
 ---
 
-This example shows how to send real traffic across a path of Nextmini dataplane nodes using a familiar `curl` transfer.
+`curl` downloads a file of 50 GB over a path of five nodes. The first node is a SOCKS5 proxy for the client. The route is `[1, 2, 3, 4, 5, 6, 7]`: 1 is the client, 2 to 6 are the nodes and 7 is the server.
 
-The container layout is intentionally simple: one external client, one external server, and five internal dataplane nodes in the checked-in files. The client sends requests through a SOCKS5 proxy on the first dataplane node (`172.16.8.5:8081`) and the server responds from `/large_test.dat` on port `8080`.
+## What you need
 
-The route is explicitly defined so the path is deterministic. In this default setup, the configured path is:
+The [steps before you start](/docs/examples#before-you-start). TCP port 8080 must be free too. The file is sparse and is not saved, so it takes no disk space. TIME
 
-`1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7`
+## Run it
 
-where `1` is the external client, `2..6` are the dataplane nodes, and `7` is the external server.
+1. In terminal 1, check the route and build the images.
 
-## Run this example
+   ```bash
+   cd ~/nextmini/examples/curl
+   grep "^route = " controller-config.toml
+   docker compose build
+   ```
 
-From the repository root, open a shell in `examples/curl`:
+2. Start everything and leave it running.
 
-```bash
-cd examples/curl
-```
+   ```bash
+   docker compose up
+   ```
 
-Build and launch everything in one terminal:
+   Wait until the log shows `--- End Metrics ---`. The client waits 30 seconds before the download, so that all nodes are linked.
 
-```bash
-docker compose build
-docker compose up
-```
+3. In terminal 2, print the client's result.
 
-`docker compose build` must run before the first launch so the local `nextmini_datapath`, `nextmini_external_client`, and `nextmini_external_server` images are current.
+   ```bash
+   cd ~/nextmini/examples/curl
+   docker compose logs external_client
+   ```
 
-When startup is complete, `external_client` prints metrics from its `curl` run after a short warm-up.
+4. Look at the server and at the first node.
 
-If Docker reports a subnet overlap, stop a previous run of this example with `docker compose down --volumes`. If another project owns the subnet, leave it running. Choose a different unused private range for the Compose network and the matching addresses in this example's configuration, generation script and client.
+   ```bash
+   docker compose logs external_server
+   docker compose logs --tail 20 node2
+   ```
 
-## What happens under the hood
-
-The runtime behavior is driven by two generated files plus one static configuration:
-
-- `docker-compose.yml`: defines the client, server, controller, Postgres, and each dataplane node service.
-- `controller-config.toml`: supplies the explicit route as `route = [1, 2, 3, ...]`.
-- `src/client.sh`: waits 30 seconds, then runs:
-  - a SOCKS5 proxied `curl` call,
-  - performance output via `-w`,
-  - an optional throughput conversion to Gbps.
-
-The checked-in composition has one client, one server, and five dataplane nodes. Running `nodes.py` without `--nodes` generates three. Every run follows this fixed startup shape:
-
-1. Controller starts and opens the WebSocket endpoint.
-2. Each dataplane node boots after its predecessor to avoid connection churn.
-3. The client starts after the chain is available.
-4. The server exposes a large file locally and stays serving it.
-
-## Change the path length (recommended)
-
-The controller keeps the previous route across restarts. Before regenerating the Compose file, save any results you need and remove the old project and its disposable database from `examples/curl`.
-
-```bash
-docker compose down --volumes
-```
-
-Generate a six-node path.
-
-```bash
-python3 nodes.py --nodes 6
-```
-
-You can also use the short form:
-
-```bash
-python3 nodes.py -n 6
-```
-
-This command updates three files in place:
-
-- `docker-compose.yml`: adds nodes `node2` to `node7` for `--nodes 6` (node2 starts at `172.16.8.5`, node7 becomes `172.16.8.10`, server moves to `172.16.8.11`).
-- `controller-config.toml`: updates `full_mesh_config.n_nodes` and the `route` line so the route becomes `1, 2, 3, 4, 5, 6, 7, 8`.
-- `src/client.sh`: updates the target server URL to match the new external server IP.
-
-Rebuild and relaunch after changing the topology:
-
-```bash
-docker compose build
-docker compose up
-```
-
-The minimum supported value is `--nodes 1`. The helper uses fixed IPv4 space (`172.16.8.0/24`), so very large values will collide with subnet limits.
-
-## Reproducible checks
-
-You can verify the active command path before starting:
-
-```bash
-grep '^route = ' controller-config.toml
-```
-
-You can inspect logs by service:
-
-```bash
-docker compose logs -f external_client
-docker compose logs -f node2
-docker compose logs -f external_server
-```
-
-You should see a successful download at least once in the client log, with an HTTP status and timing lines like:
+## Check the result
 
 ```text
 --- Performance Metrics (Full Download) ---
 HTTP Code: 200
-Total Time: <seconds>s
-Download Speed: <bytes per second> bytes/sec
-Content Length Downloaded: <bytes>
+Total Time: 17.409427s
+Download Speed: 3083799582 bytes/sec
+Content Length Downloaded: 53687091200 bytes
 --- End Metrics ---
 ```
 
-## Tear down
+The status code is 200 and the length is exactly 53687091200 bytes. The server's log has `"GET /large_test.dat HTTP/1.1" 200`. Time and speed depend on your machine. The client also prints the speed in Gbps.
 
-When you are done, stop the example:
+## Repeat it or change it
 
-```bash
-docker compose down --volumes
-```
+The generator writes the files for another number of nodes. First remove the old containers and database. Otherwise the controller keeps the old route.
 
-`Ctrl+C` stops a foreground run but leaves the containers and database in place. The generated files survive `docker compose down --volumes`.
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 1, remove the old run and write the files for six nodes.
+
+   ```bash
+   docker compose down --volumes
+   python3 nodes.py --nodes 6
+   ```
+
+   This changes `docker-compose.yml`, `controller-config.toml` and `src/client.sh`. Without `--nodes` the generator uses three nodes. The addresses are in `172.16.8.0/24`, which limits the number.
+
+3. Check the new route, `[1, 2, 3, 4, 5, 6, 7, 8]`, and the new server address, `172.16.8.11`.
+
+   ```bash
+   grep "^route = " controller-config.toml
+   grep "^TARGET=" src/client.sh
+   ```
+
+4. Build again.
+
+   ```bash
+   docker compose build
+   ```
+
+5. Start it.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `--- End Metrics ---`. The status code and the length are the same as before.
+
+To repeat a run without a change, only do the cleanup below and begin again with step 2.
+
+## Clean up
+
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network and the database, and restore the files that `nodes.py` changed:
+
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   git checkout -- .
+   git status --short .
+   ```
+
+   `ps` prints only the header line, and `git status` prints nothing.
+
+## What the files do
+
+- `docker-compose.yml` starts the client, the server, the controller, PostgreSQL and the nodes, one node after the other.
+- `controller-config.toml` holds the route.
+- `src/client.sh` waits, runs `curl` through the proxy at `172.16.8.5:8081` and prints the numbers.
+
+If another project uses the network `172.16.8.0/24`, leave it running and choose another private range in `docker-compose.yml`, `nodes.py` and `src/client.sh`.

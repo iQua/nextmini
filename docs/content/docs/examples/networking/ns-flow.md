@@ -3,85 +3,87 @@ title: "Many flows between namespace nodes"
 description: "Generate namespace configs and run many identical flows on one Linux host."
 ---
 
-This example runs a single-host namespace workload where the controller and Postgres run in Docker, and one local dataplane process spawns many namespace nodes and flow senders.
+One dataplane process starts 136 nodes on your machine, each in its own Linux network namespace, and sends 180 flows from node 1 to node 136. The controller and PostgreSQL run in Docker. See [namespace nodes](/docs/examples/networking/namespace) for this mode.
 
-## Linux prerequisites
+## What you need
 
-- Linux host with `iproute2` (`ip` command), `iptables`, `sudo`, and `tmux`.
-- Docker Engine with `docker compose` (or `docker-compose` fallback).
-- `python3` (used by `examples/ns-flow/generate.py`).
-- Rust toolchain (`cargo`) unless you already have a built `nextmini` binary.
+- The [steps before you start](/docs/examples#before-you-start), on a Linux machine where you can use `sudo`.
+- `ip`, `iptables`, `tmux` and Python 3. On Debian and Ubuntu: `sudo apt-get install -y iproute2 iptables tmux python3`.
+- [Rust](https://rustup.rs) 1.100 or newer, a C compiler and the OpenSSL headers, because this example builds on the machine itself. On Debian and Ubuntu: `sudo apt-get install -y build-essential pkg-config libssl-dev`.
 
-Namespace-specific behavior from this example:
-
-- The launcher leaves host socket buffers, queue limits and neighbour thresholds unchanged.
-- `examples/ns-flow/generate.py` writes `examples/ns-flow/controller-config.toml` and `examples/ns-flow/config.toml`.
-- Generated dataplane config sets `enable_local_interface = false` for namespace flow runs.
-- Generated dataplane config enables host bridge `FORWARD` rules automatically so namespace peers can reach each other on hosts where `bridge-nf-call-iptables=1`.
-
-## 1. Generate config files
-
-For a repeat run, save your results and run `./examples/ns-flow/cleanup.sh` from the repository root first. This removes the previous Compose containers so the next run gets a fresh database. Regenerating the files alone leaves the earlier routes, flow counts and completion state in place.
-
-From the repository root, generate the default 136-node / 180-flow configuration:
+Check them:
 
 ```bash
-python3 examples/ns-flow/generate.py --n-nodes 136 --n-flows 180 --src 1 --dst 136
+rustc --version
+tmux -V
+ip -V
+sudo iptables --version
 ```
 
-To customize the workload, pass the same arguments that `run.sh` accepts:
+TIME
 
-```bash
-python3 examples/ns-flow/generate.py \
-  --n-nodes 200 \
-  --n-flows 400 \
-  --src 1 \
-  --dst 200 \
-  --flow-bytes 1000000 \
-  --flow-rate 500000 \
-  --flow-weight 1
+## Run it
+
+1. In terminal 1, start the launcher as your normal user, not with `sudo`.
+
+   ```bash
+   cd ~/nextmini
+   ./examples/ns-flow/run.sh --n-nodes 136 --n-flows 180 --src 1 --dst 136
+   ```
+
+   It writes `controller-config.toml` and `config.toml` in `examples/ns-flow` and opens a `tmux` session with two panes. One runs Docker Compose. The other builds Nextmini, waits for the controller and starts the nodes with `sudo`. Enter your password there if it asks. Wait until the right pane shows `finished (user space)`.
+
+2. In terminal 2, check the generated files. They have `2` routes and `180` flows.
+
+   ```bash
+   cd ~/nextmini
+   grep -c "^\[\[routes\]\]" examples/ns-flow/controller-config.toml
+   grep -c "^\[\[flows\]\]" examples/ns-flow/controller-config.toml
+   ```
+
+3. Count the finished flows. Repeat the command until all are finished.
+
+   ```bash
+   docker compose -f examples/ns-flow/docker-compose.yml exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_finished) AS finished FROM flows;"
+   ```
+
+## Check the result
+
+```text
+ total | finished
+-------+----------
+   180 |      180
+(1 row)
 ```
 
-`run.sh` regenerates these files automatically unless you pass `--no-generate`.
+## Repeat it or change it
 
-## 2. Start the example
+Clean up first. A new run then gets an empty database. Give the launcher other values to change the run, for example 200 nodes and 400 flows:
 
-Start everything with the orchestration script:
-
-```bash
-./examples/ns-flow/run.sh
+```text
+./examples/ns-flow/run.sh --n-nodes 200 --n-flows 400 --src 1 --dst 200 --flow-bytes 1000000 --flow-rate 500000 --flow-weight 1
 ```
 
-The launcher generates configuration files unless you pass `--no-generate`. In the `nextmini-ns-flow` tmux session, one pane starts Docker Compose. The other builds the dataplane, waits for the controller to seed the configured routes and flows, then uses `sudo` to start the namespace manager. Start the launcher as your regular user so it can find your Rust toolchain.
+`--no-build` uses the program from the last run. `--no-generate` keeps the two configuration files. `./examples/ns-flow/run.sh --help` lists all options.
 
-## 3. Verify startup and flow completion
+## Clean up
 
-Check generated counts:
-
-```bash
-grep -c '^\[\[routes\]\]' examples/ns-flow/controller-config.toml
-grep -c '^\[\[flows\]\]' examples/ns-flow/controller-config.toml
-```
-
-Check seeded and finished flows in Postgres:
-
-```bash
-docker compose -f examples/ns-flow/docker-compose.yml exec postgres psql -U pgusr -d nextmini -c \
-  "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_finished) AS finished FROM flows;"
-```
-
-Optional route sanity check:
-
-```bash
-docker compose -f examples/ns-flow/docker-compose.yml exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS routes FROM routes;"
-```
-
-## 4. Cleanup
-
-Stop tmux/docker and remove created namespace networking artifacts:
+In terminal 2, close the `tmux` session and remove the containers and the database:
 
 ```bash
 ./examples/ns-flow/cleanup.sh
 ```
 
-The script closes the example's tmux session and stops its Compose project. For a custom session, pass the same `--session NAME` as at launch. The namespace manager stops the child processes and removes its own veth pairs, bridges and firewall rules.
+The nodes stop with the session and remove their links, bridge and firewall rules. Terminal 1 is back at its prompt. After a few seconds, check that nothing is left:
+
+```bash
+sleep 5
+docker compose -f examples/ns-flow/docker-compose.yml ps --all
+ip -brief link | grep "^nm" || echo "No Nextmini devices are left."
+rm -f examples/ns-flow/controller-config.toml examples/ns-flow/config.toml
+git status --short
+```
+
+`ps` prints only the header line, and `git status` prints nothing.
+
+The nodes leave your machine's socket buffers, queue limits and neighbour tables as they are. The generated configuration turns the nodes' own TUN interfaces off (`enable_local_interface = false`) and lets the bridge forward packets on machines where `bridge-nf-call-iptables` is 1.

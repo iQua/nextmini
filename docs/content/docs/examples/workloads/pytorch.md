@@ -3,50 +3,108 @@ title: "PyTorch on four local nodes"
 description: "Run Open MPI and a distributed PyTorch training job over a Nextmini overlay."
 ---
 
-This example needs Docker Compose v2 on a Linux engine with TUN and `NET_ADMIN`, an OpenSSH client with `ssh-keygen` on the host and enough space for the Python packages and training data. The Python packages and datasets require Internet access. Each of the four containers downloads PyTorch, so allow several gigabytes of disk space.
+Four containers train LeNet-5 on MNIST together. Each one is a Nextmini node, and the gradients travel over the overlay between them. A monitor in the terminal shows the data rates.
 
-## Start the four nodes
+## What you need
 
-From the repository root, run the launcher in the foreground.
+- The [steps before you start](/docs/examples#before-you-start) and an Internet connection.
+- `ssh-keygen`, for the key that MPI uses between the containers. On Debian and Ubuntu: `sudo apt-get install -y openssh-client`.
+- [`uv`](https://docs.astral.sh/uv/getting-started/installation/) for the monitor.
 
-```bash
-cd examples/pytorch
-./run.sh
+TIME
+
+## Run it
+
+1. In terminal 1, start the launcher and leave it running.
+
+   ```bash
+   cd ~/nextmini/examples/pytorch
+   ./run.sh
+   ```
+
+   It creates a new SSH key, builds the images and starts the controller and the four nodes. Wait until the log shows `Broadcasting topology-ready signal`.
+
+2. In terminal 2, ping node 4 from node 1.
+
+   ```bash
+   cd ~/nextmini/examples/pytorch
+   docker compose exec node1 ping -c 3 10.0.0.4
+   ```
+
+3. Test MPI. The first call downloads PyTorch into each container.
+
+   ```bash
+   docker compose exec node1 sh run-test.sh
+   ```
+
+   It prints `Hello World!` four times, once per node.
+
+4. In terminal 3, start the monitor.
+
+   ```bash
+   cd ~/nextmini/tools/monitor
+   uv run dashboard.py
+   ```
+
+   Wait until it shows `Network Dashboard`.
+
+5. In terminal 2, start the training. It runs for ten epochs.
+
+   ```bash
+   docker compose exec node1 sh train_lenet5.sh
+   ```
+
+   Meanwhile, terminal 3 shows the rate of each node, link and flow. Data flows in a ring: 1 → 4 → 3 → 2 → 1.
+
+6. Press `Ctrl+C` in terminal 3 when the training has ended.
+
+## Check the result
+
+Node 1 prints one line per epoch:
+
+```text
+Epoch 1/10: test accuracy 0.9208, trained in 11.4 s
+...
+Epoch 10/10: test accuracy 0.9858, trained in 9.9 s
 ```
 
-The launcher generates a fresh Ed25519 key in a temporary directory. Only node 1 receives the private key. All four containers authorize its public half for the MPI job and generate their own SSH host keys on first start. SSH has no published host port. The database listens on host loopback for the monitor.
+The accuracy passes 0.9 in the first epoch and 0.98 by the tenth. We got the same accuracies in two runs. The times depend on your machine.
 
-SSH keys shipped in older checkouts are public. Remove any authorization for those keys on systems where you installed them. Recreate old example containers before running this version.
-
-## Verify the overlay and start training
-
-In another terminal, run the following from `examples/pytorch` after all four nodes have registered.
+To see that the gradients crossed Nextmini, add up the traffic between the nodes. In terminal 2:
 
 ```bash
-docker compose exec node1 ping -c 3 10.0.0.4
-docker compose exec node1 sh run-test.sh
-docker compose exec node1 sh train_lenet5.sh
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT local_node_id AS source, remote_node_id AS destination, round(sum(bytes) / 1e6) AS megabytes FROM metrics GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 4;"
 ```
 
-The MPI test should print four greetings. The training script uses four ranks to train LeNet-5 on MNIST for ten epochs. The initial `uv run` downloads the dependencies into each container. After each epoch, rank 0 prints the test accuracy. It should pass 0.9 in the first epochs. The ranks exchange their gradients through the `utun` interface, so this traffic crosses Nextmini.
-
-See the [Python API](/docs/python-api) for sending application data directly through the dataplane.
-
-## Watch the traffic
-
-`tools/monitor` reads the controller's database and shows the data rates of nodes, links and flows. It needs [`uv`](https://docs.astral.sh/uv/). Run it from the repository root on the same machine during the training. `Ctrl+C` ends it.
-
-```bash
-cd tools/monitor
-uv run dashboard.py
+```text
+ source | destination | megabytes
+--------+-------------+-----------
+      1 |           4 |       329
+      2 |           1 |       329
+      3 |           2 |       329
+      4 |           3 |       329
+(4 rows)
 ```
 
-It works with every example that publishes PostgreSQL on port 5432 of the host. For another address, set `NEXTMINI_DB_HOST` and `NEXTMINI_DB_PORT`.
+## Repeat it or change it
 
-## Stop the example
+To train again, repeat steps 4 to 6 while the containers are running. The downloads stay in the containers until you clean up. The number of epochs, the batch size and the learning rate are in `lenet5.py`, which is copied into the image. After a change, clean up and begin with step 1.
 
-Press `Ctrl+C` in the launcher terminal. It removes the temporary key files. Remove this example's stopped containers and disposable database from `examples/pytorch`.
+The monitor reads the controller's database on port 5432 of this machine, so it works with every example that publishes this port. For another address, set `NEXTMINI_DB_HOST` and `NEXTMINI_DB_PORT` before you start it.
 
-```bash
-docker compose down --volumes
-```
+To send data of your own program directly through Nextmini, see the [Python API](/docs/python-api).
+
+## Clean up
+
+1. Press `Ctrl+C` in terminal 1. The launcher then deletes the SSH key.
+2. In terminal 2, remove the containers with their downloads, the network and the database:
+
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   git status --short .
+   ```
+
+   `ps` prints only the header line, and `git status` prints nothing.
+
+SSH is reachable only inside the example's network. Older versions of this example shipped fixed SSH keys, which are public. If you installed one of them on a machine, remove it from `~/.ssh/authorized_keys` there.

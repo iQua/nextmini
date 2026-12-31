@@ -3,67 +3,77 @@ title: "Multicast in Docker"
 description: "Runs a source and two receivers with lossless multicast, artifact capture, and checksum-based verification."
 ---
 
-The `examples/multicast-docker` harness runs PostgreSQL, the controller and five `nextmini_py` nodes in a dedicated Docker network. Source `1` sends a tensor through routers `2` and `3` to receivers `4` and `5`.
+Node 1 sends a tensor of 1 GB over two trees to nodes 4 and 5. The first tree branches at node 2, the second at node 3. Then you compare the checksums of the two copies.
 
-This page focuses on running the harness. For lifecycle semantics and packet-level behavior, see [Multicast flow lifecycle](/docs/examples/networking/multicast-flow) and [Multicast integration guide](/docs/devel/multicast).
+## What you need
 
-The source creates a group and installs two shortest-path trees from `controller-config.toml`. Tree `0` branches at node `2` and tree `1` branches at node `3`. Each receiver joins the group and writes a readiness file before the source starts sending. The receivers save their payloads alongside the source metadata under `examples/multicast-docker/artifacts`.
+The [steps before you start](/docs/examples#before-you-start) and [`uv`](https://docs.astral.sh/uv/getting-started/installation/). The tensor and its two copies take 3 GB. TIME
 
-## Run
+## Run it
 
-From the repository root:
+1. In terminal 1, build the images.
 
-```bash
-cd examples/multicast-docker
-docker compose up --build
+   ```bash
+   cd ~/nextmini/examples/multicast-docker
+   docker compose build
+   ```
+
+2. Start everything and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   The five node containers first compile the Python module. Then the source writes a random tensor, creates the group `demo-multicast` and waits for the receivers. Wait until the log shows `Wrote payload to /artifacts/receiver-4.bin`. Wait until it also shows `Wrote payload to /artifacts/receiver-5.bin`.
+
+3. In terminal 2, check that both files arrived.
+
+   ```bash
+   cd ~/nextmini/examples/multicast-docker
+   ls -lh artifacts
+   test -s artifacts/receiver-4.bin && test -s artifacts/receiver-5.bin && echo "Both files are there."
+   ```
+
+4. Compare their checksums.
+
+   ```bash
+   uv run scripts/verify_received_files.py
+   ```
+
+5. Look at the group and at the size of the tensor.
+
+   ```bash
+   cat artifacts/group-info.json; echo
+   cat artifacts/tensor-metadata.json; echo
+   ```
+
+## Check the result
+
+The script finds two files with one checksum:
+
+```text
+Total files: 2
+Unique checksums: 1
+
+VERIFICATION PASSED: All receivers got identical data
 ```
 
-The default run uses:
+The tensor has 1073743450 bytes. The checksum itself changes with each run because the tensor is random.
 
-- source node ID `1`
-- router node IDs `2` and `3`
-- receiver node IDs `4` and `5`
-- group label `demo-multicast`
-- automatic tensor generation when no `--tensor-path` is provided
+## Repeat it or change it
 
-## Verification
+Clean up first. To send a file of your own or to use other nodes, change the `command` lines in `docker-compose.yml`. The two trees are in `controller-config.toml`. For the messages behind this example, see the [multicast flow lifecycle](/docs/examples/networking/multicast-flow) and the [integration guide](/docs/devel/multicast).
 
-Watch runtime logs:
+## Clean up
 
-```bash
-cd examples/multicast-docker
-docker compose logs -f controller source router_2 router_3 receiver_a receiver_b
-```
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network, the database and the compiled module. Then remove the 3 GB of results.
 
-From the repository root, check that both files arrived before comparing their checksums. The script compares only the files it finds.
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   rm -f artifacts/*.pt artifacts/*.bin artifacts/*.json
+   git status --short .
+   ```
 
-```bash
-test -s examples/multicast-docker/artifacts/receiver-4.bin &&
-test -s examples/multicast-docker/artifacts/receiver-5.bin &&
-uv run examples/multicast-docker/scripts/verify_received_files.py
-```
-
-A passing run prints `VERIFICATION PASSED: All receivers got identical data`.
-
-You can also inspect generated artifacts:
-
-```bash
-cd examples/multicast-docker
-ls -lah artifacts
-cat artifacts/group-info.json
-cat artifacts/tensor-metadata.json
-```
-
-## Cleanup
-
-```bash
-cd examples/multicast-docker
-docker compose down --volumes
-```
-
-The tensor and the two received copies take 3 GB. Remove them and the metadata when you are done:
-
-```bash
-cd examples/multicast-docker
-rm -f artifacts/*.pt artifacts/*.bin artifacts/*.json
-```
+   `ps` prints only the header line, and `git status` prints nothing.

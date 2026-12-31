@@ -3,57 +3,101 @@ title: "Multicast trees from a linear program"
 description: "Runs LP-based multicast tree selection and applies the result in a reproducible three-node toy deployment."
 ---
 
-The `examples/lp` folder contains the multicast optimization logic used to compute directed multicast trees from a controller topology. The quickest way to run it end to end is the toy harness in `examples/lp/toy`, which starts one source node and two receivers.
+Node 1 measures the links between three nodes, computes the best multicast tree with a linear program and sends a message over it to nodes 2 and 3. The solver is in `examples/lp`, the three nodes are in `examples/lp/toy`.
 
-At runtime, the source node waits for receiver handshakes, creates a multicast group, optionally probes link rates through the controller database, solves the LP with mFlow, converts the chosen tree to DAG edges, installs those edges with `set_group_routes()`, and sends a lossless payload to both receivers.
+## What you need
 
-## Run
+The [steps before you start](/docs/examples#before-you-start). For the solver alone you also need [`uv`](https://docs.astral.sh/uv/getting-started/installation/). TIME
 
-From the repository root:
+## Run it
 
-```bash
-cd examples/lp/toy
-docker compose up --build
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/lp/toy
+   docker compose build
+   ```
+
+2. Start everything and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `send done ok=True`. This takes about half a minute, because node 1 measures each link first.
+
+3. In terminal 2, read the source's log.
+
+   ```bash
+   cd ~/nextmini/examples/lp/toy
+   docker compose logs node1 | grep "\[src\]"
+   ```
+
+4. Read the receivers' logs.
+
+   ```bash
+   docker compose logs node2 node3 | grep -E "READY|recv ok"
+   ```
+
+5. Look at the group and its members in the database.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, src_node_id FROM groups;"
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT group_id, node_id FROM group_members ORDER BY group_id, node_id;"
+   ```
+
+## Check the result
+
+The source reports its tree and the nodes that received the message:
+
+```text
+[src] conversion solver=mflow throughput=15037.59398 edges=[(1, 3), (3, 2)]
+[src] send done ok=True sid=16413004097079130054 delivered=[2, 3]
 ```
 
-If you want to inspect only the solver output against the toy controller config (without launching containers), run this from the repository root:
+`ok=True` and `delivered=[2, 3]` must appear, and both receivers print `recv ok=True`. The database has one group with source 1 and members 2 and 3. The tree and the throughput follow the measured rates, so they change from run to run. Other possible trees are `[(1, 2), (1, 3)]` and `[(1, 2), (2, 3)]`.
 
-```bash
-uv venv --python 3.13
-source .venv/bin/activate
-uv pip install numpy cvxopt "psycopg[binary]"
+## Run only the solver
 
-python -m examples.lp.main \
-  --controller-config examples/lp/toy/controller-config.toml \
-  --src 1 \
-  --dests 2,3
-```
+This computes a tree from the capacities in a configuration file, without containers.
 
-## Verification
+1. In terminal 2, create a Python environment in the checkout.
 
-Follow source and receiver logs:
+   ```bash
+   cd ~/nextmini
+   uv venv --python 3.13 --clear
+   source .venv/bin/activate
+   uv pip install numpy cvxopt "psycopg[binary]"
+   ```
 
-```bash
-cd examples/lp/toy
-docker compose logs -f node1 node2 node3
-```
+2. Run the solver.
 
-A successful run should include:
+   ```bash
+   python -m examples.lp.main --controller-config examples/lp/toy/controller-config.toml --src 1 --dests 2,3
+   ```
 
-- source: `group created`, `conversion solver=mflow`, and `send done ok=True`
-- each receiver: `joined group ... and READY`, then `recv ok=True` with the expected payload
+   It prints the same tree each time: `edges=[(1, 2), (1, 3)]` and `throughput=1000.0`. The warning about `mosek` is harmless. The program then uses the free solver GLPK.
 
-You can also confirm group membership state in Postgres:
+3. Leave the environment.
 
-```bash
-cd examples/lp/toy
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, src_node_id FROM groups;"
-docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT group_id, node_id FROM group_members ORDER BY group_id, node_id;"
-```
+   ```bash
+   deactivate
+   ```
 
-## Cleanup
+## Repeat it or change it
 
-```bash
-cd examples/lp/toy
-docker compose down --volumes
-```
+Clean up first, because the group's label is in use until the database is gone. The topology is in `controller-config.toml`, and the message, the measurement and the solver are options in `toy_demo.py`. The program is copied into the image, so build again after a change.
+
+## Clean up
+
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network and the database, and the Python environment:
+
+   ```bash
+   cd ~/nextmini/examples/lp/toy
+   docker compose down --volumes
+   docker compose ps --all
+   rm -rf ~/nextmini/.venv
+   ```
+
+   `ps` prints only the header line.
