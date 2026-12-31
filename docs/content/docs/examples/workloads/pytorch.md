@@ -28,7 +28,7 @@ docker compose exec node1 sh run-test.sh
 docker compose exec node1 sh train_lenet5.sh
 ```
 
-The MPI test should print four greetings. The training script uses four ranks to train LeNet-5 on MNIST for ten epochs. The initial `uv run` downloads the dependencies into each container. After each epoch, rank 0 prints the test accuracy. It should pass 0.9 in the first epochs.
+The MPI test should print four greetings. The training script uses four ranks to train LeNet-5 on MNIST for ten epochs. The initial `uv run` downloads the dependencies into each container. After each epoch, rank 0 prints the test accuracy. It should pass 0.9 in the first epochs. The ranks exchange their gradients through the `utun` interface, so this traffic crosses Nextmini.
 
 See the [Python API](/docs/python-api) for sending application data directly through the dataplane.
 
