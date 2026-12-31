@@ -1,4 +1,5 @@
 //! The task that owns the node's secret key, its peers, their sessions and the sockets.
+use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 
 use blake2::Blake2sMac;
@@ -29,6 +30,8 @@ use crate::node::{FlowId, MAX_MTU, NodeId};
 const OUTGOING: usize = 256;
 /// Packets that may wait for the first handshake with a node behind a relay.
 const WAITING: usize = 256;
+/// Handshake requests that may wait for a later turn. A turn affords only one key exchange.
+const REQUESTS: usize = 256;
 
 pub(crate) enum Update {
     Peer {
@@ -71,6 +74,8 @@ impl Tunnel {
     }
 }
 
+/// The sender, the source of a relayed message, and the message without the outer header.
+type Received = (Endpoint, Option<NodeId>, Packet);
 /// The flow, next hop and bytes that a sent message counts for. Handshakes count for nothing.
 type Account = Option<(FlowId, NodeId, usize)>;
 
@@ -173,6 +178,7 @@ pub(crate) fn start(
         hops: Hops::default(),
         drops: Drops::default(),
         arrived: Vec::new(),
+        requests: VecDeque::new(),
         next_tick: Instant::now(),
         config,
         ports,
@@ -198,6 +204,7 @@ struct Owner {
     hops: Hops,
     drops: Drops,
     arrived: Vec<IpPacket>,
+    requests: VecDeque<Received>,
     next_tick: Instant,
     processors: ProcessorHandle,
     reporter: ControllerReporterHandle,
@@ -227,11 +234,17 @@ impl Owner {
                     _ = first.ready() => {}
                     _ = second => {}
                     _ = sleep_until(self.next_tick) => {}
+                    _ = std::future::ready(()), if !self.requests.is_empty() => {}
                 }
             }
             if let Some((update, done)) = update {
                 self.update(update).await;
                 let _ = done.send(());
+            }
+            if let Some(request) = self.requests.pop_front()
+                && let Err(reason) = self.open(request)
+            {
+                self.drops.record(reason, None);
             }
             // Every turn reads and sends, also if the other side has always work.
             for port in 0..self.ports.len() {
@@ -353,6 +366,17 @@ impl Owner {
             }
             source = Some(header.source as NodeId);
         }
+        if message.len() != 148 || message[0] != 1 || self.peers.incoming_budget > 0 {
+            return self.open((from, source, message));
+        } else if self.requests.len() == REQUESTS {
+            return Err("too many handshake requests");
+        }
+        let request = (from, source, Packet::copy_from(&message[..]));
+        self.requests.push_back(request);
+        Ok(())
+    }
+
+    fn open(&mut self, (from, source, message): Received) -> Result<(), &'static str> {
         let (id, result) = self
             .peers
             .receive(from, source, message)
@@ -403,7 +427,7 @@ impl Owner {
             return self.post(hop, Some(header), message, account);
         }
         if header.path as usize >= FIRST_TREE_PATH {
-            return Err("WireGuard links carry no multicast. Use lossless transfers");
+            return Err("WireGuard links carry no multicast. Use TCP or QUIC");
         }
         if bytes > self.peers.mtu {
             return Err("packet larger than the MTU");

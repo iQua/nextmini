@@ -34,8 +34,9 @@ In the `metrics` table, the source reports the exact flow and size of its packet
 
 Limits:
 
-- `topology.n_nodes` is required, at least through the topology itself, and at most 512. All nodes need the same Nextmini release.
-- The MTU defaults to 1,280 bytes. The network below must carry 60 bytes more on a direct link and 88 bytes more behind a relay. Nodes never fragment these messages. If one is too long, the node drops it and logs a warning. You can set `mtu` up to 9,000 on nodes.
+- The controller needs a [topology](/docs/config/controller#topology-configuration) with at most 512 nodes. It counts them from a preset or from the edges. If you have neither, set `topology.n_nodes`. All nodes need the same Nextmini release.
+- Neighbors must reach each other over UDP on `private_network_port` or `public_network_port`, 8080 by default.
+- The MTU defaults to 1,280 bytes. The network below must carry 60 bytes more on a direct link and 88 bytes more behind a relay. Nodes never fragment these messages. If one is too long, the node drops it and logs a warning. You can set `mtu` up to 9,000, with the same value on all nodes. A node refuses packets above its own `mtu`.
 - [Lossless transfers](/docs/config/lossless) are not available yet. The controller refuses `flow_transport = "lossless_unicast"`, and Python transfer calls raise an error. Ordinary multicast, max mode, split TCP, link probes and `channel_backpressure = true` do not work on these links either.
 - A packet that arrives more than 8,000 packets behind the newest one of the same two nodes is lost. Use paths of similar delay between two nodes.
 - After 90 seconds without an answer from a neighbor, a node drops the packets for it and tries again after 30 seconds.

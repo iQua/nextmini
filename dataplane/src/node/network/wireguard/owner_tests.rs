@@ -410,3 +410,32 @@ async fn a_link_with_only_relayed_packets_renews_its_session_in_time() {
         assert!(arrived.await, "nothing arrived in second {second}");
     }
 }
+
+#[tokio::test]
+async fn requests_that_arrive_together_are_all_answered() {
+    let hub = Node::new(1, &direct(1)).await;
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut requests = vec![];
+    for id in 2..12 {
+        let mut peer = super::Peers::new(StaticSecret::random(), vec![address(id)], 1280, 100);
+        hub.know(id, peer.public.to_bytes(), udp.local_addr().ok())
+            .await;
+        peer.install(1, hub.key.into(), None, vec![address(1)]);
+        let request = peer.tunnel(1).format_handshake_initiation(true).unwrap();
+        requests.push(Packet::from(request));
+    }
+    for request in requests {
+        udp.send_to(&request, hub.socket).await.unwrap();
+    }
+    let answers = async {
+        let mut left = 10;
+        while left > 0 {
+            let mut message = [0; 200];
+            udp.recv(&mut message).await.unwrap();
+            left -= usize::from(message[0] == 2);
+        }
+    };
+    timeout(Duration::from_secs(5), answers)
+        .await
+        .expect("no answer");
+}

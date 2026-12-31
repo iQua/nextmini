@@ -128,8 +128,8 @@ TESTBED_OUTPUT="$PWD/testbed/artifacts" ./testbed/run bench
 ./testbed/run bench --adapter direct --adapter nextmini-quic --scenario tcp8
 ```
 
-The full matrix covers direct, kernel WireGuard, Tailscale and all three
-Nextmini protocols. It rotates the order over five rounds for a total of 180
+The full matrix covers direct, kernel WireGuard, Tailscale and all four
+Nextmini protocols. It rotates the order over five rounds for a total of 210
 measurements when all adapters succeed. Use `--repeats` to increase the count.
 Each arm starts a fresh pair of hosts. Results go to `testbed/artifacts/` by default.
 Each attempt writes JSON with versions, source commit, release binary hashes,
