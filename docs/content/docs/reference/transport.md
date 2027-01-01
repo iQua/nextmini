@@ -98,7 +98,7 @@ split_tcp = "proxy"   # or "all": split TCP, on max_server_port (8081 by default
 | --- | --- | --- |
 | [`quic_congestion_control`](/docs/reference/node#transport-and-scheduling) | `"cubic"` | `"cubic"` or `"bbr"`, for connections that others open to this node. Its own ones always use CUBIC. It holds for links, split TCP and transfers. |
 
-[Congestion control](/docs/links/quic#congestion-control) shows when BBR helps. The limits:
+[Split TCP](/docs/links/split-tcp#who-repairs-and-how-fast) shows what BBR can change. The limits:
 
 | What | Value |
 | --- | --- |

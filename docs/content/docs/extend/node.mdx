@@ -199,6 +199,16 @@ With [split TCP](/docs/links/split-tcp), the node takes the TCP connection of th
 - **Waiting travels back.** Each hop has room for 512 KiB in each direction. When the program at the end stops reading, the streams fill one after the other, and the sender stops.
 - **Threads.** Each QUIC socket has its own. The first node runs a flow on the thread of its outgoing socket, all others on that of the incoming one.
 
+**How a flow ends:**
+
+- If one side closes, the other direction goes on. A reset ends the whole flow. Each node resets its TCP connection at once, but a QUIC stream first delivers what it has queued.
+- If the server has stopped reading, the flow keeps its place until the server reads or closes, or a node on the way is gone, even if the client has given up.
+- If the first or last node dies, the program there gets a reset. With `"all"`, its TUN interface is gone as well, and the program can wait for an answer that never comes. On macOS, a program that reads slowly can miss a reset, and a write after one side was closed can succeed once before the next fails with “broken pipe”.
+- A dead neighbor is noticed after 30 seconds. Only the side that dialed sends signs of life, which can add 3 seconds.
+- When the controller names a neighbor again, the next flow dials a new connection, even at the same address.
+
+**What is reported.** Source and port in the database are the address of the first node and the port of the client. Both ends report start and end, and each hop the bytes in each direction. For the answers, a node looks up the route back. If the two directions have different routes, or there are several, the stored route and the bytes for each link can be wrong for the answers. Without a route back, they are missing.
+
 ### Without a proxy
 
 With [`split_tcp = "all"`](/docs/links/split-tcp#without-a-proxy), the code in `local/turn.rs` decides about each frame from the TUN interface, before it is cut into packets. It belongs to the reader, which writes a turned frame back itself. One table holds two entries for each connection, one for each direction:
@@ -215,17 +225,8 @@ With [`split_tcp = "all"`](/docs/links/split-tcp#without-a-proxy), the code in `
 - **The first packet waits.** The reader keeps the SYN and asks a task for a split path. Until the answer it drops the repeats. Then it turns the SYN, or sends it into the tunnel.
 - **The last node registers `X` with the reader before it connects.** Otherwise the reader would take this for a new connection of a program.
 - **An entry lives as long as the two sockets that it joins.** Both are on this node. So the reader removes it with a reset, or when both sides have confirmed the other's FIN. If nobody has answered yet, the end of the task removes it.
+- **Not every reset is a refusal.** An old connection with the same ports can answer a SYN. Linux resets the old one and goes on connecting, so before the first answer only a reset with ACK ends the entry. One from `Q` comes from a firewall of this machine. The reader drops it, and the tunnel gets its turn.
 - **If the previous node gives up its stream, the last one stops connecting at once.** The same connection can then arrive through the tunnel, and no entry may catch its packets.
-
-**How a flow ends:**
-
-- If one side closes, the other direction goes on. A reset ends the whole flow. Each node resets its TCP connection at once, but a QUIC stream first delivers what it has queued.
-- If the server has stopped reading, the flow keeps its place until the server reads or closes, or a node on the way is gone, even if the client has given up.
-- If the first or last node dies, the program there gets a reset. With `"all"`, its TUN interface is gone as well, and the program can wait for an answer that never comes. On macOS, a program that reads slowly can miss a reset, and a write after one side was closed can succeed once before the next fails with “broken pipe”.
-- A dead neighbor is noticed after 30 seconds. Only the side that dialed sends signs of life, which can add 3 seconds.
-- When the controller names a neighbor again, the next flow dials a new connection, even at the same address.
-
-**What is reported.** Source and port in the database are the address of the first node and the port of the client. Both ends report start and end, and each hop the bytes in each direction. For the answers, a node looks up the route back. If the two directions have different routes, or there are several, the stored route and the bytes for each link can be wrong for the answers. Without a route back, they are missing.
 
 ## What to remember
 
