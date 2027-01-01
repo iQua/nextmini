@@ -24,7 +24,7 @@ use super::listener::{ACCEPT_ERROR_PAUSE, serve_tcp, startup_failed};
 use super::quic::{self, StartResult};
 use super::tcp_max::STREAM;
 use super::{socks5, tcp_max};
-use crate::node::config::{LocalConfig, QuicIdentity};
+use crate::node::config::{CongestionControl, LocalConfig, QuicIdentity};
 use crate::node::connector::FlowRoute;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
@@ -85,9 +85,10 @@ pub struct FlowLink {
 pub(crate) fn dial(
     address: String,
     peer: NodeId,
+    congestion: CongestionControl,
     identity: Option<Arc<QuicIdentity>>,
 ) -> watch::Receiver<Option<FlowLink>> {
-    dial_with(address, FLOW_WINDOW, MAX_FLOWS, peer, identity)
+    dial_with(address, FLOW_WINDOW, MAX_FLOWS, peer, congestion, identity)
 }
 
 pub(crate) fn dial_with(
@@ -95,6 +96,7 @@ pub(crate) fn dial_with(
     window: u32,
     count: u64,
     peer: NodeId,
+    congestion: CongestionControl,
     identity: Option<Arc<QuicIdentity>>,
 ) -> watch::Receiver<Option<FlowLink>> {
     let (publish, link) = watch::channel(None);
@@ -107,7 +109,7 @@ pub(crate) fn dial_with(
             let connect = async {
                 let addr = address.parse::<SocketAddr>()?;
                 let limits = limits(window, count, 0)?;
-                let client = quic::client(Some(home.clone()), limits, identity.as_deref())?;
+                let client = quic::client(Some(home.clone()), congestion, limits, identity.as_deref())?;
                 let start = Instant::now();
                 let mut conn = quic::dial(client, addr, peer).await?;
                 let round_trip = start.elapsed();
@@ -189,7 +191,7 @@ impl Flows {
             let mut server = quic::server(
                 addr,
                 None,
-                &self.config.quic_congestion_control,
+                self.config.quic_congestion_control,
                 limits(FLOW_WINDOW, 0, MAX_FLOWS)?,
                 self.config.quic.as_deref(),
             )?;
@@ -432,6 +434,11 @@ impl Flows {
 impl FlowLink {
     pub(crate) fn runtime(&self) -> tokio::runtime::Handle {
         self.home.runtime.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sends_with_bbr(&self) -> bool {
+        quic::sends_with_bbr(&self.connection)
     }
 
     pub(crate) async fn stream(&mut self) -> io::Result<BidirectionalStream> {
@@ -842,10 +849,10 @@ mod tests {
         let addr = server.local_addr()?.to_string();
         let id = Some(Arc::new(test_identity(&signer, 1)));
         let before = quic::open_files();
-        let mut wrong = dial(addr.clone(), 8, id.clone());
+        let mut wrong = dial(addr.clone(), 8, Default::default(), id.clone());
         assert!(timeout(WAIT, wrong.changed()).await?.is_err());
         quic::closes_files_down_to(before).await;
-        let mut right = dial(addr, 7, id);
+        let mut right = dial(addr, 7, Default::default(), id);
         timeout(WAIT, right.changed()).await??;
         assert_eq!(
             timeout(WAIT, quic::accept(&mut server)).await?.unwrap().1,
@@ -870,6 +877,7 @@ mod tests {
             window,
             count,
             1,
+            Default::default(),
             Some(test_identity(&signer, 2).into()),
         );
         let (peer, id) = timeout(WAIT, quic::accept(&mut server))

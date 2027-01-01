@@ -1,14 +1,11 @@
-//! Sequential workers keep a flow on one lane, chosen by the hash of its flow
-//! ID. Concurrent workers share a single queue.
+//! Workers keep a flow on one lane, chosen by the hash of its flow ID.
 //!
 //! With backpressure enabled a full egress queue can stall a whole lane,
 //! including transit traffic, and two peers can end up waiting on each other.
 
-use std::future::poll_fn;
 use std::io;
 
 use ahash::AHashMap;
-use futures_util::FutureExt;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 use tracing::{debug, error, warn};
@@ -18,7 +15,7 @@ use nextmini_messages::{
     TokenBucketSpec,
 };
 
-use crate::node::config::{Feature, LocalConfig};
+use crate::node::config::LocalConfig;
 use crate::node::connector::Connector;
 use crate::node::connector::ConnectorMessage;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
@@ -90,9 +87,15 @@ pub enum ProcessorMessage {
 }
 
 #[derive(Clone, Debug)]
-pub enum ProcessorHandle {
-    Sequential(SequentialProcHandle),
-    Concurrent(ConcurrentProcHandle),
+pub struct ProcessorHandle {
+    drops: Drops,
+    homes: Option<Homes>,
+    config: LocalConfig,
+    workers: Vec<mpsc::UnboundedSender<ProcessorMessage>>,
+    links: Links,
+    packet_senders: Vec<mpsc::Sender<ProcessorPacket>>,
+    connector_packet_sender: mpsc::Sender<ProcessorPacket>,
+    connector_message_sender: mpsc::Sender<ConnectorMessage>,
 }
 
 fn uses_connector(config: &LocalConfig, packet: &Packet) -> bool {
@@ -103,21 +106,62 @@ fn uses_connector(config: &LocalConfig, packet: &Packet) -> bool {
 
 impl ProcessorHandle {
     pub fn new(config: LocalConfig) -> Self {
-        match config.feature {
-            Feature::Sequential => ProcessorHandle::Sequential(SequentialProcHandle::new(config)),
-            Feature::Concurrent => ProcessorHandle::Concurrent(ConcurrentProcHandle::new(config)),
+        let mut workers = Vec::with_capacity(config.num_packet_processors);
+        let mut packet_senders = Vec::with_capacity(config.num_packet_processors);
+        let homes = home::channel(&config);
+        for _ in 0..config.num_packet_processors {
+            // creates an mpsc channel for each processor
+            let (packet_sender, packet_receiver) = mpsc::channel(config.channel_capacity);
+            packet_senders.push(packet_sender);
+
+            let (worker, control) = mpsc::unbounded_channel();
+            workers.push(worker);
+            let proc = Processor::new(packet_receiver, control, config.clone());
+
+            proc.spawn(homes.as_ref().map(Homes::subscribe));
+        }
+
+        // creates a packet channel for the connector
+        let (connector_packet_sender, connector_packet_receiver) =
+            mpsc::channel(config.channel_capacity);
+
+        // creates a message channel for the connector
+        let (connector_message_sender, connector_message_receiver) =
+            mpsc::channel(config.channel_capacity);
+
+        // creates a new connector
+        let mut connector = Connector::new(
+            connector_packet_receiver,
+            connector_message_receiver,
+            config.clone(),
+        );
+
+        // spawns a single connector task
+        tokio::spawn(async move {
+            connector.run().await;
+        });
+
+        Self {
+            homes,
+            drops: Drops::default(),
+            config,
+            workers,
+            links: Links::start(),
+            packet_senders,
+            connector_packet_sender,
+            connector_message_sender,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn new_sequential_stub_for_test(
+    pub(crate) fn new_stub_for_test(
         config: LocalConfig,
     ) -> (Self, mpsc::Receiver<ProcessorPacket>) {
         let capacity = config.channel_capacity.max(1);
         let (packet_sender, packet_receiver) = mpsc::channel(capacity);
         let (connector_packet_sender, _connector_packet_receiver) = mpsc::channel(capacity);
         let (connector_message_sender, _connector_message_receiver) = mpsc::channel(capacity);
-        let handle = SequentialProcHandle {
+        let handle = Self {
             homes: None,
             config,
             workers: Vec::new(),
@@ -128,36 +172,27 @@ impl ProcessorHandle {
             connector_message_sender,
         };
 
-        (ProcessorHandle::Sequential(handle), packet_receiver)
+        (handle, packet_receiver)
     }
 
+    #[cfg(feature = "python-extension")]
     pub(super) fn config(&self) -> &LocalConfig {
-        match self {
-            Self::Sequential(handle) => &handle.config,
-            Self::Concurrent(handle) => &handle.config,
-        }
+        &self.config
     }
 
     pub(super) fn is_local(&self, flow_id: FlowId) -> bool {
-        let config = self.config();
-        config.ip_to_node_id(flow_id.dst_ip()) == config.node_id
+        self.config.ip_to_node_id(flow_id.dst_ip()) == self.config.node_id
     }
 
     pub(super) fn homes(&self) -> Option<&Homes> {
-        match self {
-            Self::Sequential(handle) => handle.homes.as_ref(),
-            Self::Concurrent(handle) => handle.homes.as_ref(),
-        }
+        self.homes.as_ref()
     }
 
     /// Sends a control message to every worker, in the order of the calls. Returns whether all of
     /// them still run.
     fn tell_workers(&self, message: ProcessorMessage) -> bool {
-        let workers = match self {
-            ProcessorHandle::Sequential(handle) => &handle.workers,
-            ProcessorHandle::Concurrent(handle) => &handle.workers,
-        };
-        let missed = workers
+        let missed = self
+            .workers
             .iter()
             .filter(|worker| worker.send(message.clone()).is_err())
             .count();
@@ -171,34 +206,24 @@ impl ProcessorHandle {
     #[cfg(test)]
     pub(crate) fn watch_workers(&mut self) -> mpsc::UnboundedReceiver<ProcessorMessage> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        match self {
-            ProcessorHandle::Sequential(handle) => handle.workers.push(sender),
-            ProcessorHandle::Concurrent(handle) => handle.workers.push(sender),
-        }
+        self.workers.push(sender);
         receiver
     }
 
     pub fn connector_message_sender(&self) -> &mpsc::Sender<ConnectorMessage> {
-        match self {
-            ProcessorHandle::Sequential(handle) => &handle.connector_message_sender,
-            ProcessorHandle::Concurrent(handle) => &handle.connector_message_sender,
-        }
+        &self.connector_message_sender
     }
 
     pub(super) fn links(&self) -> &Links {
-        match self {
-            Self::Sequential(handle) => &handle.links,
-            Self::Concurrent(handle) => &handle.links,
-        }
+        &self.links
     }
 
     /// Only one task may call this. TCP and QUIC links go through `add_link`.
     pub fn add_node(&self, node_id: NodeId, scheduler: SchedulerHandle) -> io::Result<()> {
-        let config = self.config();
-        let dispatcher = config.channel_backpressure.then(|| {
+        let dispatcher = self.config.channel_backpressure.then(|| {
             FanoutDispatcher::new(
                 scheduler.clone(),
-                config.effective_fanout_pending_capacity(),
+                self.config.effective_fanout_pending_capacity(),
             )
         });
         let reached = self.tell_workers(ProcessorMessage::AddNode {
@@ -212,10 +237,8 @@ impl ProcessorHandle {
     }
 
     pub fn send_link_probe_packets(&self, node_id: NodeId, packets: Vec<Packet>) {
-        match self {
-            ProcessorHandle::Sequential(handle) => handle.send_link_probe_packets(node_id, packets),
-            ProcessorHandle::Concurrent(handle) => handle.send_link_probe_packets(node_id, packets),
-        }
+        let msg = ProcessorPacket::SendLinkProbePackets { node_id, packets };
+        let _ = self.packet_senders[0].try_send(msg);
     }
 
     // connects the local interface to the processor
@@ -232,7 +255,7 @@ impl ProcessorHandle {
     #[cfg(feature = "python-extension")]
     #[allow(dead_code)]
     pub fn register_python_receiver(&self, flow_id: FlowId) -> mpsc::Receiver<PythonDelivery> {
-        let (sender, receiver) = mpsc::channel(self.config().channel_capacity);
+        let (sender, receiver) = mpsc::channel(self.config.channel_capacity);
         let message = ProcessorMessage::ConnectPythonReceiver(flow_id, sender);
         self.tell_workers(message);
         receiver
@@ -284,7 +307,7 @@ impl ProcessorHandle {
     /// Waits until every worker has handled the messages sent before this call.
     pub async fn sync_workers(&self) {
         let (done, mut confirmed) = mpsc::unbounded_channel();
-        let workers = self.config().num_packet_processors;
+        let workers = self.config.num_packet_processors;
         self.tell_workers(ProcessorMessage::Sync(done));
         let mut waiting = workers;
         while waiting > 0 {
@@ -317,11 +340,7 @@ impl ProcessorHandle {
     pub(crate) async fn process_input(&mut self, packet: Packet) {
         let id = packet.flow_id;
         if !self.enqueue(packet).await {
-            let drops = match self {
-                Self::Sequential(h) => &mut h.drops,
-                Self::Concurrent(h) => &mut h.drops,
-            };
-            drops.add(
+            self.drops.add(
                 1,
                 "processor or connector channel full or closed",
                 None,
@@ -341,31 +360,18 @@ impl ProcessorHandle {
     }
 
     async fn enqueue(&self, packet: Packet) -> bool {
-        if !self.config().channel_backpressure {
+        if !self.config.channel_backpressure {
             return self.try_process_packet(packet) == SendOutcome::Queued;
         }
-        let connector = uses_connector(self.config(), &packet);
-        match self {
-            Self::Sequential(h) => {
-                let sender = if connector {
-                    &h.connector_packet_sender
-                } else {
-                    &h.packet_senders[h.ingress_lane(packet.flow_id)]
-                };
-                sender
-                    .send(ProcessorPacket::ProcessPacket(packet))
-                    .await
-                    .is_ok()
-            }
-            Self::Concurrent(h) => {
-                let message = ProcessorPacket::ProcessPacket(packet);
-                if connector {
-                    h.connector_packet_sender.send(message).await.is_ok()
-                } else {
-                    h.packet_sender.send_async(message).await.is_ok()
-                }
-            }
-        }
+        let sender = if uses_connector(&self.config, &packet) {
+            &self.connector_packet_sender
+        } else {
+            &self.packet_senders[self.ingress_lane(packet.flow_id)]
+        };
+        sender
+            .send(ProcessorPacket::ProcessPacket(packet))
+            .await
+            .is_ok()
     }
 
     /// Processes packets that arrived together, in their order.
@@ -377,32 +383,91 @@ impl ProcessorHandle {
 
     pub async fn process_run(&mut self, run: Run) {
         // With backpressure, each packet waits for a place of its own.
-        if let ProcessorHandle::Sequential(handle) = self
-            && handle.config.operating_mode == OperatingMode::Normal
-            && !handle.config.channel_backpressure
-        {
-            return handle.process_run(run);
+        if self.config.operating_mode != OperatingMode::Normal || self.config.channel_backpressure {
+            for packet in run.into_packets() {
+                self.process_input(packet).await;
+            }
+            return;
         }
-        for packet in run.into_packets() {
-            self.process_input(packet).await;
+        let lane = self.ingress_lane(run.flow_id);
+        let dropped = run.try_send(
+            &self.packet_senders[lane],
+            ProcessorPacket::ProcessRun,
+            ProcessorPacket::ProcessPacket,
+        );
+        if dropped > 0 {
+            self.drops
+                .add(dropped, "processor channel full or closed", None, None);
         }
     }
 
     pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
-        match self {
-            ProcessorHandle::Sequential(handle) => handle.try_process_packet(packet),
-            ProcessorHandle::Concurrent(handle) => handle.try_process_packet(packet),
+        if uses_connector(&self.config, &packet) {
+            self.try_send_to_connector(packet)
+        } else {
+            self.try_send_to_processor(packet)
         }
     }
 
+    fn ingress_lane(&self, flow_id: FlowId) -> usize {
+        match self.packet_senders.len() {
+            0 | 1 => 0,
+            count => flow_id.hash(count),
+        }
+    }
+
+    fn try_send_to_processor(&self, packet: Packet) -> SendOutcome {
+        let idx = self.ingress_lane(packet.flow_id);
+        let sender = &self.packet_senders[idx];
+        map_try_send_outcome(sender.try_send(ProcessorPacket::ProcessPacket(packet)))
+    }
+
+    fn try_send_to_connector(&self, packet: Packet) -> SendOutcome {
+        map_try_send_outcome(
+            self.connector_packet_sender
+                .try_send(ProcessorPacket::ProcessPacket(packet)),
+        )
+    }
+
+    /// Blocking sends must run outside the Tokio runtime.
     #[allow(
         dead_code,
         reason = "Synchronous entry point for Rust callers outside the Tokio runtime."
     )]
     pub fn process_packet_blocking(&self, packet: Packet) {
-        match self {
-            ProcessorHandle::Sequential(handle) => handle.process_packet_blocking(packet),
-            ProcessorHandle::Concurrent(handle) => handle.process_packet_blocking(packet),
+        if uses_connector(&self.config, &packet) {
+            self.send_to_connector_blocking(packet);
+        } else {
+            self.send_to_processor_blocking(packet);
+        }
+    }
+
+    fn send_to_processor_blocking(&self, packet: Packet) {
+        let idx = self.ingress_lane(packet.flow_id);
+        let sender = &self.packet_senders[idx];
+
+        if self.config.channel_backpressure {
+            if let Err(e) = sender.blocking_send(ProcessorPacket::ProcessPacket(packet)) {
+                warn!("Blocking send to processor failed; dropping packet: {e}");
+            }
+        } else if let Err(e) = sender.try_send(ProcessorPacket::ProcessPacket(packet)) {
+            warn!("Processor channel full; dropping packet: {e}");
+        }
+    }
+
+    fn send_to_connector_blocking(&self, packet: Packet) {
+        if self.config.channel_backpressure {
+            if let Err(e) = self
+                .connector_packet_sender
+                .blocking_send(ProcessorPacket::ProcessPacket(packet))
+            {
+                warn!("Blocking send to connector failed; dropping packet: {e}");
+            }
+        } else if let Err(e) = self
+            .connector_packet_sender
+            .try_send(ProcessorPacket::ProcessPacket(packet))
+        {
+            warn!("Connector channel full; dropping packet: {e}");
         }
     }
 
@@ -488,290 +553,7 @@ impl ProcessorHandle {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct SequentialProcHandle {
-    drops: Drops,
-    homes: Option<Homes>,
-    config: LocalConfig,
-    workers: Vec<mpsc::UnboundedSender<ProcessorMessage>>,
-    links: Links,
-    packet_senders: Vec<mpsc::Sender<ProcessorPacket>>,
-    connector_packet_sender: mpsc::Sender<ProcessorPacket>,
-    connector_message_sender: mpsc::Sender<ConnectorMessage>,
-}
-
-impl SequentialProcHandle {
-    pub fn new(config: LocalConfig) -> Self {
-        let mut workers = Vec::with_capacity(config.num_packet_processors);
-        let mut packet_senders = Vec::with_capacity(config.num_packet_processors);
-        let homes = home::channel(&config);
-        for _ in 0..config.num_packet_processors {
-            // creates an mpsc channel for each processor
-            let (packet_sender, packet_receiver) = mpsc::channel(config.channel_capacity);
-            packet_senders.push(packet_sender);
-
-            let (worker, control) = mpsc::unbounded_channel();
-            workers.push(worker);
-            let proc = Processor::new(
-                PacketReceiver::Sequential(packet_receiver),
-                control,
-                config.clone(),
-            );
-
-            proc.spawn(homes.as_ref().map(Homes::subscribe));
-        }
-
-        // creates a packet channel for the connector
-        let (connector_packet_sender, connector_packet_receiver) =
-            mpsc::channel(config.channel_capacity);
-
-        // creates a message channel for the connector
-        let (connector_message_sender, connector_message_receiver) =
-            mpsc::channel(config.channel_capacity);
-
-        // creates a new connector
-        let mut connector = Connector::new(
-            connector_packet_receiver,
-            connector_message_receiver,
-            config.clone(),
-        );
-
-        // spawns a single connector task
-        tokio::spawn(async move {
-            connector.run().await;
-        });
-
-        Self {
-            homes,
-            drops: Drops::default(),
-            config,
-            workers,
-            links: Links::start(),
-            packet_senders,
-            connector_packet_sender,
-            connector_message_sender,
-        }
-    }
-
-    pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
-        if uses_connector(&self.config, &packet) {
-            self.try_send_to_connector(packet)
-        } else {
-            self.try_send_to_processor(packet)
-        }
-    }
-
-    fn ingress_lane(&self, flow_id: FlowId) -> usize {
-        match self.packet_senders.len() {
-            0 | 1 => 0,
-            count => flow_id.hash(count),
-        }
-    }
-
-    fn process_run(&mut self, run: Run) {
-        let lane = self.ingress_lane(run.flow_id);
-        let dropped = run.try_send(
-            &self.packet_senders[lane],
-            ProcessorPacket::ProcessRun,
-            ProcessorPacket::ProcessPacket,
-        );
-        if dropped > 0 {
-            self.drops
-                .add(dropped, "processor channel full or closed", None, None);
-        }
-    }
-
-    fn send_link_probe_packets(&self, node_id: NodeId, packets: Vec<Packet>) {
-        let msg = ProcessorPacket::SendLinkProbePackets { node_id, packets };
-        let _ = self.packet_senders[0].try_send(msg);
-    }
-
-    fn try_send_to_processor(&self, packet: Packet) -> SendOutcome {
-        let idx = self.ingress_lane(packet.flow_id);
-        let sender = &self.packet_senders[idx];
-        map_tokio_try_send_outcome(sender.try_send(ProcessorPacket::ProcessPacket(packet)))
-    }
-
-    fn try_send_to_connector(&self, packet: Packet) -> SendOutcome {
-        map_tokio_try_send_outcome(
-            self.connector_packet_sender
-                .try_send(ProcessorPacket::ProcessPacket(packet)),
-        )
-    }
-
-    /// Blocking sends must run outside the Tokio runtime.
-    pub fn process_packet_blocking(&self, packet: Packet) {
-        if uses_connector(&self.config, &packet) {
-            self.send_to_connector_blocking(packet);
-        } else {
-            self.send_to_processor_blocking(packet);
-        }
-    }
-
-    fn send_to_processor_blocking(&self, packet: Packet) {
-        let idx = self.ingress_lane(packet.flow_id);
-        let sender = &self.packet_senders[idx];
-
-        if self.config.channel_backpressure {
-            if let Err(e) = sender.blocking_send(ProcessorPacket::ProcessPacket(packet)) {
-                warn!(
-                    "SequentialProcHandle: blocking send to processor failed; dropping packet: {e}"
-                );
-            }
-        } else if let Err(e) = sender.try_send(ProcessorPacket::ProcessPacket(packet)) {
-            warn!("SequentialProcHandle: processor channel full; dropping packet: {e}");
-        }
-    }
-
-    fn send_to_connector_blocking(&self, packet: Packet) {
-        if self.config.channel_backpressure {
-            if let Err(e) = self
-                .connector_packet_sender
-                .blocking_send(ProcessorPacket::ProcessPacket(packet))
-            {
-                warn!(
-                    "SequentialProcHandle: blocking send to connector failed; dropping packet: {e}"
-                );
-            }
-        } else if let Err(e) = self
-            .connector_packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(packet))
-        {
-            warn!("SequentialProcHandle: connector channel full; dropping packet: {e}");
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ConcurrentProcHandle {
-    drops: Drops,
-    homes: Option<Homes>,
-    config: LocalConfig,
-    workers: Vec<mpsc::UnboundedSender<ProcessorMessage>>,
-    links: Links,
-    packet_sender: flume::Sender<ProcessorPacket>,
-    connector_packet_sender: mpsc::Sender<ProcessorPacket>,
-    connector_message_sender: mpsc::Sender<ConnectorMessage>,
-}
-
-impl ConcurrentProcHandle {
-    pub fn new(config: LocalConfig) -> Self {
-        let mut workers = Vec::with_capacity(config.num_packet_processors);
-        let (packet_sender, packet_receiver) = flume::bounded(config.channel_capacity);
-        let homes = home::channel(&config);
-        for _ in 0..config.num_packet_processors {
-            let (worker, control) = mpsc::unbounded_channel();
-            workers.push(worker);
-            let proc = Processor::new(
-                PacketReceiver::Concurrent(packet_receiver.clone()),
-                control,
-                config.clone(),
-            );
-
-            proc.spawn(homes.as_ref().map(Homes::subscribe));
-        }
-
-        // creates a new connector
-        let (connector_packet_sender, connector_packet_receiver) =
-            mpsc::channel(config.channel_capacity);
-        let (connector_message_sender, connector_message_receiver) =
-            mpsc::channel(config.channel_capacity);
-
-        let mut connector = Connector::new(
-            connector_packet_receiver,
-            connector_message_receiver,
-            config.clone(),
-        );
-
-        tokio::spawn(async move {
-            connector.run().await;
-        });
-
-        Self {
-            drops: Drops::default(),
-            homes,
-            config,
-            workers,
-            links: Links::start(),
-            packet_sender,
-            connector_packet_sender,
-            connector_message_sender,
-        }
-    }
-
-    pub fn try_process_packet(&self, packet: Packet) -> SendOutcome {
-        if uses_connector(&self.config, &packet) {
-            self.try_send_to_connector(packet)
-        } else {
-            self.try_send_to_processor(packet)
-        }
-    }
-
-    pub fn process_packet_blocking(&self, packet: Packet) {
-        if uses_connector(&self.config, &packet) {
-            self.send_to_connector_blocking(packet);
-        } else {
-            self.send_to_processor_blocking(packet);
-        }
-    }
-
-    fn send_link_probe_packets(&self, node_id: NodeId, packets: Vec<Packet>) {
-        let msg = ProcessorPacket::SendLinkProbePackets { node_id, packets };
-        let _ = self.packet_sender.try_send(msg);
-    }
-
-    fn try_send_to_processor(&self, packet: Packet) -> SendOutcome {
-        map_flume_try_send_outcome(
-            self.packet_sender
-                .try_send(ProcessorPacket::ProcessPacket(packet)),
-        )
-    }
-
-    fn try_send_to_connector(&self, packet: Packet) -> SendOutcome {
-        map_tokio_try_send_outcome(
-            self.connector_packet_sender
-                .try_send(ProcessorPacket::ProcessPacket(packet)),
-        )
-    }
-
-    fn send_to_processor_blocking(&self, packet: Packet) {
-        if self.config.channel_backpressure {
-            if let Err(e) = self
-                .packet_sender
-                .send(ProcessorPacket::ProcessPacket(packet))
-            {
-                warn!(
-                    "ConcurrentProcHandle: blocking send to flume channel failed; dropping packet: {e}"
-                );
-            }
-        } else if let Err(e) = self
-            .packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(packet))
-        {
-            warn!("ConcurrentProcHandle: flume channel full; dropping packet: {e}");
-        }
-    }
-
-    fn send_to_connector_blocking(&self, packet: Packet) {
-        if self.config.channel_backpressure {
-            if let Err(e) = self
-                .connector_packet_sender
-                .blocking_send(ProcessorPacket::ProcessPacket(packet))
-            {
-                warn!(
-                    "ConcurrentProcHandle: blocking send to connector failed; dropping packet: {e}"
-                );
-            }
-        } else if let Err(e) = self
-            .connector_packet_sender
-            .try_send(ProcessorPacket::ProcessPacket(packet))
-        {
-            warn!("ConcurrentProcHandle: connector channel full; dropping packet: {e}");
-        }
-    }
-}
-
-fn map_tokio_try_send_outcome<T>(result: Result<(), mpsc::error::TrySendError<T>>) -> SendOutcome {
+fn map_try_send_outcome<T>(result: Result<(), mpsc::error::TrySendError<T>>) -> SendOutcome {
     match result {
         Ok(()) => SendOutcome::Queued,
         Err(mpsc::error::TrySendError::Full(_)) => SendOutcome::WouldBlock,
@@ -779,57 +561,11 @@ fn map_tokio_try_send_outcome<T>(result: Result<(), mpsc::error::TrySendError<T>
     }
 }
 
-fn map_flume_try_send_outcome<T>(result: Result<(), flume::TrySendError<T>>) -> SendOutcome {
-    match result {
-        Ok(()) => SendOutcome::Queued,
-        Err(flume::TrySendError::Full(_)) => SendOutcome::WouldBlock,
-        Err(flume::TrySendError::Disconnected(_)) => SendOutcome::Closed,
-    }
-}
-
-/// The next item of a channel that several tasks receive from, or `None` without a sender.
-///
-/// A `recv_async` of flume 0.12 that was woken, but came too late, registers again without a
-/// second look. An item that arrives in between leaves it asleep. So each poll starts a new
-/// one, which looks and registers in one step. The old one goes only after that. If the item
-/// that woke it were still there, it would wake another task for it.
-async fn recv_shared<T>(receiver: &flume::Receiver<T>) -> Option<T> {
-    let mut waiting = None;
-    let item = poll_fn(|cx| {
-        let mut next = receiver.recv_async();
-        let item = next.poll_unpin(cx);
-        drop(waiting.replace(next));
-        item
-    });
-    item.await.ok()
-}
-
-pub enum PacketReceiver {
-    Sequential(mpsc::Receiver<ProcessorPacket>),
-    Concurrent(flume::Receiver<ProcessorPacket>),
-}
-
-impl PacketReceiver {
-    pub async fn recv(&mut self) -> Option<ProcessorPacket> {
-        match self {
-            PacketReceiver::Sequential(receiver) => receiver.recv().await,
-            PacketReceiver::Concurrent(receiver) => recv_shared(receiver).await,
-        }
-    }
-
-    pub fn try_recv(&mut self) -> Option<ProcessorPacket> {
-        match self {
-            PacketReceiver::Sequential(receiver) => receiver.try_recv().ok(),
-            PacketReceiver::Concurrent(receiver) => receiver.try_recv().ok(),
-        }
-    }
-}
-
 /// Process-wide admission lane shared by every processor worker for one neighbor.
 ///
-/// The single drain task is the cross-worker merge point: Sequential lane affinity preserves
-/// per-path FIFO, while Concurrent mode keeps its pre-existing reorder window. Pending memory is
-/// bounded by `neighbors × (fanout_pending_capacity + 1)` packets before scheduler buffering.
+/// The single drain task is the cross-worker merge point: lane affinity preserves per-path FIFO.
+/// Pending memory is bounded by `neighbors × (fanout_pending_capacity + 1)` packets before
+/// scheduler buffering.
 #[derive(Clone, Debug)]
 pub struct FanoutDispatcher {
     sender: mpsc::Sender<Packet>,
@@ -870,7 +606,7 @@ struct Processor {
     config: LocalConfig,
 
     // receives packets from the network interface, local interface, or user-space TCP flows
-    packet_receiver: PacketReceiver,
+    packet_receiver: mpsc::Receiver<ProcessorPacket>,
 
     // receives routes, links and other updates. No other worker shares this channel.
     control: mpsc::UnboundedReceiver<ProcessorMessage>,
@@ -907,7 +643,7 @@ struct Processor {
 
 impl Processor {
     pub fn new(
-        packet_receiver: PacketReceiver,
+        packet_receiver: mpsc::Receiver<ProcessorPacket>,
         control: mpsc::UnboundedReceiver<ProcessorMessage>,
         config: LocalConfig,
     ) -> Self {
@@ -959,7 +695,7 @@ impl Processor {
                     self.handle_packet_message(first_msg).await;
 
                     // starts processing queued packet messages in batches
-                    while let Some(msg) = self.packet_receiver.try_recv() {
+                    while let Ok(msg) = self.packet_receiver.try_recv() {
                         self.handle_packet_message(msg).await;
                         tokio::task::consume_budget().await;
                     }
@@ -1317,13 +1053,13 @@ mod tests {
         .expect("dispatcher did not reach the expected pending capacity");
     }
 
-    fn make_sequential_handle_with_lanes(
+    fn make_handle_with_lanes(
         config: LocalConfig,
         packet_senders: Vec<mpsc::Sender<ProcessorPacket>>,
         connector_packet_sender: mpsc::Sender<ProcessorPacket>,
-    ) -> SequentialProcHandle {
+    ) -> ProcessorHandle {
         let (connector_message_sender, _) = mpsc::channel(1);
-        SequentialProcHandle {
+        ProcessorHandle {
             homes: None,
             drops: Drops::default(),
             config,
@@ -1335,19 +1071,19 @@ mod tests {
         }
     }
 
-    fn make_sequential_handle(
+    fn make_handle(
         config: LocalConfig,
         packet_sender: mpsc::Sender<ProcessorPacket>,
         connector_packet_sender: mpsc::Sender<ProcessorPacket>,
-    ) -> SequentialProcHandle {
-        make_sequential_handle_with_lanes(config, vec![packet_sender], connector_packet_sender)
+    ) -> ProcessorHandle {
+        make_handle_with_lanes(config, vec![packet_sender], connector_packet_sender)
     }
 
     #[tokio::test]
     async fn a_local_producer_warns_with_each_flow_id_when_the_queue_is_full() {
         let mut config = base_config(OperatingMode::Normal);
         config.channel_backpressure = false;
-        let (producer, queue) = ProcessorHandle::new_sequential_stub_for_test(config);
+        let (producer, queue) = ProcessorHandle::new_stub_for_test(config);
         let (reader, writer) = std::io::pipe().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -1384,7 +1120,7 @@ mod tests {
         let _log = tracing::subscriber::set_default(subscriber);
         let mut config = base_config(OperatingMode::Normal);
         config.channel_backpressure = false;
-        let (mut reader, _queue) = ProcessorHandle::new_sequential_stub_for_test(config);
+        let (mut reader, _queue) = ProcessorHandle::new_stub_for_test(config);
         for expected in 1..=2 {
             for _ in 0..100 {
                 reader
@@ -1408,11 +1144,7 @@ mod tests {
         config.channel_backpressure = false;
         let (tx_a, a) = mpsc::channel(4);
         let (tx_b, b) = mpsc::channel(4);
-        let mut handle = ProcessorHandle::Sequential(make_sequential_handle_with_lanes(
-            config,
-            vec![tx_a, tx_b],
-            mpsc::channel(1).0,
-        ));
+        let mut handle = make_handle_with_lanes(config, vec![tx_a, tx_b], mpsc::channel(1).0);
         let (src, dst) = ([10, 0, 0, 1].into(), [10, 0, 0, 3].into());
         let packet = |id| Packet::build_ipv4_tcp_packet(src, 4000, dst, 5000, &[id]);
         handle.process_packet(packet(0)).await;
@@ -1477,11 +1209,10 @@ mod tests {
 
     #[tokio::test]
     async fn synchronizing_waits_for_every_worker_and_ends_when_one_is_gone() {
-        let (mut processors, _packets) =
-            ProcessorHandle::new_sequential_stub_for_test(LocalConfig {
-                num_packet_processors: 2,
-                ..base_config(OperatingMode::Normal)
-            });
+        let (mut processors, _packets) = ProcessorHandle::new_stub_for_test(LocalConfig {
+            num_packet_processors: 2,
+            ..base_config(OperatingMode::Normal)
+        });
         let mut workers = [(); 2].map(|()| processors.watch_workers());
         let confirm = async |worker: &mut mpsc::UnboundedReceiver<_>| {
             let Some(ProcessorMessage::Sync(done)) = worker.recv().await else {
@@ -1517,8 +1248,7 @@ mod tests {
         config.local_netmask = Ipv4Addr::new(255, 255, 255, 0);
         let (_packet_sender, packet_receiver) = mpsc::channel(1);
         let (_worker, control) = mpsc::unbounded_channel();
-        let mut processor =
-            Processor::new(PacketReceiver::Sequential(packet_receiver), control, config);
+        let mut processor = Processor::new(packet_receiver, control, config);
 
         processor
             .handle_message(ProcessorMessage::UpdateGroupDirectory(vec![
@@ -1548,11 +1278,7 @@ mod tests {
     async fn a_busy_lane_gives_the_refill_task_a_turn_before_the_queue_empties() {
         let (tx, rx) = mpsc::channel(1024);
         let (_worker, control) = mpsc::unbounded_channel();
-        let mut lane = Processor::new(
-            PacketReceiver::Sequential(rx),
-            control,
-            LocalConfig::default(),
-        );
+        let mut lane = Processor::new(rx, control, LocalConfig::default());
         let mut running = std::pin::pin!(lane.run(std::future::pending()));
         for _ in 0..tx.max_capacity() {
             tx.try_send(ProcessorPacket::ProcessRun(None)).unwrap();
@@ -1594,7 +1320,7 @@ mod tests {
         scheduler.send(make_numbered_packet(group, 0)).await;
         lane.schedulers.insert(4, scheduler);
         let (tx, rx) = mpsc::channel(1);
-        lane.packet_receiver = PacketReceiver::Sequential(rx);
+        lane.packet_receiver = rx;
         let (_worker, control) = mpsc::unbounded_channel();
         lane.control = control;
         tx.try_send(ProcessorPacket::ProcessPacket(make_numbered_packet(
@@ -1768,15 +1494,10 @@ mod tests {
         let next_hop = 3;
         let (_packet_sender, packet_receiver) = mpsc::channel(1);
         let (_worker, control) = mpsc::unbounded_channel();
-        let mut processor = Processor::new(
-            PacketReceiver::Sequential(packet_receiver),
-            control,
-            config.clone(),
-        );
+        let mut processor = Processor::new(packet_receiver, control, config.clone());
         let (processor_sender, _processor_receiver) = mpsc::channel(1);
         let (connector_sender, _connector_receiver) = mpsc::channel(1);
-        let handle = make_sequential_handle(config, processor_sender, connector_sender);
-        let mut handle = ProcessorHandle::Sequential(handle);
+        let mut handle = make_handle(config, processor_sender, connector_sender);
         let mut messages = handle.watch_workers();
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(1);
         handle
@@ -1812,8 +1533,7 @@ mod tests {
         config.channel_backpressure = false;
         let (processor, mut local) = mpsc::channel(4);
         let (connector, mut remote) = mpsc::channel(4);
-        let mut handle =
-            ProcessorHandle::Sequential(make_sequential_handle(config, processor, connector));
+        let mut handle = make_handle(config, processor, connector);
         let packet = |id| {
             Packet::build_ipv4_tcp_packet(
                 [10, 0, 0, 1].into(),
@@ -1840,11 +1560,7 @@ mod tests {
     async fn a_run_waits_for_each_place_on_its_lane() {
         let config = base_config(OperatingMode::Normal);
         let (senders, mut lanes): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel(1)).unzip();
-        let mut handle = ProcessorHandle::Sequential(make_sequential_handle_with_lanes(
-            config,
-            senders,
-            mpsc::channel(1).0,
-        ));
+        let mut handle = make_handle_with_lanes(config, senders, mpsc::channel(1).0);
         let packets: Vec<_> = (0..3)
             .map(|n| make_numbered_packet([10, 0, 0, 200].into(), n))
             .collect();
@@ -1963,8 +1679,7 @@ mod tests {
         let config = base_config(OperatingMode::Normal);
         let (_packet_sender, packet_receiver) = mpsc::channel(1);
         let (_worker, control) = mpsc::unbounded_channel();
-        let mut processor =
-            Processor::new(PacketReceiver::Sequential(packet_receiver), control, config);
+        let mut processor = Processor::new(packet_receiver, control, config);
 
         let (old_scheduler_sender, _old_scheduler_receiver) = mpsc::channel(1);
         let old_scheduler = SchedulerHandle::new_for_test(old_scheduler_sender, true);
@@ -1998,26 +1713,8 @@ mod tests {
         assert!(old_dispatcher.abort_handle.is_finished());
     }
 
-    fn make_concurrent_handle(
-        config: LocalConfig,
-        packet_sender: flume::Sender<ProcessorPacket>,
-        connector_packet_sender: mpsc::Sender<ProcessorPacket>,
-    ) -> ConcurrentProcHandle {
-        let (connector_message_sender, _) = mpsc::channel(1);
-        ConcurrentProcHandle {
-            drops: Drops::default(),
-            homes: None,
-            config,
-            workers: Vec::new(),
-            links: Links::unused(),
-            packet_sender,
-            connector_packet_sender,
-            connector_message_sender,
-        }
-    }
-
     #[test]
-    fn sequential_try_process_packet_routes_local_packets_to_processor_in_max_mode() {
+    fn try_process_packet_routes_local_packets_to_processor_in_max_mode() {
         let config = base_config(OperatingMode::Max);
         let local_ip = config.local_address;
 
@@ -2029,7 +1726,7 @@ mod tests {
         let (connector_sender, connector_receiver) = mpsc::channel(1);
         drop(connector_receiver);
 
-        let handle = make_sequential_handle(config, processor_sender, connector_sender);
+        let handle = make_handle(config, processor_sender, connector_sender);
         assert_eq!(
             handle.try_process_packet(make_packet(local_ip)),
             SendOutcome::WouldBlock
@@ -2037,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn sequential_try_process_packet_routes_remote_packets_to_connector_in_max_mode() {
+    fn try_process_packet_routes_remote_packets_to_connector_in_max_mode() {
         let config = base_config(OperatingMode::Max);
         let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
 
@@ -2049,7 +1746,7 @@ mod tests {
             .try_send(ProcessorPacket::ProcessPacket(make_packet(remote_ip)))
             .expect("failed to fill connector lane");
 
-        let handle = make_sequential_handle(config, processor_sender, connector_sender);
+        let handle = make_handle(config, processor_sender, connector_sender);
         assert_eq!(
             handle.try_process_packet(make_packet(remote_ip)),
             SendOutcome::WouldBlock
@@ -2057,7 +1754,7 @@ mod tests {
     }
 
     #[test]
-    fn sequential_try_process_packet_reports_closed_when_processor_lane_closed() {
+    fn try_process_packet_reports_closed_when_processor_lane_closed() {
         let config = base_config(OperatingMode::Normal);
         let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
 
@@ -2065,7 +1762,7 @@ mod tests {
         drop(processor_receiver);
         let (connector_sender, _connector_receiver) = mpsc::channel(1);
 
-        let handle = make_sequential_handle(config, processor_sender, connector_sender);
+        let handle = make_handle(config, processor_sender, connector_sender);
         assert_eq!(
             handle.try_process_packet(make_packet(remote_ip)),
             SendOutcome::Closed
@@ -2073,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn sequential_ingress_spreads_flows_and_keeps_each_on_its_hashed_lane() {
+    fn ingress_spreads_flows_and_keeps_each_on_its_hashed_lane() {
         let mut config = base_config(OperatingMode::Normal);
         config.num_packet_processors = 4;
         let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
@@ -2083,7 +1780,7 @@ mod tests {
             .map(|_| mpsc::channel(1))
             .unzip();
         let (connector_sender, _connector_receiver) = mpsc::channel(1);
-        let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
+        let handle = make_handle_with_lanes(config, processor_senders, connector_sender);
 
         let mut used = [false; 4];
         for port in 4000..4256 {
@@ -2111,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn sequential_process_packet_blocking_uses_the_lane_of_the_flow() {
+    fn process_packet_blocking_uses_the_lane_of_the_flow() {
         let mut config = base_config(OperatingMode::Normal);
         config.num_packet_processors = 4;
         let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
@@ -2125,7 +1822,7 @@ mod tests {
         }
         let (connector_sender, connector_receiver) = mpsc::channel(1);
         drop(connector_receiver);
-        let handle = make_sequential_handle_with_lanes(config, processor_senders, connector_sender);
+        let handle = make_handle_with_lanes(config, processor_senders, connector_sender);
 
         let packet = make_packet(remote_ip);
         let expected_lane = packet.flow_id.hash(4);
@@ -2148,50 +1845,13 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_try_process_packet_routes_remote_packets_to_connector_in_max_mode() {
-        let config = base_config(OperatingMode::Max);
-        let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
-
-        let (packet_sender, packet_receiver) = flume::bounded(1);
-        drop(packet_receiver);
-
-        let (connector_sender, _connector_receiver) = mpsc::channel(1);
-        connector_sender
-            .try_send(ProcessorPacket::ProcessPacket(make_packet(remote_ip)))
-            .expect("failed to fill connector lane");
-
-        let handle = make_concurrent_handle(config, packet_sender, connector_sender);
-        assert_eq!(
-            handle.try_process_packet(make_packet(remote_ip)),
-            SendOutcome::WouldBlock
-        );
-    }
-
-    #[test]
-    fn concurrent_try_process_packet_reports_closed_when_processor_lane_closed() {
-        let config = base_config(OperatingMode::Normal);
-        let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
-
-        let (packet_sender, packet_receiver) = flume::bounded(1);
-        drop(packet_receiver);
-        let (connector_sender, _connector_receiver) = mpsc::channel(1);
-
-        let handle = make_concurrent_handle(config, packet_sender, connector_sender);
-        assert_eq!(
-            handle.try_process_packet(make_packet(remote_ip)),
-            SendOutcome::Closed
-        );
-    }
-
-    #[test]
     fn processor_handle_try_process_packet_reports_queued() {
         let config = base_config(OperatingMode::Normal);
         let remote_ip = Ipv4Addr::new(10, 0, 0, 2);
 
         let (processor_sender, _processor_receiver) = mpsc::channel(1);
         let (connector_sender, _connector_receiver) = mpsc::channel(1);
-        let inner = make_sequential_handle(config, processor_sender, connector_sender);
-        let handle = ProcessorHandle::Sequential(inner);
+        let handle = make_handle(config, processor_sender, connector_sender);
 
         assert_eq!(
             handle.try_process_packet(make_packet(remote_ip)),
@@ -2215,11 +1875,7 @@ mod tests {
             local_address: [10, 0, 0, node as u8].into(),
             ..base_config(OperatingMode::Normal)
         };
-        let mut worker = Processor::new(
-            PacketReceiver::Sequential(mpsc::channel(1).1),
-            mpsc::unbounded_channel().1,
-            config,
-        );
+        let mut worker = Processor::new(mpsc::channel(1).1, mpsc::unbounded_channel().1, config);
         worker.routing_table.install_routes(routes);
         worker
     }
@@ -2299,58 +1955,10 @@ mod tests {
         assert!(unknown.try_recv().is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_packet_never_waits_beside_a_sleeping_processor() {
-        for round in 0..5_000 {
-            let (packets, receiver) = flume::unbounded();
-            let mut workers = tokio::task::JoinSet::new();
-            for _ in 0..4 {
-                let packets = packets.clone();
-                let mut receiver = PacketReceiver::Concurrent(receiver.clone());
-                // One packet goes around. Each worker takes it four times and is then busy.
-                workers.spawn(async move {
-                    for _ in 0..4 {
-                        let packet = receiver.recv().await.unwrap();
-                        packets.send(packet).unwrap();
-                    }
-                });
-            }
-            packets.send(ProcessorPacket::ProcessRun(None)).unwrap();
-            let all = timeout(Duration::from_secs(10), workers.join_all()).await;
-            assert!(
-                all.is_ok(),
-                "the packet of round {round} waits although a worker is free"
-            );
-        }
-    }
-
-    #[test]
-    fn a_packet_wakes_only_one_of_the_waiting_processors() {
-        struct Call(std::sync::mpsc::Sender<u8>, u8);
-        impl std::task::Wake for Call {
-            fn wake(self: std::sync::Arc<Self>) {
-                let _ = self.0.send(self.1);
-            }
-        }
-        let (packets, receiver) = flume::unbounded();
-        let (woken, wakes) = std::sync::mpsc::channel();
-        let [first, second] = [1, 2].map(|id| std::sync::Arc::new(Call(woken.clone(), id)).into());
-        let mut calls = [(); 2].map(|_| Box::pin(recv_shared(&receiver)));
-        let mut poll = |call: usize, waker| {
-            let mut cx = std::task::Context::from_waker(waker);
-            calls[call].as_mut().poll(&mut cx).is_ready()
-        };
-        assert!(!poll(0, &first) && !poll(1, &second));
-        packets.send(()).unwrap();
-        assert!(poll(0, &first));
-        assert_eq!(wakes.try_iter().collect::<Vec<_>>(), [1]);
-    }
-
     #[cfg(feature = "python-extension")]
     #[tokio::test]
     async fn a_python_receiver_gets_the_first_packet_after_its_registration() {
-        let (mut processors, _packets) =
-            ProcessorHandle::new_sequential_stub_for_test(LocalConfig::default());
+        let (mut processors, _packets) = ProcessorHandle::new_stub_for_test(LocalConfig::default());
         let mut worker = worker(2, vec![path(1, &[2])]);
         worker.control = processors.watch_workers();
         let id = ip(1, 2).flow_id;
@@ -2374,10 +1982,9 @@ mod tests {
         assert!(worker.python_receivers.is_empty());
     }
 
-    fn local_worker_config(feature: Feature) -> LocalConfig {
+    fn local_worker_config() -> LocalConfig {
         LocalConfig {
             node_id: 2,
-            feature,
             num_packet_processors: 4,
             channel_capacity: 8,
             channel_backpressure: true,
@@ -2395,60 +2002,56 @@ mod tests {
 
     #[tokio::test]
     async fn a_busy_worker_misses_no_update_and_a_registration_holds_for_the_next_packet() {
-        for feature in [Feature::Sequential, Feature::Concurrent] {
-            let processors = ProcessorHandle::new(local_worker_config(feature));
-            processors.update_routing_table(vec![path(1, &[2])]).await;
-            processors.sync_workers().await;
-            // No worker runs before this task waits.
-            let mut flows: Vec<_> = (1..=5000)
-                .map(|number| {
-                    let (sender, receiver) = mpsc::channel(1);
-                    processors.connect_user_space_sender(numbered_flow(number).flow_id, sender);
-                    receiver
-                })
-                .collect();
-            for number in 1..=5000 {
-                processors.process_packet(numbered_flow(number)).await;
-            }
-            for (index, flow) in flows.iter_mut().enumerate() {
-                let packet = timeout(Duration::from_secs(1), flow.recv()).await;
-                assert!(
-                    matches!(packet, Ok(Some(_))),
-                    "the packet of flow {} got lost",
-                    index + 1
-                );
-            }
+        let processors = ProcessorHandle::new(local_worker_config());
+        processors.update_routing_table(vec![path(1, &[2])]).await;
+        processors.sync_workers().await;
+        // No worker runs before this task waits.
+        let mut flows: Vec<_> = (1..=5000)
+            .map(|number| {
+                let (sender, receiver) = mpsc::channel(1);
+                processors.connect_user_space_sender(numbered_flow(number).flow_id, sender);
+                receiver
+            })
+            .collect();
+        for number in 1..=5000 {
+            processors.process_packet(numbered_flow(number)).await;
+        }
+        for (index, flow) in flows.iter_mut().enumerate() {
+            let packet = timeout(Duration::from_secs(1), flow.recv()).await;
+            assert!(
+                matches!(packet, Ok(Some(_))),
+                "the packet of flow {} got lost",
+                index + 1
+            );
         }
     }
 
     #[cfg(feature = "python-extension")]
     #[tokio::test]
     async fn one_thread_registers_a_second_python_receiver_while_the_first_is_full() {
-        for feature in [Feature::Sequential, Feature::Concurrent] {
-            let mut config = local_worker_config(feature);
-            config.num_packet_processors = 1;
-            let processors = ProcessorHandle::new(config);
-            processors.update_routing_table(vec![path(1, &[2])]).await;
-            let mut first = processors.register_python_receiver(numbered_flow(1).flow_id);
-            // The worker waits with the ninth packet, and its channel fills behind it.
-            let fill = async {
-                loop {
-                    processors.process_packet(numbered_flow(1)).await;
-                }
-            };
-            assert!(timeout(Duration::from_millis(50), fill).await.is_err());
-            assert_eq!(first.len(), 8);
-            let mut second = processors.register_python_receiver(numbered_flow(2).flow_id);
-            let packet = processors.process_packet(numbered_flow(2));
-            let drain = async { while first.recv().await.is_some() {} };
-            let delivered = timeout(Duration::from_secs(1), async {
-                tokio::select! {
-                    ((), delivery) = async { tokio::join!(packet, second.recv()) } => delivery,
-                    () = drain => None,
-                }
-            });
-            assert!(delivered.await.unwrap().is_some());
-        }
+        let mut config = local_worker_config();
+        config.num_packet_processors = 1;
+        let processors = ProcessorHandle::new(config);
+        processors.update_routing_table(vec![path(1, &[2])]).await;
+        let mut first = processors.register_python_receiver(numbered_flow(1).flow_id);
+        // The worker waits with the ninth packet, and its channel fills behind it.
+        let fill = async {
+            loop {
+                processors.process_packet(numbered_flow(1)).await;
+            }
+        };
+        assert!(timeout(Duration::from_millis(50), fill).await.is_err());
+        assert_eq!(first.len(), 8);
+        let mut second = processors.register_python_receiver(numbered_flow(2).flow_id);
+        let packet = processors.process_packet(numbered_flow(2));
+        let drain = async { while first.recv().await.is_some() {} };
+        let delivered = timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                ((), delivery) = async { tokio::join!(packet, second.recv()) } => delivery,
+                () = drain => None,
+            }
+        });
+        assert!(delivered.await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -2708,7 +2311,7 @@ mod tests {
         let config = base_config(OperatingMode::Max);
         let (tx, mut local) = mpsc::channel(4);
         let (cx, remote) = mpsc::channel(4);
-        let handle = ProcessorHandle::Sequential(make_sequential_handle(config, tx, cx));
+        let handle = make_handle(config, tx, cx);
         let mut packet = ip(2, 1);
         packet.envelope.header = Some(TEST_HEADER);
         handle.process_packet(packet).await;
@@ -2762,7 +2365,7 @@ mod tests {
         config.channel_backpressure = false;
         let (tx, _local) = mpsc::channel(1);
         let (cx, _remote) = mpsc::channel(1);
-        let mut input = ProcessorHandle::Sequential(make_sequential_handle(config, tx, cx));
+        let mut input = make_handle(config, tx, cx);
         for _ in 0..2 {
             for _ in 0..16 {
                 input

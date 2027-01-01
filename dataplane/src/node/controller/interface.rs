@@ -1702,8 +1702,7 @@ mod tests {
             node_id: 2,
             ..Default::default()
         };
-        let (processors, mut delivered) =
-            ProcessorHandle::new_sequential_stub_for_test(config.clone());
+        let (processors, mut delivered) = ProcessorHandle::new_stub_for_test(config.clone());
         let _receiver = NetworkInterfaceHandle::new(
             config,
             NetworkStream::Tcp(peer),

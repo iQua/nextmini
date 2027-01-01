@@ -169,7 +169,7 @@ With CUBIC, split TCP needed 13 to 15 seconds. That is half the time of the ordi
 
 Splitting alone only makes the loop shorter. The large gain comes from BBR between the nodes, while the programs keep the TCP that they have.
 
-**This works in one direction.** A node uses its setting only for connections that others open to it. Here, node 1 opened the one to node 2, and node 2 the one to node 4. So what node 1 downloads travels with BBR. What it uploads travels with CUBIC.
+**Uploads gain in the same way.** A node uses its setting for [everything that it sends over QUIC](/docs/links/quic#congestion-control). In a download, nodes 4 and 2 send, and both have BBR. For uploads, give it to nodes 1 and 2. With the same losses at node 2, three uploads of 10 MB from node 1 to node 4 then took 1.0 to 1.1 seconds.
 
 ## Without a proxy
 

@@ -104,10 +104,8 @@ async fn reply(socket: &mut Socket, max_server_port: u16) {
 #[tokio::test]
 async fn an_unparseable_quic_address_leaves_the_controller_connection_alive() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut cfg = config(&listener);
-    cfg.feature = crate::node::config::Feature::Concurrent;
-    cfg.enforce_tcp_order = true;
-    let (node, mut socket) = tokio::join!(ControllerInterfaceHandle::new(cfg), async {
+    let node = ControllerInterfaceHandle::new(config(&listener));
+    let (node, mut socket) = tokio::join!(node, async {
         let mut socket = accept(&listener).await;
         let chain = test_identity(&test_signer(), 1).chain;
         send(&mut socket, startup(0, Some(chain))).await;

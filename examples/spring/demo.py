@@ -53,7 +53,6 @@ controller_connect_timeout_ms = 30000
 private_network_name = "spring"
 private_network_addr = "{address}"
 public_network_addr = "{address}"
-feature = "sequential"
 """
 
 

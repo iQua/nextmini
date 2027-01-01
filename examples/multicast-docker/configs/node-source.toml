@@ -6,7 +6,6 @@ num_tun_queues = 1
 num_packet_processors = 4
 channel_capacity = 3000
 queue_capacity = 4000
-feature = "sequential"
 channel_backpressure = true
 
 [lossless_runtime_config]

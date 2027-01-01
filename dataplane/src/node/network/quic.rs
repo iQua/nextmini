@@ -72,6 +72,11 @@ pub(crate) type StartResult<T> = std::result::Result<T, Box<dyn std::error::Erro
 
 struct NodeNames;
 
+#[cfg(not(test))]
+const SUBSCRIBER: NodeNames = NodeNames;
+#[cfg(test)]
+const SUBSCRIBER: (NodeNames, DeliveryRates) = (NodeNames, DeliveryRates);
+
 impl tls::callbacks::VerifyHostNameCallback for NodeNames {
     fn verify_host_name(&self, _: &str) -> bool {
         // The listener has no expected name yet. Check the entire list after TLS.
@@ -142,7 +147,7 @@ pub(super) async fn dial(client: Client, addr: SocketAddr, peer: usize) -> Resul
 pub(super) fn server(
     addr: SocketAddr,
     socket: Option<Home>,
-    congestion: &CongestionControl,
+    congestion: CongestionControl,
     limits: Limits,
     identity: Option<&QuicIdentity>,
 ) -> StartResult<Server> {
@@ -156,7 +161,7 @@ pub(super) fn server(
         .build()?;
     let builder = Server::builder()
         .with_tls(tls)?
-        .with_event(NodeNames)?
+        .with_event(SUBSCRIBER)?
         .with_io(socket_io(addr, socket)?)?
         .with_limits(limits)?;
     Ok(match congestion {
@@ -171,6 +176,7 @@ pub(super) fn server(
 
 pub(super) fn client(
     socket: Option<Home>,
+    congestion: CongestionControl,
     limits: Limits,
     identity: Option<&QuicIdentity>,
 ) -> StartResult<Client> {
@@ -180,12 +186,19 @@ pub(super) fn client(
         .with_certificate(&id.chain.signer)?
         .with_client_identity(&id.chain.certificate, &id.key)?
         .build()?;
-    Ok(Client::builder()
+    let builder = Client::builder()
         .with_tls(tls)?
-        .with_event(NodeNames)?
+        .with_event(SUBSCRIBER)?
         .with_io(socket_io(SocketAddr::from(([0, 0, 0, 0], 0)), socket)?)?
-        .with_limits(limits)?
-        .start()?)
+        .with_limits(limits)?;
+    Ok(match congestion {
+        CongestionControl::Cubic => builder
+            .with_congestion_controller(congestion_controller::Cubic::default())?
+            .start()?,
+        CongestionControl::Bbr => builder
+            .with_congestion_controller(congestion_controller::Bbr::default())?
+            .start()?,
+    })
 }
 
 pub struct QuicServer(Arc<IncomingLinks>, Option<Home>);
@@ -224,7 +237,7 @@ impl QuicServer {
         server(
             addr.parse()?,
             self.1.clone(),
-            &self.0.config.quic_congestion_control,
+            self.0.config.quic_congestion_control,
             crate::node::transfer::limits()?,
             self.0.config.quic.as_deref(),
         )
@@ -305,8 +318,13 @@ impl QuicClient {
         let addr = remote_addr
             .parse()
             .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
-        let client = client(socket, link_client_limits()?, self.config.quic.as_deref())
-            .map_err(Error::other)?;
+        let client = client(
+            socket,
+            self.config.quic_congestion_control,
+            link_client_limits()?,
+            self.config.quic.as_deref(),
+        )
+        .map_err(Error::other)?;
         let connection = dial(client, addr, remote_node_id).await?;
         let stream = open_link(connection, self.config.node_id).await?;
         info!("Connected to node {} with QUIC.", remote_node_id);
@@ -390,11 +408,49 @@ pub(crate) fn test_server(id: &QuicIdentity, socket: Option<Home>, limits: Limit
     server(
         "127.0.0.1:0".parse().unwrap(),
         socket,
-        &Default::default(),
+        Default::default(),
         limits,
         Some(id),
     )
     .unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn test_client(id: &QuicIdentity, socket: Option<Home>) -> Client {
+    client(socket, Default::default(), Limits::default(), Some(id)).unwrap()
+}
+
+/// Of the two algorithms, only BBR measures how fast data arrives.
+#[cfg(test)]
+struct DeliveryRates;
+
+#[cfg(test)]
+struct Measured(bool);
+
+#[cfg(test)]
+impl Subscriber for DeliveryRates {
+    type ConnectionContext = Measured;
+
+    fn create_connection_context(&mut self, _: &ConnectionMeta, _: &ConnectionInfo) -> Measured {
+        Measured(false)
+    }
+
+    fn on_delivery_rate_sampled(
+        &mut self,
+        measured: &mut Measured,
+        _: &ConnectionMeta,
+        _: &events::DeliveryRateSampled,
+    ) {
+        measured.0 = true;
+    }
+}
+
+/// The first acknowledgment of the handshake decides this, so it holds once a dial has succeeded.
+#[cfg(test)]
+pub(super) fn sends_with_bbr(connection: &s2n_quic::connection::Handle) -> bool {
+    connection
+        .query_event_context(|measured: &Measured| measured.0)
+        .unwrap()
 }
 
 /// The open files of this process. Each thread with a socket has files of its own, too. Nextest
@@ -435,6 +491,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dialed_link_sends_with_the_chosen_congestion_control() -> StartResult<()> {
+        let signer = test_signer();
+        let server = test_server(&test_identity(&signer, 7), None, Limits::default());
+        let addr = server.local_addr()?.to_string();
+        for choice in [CongestionControl::Cubic, CongestionControl::Bbr] {
+            let bbr = choice == CongestionControl::Bbr;
+            let config = LocalConfig {
+                quic: Some(test_identity(&signer, 1).into()),
+                quic_congestion_control: choice,
+                ..Default::default()
+            };
+            let link = timeout(WAIT, QuicClient { config }.connect(7, &addr)).await??;
+            assert_eq!(sends_with_bbr(&link.connection()), bbr);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn the_number_is_available_immediately_on_accept() -> StartResult<()> {
         let signer = test_signer();
         let identity = test_identity(&signer, 7);
@@ -449,7 +523,7 @@ mod tests {
         let addr = server.local_addr()?;
         let other = Home::flow()?;
         for id in 1..=200 {
-            let client = client(None, Limits::default(), Some(&test_identity(&signer, id)))?;
+            let client = test_client(&test_identity(&signer, id), None);
             let pending = other
                 .runtime
                 .spawn(async move { dial(client, addr, 7).await });
@@ -477,7 +551,8 @@ mod tests {
                         .runtime;
                     let id = test_identity(&signer, 1);
                     let attempt = runtime.spawn(async move {
-                        let client = client(home.clone(), limits, Some(&id)).unwrap();
+                        let client =
+                            client(home.clone(), Default::default(), limits, Some(&id)).unwrap();
                         let failed = dial(client, addr, peer).await.is_err();
                         drop(home); // Until here it keeps the thread alive.
                         failed
@@ -561,7 +636,7 @@ mod tests {
                 let wrong = test_server(&id, None, Limits::default());
                 assert!(dial(good.clone(), wrong.local_addr()?, 7).await.is_err());
                 check(&mut server).await?;
-                client(None, Limits::default(), Some(&id))?
+                test_client(&id, None)
             } else {
                 anonymous.clone()
             };

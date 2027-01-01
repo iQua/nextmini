@@ -4,7 +4,4 @@ num_tun_queues = 1
 num_packet_processors = 4
 channel_capacity = 4000
 queue_capacity = 3000
-feature = "concurrent"
-# For single path, enforce_tcp_order should be false.
-enforce_tcp_order = false
 channel_backpressure = true
