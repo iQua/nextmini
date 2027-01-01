@@ -749,8 +749,8 @@ async fn pings_are_answered_on_the_way_they_came() {
 }
 
 /// The relay tells the entry that its address is 203.0.113.5:7000.
-async fn answer_stun(socket: tokio::net::UdpSocket, entry: SocketAddr) {
-    let (question, from) = datagram(&socket).await;
+async fn answer_stun(socket: &tokio::net::UdpSocket, entry: SocketAddr) {
+    let (question, from) = datagram(socket).await;
     assert_eq!(from, entry);
     // Under the mask of STUN.
     let address = [0, 1, 0x3a, 0x4a, 0xea, 0x12, 0xd5, 0x47];
@@ -764,10 +764,8 @@ async fn a_client_that_calls_hears_the_outer_address_of_the_socket_for_clients()
     let (entry, relay, mut client) = relayed_client(vec![]).await;
     let machines = [(client.key(), 8), ([4; 32], 9)];
     let [disco, second] = DiscoClient::known(&entry, machines).await;
-    let stun = tokio::net::UdpSocket::bind(("127.0.0.1", relay.server.port)).await;
-    let stun = stun.unwrap();
     client.send(&disco.seal(&[3, 0])).await;
-    answer_stun(stun, entry.socket).await;
+    answer_stun(&relay.stun, entry.socket).await;
     let call = disco.open(&client.read().await);
     assert_eq!(call[..2], [3, 0]);
     assert_eq!(call[12..], [255, 255, 203, 0, 113, 5, 0x1b, 0x58]);
@@ -787,10 +785,8 @@ async fn a_client_that_reports_the_disco_key_of_another_gets_no_answer_in_its_pl
         let mut machines = [([4; 32], 8); 2];
         machines[position].0 = client.key();
         let [disco, _] = DiscoClient::known(&entry, machines).await;
-        let stun = tokio::net::UdpSocket::bind(("127.0.0.1", relay.server.port)).await;
-        let stun = stun.unwrap();
         client.send(&disco.seal(&[3, 0])).await;
-        answer_stun(stun, entry.socket).await;
+        answer_stun(&relay.stun, entry.socket).await;
         assert_eq!(disco.open(&client.read().await)[..2], [3, 0]);
     }
 }
