@@ -44,6 +44,14 @@ impl ControllerReporterHandle {
         Self { sender }
     }
 
+    /// Takes the reports and drops them. It has no timer, which a paused clock would jump to.
+    #[cfg(test)]
+    pub(crate) fn without_timer() -> Self {
+        let (sender, mut receiver) = unbounded_channel();
+        tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+        Self { sender }
+    }
+
     pub fn send_probe_result(
         &self,
         probe_id: u64,

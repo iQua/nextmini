@@ -204,16 +204,15 @@ impl SchedulerHandle {
 pub(super) mod tests {
     use std::cell::Cell;
     use std::net::Ipv4Addr;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use nextmini_messages::{RouteForwardingMode, RoutingTableEntry, TokenBucketSpec};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::timeout;
+    use tokio::time::{Instant, timeout};
 
     use super::*;
     use crate::node::FlowIdExt;
-    use crate::node::controller::interface::ControllerInterfaceHandle;
     use crate::node::controller::reporter::ControllerReporterHandle;
     use crate::node::network::framing;
     use crate::node::network::interface::{LinkPeer, NetworkStream};
@@ -227,13 +226,11 @@ pub(super) mod tests {
             TcpStream::connect(listener.local_addr().unwrap()),
             listener.accept()
         );
-        let config = LocalConfig::default();
-        let (controller, _messages) = ControllerInterfaceHandle::test_handle();
         let interface = NetworkInterfaceHandle::new(
-            config,
+            LocalConfig::default(),
             NetworkStream::Tcp(stream.unwrap().0),
             processors.clone(),
-            ControllerReporterHandle::new(controller, 60),
+            ControllerReporterHandle::without_timer(),
             LinkPeer::Accepted(2),
         )
         .await;
@@ -262,6 +259,10 @@ pub(super) mod tests {
         };
         processors.limit_rate(2, rate(64_000)).await;
         processors.sync_workers().await;
+        // From here on the clock moves only when nothing else can run, and then to the end of the
+        // wait for the rate. So the sender fills the link before the next packet is due, and what
+        // is measured below doesn't depend on how busy the machine is.
+        tokio::time::pause();
 
         let (sent, received) = (Cell::new(0), Cell::new(0));
         let most_waiting = Cell::new(0);
@@ -282,7 +283,8 @@ pub(super) mod tests {
                 received.set(received.get() + 1);
                 if received.get() == 5 {
                     // One packet waits in the channel. The others count while they are being sent.
-                    assert!((PLACES..PLACES + 16).contains(&most_waiting.get()));
+                    let most = most_waiting.get();
+                    assert!((PLACES..PLACES + 16).contains(&most), "{most} were waiting");
                     processors.limit_rate(2, rate(100_000_000)).await;
                     changed = Instant::now();
                 }
