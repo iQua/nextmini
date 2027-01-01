@@ -180,7 +180,7 @@ from `100.96.128.1` on. They can also open connections to it.
 - Only machines of `entry_user` see the entry. They cannot reach each other
   through it, nor other addresses on its network. All ports of all nodes are open to them,
   unless you [write rules](#write-rules-for-nodes).
-- `tailscale ping` needs `--icmp`. Without it, the command gets no answer.
+- Without `relays` in `[tailnet]`, `tailscale ping` to the entry needs `--icmp`.
 - The names are `nextmini-N` and `nextmini-N.tailnet.internal`. Do not give a
   machine of the same user such a name.
 - Nodes use the numbers from 1 to 32767. The upper half of the subnet belongs to
@@ -192,11 +192,49 @@ from `100.96.128.1` on. They can also open connections to it.
   the controller, this happens when it reconnects. Until then, its connections continue.
 - After a restart of the controller, clients can lose the entry for a few
   seconds, until it has reconnected.
-- A node can reach a machine that has not sent anything only if no NAT is
-  between it and the entry. Clients need an IPv4 path to the entry's UDP port.
-  The entry has no relay yet.
+- Machines without a direct way to the entry [use the relay](#reach-the-entry-over-the-relay).
 
 Only Linux clients with version 1.104.7 were tested.
+
+### Reach the entry over the relay
+
+Your entry is behind the router of your home, and no port is open there. Or the
+network of a hotel lets no UDP through. Machines still reach the entry if
+`relays` is set, as in the example above: the entry connects to the relay by
+itself, and both sides meet there. You need no other setting. The controller and
+the relay must have addresses that the entry and all machines can reach.
+
+To see which way a machine uses, ping the entry with the Tailscale client.
+
+```sh
+tailscale ping --until-direct=false 100.96.0.1
+```
+
+```text
+pong from nextmini-1 (100.96.0.1) via DERP(lab) in 2ms
+```
+
+An address instead of `DERP(lab)` means that the packets go directly over UDP.
+A machine tries that all the time and changes by itself, without an interruption
+of its connections. The entry also takes the relay if a machine has sent it nothing
+directly for 15 seconds, because a NAT may have closed the way.
+
+**The relay sees which machine talks to the entry and how much, but no content.**
+[Access rules](#write-rules-for-nodes) count over the relay too.
+
+- The entry uses only the relay region with the lowest number. Give all machines
+  one region. A machine at home in another region can't be reached from a node
+  until it sends something itself.
+- The links between Nextmini nodes don't use the relay. If the entry is behind a
+  NAT and its neighbors are not, use WireGuard links.
+- Without `relays`, a machine needs an IPv4 path to the UDP port of the entry. If a
+  NAT is between them, the machine must send first.
+- If you add `relays` later, restart the entry, so that all machines learn of it.
+- The entry checks the certificate of the relay against its pin in `relays.json`.
+  Without a pin, it accepts only certificates of public authorities such as Let's Encrypt.
+
+**Update and restart the entry before the controller.** An entry from before this
+function can't read the message about the relay and loses the controller.
 
 ### Use other links
 
@@ -225,9 +263,10 @@ to the entry is always encrypted WireGuard. Clients dial this UDP port of the en
   nodes can. They then use a TCP connection for each connection of a client, without a
   limit on their number, and close it [after some silence](/docs/extend/node#max-mode).
 - `entry_port` works only together with `entry`. Otherwise the controller refuses it.
-- In [namespace mode](/docs/run/namespace-mode), a client on the same machine reaches
-  the entry. Clients on other machines cannot reach it yet, because its address exists
-  only on that machine.
+- In [namespace mode](/docs/run/namespace-mode), the address of the entry exists only on
+  that machine. Clients on other machines reach it [over the relay](#reach-the-entry-over-the-relay).
+  For that, set `auto_enable_ip_forward = true` and `auto_add_nat = true`, and on a machine with
+  Docker also `auto_add_forward_rules = true`.
 
 ## Configure the controller
 

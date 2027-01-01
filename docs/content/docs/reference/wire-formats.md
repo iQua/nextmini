@@ -209,6 +209,7 @@ Each node has one WebSocket connection to the controller. Each binary frame is o
 | `GroupCreated`, `GroupRefused` | The answer to a call about a group |
 | `InstallGroupDirectory`, `InstallGroupRoutes` | The addresses of all groups, and the trees of one |
 | `SetClients` | To the [entry node](/docs/tailscale/setup#reach-nextmini-nodes): the Tailscale clients that it lets in, and with `policy` what each may reach |
+| `SetRelay` | To the entry node, before the first `SetClients`, if the controller has `relays`: the servers of [the relay](/docs/tailscale/setup#reach-the-entry-over-the-relay), each with its name, address, port and certificate pin |
 | `ProbeLink` | Measure the link to a neighbor. |
 
 The first frame must be a `StartUp` of at most 4,096 bytes and arrive within 30 seconds. If the controller refuses a node, it closes the connection with the reason.
