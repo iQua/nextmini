@@ -192,7 +192,7 @@ So split TCP helps where the links don't repair, or where you want to compare th
 
 - **Relays can read these streams**, also with WireGuard links. They travel over QUIC connections beside the links, and each relay opens them.
 - **The server sees node 4 as the client**, not node 1, unless node 4 has `"all"`. The last node makes the connection to the server, and only to its own address in Nextmini's network. Give the proxy an address such as `10.0.0.4`, not a name.
-- **Rates, queues and weights don't apply** to these streams. With `"all"`, this and the line about relays concern all TCP of this node. The controller warns of both.
+- **Rates, queues and weights don't apply** to these streams. With `"all"`, this and the line about relays concern all TCP of this node. The controller warns if you have set rates or weights, or use WireGuard links.
 - **128 flows at once** fit between two neighbors. A further one waits up to 10 seconds for a place. With `"all"`, it takes the tunnel after one second.
 - **Any program on the node** can use the proxy, without a password.
 - A running flow keeps its path when routes change.

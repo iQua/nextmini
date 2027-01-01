@@ -217,10 +217,12 @@ const MAX_WIREGUARD_NODES: usize = 512;
 /// What the programs on a node that splits every connection lose without having asked for it.
 fn split_warnings(config: &Config) -> Vec<String> {
     let all = |node: &&NodeSpec| node.split_tcp == SplitTcp::All;
-    let Some(NodeSpec { node_id, .. }) = config.nodes.iter().find(all) else {
+    let nodes = config.nodes.iter().filter(all).map(|node| node.node_id);
+    let nodes: Vec<_> = nodes.collect();
+    if nodes.is_empty() {
         return Vec::new();
-    };
-    let what = format!("the TCP connections that node {node_id} splits (split_tcp = \"all\")");
+    }
+    let what = format!("the TCP connections of the nodes {nodes:?} (split_tcp = \"all\")");
     let mut warnings = Vec::new();
     if config.protocol == Protocol::WireGuard {
         warnings.push(format!(
@@ -807,6 +809,7 @@ mod tests {
     #[test]
     fn warns_what_splitting_every_connection_switches_off() {
         const NODES: &str = "[topology]\nn_nodes = 3\n[[nodes]]\nnode_id = 3\nsplit_tcp = ";
+        const FIRST: &str = "[[nodes]]\nnode_id = 1\nsplit_tcp = 'all'\n";
         const RATE: &str =
             "[[link_rates]]\nsrc_node_id = 1\ndst_node_id = 2\nrate = 1000\nbucket_size = 9000\n";
         let warnings = |protocol, before: &str, split, after: &str| {
@@ -824,10 +827,12 @@ mod tests {
             let found = warnings(protocol, before, "all", after);
             assert_eq!(found.len(), expected.len(), "{found:?}");
             for (line, start) in found.iter().zip(expected) {
-                assert!(line.contains(start) && line.contains("node 3"), "{line}");
+                assert!(line.contains(start) && line.contains("nodes [3]"), "{line}");
             }
             assert!(warnings(protocol, before, "proxy", after).is_empty());
         }
+        let both = warnings("wireguard", "", "all", FIRST);
+        assert!(both[0].contains("nodes [3, 1]"), "{both:?}");
     }
 
     #[test]
