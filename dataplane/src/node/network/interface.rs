@@ -18,6 +18,7 @@ use crate::node::network::framing::Drops;
 use crate::node::network::hello;
 use crate::node::network::quic::{QuicClient, QuicReader, QuicWriter};
 use crate::node::network::tcp::{TcpClient, TcpReader, TcpWriter};
+use crate::node::network::tcp_max;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
@@ -251,6 +252,8 @@ impl NetworkInterface {
     ) -> (ProtocolWriter, JoinHandle<()>) {
         match stream {
             NetworkStream::Tcp(stream) => {
+                // The peer can have lost the link while it was out of reach.
+                tcp_max::keep_alive(&stream);
                 let (mut reader, writer) = tokio::io::split(stream);
                 let processors = self.processors.clone();
                 let local = self.config.node_id;

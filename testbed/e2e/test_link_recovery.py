@@ -111,6 +111,10 @@ def test_every_pair_has_one_link_after_restarts():
         for i in (0, 1, 2):
             net.restart_node(i, port=old_port(net, i))
             until(links, f"one link per pair after a restart of node {i + 1}")
+        # Either end must find out by itself that the other one has gone.
+        ends = lambda: [row for host in net.hosts for row in host.run("ss", "-Htno").splitlines()
+                        if "192.0.2.254" not in row]
+        until(lambda: all("timer:(keepalive" in end for end in ends()), "keepalive at each end")
         time.sleep(4)  # A second dial would have replaced a link by now.
         before = links()
         assert before
