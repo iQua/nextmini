@@ -1,16 +1,15 @@
 //! Hands the payload of local packets to Python receivers, and events of the node to Python code.
 
-use std::future::poll_fn;
 use std::net::Ipv4Addr;
 
 use bytes::Bytes;
-use futures_util::FutureExt;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::{error, warn};
 
 use nextmini_messages::{GroupCall, GroupDirectoryEntry, GroupId, GroupRoutingTableEntry};
 
 use crate::node::packet::Packet;
+use crate::node::processor::recv_shared;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 /// The events of this node for Python code. All clones share one channel.
@@ -61,11 +60,7 @@ impl PythonReceiver {
     /// leaves the packet for the next call.
     #[allow(dead_code)]
     pub async fn recv(&self) -> Option<PythonDelivery> {
-        // Once woken for nothing, a `recv_async` of flume 0.12 registers again without a second
-        // look and can sleep for ever. A new one looks and registers in one step.
-        let mut idle = None;
-        let packets = poll_fn(|cx| idle.insert(self.idle.recv_async()).poll_unpin(cx)).await;
-        let mut turn = Turn(packets.ok(), &self.give_back);
+        let mut turn = Turn(recv_shared(&self.idle).await, &self.give_back);
         turn.0.as_mut()?.recv().await
     }
 }

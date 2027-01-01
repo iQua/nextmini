@@ -4,9 +4,11 @@
 //! With backpressure enabled a full egress queue can stall a whole lane,
 //! including transit traffic, and two peers can end up waiting on each other.
 
+use std::future::poll_fn;
 use std::io;
 
 use ahash::AHashMap;
+use futures_util::FutureExt;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 use tracing::{debug, error, warn};
@@ -785,6 +787,17 @@ fn map_flume_try_send_outcome<T>(result: Result<(), flume::TrySendError<T>>) -> 
     }
 }
 
+/// The next item of a channel that several tasks receive from, or `None` without a sender.
+///
+/// A `recv_async` of flume 0.12 that was woken, but came too late, registers again without a
+/// second look. An item that arrives in between leaves it asleep. So each poll after the first
+/// starts a new one, which looks and registers in one step.
+pub(crate) async fn recv_shared<T>(receiver: &flume::Receiver<T>) -> Option<T> {
+    let mut next = None;
+    let item = poll_fn(|cx| next.insert(receiver.recv_async()).poll_unpin(cx)).await;
+    item.ok()
+}
+
 pub enum PacketReceiver {
     Sequential(mpsc::Receiver<ProcessorPacket>),
     Concurrent(flume::Receiver<ProcessorPacket>),
@@ -794,7 +807,7 @@ impl PacketReceiver {
     pub async fn recv(&mut self) -> Option<ProcessorPacket> {
         match self {
             PacketReceiver::Sequential(receiver) => receiver.recv().await,
-            PacketReceiver::Concurrent(receiver) => receiver.recv_async().await.ok(),
+            PacketReceiver::Concurrent(receiver) => recv_shared(receiver).await,
         }
     }
 
@@ -2276,6 +2289,31 @@ mod tests {
             assert!(second.try_recv().is_ok());
         }
         assert!(unknown.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_packet_never_waits_beside_a_sleeping_processor() {
+        for round in 0..5_000 {
+            let (packets, receiver) = flume::unbounded();
+            let mut workers = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let packets = packets.clone();
+                let mut receiver = PacketReceiver::Concurrent(receiver.clone());
+                // One packet goes around. Each worker takes it four times and is then busy.
+                workers.spawn(async move {
+                    for _ in 0..4 {
+                        let packet = receiver.recv().await.unwrap();
+                        packets.send(packet).unwrap();
+                    }
+                });
+            }
+            packets.send(ProcessorPacket::ProcessRun(None)).unwrap();
+            let all = timeout(Duration::from_secs(10), workers.join_all()).await;
+            assert!(
+                all.is_ok(),
+                "the packet of round {round} waits although a worker is free"
+            );
+        }
     }
 
     #[cfg(feature = "python-extension")]
