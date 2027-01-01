@@ -1,5 +1,6 @@
 use super::*;
 use mock_instant::thread_local::MockClock;
+use nextmini_messages::NodeAccess;
 use tokio::time::timeout;
 
 const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
@@ -764,7 +765,7 @@ fn entry() -> (Peers, Peers) {
     let mut stock = Peers::new(StaticSecret::random(), vec![number(CLIENT)], 1280, 100);
     let nodes = [REMOTE, LOCAL, number(CLIENT + 1)];
     stock.install(1, entry.public, Some(addr(0)), nodes.to_vec());
-    entry.set_clients(vec![client(&stock, "a", Some(addr(0)))]);
+    entry.set_clients(vec![client(&stock, "a", Some(addr(0)))], None);
     (entry, stock)
 }
 
@@ -844,16 +845,16 @@ fn only_the_entry_carries_packets_from_and_to_clients() {
 #[test]
 fn a_client_without_an_address_can_connect_and_a_missing_one_loses_its_session() {
     let (mut entry, mut stock) = entry();
-    entry.set_clients(vec![client(&stock, "a", None)]);
+    entry.set_clients(vec![client(&stock, "a", None)], None);
     let init = tick(&mut stock).pop().unwrap();
     let confirm = confirmation(&mut stock, &mut entry, init);
     entry.receive(addr(1), None, confirm).unwrap();
     // An unchanged list and a new report of the client's address leave the session alone.
-    entry.set_clients(vec![client(&stock, "a", Some(addr(0)))]);
+    entry.set_clients(vec![client(&stock, "a", Some(addr(0)))], None);
     let own = number(CLIENT);
     let message = stock.seal(1, plain(own, REMOTE)).unwrap();
     assert!(arrives(&mut entry, message));
-    entry.set_clients(vec![]);
+    entry.set_clients(vec![], None);
     let message = stock.seal(1, plain(own, REMOTE)).unwrap();
     assert!(!arrives(&mut entry, message));
     MockClock::advance(Duration::from_secs(6));
@@ -861,6 +862,60 @@ fn a_client_without_an_address_can_connect_and_a_missing_one_loses_its_session()
     let init = stock.initiate(1).unwrap();
     assert!(entry.receive(addr(1), None, init).is_none());
     assert!(entry.peers.is_empty() && entry.indices.is_empty());
+}
+
+#[test]
+fn new_rules_replace_the_old_ones_and_leave_sessions_and_unchanged_clients_alone() {
+    let (mut entry, mut stock) = entry();
+    let init = tick(&mut stock).pop().unwrap();
+    let confirm = confirmation(&mut stock, &mut entry, init);
+    entry.receive(addr(1), None, confirm).unwrap();
+    assert!(entry.peers[&CLIENT].rules.is_none());
+    let base = Ipv4Addr::new(10, 0, 0, 0);
+    let to_node = |port| {
+        let mut ip = plain(number(CLIENT), number(3));
+        ip.buf_mut()[9] = 17;
+        ip.buf_mut()[22..24].copy_from_slice(&u16::to_be_bytes(port));
+        ip
+    };
+    let mut question = plain(number(3), number(CLIENT));
+    question.buf_mut()[9] = 17; // from port 1 to port 2
+    let mut answer = to_node(1);
+    answer.buf_mut()[20..22].copy_from_slice(&2_u16.to_be_bytes());
+    let access = |client, port| {
+        let services = vec![(17, port, port)];
+        let node = NodeAccess {
+            first: 3,
+            last: 3,
+            services,
+        };
+        Access {
+            clients: vec![client],
+            nodes: vec![node],
+        }
+    };
+    let mut set = |access| {
+        // Every list also brings news of the client itself.
+        entry.set_clients(vec![client(&stock, "a", None)], Some(access));
+        let message = stock.seal(1, plain(number(CLIENT), REMOTE)).unwrap();
+        assert!(arrives(&mut entry, message));
+        let rules = entry
+            .peers
+            .get_mut(&CLIENT)
+            .unwrap()
+            .rules
+            .as_mut()
+            .unwrap();
+        let passes = [&to_node(7), &to_node(8), &answer].map(|ip| rules.client_sends(base, ip));
+        (passes, rules.node_sends(base, &question))
+    };
+    assert_eq!(set(vec![access(CLIENT, 7)]), ([true, false, false], true));
+    let others = vec![access(CLIENT + 1, 8), access(CLIENT, 7)];
+    assert_eq!(set(others), ([true, false, true], true));
+    assert_eq!(set(vec![access(CLIENT, 8)]), ([false, true, false], true));
+    assert_eq!(set(vec![access(CLIENT + 1, 8)]), ([false; 3], false));
+    entry.set_clients(vec![client(&stock, "a", None)], None);
+    assert!(entry.peers[&CLIENT].rules.is_none());
 }
 
 #[test]
@@ -875,10 +930,10 @@ fn an_unused_client_gets_no_handshake_and_a_restarted_one_gets_it_at_once() {
     let mut again = Peers::new(stock.secret.clone(), vec![number(CLIENT)], 1280, 100);
     again.install(1, entry.public, Some(addr(0)), vec![REMOTE]);
     // It reports its new disco key before it knows its addresses.
-    entry.set_clients(vec![client(&again, "b", None)]);
+    entry.set_clients(vec![client(&again, "b", None)], None);
     MockClock::advance(Duration::from_millis(100));
     assert!(tick(&mut entry).is_empty());
-    entry.set_clients(vec![client(&again, "b", Some(addr(0)))]);
+    entry.set_clients(vec![client(&again, "b", Some(addr(0)))], None);
     let init = tick(&mut entry).pop().expect("no handshake");
     assert!(entry.peers[&CLIENT].confirmed);
     let confirm = confirmation(&mut entry, &mut again, init);
@@ -900,9 +955,9 @@ fn a_client_that_reports_a_new_address_is_followed_unless_a_nat_hides_it() {
     let at = |port| (0, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
     for (learned, kept) in [(at(1), false), (at(9), true)] {
         let (mut entry, stock) = entry();
-        entry.set_clients(vec![client(&stock, "a", Some(at(1)))]);
+        entry.set_clients(vec![client(&stock, "a", Some(at(1)))], None);
         entry.learn(CLIENT, Some(learned));
-        entry.set_clients(vec![client(&stock, "a", Some(at(2)))]);
+        entry.set_clients(vec![client(&stock, "a", Some(at(2)))], None);
         let expected = if kept { learned } else { at(2) };
         assert_eq!(entry.peers[&CLIENT].endpoint(), Some(expected));
     }
@@ -915,7 +970,7 @@ fn a_client_cannot_take_the_key_or_the_number_of_a_node() {
     entry.install(2, node.public, Some(addr(0)), vec![LOCAL]);
     let mut low = client(&stock, "a", None);
     low.number = 3;
-    entry.set_clients(vec![client(&node, "a", None), low]);
+    entry.set_clients(vec![client(&node, "a", None), low], None);
     assert_eq!(entry.peers.keys().collect::<Vec<_>>(), [&2]);
     assert!(!entry.peers[&2].client);
 }

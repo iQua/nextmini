@@ -3,7 +3,10 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 
 use gotatun_packet::Packet;
-use nextmini_messages::{DataplaneToController, RouteForwardingMode, RoutingTableEntry};
+use nextmini_messages::{
+    Access, ControllerToDataplane, DataplaneToController, NodeAccess, RouteForwardingMode,
+    RoutingTableEntry, TailnetClient,
+};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 use tokio_util::task::AbortOnDropHandle;
@@ -67,6 +70,11 @@ impl Node {
             wireguard_encryption: encrypted,
             ..Default::default()
         };
+        Self::with(home, config, routes).await
+    }
+
+    async fn with(home: Home, config: LocalConfig, routes: &[RoutingTableEntry]) -> Self {
+        let id = config.node_id;
         let secret = StaticSecret::random();
         let key = PublicKey::from(&secret).to_bytes();
         let udp = bind(&config).unwrap();
@@ -460,6 +468,65 @@ async fn restart(encrypted: bool) {
     a.send(text(1, 2, TEXT)).await;
     a.updates.update(Update::Routes(direct(1))).await;
     assert!(a.delivered.try_recv().is_err() && new.delivered.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn an_entry_applies_the_rules_of_the_controller_in_both_directions() {
+    const CLIENT: NodeId = 200;
+    let config = LocalConfig {
+        node_id: 1,
+        entry: Some(1),
+        local_address: address(1),
+        local_netmask: Ipv4Addr::new(255, 255, 255, 0),
+        num_packet_processors: 1,
+        public_network_port: "0".into(),
+        private_network_port: "0".into(),
+        ..Default::default()
+    };
+    let mut entry = Node::with(Home::workers(), config, &[]).await;
+    let ways = [path(1, [CLIENT, 1], 1), path(2, [1, CLIENT], CLIENT)];
+    let mut client = Node::new(CLIENT, &ways).await;
+    let message = ControllerToDataplane::SetClients {
+        clients: vec![TailnetClient {
+            number: CLIENT,
+            node_key: format!("nodekey:{}", hex::encode(client.key)),
+            disco_key: None,
+            endpoint: Some(client.socket.to_string()),
+        }],
+        access: Some(vec![Access {
+            clients: vec![CLIENT],
+            nodes: vec![NodeAccess {
+                first: 1,
+                last: 1,
+                services: vec![(6, 443, 443)],
+            }],
+        }]),
+    };
+    ControllerInterfaceHandle::receive(entry.updates.clone(), message).await;
+    // The first handshake comes at once, and the entry must know the client by then. Like
+    // Tailscale's client, this one takes packets of all nodes from the entry.
+    let peer = Update::Peer {
+        id: 1,
+        key: entry.key,
+        allowed: vec![address(1), address(2)],
+        neighbour: Some(entry.socket),
+    };
+    client.updates.update(peer).await;
+    let connect = |from, to, port| {
+        let packet =
+            packet::Packet::build_ipv4_tcp_packet(address(from), 9, address(to), port, b"");
+        let mut bytes = packet.bytes().to_vec();
+        bytes[33] = 2; // SYN
+        packet::Packet::from_vec(bytes)
+    };
+    // The refused packet goes first, so it would also arrive first.
+    client.send(connect(CLIENT, 1, 80)).await;
+    client.send(connect(CLIENT, 1, 443)).await;
+    assert_eq!(entry.next().await, connect(CLIENT, 1, 443).bytes());
+    // Node 2 shares no grant with the client.
+    entry.send(connect(2, CLIENT, 9)).await;
+    entry.send(connect(1, CLIENT, 9)).await;
+    assert_eq!(client.next().await, connect(1, CLIENT, 9).bytes());
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::ServerName;
 
+use super::entry::Network;
 use super::messages::{DerpMap, DerpNode};
 use super::policy::Policy;
 
@@ -31,7 +32,8 @@ pub struct TailnetConfig {
     pub tls_key: Option<PathBuf>,
     pub relays: Option<PathBuf>,
     pub policy: Option<PathBuf>,
-    /// The node through which the machines of `entry_user` reach Nextmini's nodes.
+    /// The node through which the machines of `entry_user`, or those with a grant in `policy`,
+    /// reach Nextmini's nodes.
     pub entry: Option<usize>,
     pub entry_user: Option<String>,
     /// The entry's UDP port for these machines. Without one, it is the number of the link port.
@@ -50,13 +52,13 @@ impl std::fmt::Debug for TailnetConfig {
 }
 
 impl TailnetConfig {
-    pub(super) fn policy(&self) -> Result<Option<Policy>> {
+    pub(super) fn policy(&self, network: Option<&Network>) -> Result<Option<Policy>> {
         let Some(path) = &self.policy else {
             return Ok(None);
         };
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Cannot read tailnet.policy {}", path.display()))?;
-        Policy::parse(&text)
+        Policy::parse(&text, network)
             .map(Some)
             .with_context(|| format!("Invalid tailnet.policy {}", path.display()))
     }
@@ -220,13 +222,13 @@ mod tests {
         use serde_json::json;
         let path = std::env::temp_dir().join(format!("policy-{}.json", std::process::id()));
         let mut config = settings("http://localhost");
-        assert!(config.policy()?.is_none());
+        assert!(config.policy(None)?.is_none());
         config.policy = Some(path.clone());
-        let failure = || format!("{:#}", config.policy().err().expect("policy must fail"));
+        let failure = || format!("{:#}", config.policy(None).err().expect("policy must fail"));
         assert!(failure().contains(&path.display().to_string()));
         let valid = json!({"src":["李","later"], "dst":["autogroup:self"], "ip":["tcp:1"]});
         fs::write(&path, json!({"grants":[valid]}).to_string())?;
-        assert!(config.policy()?.is_some());
+        assert!(config.policy(None)?.is_some());
         for text in [
             "{}",
             r#"{"grants":[]}"#,

@@ -19,7 +19,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::addr::shares_private_network;
 use crate::config::{Config, LinkRate};
 use crate::models::Node;
-use crate::tailnet::entry::{Clients, EntryNode};
+use crate::tailnet::entry::{ClientList, Clients, EntryNode};
 use crate::tailnet::keys::NodeKey;
 
 const NODE_QUEUE_CAPACITY: usize = 1024;
@@ -237,9 +237,12 @@ impl Registry {
         let Some(link) = &mut self.clients else {
             return Ok(());
         };
-        let clients = link.list.borrow_and_update().clone();
+        let ClientList { clients, access } = link.list.borrow_and_update().clone();
         if let Some(peer) = self.active.get(&link.entry)
-            && !peer.send(encode(&ControllerToDataplane::SetClients { clients })?)
+            && !peer.send(encode(&ControllerToDataplane::SetClients {
+                clients,
+                access,
+            })?)
         {
             self.active.remove(&link.entry);
         }
@@ -686,7 +689,7 @@ mod tests {
         config.topology.n_nodes = Some(2);
         let (clients, tailnet) = channels(Network {
             entry: 1,
-            user: "alice".into(),
+            user: None,
             base_addr: config.base_addr,
             net_mask: config.net_mask,
             port: None,
@@ -700,15 +703,22 @@ mod tests {
             disco_key: None,
             endpoint: None,
         };
+        // The second list comes with rules.
+        let rules = |number| (number == 6).then(Vec::new);
         let sent = |number| ControllerToDataplane::SetClients {
             clients: vec![client(number)],
+            access: rules(number),
+        };
+        let list = |number| ClientList {
+            clients: vec![client(number)],
+            access: rules(number),
         };
         let refusal = nodes.conflict(&keyed(32_768, 9), &HashMap::new()).unwrap();
         assert!(refusal.contains("below 32768"), "{refusal}");
         assert_eq!(nodes.conflict(&keyed(32_767, 9), &HashMap::new()), None);
 
         // Clients can change while the entry is away. It gets the latest list when it joins.
-        tailnet.clients.send_replace(vec![client(5)]);
+        tailnet.clients.send_replace(list(5));
         nodes.send_clients().unwrap();
         let mut other = nodes.register(keyed(2, 2)).unwrap();
         nodes.publish_entry();
@@ -726,7 +736,7 @@ mod tests {
             (seen.endpoint.to_string(), seen.online),
             ("192.0.2.1:2".into(), true)
         );
-        tailnet.clients.send_replace(vec![client(6)]);
+        tailnet.clients.send_replace(list(6));
         nodes.send_clients().unwrap();
         assert_eq!(queued(&mut entry), sent(6));
         assert!(matches!(

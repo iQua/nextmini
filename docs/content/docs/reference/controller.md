@@ -209,7 +209,8 @@ The section `[tailnet]` turns on a second listener, for [Tailscale clients](/doc
 | `policy` | none | JSON file with [access rules](/docs/tailscale/setup#set-access-rules) |
 | `login` | `"off"` | `"operator"` lets people ask to join with [a link](/docs/tailscale/setup#join-with-a-login-link). Needs HTTPS. |
 | `node_key_days` | none | Days until [the key of a machine expires](/docs/tailscale/setup#let-machine-keys-expire), 1 to 3650 |
-| `entry`, `entry_user` | none | The node through which the machines of this user [reach all nodes](/docs/tailscale/setup#reach-nextmini-nodes). Set both or neither. |
+| `entry` | none | The node through which machines [reach the nodes](/docs/tailscale/setup#reach-nextmini-nodes). It needs `entry_user` or `policy`, not both. |
+| `entry_user` | none | The user whose machines reach all nodes. With `policy`, [rules](/docs/tailscale/setup#write-rules-for-nodes) decide instead. |
 | `entry_port` | the port of the links | UDP port of the entry for clients. [Required with QUIC links](/docs/tailscale/setup#use-other-links), refused with WireGuard links. |
 
 Without an entry, clients reach only each other.

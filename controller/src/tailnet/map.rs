@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use nextmini_messages::TailnetClient;
+use nextmini_messages::{Access, NodeAccess, TailnetClient};
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use super::address::user_id;
-use super::entry::Entry;
+use super::entry::{ClientList, Entry, Network};
 use super::keys::{MachineKey, NodeKey};
 use super::messages::{
     DerpMap, DnsConfig, DnsRecord, FilterRule, MapDebug, MapResponse, Node, UserProfile,
@@ -107,6 +107,8 @@ pub(super) struct Maps {
     history: VecDeque<(i64, Option<String>)>,
     relays: DerpMap,
     policy: Option<Policy>,
+    /// The nodes that the grants of each user name. Empty without a policy.
+    access: HashMap<String, Vec<NodeAccess>>,
     pub key_days: Option<i32>,
     pub entry: Option<Entry>,
 }
@@ -128,6 +130,7 @@ impl Maps {
             history: VecDeque::with_capacity(HISTORY),
             relays,
             policy,
+            access: HashMap::new(),
             key_days: None,
             entry: None,
         };
@@ -147,6 +150,13 @@ impl Maps {
         self.changed(ENTRY, None);
     }
 
+    fn may_enter(&self, user: &str, network: &Network) -> bool {
+        match &network.user {
+            Some(name) => name == user,
+            None => self.access.get(user).is_some_and(|nodes| !nodes.is_empty()),
+        }
+    }
+
     fn publish_clients(&self) {
         let Some(Entry {
             network, clients, ..
@@ -155,23 +165,37 @@ impl Maps {
             return;
         };
         let mut list = BTreeMap::new();
-        for node in self.nodes.values().filter(|n| n.user_name == network.user) {
+        let mut users = BTreeMap::<_, Vec<_>>::new();
+        for node in self.nodes.values() {
+            if !self.may_enter(&node.user_name, network) {
+                continue;
+            }
             let report = &node.reported;
             let number = network.number(node.id);
             // Rows from before the entry existed can share a number. The oldest keeps it.
-            list.entry(number).or_insert_with(|| TailnetClient {
-                number,
-                node_key: node.node_key.to_string(),
-                disco_key: report.disco_key.map(|key| key.to_string()),
-                endpoint: report
-                    .endpoints
-                    .iter()
-                    .find(|e| e.is_ipv4())
-                    .map(|e| e.to_string()),
+            list.entry(number).or_insert_with(|| {
+                users.entry(&node.user_name).or_default().push(number);
+                TailnetClient {
+                    number,
+                    node_key: node.node_key.to_string(),
+                    disco_key: report.disco_key.map(|key| key.to_string()),
+                    endpoint: report
+                        .endpoints
+                        .iter()
+                        .find(|e| e.is_ipv4())
+                        .map(|e| e.to_string()),
+                }
             });
         }
+        let rules = users.into_iter().map(|(user, clients)| Access {
+            clients,
+            nodes: self.access[user].clone(),
+        });
+        let new = ClientList {
+            clients: list.into_values().collect(),
+            access: self.policy.as_ref().map(|_| rules.collect()),
+        };
         clients.send_if_modified(|old| {
-            let new: Vec<_> = list.into_values().collect();
             let modified = *old != new;
             *old = new;
             modified
@@ -184,7 +208,7 @@ impl Maps {
         let node = node
             .borrow()
             .clone()
-            .filter(|_| me.user_name == network.user)?;
+            .filter(|_| self.may_enter(&me.user_name, network))?;
         let entry = format!("{}/32", network.address(network.entry));
         Some(Node {
             id: ENTRY,
@@ -216,6 +240,12 @@ impl Maps {
 
     pub fn insert(&mut self, node: Device) {
         let id = node.id;
+        if let Some(policy) = &self.policy
+            && !self.access.contains_key(&node.user_name)
+        {
+            let access = policy.access(&node.user_name);
+            self.access.insert(node.user_name.clone(), access);
+        }
         // A reload may see a rejoin before we learned of the old row's removal.
         if let Some(&old) = self.keys.get(&node.node_key)
             && old != id
@@ -471,8 +501,14 @@ impl Maps {
                 .collect();
             routes.insert("0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".into(), []);
             let network = self.entry.as_ref().map(|entry| &entry.network);
-            let records = network.filter(|n| n.user == me.user_name).map(|network| {
-                let nodes = network.others.iter();
+            let granted = self.access.get(&me.user_name);
+            let network = network.filter(|n| self.may_enter(&me.user_name, n));
+            let records = network.map(|network| {
+                let named = |node: &&usize| {
+                    let mut granted = granted.into_iter().flatten();
+                    self.policy.is_none() || granted.any(|n| (n.first..=n.last).contains(*node))
+                };
+                let nodes = network.others.iter().filter(named);
                 let record = |&node| DnsRecord {
                     name: node_name(node),
                     value: network.address(node),
@@ -519,7 +555,7 @@ mod tests {
     use super::*;
 
     fn with_grants(grants: serde_json::Value) -> Maps {
-        let policy = Policy::parse(&json!({"grants":grants}).to_string()).unwrap();
+        let policy = Policy::parse(&json!({"grants":grants}).to_string(), None).unwrap();
         Maps::new(Vec::new(), DerpMap::default(), Some(policy))
     }
 
@@ -541,7 +577,7 @@ mod tests {
     fn network() -> Network {
         Network {
             entry: 2,
-            user: "alice".into(),
+            user: Some("alice".into()),
             base_addr: [100, 96, 0, 0].into(),
             net_mask: [255, 255, 0, 0].into(),
             port: None,
@@ -557,7 +593,8 @@ mod tests {
             maps.insert(device(id, user));
         }
         maps.connect(entry);
-        let list = || registry.list.borrow().clone();
+        let list = || registry.list.borrow().clients.clone();
+        assert!(registry.list.borrow().access.is_none());
         assert_eq!(
             list().iter().map(|c| c.number).collect::<Vec<_>>(),
             [32_769]
@@ -612,13 +649,82 @@ mod tests {
     }
 
     #[test]
+    fn with_a_policy_each_user_sees_and_reaches_only_the_nodes_of_their_grants() {
+        let network = Network {
+            user: None,
+            ..network()
+        };
+        let grants = json!({"grants":[
+            {"src":["alice"], "dst":["100.96.0.3"], "ip":["tcp:443"]},
+            {"src":["100.96.0.1", "100.96.0.2/31"], "dst":["bob"], "ip":["tcp:22"]},
+        ]});
+        let policy = Policy::parse(&grants.to_string(), Some(&network)).unwrap();
+        let (registry, entry) = channels(network);
+        let mut maps = Maps::new(Vec::new(), DerpMap::default(), Some(policy));
+        for (id, user) in [(1, "alice"), (2, "bob"), (3, "carol"), (4, "alice")] {
+            maps.insert(device(id, user));
+        }
+        registry.node.send_replace(Some(EntryNode {
+            key: NodeKey([9; 32]),
+            endpoint: "192.0.2.2:7".parse().unwrap(),
+            online: true,
+        }));
+        maps.connect(entry);
+        let ClientList { clients, access } = registry.list.borrow().clone();
+        let numbers: Vec<_> = clients.iter().map(|c| c.number).collect();
+        assert_eq!(numbers, [32_769, 32_770, 32_772]);
+        let nodes = |first, last, services: &[_]| NodeAccess {
+            first,
+            last,
+            services: services.to_vec(),
+        };
+        let expected = [
+            Access {
+                clients: vec![32_769, 32_772],
+                nodes: vec![nodes(3, 3, &[(6, 443, 443)])],
+            },
+            Access {
+                clients: vec![32_770],
+                nodes: vec![nodes(1, 1, &[]), nodes(2, 3, &[])],
+            },
+        ];
+        assert_eq!(access.unwrap(), expected);
+
+        let ssh = json!([{
+            "SrcIPs": ["100.96.0.1", "100.96.0.2-100.96.0.3"],
+            "IPProto": [6],
+            "DstPorts": [{"IP":"100.64.0.2", "Ports":{"First":22, "Last":22}}],
+        }]);
+        for (id, names, filter) in [
+            (1, vec!["nextmini-3"], json!([])),
+            (2, vec!["nextmini-1", "nextmini-3"], ssh),
+            (3, vec![], json!([])),
+        ] {
+            let stream = maps.open(id, oneshot::channel().0);
+            let (_, map) = maps.changes(stream.key, None).unwrap();
+            let seen = map.dns_config.as_ref().unwrap().extra_records.iter();
+            let seen: Vec<_> = seen.map(|r| r.name.split('.').next().unwrap()).collect();
+            assert_eq!(seen, names);
+            assert_eq!(json!(map.packet_filters["base"]), filter);
+            let peers: Vec<_> = map.peers.iter().filter(|p| p.wireguard_only).collect();
+            assert_eq!(peers.len(), usize::from(id != 3));
+        }
+        maps.remove(1);
+        maps.remove(4);
+        assert_eq!(
+            registry.list.borrow().access.as_ref().unwrap(),
+            &expected[1..]
+        );
+    }
+
+    #[test]
     fn the_client_list_follows_reports_expiry_and_removal() {
         let (mut registry, entry) = channels(network());
         let mut maps = Maps::default();
         maps.connect(entry);
         maps.insert(device(1, "alice"));
         maps.insert(device(2, "alice"));
-        assert_eq!(registry.list.borrow_and_update().len(), 2);
+        assert_eq!(registry.list.borrow_and_update().clients.len(), 2);
         maps.insert(device(3, "bob"));
         assert!(!registry.list.has_changed().unwrap());
         let mut known = device(1, "alice");
@@ -627,14 +733,14 @@ mod tests {
             .map(|e| e.parse().unwrap())
             .to_vec();
         maps.insert(known.clone());
-        let list = registry.list.borrow_and_update().clone();
+        let list = registry.list.borrow_and_update().clients.clone();
         assert_eq!(list[0].endpoint.as_deref(), Some("192.0.2.9:2"));
         assert_eq!(list[0].disco_key, Some(DiscoKey([5; 32]).to_string()));
         assert_eq!(list[0].node_key, NodeKey([1; 32]).to_string());
         maps.lapse(known);
-        assert_eq!(registry.list.borrow_and_update().len(), 1);
+        assert_eq!(registry.list.borrow_and_update().clients.len(), 1);
         maps.remove(2);
-        assert!(registry.list.borrow_and_update().is_empty());
+        assert!(registry.list.borrow_and_update().clients.is_empty());
     }
 
     #[test]

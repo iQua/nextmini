@@ -725,7 +725,7 @@ mod tests {
         // Room for the numbers 9 to 14.
         let (registry, entry) = channels(Network {
             entry: 1,
-            user: "alice".into(),
+            user: Some("alice".into()),
             base_addr: [100, 96, 0, 0].into(),
             net_mask: [255, 255, 255, 240].into(),
             port: None,
@@ -744,7 +744,7 @@ mod tests {
         };
         let numbers = || {
             let list = registry.list.borrow();
-            list.iter().map(|c| c.number).collect::<Vec<_>>()
+            list.clients.iter().map(|c| c.number).collect::<Vec<_>>()
         };
         for n in 1..=6 {
             assert!(matches!(join(n).await, Answer::Registered(_)));
