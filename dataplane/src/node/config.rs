@@ -872,12 +872,31 @@ impl LocalConfig {
                                 "the controller asks for max mode with {protocol:?} links. Max mode needs protocol = \"tcp\"."
                             ));
                         }
-                        if node_spec.split_tcp == SplitTcp::Proxy
+                        if node_spec.split_tcp != SplitTcp::Off
                             && !matches!(protocol, Protocol::Quic | Protocol::WireGuard)
                         {
                             return Err(format!(
                                 "the controller asks for split TCP with {protocol:?} links. Split TCP needs protocol = \"quic\" or \"wireguard\"."
                             ));
+                        }
+                        if node_spec.split_tcp == SplitTcp::All {
+                            let problem = match (self.enable_local_interface, self.num_tun_queues) {
+                                _ if !cfg!(target_os = "linux") => {
+                                    "only on Linux. Set split_tcp = \"proxy\""
+                                }
+                                (false, _) => {
+                                    "only with a TUN interface. Set enable_local_interface = true here, or split_tcp = \"off\""
+                                }
+                                (_, 2..) => {
+                                    "with one TUN queue only. Set num_tun_queues = 1 here, or split_tcp = \"off\""
+                                }
+                                _ => "",
+                            };
+                            if !problem.is_empty() {
+                                return Err(format!(
+                                    "the controller asks for split_tcp = \"all\", which works {problem} for node {node_id} in the controller's configuration."
+                                ));
+                            }
                         }
                         if protocol == Protocol::WireGuard {
                             if self.channel_backpressure {
@@ -1312,6 +1331,38 @@ mod tests {
             let config = start(protocol, proxy).unwrap();
             assert_eq!(config.split_tcp, SplitTcp::Proxy);
             assert_eq!(config.transfer_port, 8082);
+        }
+    }
+
+    #[test]
+    fn splits_every_connection_only_with_one_tun_queue_on_linux() {
+        use super::*;
+
+        let all = toml::from_str("node_id = 1\nsplit_tcp = 'all'").unwrap();
+        let config = |enable_local_interface, num_tun_queues| LocalConfig {
+            enable_local_interface,
+            num_tun_queues,
+            ..Default::default()
+        };
+        let error = start(Protocol::Tcp, all).unwrap_err();
+        assert!(error.contains("protocol = \"quic\""), "{error}");
+        for protocol in [Protocol::Quic, Protocol::WireGuard] {
+            let started = start_with(config(true, 1), protocol.clone(), all);
+            if !cfg!(target_os = "linux") {
+                assert!(started.unwrap_err().contains("only on Linux"));
+                continue;
+            }
+            assert_eq!(started.unwrap().split_tcp, SplitTcp::All);
+            for (config, hint) in [
+                (config(false, 1), "Set enable_local_interface = true"),
+                (config(true, 4), "Set num_tun_queues = 1"),
+            ] {
+                let error = start_with(config, protocol.clone(), all).unwrap_err();
+                assert!(
+                    error.contains("split_tcp = \"all\"") && error.contains(hint),
+                    "{error}"
+                );
+            }
         }
     }
 

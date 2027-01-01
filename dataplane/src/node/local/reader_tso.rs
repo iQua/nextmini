@@ -1,15 +1,18 @@
+use std::io;
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::BytesMut;
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
-use tun_rs::{AsyncDevice, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
+use tun_rs::{AsyncDevice, DeviceImpl, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN, VirtioNetHdr};
 
 use crate::node::MAX_MTU;
 use crate::node::controller::flowstats::{FlowStatsReporterHandle, TunReports};
 use crate::node::flow;
 use crate::node::local::interface::ShutdownMessage;
+use crate::node::local::turn::{Turner, Verdict};
 use crate::node::packet::{MAX_FRAMED_PACKET_SIZE, Packet, PacketBuf};
 use crate::node::processor::ProcessorHandle;
 
@@ -26,8 +29,9 @@ impl LocalReader {
         shutdown_receiver: broadcast::Receiver<ShutdownMessage>,
         processor: ProcessorHandle,
         reporter: FlowStatsReporterHandle,
+        turner: Option<Turner>,
     ) -> Self {
-        let batch = ReadBatch::new(&device, processor, reporter);
+        let batch = ReadBatch::new(&device, processor, reporter, turner);
         Self {
             device,
             shutdown_receiver,
@@ -38,17 +42,17 @@ impl LocalReader {
     pub async fn run(&mut self) {
         let batch = &mut self.batch;
         loop {
-            tokio::select! {
+            let cut = tokio::select! {
                 _ = self.shutdown_receiver.recv() => {
                     info!("LocalReader received shutdown signal, stopping...");
                     return;
                 }
-                result = self.device.recv_multiple(&mut batch.raw, &mut batch.buffers, &mut batch.sizes, 0) => {
-                    match result {
-                        Ok(count) => batch.forward(count).await,
-                        Err(error) => error!(%error, "Failed to read from TUN device"),
-                    }
-                }
+                size = self.device.recv(&mut batch.raw) => size.and_then(|n| batch.read(&**self.device, n)),
+                held = Turner::answer(&mut batch.turner), if batch.turner.is_some() => batch.release(&**self.device, held),
+            };
+            match cut {
+                Ok(_) => batch.forward().await,
+                Err(error) => error!(%error, "Failed to read from TUN device"),
             }
         }
     }
@@ -59,16 +63,20 @@ pub(super) struct ReadBatch {
     processor: ProcessorHandle,
     reporter: FlowStatsReporterHandle,
     reports: TunReports,
+    pub(super) turner: Option<Turner>,
     pub(super) raw: Vec<u8>,
-    pub(super) buffers: Vec<Vec<u8>>,
-    pub(super) sizes: Vec<usize>,
+    buffers: Vec<Vec<u8>>,
+    sizes: Vec<usize>,
+    /// How many packets of the last frame take the tunnel.
+    count: usize,
 }
 
 impl ReadBatch {
     pub(super) fn new(
-        device: &tun_rs::DeviceImpl,
+        device: &DeviceImpl,
         processor: ProcessorHandle,
         reporter: FlowStatsReporterHandle,
+        turner: Option<Turner>,
     ) -> Self {
         let mtu = device.mtu().unwrap_or_else(|error| {
             warn!(%error, "Could not read TUN MTU. Using the maximum supported packet size");
@@ -78,16 +86,59 @@ impl ReadBatch {
             processor,
             reporter,
             reports: TunReports::default(),
+            turner,
             raw: vec![0; VIRTIO_NET_HDR_LEN + MAX_FRAMED_PACKET_SIZE],
             buffers: packet_buffers(mtu),
             sizes: vec![0; IDEAL_BATCH_SIZE],
+            count: 0,
         }
     }
 
-    pub(super) async fn forward(&mut self, count: usize) {
+    /// Takes the frame of `n` bytes in `raw`. Returns how many packets it stands for.
+    pub(super) fn read(&mut self, device: impl AsFd, n: usize) -> io::Result<usize> {
+        let verdict = match &mut self.turner {
+            Some(turner) => turner.check(&mut self.raw[..n]),
+            None => Verdict::Tunnel,
+        };
+        self.pass(device, verdict, n)
+    }
+
+    /// Sends a held SYN on its way, if a task has just decided about one.
+    pub(super) fn release(
+        &mut self,
+        device: impl AsFd,
+        held: Option<(Verdict, Vec<u8>)>,
+    ) -> io::Result<usize> {
+        let (verdict, frame) = held.unwrap_or((Verdict::Kept, Vec::new()));
+        self.raw[..frame.len()].copy_from_slice(&frame);
+        self.pass(device, verdict, frame.len())
+    }
+
+    fn pass(&mut self, device: impl AsFd, verdict: Verdict, n: usize) -> io::Result<usize> {
+        self.count = 0;
+        if verdict != Verdict::Tunnel {
+            if verdict == Verdict::Turned {
+                // A TUN interface takes each write at once.
+                nix::unistd::write(device, &self.raw[..n])?;
+            }
+            return Ok(n / self.buffers[0].len() + 1);
+        }
+        let (header, data) = self.raw[..n]
+            .split_at_mut_checked(VIRTIO_NET_HDR_LEN)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Short TUN frame"))?;
+        let header = VirtioNetHdr::decode(header)?;
+        self.count =
+            DeviceImpl::handle_virtio_read(header, data, &mut self.buffers, &mut self.sizes, 0)?;
+        Ok(self.count)
+    }
+
+    pub(super) async fn forward(&mut self) {
+        if self.count == 0 {
+            return;
+        }
         let read_at = Instant::now();
-        let mut packets = Vec::with_capacity(count);
-        for packet in packets_from_read(&self.buffers, &self.sizes[..count]) {
+        let mut packets = Vec::with_capacity(self.count);
+        for packet in packets_from_read(&self.buffers, &self.sizes[..self.count]) {
             if packet.flow_id != flow::INVALID_FLOW_ID {
                 self.reports.report(&self.reporter, &packet, read_at);
                 packets.push(packet);

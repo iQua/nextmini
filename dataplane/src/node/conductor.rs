@@ -4,7 +4,7 @@
 use tokio_util::task::AbortOnDropHandle;
 use tracing::info;
 
-use nextmini_messages::Protocol;
+use nextmini_messages::{Protocol, SplitTcp};
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
@@ -13,6 +13,7 @@ use crate::node::controller::reporter::ControllerReporterHandle;
 #[cfg(feature = "python-extension")]
 use crate::node::integration_test;
 use crate::node::local::interface::LocalInterfaceHandle;
+use crate::node::local::turn::{Turner, Turns};
 use crate::node::network::flow_stream::Flows;
 use crate::node::network::quic::QuicServer;
 use crate::node::network::tcp::TcpServer;
@@ -37,6 +38,9 @@ pub struct Conductor {
 
     /// the WireGuard links and Tailscale clients, which end with the conductor
     links: Option<(Tunnel, AbortOnDropHandle<()>)>,
+
+    /// the TUN reader's questions about split paths, until the node starts
+    turns: Option<Turns>,
 
     /// the controller interface for sending messages upstream to the controller
     #[cfg(feature = "python-extension")]
@@ -82,10 +86,13 @@ impl Conductor {
         let config = controller_interface.config.clone();
         let processors = controller_interface.processors.clone();
 
+        let all = config.split_tcp == SplitTcp::All;
+        let (turner, turns) = all.then(|| Turner::new(&config)).unzip();
         let local_interface: LocalInterfaceHandle = LocalInterfaceHandle::new(
             config.clone(),
             processors.clone(),
             flowstats_reporter.clone(),
+            turner,
         );
         processors.connect_local_interface(local_interface.clone());
 
@@ -105,13 +112,15 @@ impl Conductor {
             reporter,
             flowstats: flowstats_reporter,
             links,
+            turns,
             #[cfg(feature = "python-extension")]
             controller: controller_interface,
         })
     }
 
-    pub async fn run(&self) {
-        self.start().await;
+    pub async fn run(mut self) {
+        let turns = self.turns.take();
+        self.start(turns).await;
 
         // At this point, the conductor actor has finished normally
         info!("Nextmini is shutting down...");
@@ -121,7 +130,7 @@ impl Conductor {
     }
 
     /// Starts the server and, if needed, listens for incoming connections.
-    pub async fn start(&self) {
+    async fn start(&self, turns: Option<Turns>) {
         info!(
             "Starting Nextmini node {} on {}:{}...",
             self.config.node_id, self.config.private_network_addr, self.config.private_network_port
@@ -150,8 +159,9 @@ impl Conductor {
                 processors: self.processors.clone(),
                 stats: self.flowstats.clone(),
                 metrics: self.reporter.clone(),
+                reader: turns.as_ref().map(|turns| turns.commands.clone()),
             }
-            .listen()
+            .listen(turns)
             .await
         };
 

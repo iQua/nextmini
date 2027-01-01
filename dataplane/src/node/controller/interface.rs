@@ -1383,15 +1383,20 @@ mod tests {
         ));
     }
 
-    /// Every worker that hasn't confirmed yet also holds this sender.
+    /// The sender with which the workers confirm. It closes when the caller has all confirmations.
+    /// A count of its copies would come too early, because a worker drops its own only after that.
     async fn next_request(
         updates: &mut mpsc::UnboundedReceiver<ProcessorMessage>,
     ) -> mpsc::UnboundedSender<()> {
-        loop {
-            if let ProcessorMessage::Sync(done) = updates.recv().await.expect("workers ended") {
-                return done;
+        let request = async {
+            loop {
+                if let ProcessorMessage::Sync(done) = updates.recv().await.expect("workers ended") {
+                    return done;
+                }
             }
-        }
+        };
+        let request = timeout(Duration::from_secs(5), request).await;
+        request.expect("nobody asked the workers to confirm")
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1449,9 +1454,8 @@ mod tests {
                 }],
             })
             .await;
-        assert_eq!(
-            next_request(&mut updates).await.strong_count(),
-            1,
+        assert!(
+            next_request(&mut updates).await.is_closed(),
             "base routes were marked installed before every worker had them"
         );
         for message in [
@@ -1496,7 +1500,7 @@ mod tests {
         .expect("the route update should wait for exactly one worker");
         sleep(Duration::from_millis(100)).await;
         assert!(
-            !update_task.is_finished(),
+            !request.is_closed() && !update_task.is_finished(),
             "the update passed the barrier without its last worker"
         );
 
@@ -1508,9 +1512,8 @@ mod tests {
             .await
             .expect("route update should finish after the parked worker resumes")
             .expect("route update task should not panic");
-        assert_eq!(
-            request.strong_count(),
-            1,
+        assert!(
+            request.is_closed() && next_request(&mut updates).await.is_closed(),
             "the route update returned before the last worker had it"
         );
 

@@ -214,6 +214,27 @@ impl Default for DBConfig {
 /// The notices about the other nodes fill at most half of a node's queue in the registry.
 const MAX_WIREGUARD_NODES: usize = 512;
 
+/// What the programs on a node that splits every connection lose without having asked for it.
+fn split_warnings(config: &Config) -> Vec<String> {
+    let all = |node: &&NodeSpec| node.split_tcp == SplitTcp::All;
+    let nodes = config.nodes.iter().filter(all).map(|node| node.node_id);
+    let nodes: Vec<_> = nodes.collect();
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let what = format!("the TCP connections of the nodes {nodes:?} (split_tcp = \"all\")");
+    let mut warnings = Vec::new();
+    if config.protocol == Protocol::WireGuard {
+        warnings.push(format!(
+            "Relays can read {what}. WireGuard links hide only the rest."
+        ));
+    }
+    if !config.link_rates.is_empty() || config.scheduler_type == SchedulingDiscipline::Wrr {
+        warnings.push(format!("Rates, queues and weights don't apply to {what}."));
+    }
+    warnings
+}
+
 pub fn get_config(filename: &str) -> Result<Config> {
     let content = fs::read_to_string(filename)
         .with_context(|| format!("Cannot read configuration file {filename}"))?;
@@ -270,14 +291,18 @@ pub fn get_config(filename: &str) -> Result<Config> {
     let split_node = config
         .nodes
         .iter()
-        .find(|node| node.split_tcp == SplitTcp::Proxy);
+        .find(|node| node.split_tcp != SplitTcp::Off);
     if let Some(node) = split_node
         && !matches!(config.protocol, Protocol::Quic | Protocol::WireGuard)
     {
         bail!(
-            "{filename}: nodes: node {} has split_tcp = \"proxy\", which needs protocol = \"quic\" or \"wireguard\"",
-            node.node_id
+            "{filename}: nodes: node {} has split_tcp = \"{}\", which needs protocol = \"quic\" or \"wireguard\"",
+            node.node_id,
+            format!("{:?}", node.split_tcp).to_lowercase()
         );
+    }
+    for warning in split_warnings(&config) {
+        warn!(filename, "{warning}");
     }
     if config.protocol == Protocol::WireGuard {
         if config.flow_transport == FlowTransport::LosslessUnicast && config.transfer_port == 0 {
@@ -771,27 +796,59 @@ mod tests {
 
     #[test]
     fn refuses_split_tcp_on_tcp_links() {
-        let settings = "protocol = 'tcp'\n[[nodes]]\nnode_id = 7\nsplit_tcp = 'proxy'";
-        let error = load("split-protocol", settings).unwrap_err().to_string();
-        assert!(
-            error.contains("node 7") && error.contains("protocol = \"quic\""),
-            "{error}"
-        );
+        for value in ["proxy", "all"] {
+            let settings =
+                format!("protocol = 'tcp'\n[[nodes]]\nnode_id = 7\nsplit_tcp = '{value}'");
+            let error = load("split-protocol", &settings).unwrap_err().to_string();
+            let said =
+                format!("node 7 has split_tcp = \"{value}\", which needs protocol = \"quic\"");
+            assert!(error.contains(&said), "{error}");
+        }
     }
 
     #[test]
-    fn split_tcp_keeps_the_quic_port_only_if_a_node_requests_the_proxy() {
+    fn warns_what_splitting_every_connection_switches_off() {
+        const NODES: &str = "[topology]\nn_nodes = 3\n[[nodes]]\nnode_id = 3\nsplit_tcp = ";
+        const FIRST: &str = "[[nodes]]\nnode_id = 1\nsplit_tcp = 'all'\n";
+        const RATE: &str =
+            "[[link_rates]]\nsrc_node_id = 1\ndst_node_id = 2\nrate = 1000\nbucket_size = 9000\n";
+        let warnings = |protocol, before: &str, split, after: &str| {
+            let settings = format!("protocol = '{protocol}'\n{before}{NODES}'{split}'\n{after}");
+            split_warnings(&load("split-warnings", &settings).unwrap())
+        };
+        let (privacy, rates) = ("Relays can read", "Rates, queues and weights");
+        const WRR: &str = "scheduler_type = 'wrr'\n";
+        for (protocol, before, after, expected) in [
+            ("quic", "", "", vec![]),
+            ("wireguard", "", "", vec![privacy]),
+            ("quic", "", RATE, vec![rates]),
+            ("wireguard", WRR, "", vec![privacy, rates]),
+        ] {
+            let found = warnings(protocol, before, "all", after);
+            assert_eq!(found.len(), expected.len(), "{found:?}");
+            for (line, start) in found.iter().zip(expected) {
+                assert!(line.contains(start) && line.contains("nodes [3]"), "{line}");
+            }
+            assert!(warnings(protocol, before, "proxy", after).is_empty());
+        }
+        let both = warnings("wireguard", "", "all", FIRST);
+        assert!(both[0].contains("nodes [3, 1]"), "{both:?}");
+    }
+
+    #[test]
+    fn split_tcp_keeps_the_quic_port_only_if_a_node_requests_it() {
         const QUIC: &str = "protocol = 'quic'\nmax_server_port = 8181\n[[nodes]]\nnode_id = 1\n";
         for (settings, port) in [
             ("", 0),
             ("split_tcp = 'off'", 0),
             ("[[nodes]]\nnode_id = 2\nsplit_tcp = 'proxy'", 8181),
+            ("[[nodes]]\nnode_id = 2\nsplit_tcp = 'all'", 8181),
         ] {
             let config = load("split-port", &format!("{QUIC}{settings}")).unwrap();
             assert_eq!(config.nodes[0].split_tcp, SplitTcp::Off);
             assert_eq!(config.max_server_port, port, "{settings}");
         }
-        for value in ["all", "Proxy", "unknown"] {
+        for value in ["All", "Proxy", "unknown"] {
             let settings = format!("{QUIC}split_tcp = '{value}'");
             assert!(load("split-port", &settings).is_err(), "accepted {value}");
         }
