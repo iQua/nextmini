@@ -54,7 +54,7 @@ A file that you send is mapped into memory and never copied into Python. A `Pack
 
 ## Many threads, one owner
 
-Tasks of a node [share nothing](/docs/extend/node#one-task-owns-it). But a Python object can be used by several threads of your program at the same time, and nobody can forbid that. So `Dataplane` and `PacketReceiver` keep nothing that changes. They only hold ends of channels: to the packets of one flow, to the events, to the transfers. The threads meet in the channel, and behind it one task owns the rest.
+Tasks of a node [share nothing](/docs/extend/node#one-task-owns-it). But a Python object can be used by several threads of your program at the same time, and nobody can forbid that. So `Dataplane` and `PacketReceiver` keep nothing that changes. They only hold ends of channels: to the packets of one flow, to the events, to the transfers. The threads meet in the channel. For events and transfers, one task behind it owns the rest. For packets there is no such task. There, each waiting call passes the packets on to the one after it.
 
 ## Forks and the end of the program
 
