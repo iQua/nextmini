@@ -59,6 +59,8 @@ Why so strict, what does it cost, and when is a new task not worth it? [Every pi
 
 With TCP and QUIC, each neighbor to dial gets a task in `network/neighbor.rs` that keeps the two connected. It asks the task in `links.rs` for the newest link, whichever side dialed it. While that link works, it only waits for its end. Then it [dials again](/docs/how-it-works/links#when-a-node-was-asleep).
 
+A node reports that it is ready, and starts its flows, only when the first link to each of these neighbors is there. It waits at most 30 seconds for all of them together, and handles everything else that the controller sends in the meantime.
+
 - **Two dials can cross.** After a restart, both neighbors can have such a task. Then the node with the higher number dials once more, and the other one closes its own link. So one link remains.
 - **Only `links.rs` hands TCP and QUIC links to the processors**, dialed and accepted ones. If two tasks did it, two processors could get two links in opposite orders, and each would end the link that the other one sends on. WireGuard links all come from the one task that owns them. At the [entry](/docs/tailscale/reach-nodes) of a TCP or QUIC network, that task serves only the Tailscale machines and adds no links.
 
