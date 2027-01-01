@@ -1,11 +1,12 @@
 {
   "pages": [
     "code-tour",
-    "architecture",
-    "node",
-    "multicast-groups",
-    "python-module",
     "build-and-test",
+    "first-change",
+    "node",
+    "transfers",
+    "controller",
+    "python-module",
     "testbed",
     "test-multicast"
   ]

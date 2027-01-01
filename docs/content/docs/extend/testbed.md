@@ -1,207 +1,185 @@
 ---
-title: "Linux network testbed"
-description: "Run real Nextmini nodes, test recovery, and compare overlay traffic with local baselines."
+title: "Test in a real network"
+description: "Run real nodes, controllers and databases on your machine, cut their cables, kill them, and compare the kinds of links."
 ---
 
-Run these commands at the repository root. You need Bash, Git and Docker with
-privileged Linux containers, cgroup v2, TUN, network namespaces, traffic control
-and netfilter. The image supplies Python 3.13, pytest and the networking tools.
-The kernel WireGuard case skips with a reason if the driver is unavailable.
+Your change passes its unit test. But does a node still come back when its neighbor dies in the middle of a download? Does the change also work over QUIC, over two hops, and while the controller is away?
+
+The folder `testbed/` answers such questions. It builds whole networks inside one container: real nodes with TUN interfaces, a controller, a PostgreSQL, and cables that it can slow down or cut. You need no second machine, and your own network isn't touched.
+
+## Run a test
+
+You need Docker with privileged Linux containers, and Bash and Git. On macOS, Docker Desktop has all of it. On Linux, the kernel must offer cgroup v2, TUN, network namespaces, traffic control and netfilter. Everything else is in the image, also Python 3.13 and pytest. Run only code that you trust, because the container is privileged.
+
+Start with one small test, in the folder of the repository:
 
 ```bash
-./testbed/run e2e
-./testbed/run e2e -k 'wireguard and killed' -v
-./testbed/run e2e -k test_tailnet -v --durations=0
-./testbed/run e2e -k test_results
+./testbed/run e2e -k 'test_ping and tcp-2' -v
 ```
 
-The first invocation downloads the toolchain and dependencies. Cargo builds
-release binaries in a named Docker volume. Each invocation then starts one
-privileged container with Docker networking disabled. Run only code you trust.
-Each host has a fresh network namespace. The switch has no uplink. No host
-routes, DNS settings, TUN devices or Tailscale state are needed.
+The first time, this takes a while: it downloads the tools and builds everything in release mode. Later, only your changes are built.
 
-The image and build volume use `nextmini-testbed-` followed by a checksum of
-the checkout's absolute path. Each checkout builds its own binaries. The build
-and test containers reserve the same name so a second invocation in the same
-checkout cannot rebuild binaries while a run uses them. To override the default,
-choose a unique `TESTBED_NAME` per checkout. Reusing a name across checkouts
-can cause Cargo to reuse stale binaries.
+```text
+testbed/e2e/test_nextmini.py::test_ping[tcp-2] PASSED                    [100%]
+
+====================== 1 passed, 384 deselected in 0.97s =======================
+```
+
+What has happened? `testbed/run` built an image and compiled the code into a Docker volume. Then it started a container without any network and ran pytest in it. The test made a network for two nodes, started a controller and both nodes, and sent a ping in each direction. In the end, everything was gone again. If a process or an interface is left behind, the run fails.
+
+Further ways to start it:
+
+```bash
+./testbed/run e2e                                # all tests, before a pull request
+./testbed/run e2e -k 'wireguard and killed' -v   # only those with these words in the name
+./testbed/run e2e -k test_split_tcp -v -x        # one file, and stop at the first failure
+```
+
+All options go to pytest. The names of the tests are sentences, so `-k` finds most things without a list. CI doesn't run these tests. That is why you should run all of them before you open a pull request that changes code.
+
+**Two at once?** Each copy of the repository gets its own image and its own volume, because their names contain a number made from the path of the folder. A second run in the same folder is refused, so that it can't replace programs that are in use. If you set a name yourself, use a different one for each folder, or you will test old programs:
 
 ```bash
 TESTBED_NAME=nextmini-testbed-second ./testbed/run e2e
 ```
 
-The Nextmini tests run TCP, QUIC and WireGuard links, the last also without encryption, and max mode between two nodes
-and across a three-node chain. Firewall rules prevent the chain endpoints from bypassing
-the middle node. The tests use real TUN interfaces, a private Postgres cluster
-and a controller. They check ping, UDP, single and parallel TCP checksums,
-node replacement and controller replacement. For max mode they also open many
-short connections, count the open files afterwards and cut off a node.
+## What a test looks like
 
-After a controller restart, all nodes must reconnect within 15 seconds and pass
-a ping. The three-node restart tests keep checksummed transfers running while
-the controller is down. They check delivery counts and recorded flow times for
-a long flow, one that ends during the outage and one inserted after reconnect.
-The suite also runs this check with lossless unicast over TCP and beside WireGuard links.
+Here is `test_ping` from `testbed/e2e/test_nextmini.py`:
 
-The four-node lossless tests run through two relays in ordinary and namespace
-mode over TCP, QUIC, TCP with max mode enabled and beside WireGuard links. They check 15 overlapping
-flows, a receiver limited to 5 kB/s and a controller restart. When a relay
-dies, the sender must name the missing receiver within 15 seconds and leave
-the finish time empty.
+```python
+def test_ping(network):
+    for src, dst in ((0, -1), (-1, 0)):
+        assert network.hosts[src].ping(network.address(dst)), network.logs()
+```
 
-A ten-node TCP mesh must keep the same sockets across a controller restart.
-Another test blocks one node's controller traffic for 40 seconds. Pings between
-nodes must keep working. A flow inserted during the cut must start after the
-node reconnects, with one control connection per node.
+`network` is a running network. pytest calls the test once for each kind of link, with two nodes and with three in a row: TCP, max mode, QUIC, QUIC with split TCP, WireGuard with and without encryption. In the row of three, a firewall keeps the ends apart, so the packets must go over the middle.
 
-The split TCP tests send checksummed data through the SOCKS5 proxy in both
-directions across one and two hops. They cover half-closed and reset
-connections, a stalled reader, nodes that die and a controller that is down.
-The namespace tests run two hops with TCP, QUIC and WireGuard links, max mode and
-split TCP, and a ping across a QUIC ring of 60 nodes.
+The tools behind it:
 
-The suite also checks NAT mappings from two outside servers, traffic shaping,
-cleanup after failure, direct routing and WireGuard.
+| Name | File | What it does |
+| --- | --- | --- |
+| `Lab` | `testbed/lab.py` | One empty world. At its end, everything in it is removed. |
+| `Host` | `testbed/lab.py` | A machine, which is a network namespace. `run` runs a command there, `start` a program in the background, `bind` opens a socket, `connect` plugs it into a switch with a rate, a delay or losses. |
+| `Nextmini` | `testbed/adapters.py` | A controller and its nodes on such hosts. `net.hosts[0]` is the machine of node 1, `net.address(0)` its address in the network of Nextmini, and `net.logs()` the last lines of all logs. |
+| `until` | `testbed/lab.py` | Waits until something is true, and fails after a limit |
+
+[Your first change](/docs/extend/first-change#show-it-in-a-real-network) writes a test with them.
+
+**When a test fails**, the message has the end of each log, with keys and other long words removed. Run only this test with `-v -x`, and add `-s` to see what it prints.
+
+## What the tests cover
+
+| Files | What they check |
+| --- | --- |
+| `test_nextmini.py` | Ping, UDP, single and parallel TCP with checksums over each kind of link. A node is killed and replaced. The controller restarts: all nodes must be back within 15 seconds. A mesh of ten nodes must keep its sockets meanwhile. One node loses its controller for 40 seconds: pings go on, and a flow inserted in this time starts afterwards. |
+| `test_restart_load.py` | The controller restarts while checksummed transfers run. Flows that were running, that ended and that were added in between must all have the right times in the database. |
+| `test_max_mode.py` | Many short connections leave no open files. A node that can't be reached doesn't stop the others. A download goes on after its relay restarts. |
+| `test_split_tcp.py` | Downloads and uploads over one and two hops, half-closed and reset connections, a reader that stands still, nodes that die, and a controller that is away |
+| `test_lossless_transfer.py`, `test_plain_transfer.py`, `test_coded_transfer.py` | Transfers over two relays with TCP, QUIC, max mode and beside WireGuard: 15 at once, a receiver with 5 kB/s, a controller that restarts. If a relay dies, the sender must name the missing receiver within 15 seconds and leave the end empty. |
+| `test_python_transfer.py`, `test_python_lifetime.py` | Python programs as nodes, and how they end |
+| `test_namespace_mode.py` | Two hops with each kind of link, max mode and split TCP, programs in namespaces, a ring of 60 nodes, and cleanup after every kind of end |
+| `test_tailnet.py`, `test_tailnet_nodes.py` | [Tailscale clients](#test-a-private-tailnet), alone and together with nodes |
+| `test_topology.py`, `test_adapters.py` | The testbed itself: NAT, rate, delay, loss, cleanup after a failure, and the links without Nextmini |
+
+The test with WireGuard in the kernel is skipped, with a reason, if the kernel has none.
 
 ## Test a private tailnet
 
-The same peer tests run stock Tailscale 1.104.7 clients against the
-[Nextmini controller](/docs/tailscale/setup) and Headscale 0.29.7.
-To run one server's cases, use `./testbed/run e2e -k 'test_tailnet and Nextmini'`
-or replace `Nextmini` with `Headscale`. A separate Nextmini test starts a
-fresh client and checks its identity, single-use key and logout in a
-disposable PostgreSQL database.
+These tests are for you if you change `controller/src/tailnet/`. They run unchanged Tailscale 1.104.7 clients, once against the [Nextmini controller](/docs/tailscale/setup) and once against Headscale 0.29.7, and expect the same from both.
 
-Pull requests use the pinned clients. The **Tailscale stable** workflow runs
-the tailnet tests every Tuesday with the latest release from Tailscale's
-stable feed. You can also start it from the Actions tab. A failure appears
-in that workflow and does not block pull requests. To repeat a run locally,
-replace 1.106.6 with the version printed in the workflow log.
+```bash
+./testbed/run e2e -k test_tailnet -v --durations=0
+./testbed/run e2e -k 'test_tailnet and Nextmini'
+```
+
+A relay of our own, `derper` 1.104.7, is the only relay and STUN server. It asks the control server about each new connection, and refuses it if it gets no answer. Clients know the relay by the SHA-256 hash of its certificate. Nothing reaches the internet.
+
+What they check:
+
+- **Direct and over the relay.** With UDP blocked, ping and TCP must go over the relay. Behind a NAT that keeps the ports, the direct way must work. Behind one that changes them, the relay must help.
+- **Coming and going.** Others must notice a new machine and a logout within five seconds. A temporary machine must disappear after it stops. Nextmini waits 30 minutes for that, so the test uses a switch that shortens it to 10 seconds. Headscale needs more than 65 seconds and gets 66.
+- **Names and users.** TCP by address and by MagicDNS name. The server asks `tailscale whois` who is calling. A machine of another user must fail.
+- **Keys.** A machine keeps its address after a restart. A key for one machine refuses a second one. `tailscale debug derp` tries a stranger at the relay.
+- **Restarts.** No ping may be lost while the control server restarts. Connections go on while the controller and then PostgreSQL restart, and a new one must work while the controller is away.
+
+**A newer Tailscale.** Pull requests use the fixed version. Each Tuesday, the workflow **Tailscale stable** runs these tests with the latest stable version. A failure there blocks no pull request. You can repeat it with the version from its log:
 
 ```bash
 TESTBED_TAILSCALE_VERSION=1.106.6 ./testbed/run e2e -k test_tailnet -v
 ```
 
-A separate `derper` 1.104.7 process provides the only relay and STUN server.
-Both control servers send clients the SHA-256 hash of the relay's self-signed
-certificate. The relay checks each new connection with the selected server
-and refuses it if that server is unreachable. Clients use the lab's control
-certificate and local host files. There is no public relay map or external
-DNS resolver.
+## Measure the kinds of links [#run-the-matrix]
 
-The tests check direct connectivity and block peer UDP to force ping and TCP
-data through the relay. With both clients behind separate NAT gateways, easy
-NAT preserves the UDP ports and allows a direct path. Hard NAT randomizes the
-ports and the clients use the relay. The `tailscale` benchmark requires a direct
-path before and after each run.
-
-Both observers must notice a new peer and its logout within five seconds each.
-Nextmini removes the node on logout. Headscale marks it expired and
-offline. A stopped ephemeral node must disappear from both peer lists.
-The testbed starts this timer while the other cases run. It uses a private
-test switch to shorten Nextmini's 30 minutes to 10 seconds. Headscale
-requires more than 65 seconds, so its test uses 66 seconds. A client
-restart must preserve the address. A second machine cannot join with the
-same single-use key.
-
-A separate pair keeps pinging through a control server restart until both
-clients see a new node join. No packets may be lost.
-
-With Nextmini, a TCP client connects by address or MagicDNS name, directly
-and through the relay. The server checks the caller's machine and user with
-`tailscale whois`. It verifies each echoed message on the same connection
-while the controller and then PostgreSQL restart. A second connection must
-work while the controller is down. A machine owned by a different user
-must fail to connect.
-
-The tests use `tailscale debug derp` to try an unregistered identity and check
-the relay log for the admission decision.
-
-## Run the matrix
-
-Keep the machine idle during the run. Use a dedicated output directory.
+`./testbed/run bench` measures in the same kind of network. [Measure it yourself](/docs/performance/measure) is the lesson, with a small comparison to begin with. This is the whole matrix:
 
 ```bash
-TESTBED_OUTPUT="$PWD/testbed/artifacts" ./testbed/run bench
+./testbed/run bench
 ./testbed/run bench --adapter direct --adapter nextmini-quic --scenario tcp8
 ```
 
-The full matrix covers direct, kernel WireGuard, Tailscale and all three
-Nextmini protocols. It rotates the order over five rounds for a total of 180
-measurements when all adapters succeed. Use `--repeats` to increase the count.
-Each arm starts a fresh pair of hosts. Results go to `testbed/artifacts/` by default.
-Each attempt writes JSON with versions, source commit, release binary hashes,
-CPU, kernel and the observations available at that point. Completed measurements
-include interface MTUs, offloads, load, process counters and raw results.
-If an arm fails, the runner records its error, continues the matrix and exits
-nonzero after printing the table. The table counts failed and disturbed attempts.
-Only attempts with status `ok` contribute to medians and ranges.
+Leave the machine alone meanwhile. Results go to `testbed/artifacts/`, or to the folder in `TESTBED_OUTPUT`. All six links, six scenarios and five rounds make 180 measurements. The order changes from round to round, and each measurement gets two fresh machines. `--repeats` sets another number of rounds.
 
-The adapters use different packet sizes and provide different protection on
-the link between hosts. Compare encrypted paths separately from plaintext paths.
-
-| Adapter | Encrypted on the underlay | Tunnel MTU in bytes |
+| Adapter | Encrypted between the machines | MTU of the tunnel |
 | --- | --- | ---: |
-| `direct` | No | No tunnel, 1,500-byte link |
+| `direct` | No | none, the cable has 1,500 |
 | `nextmini-tcp` | No | 1,400 |
 | `nextmini-quic` | Yes, QUIC | 1,400 |
 | `nextmini-wireguard` | Yes, WireGuard | 1,280 |
-| `wireguard` | Yes, WireGuard | 1,420 |
+| `wireguard` | Yes, WireGuard in the kernel | 1,420 |
 | `tailscale` | Yes, WireGuard | 1,280 |
 
-| Scenario | Workload and result |
+Packets and protection differ, so compare encrypted links with encrypted ones.
+
+| Scenario | What happens |
 | --- | --- |
-| `tcp1`, `tcp8` | Five seconds of iperf3 TCP with one or eight streams. Throughput counts delivered bytes over the receiver's interval. |
-| `udp` | Five seconds at a requested 1 Gbit/s with 1,200-byte UDP payloads. Compare received throughput and loss. |
-| `small` | Unpaced 64-byte UDP payloads. Compare received packets per second alongside loss. |
-| `idle`, `loaded` | 250 pings at 10 ms intervals, alone or during a single TCP stream. Each run reports nearest-rank p50 and p99 over replies, plus missing probes. |
+| `tcp1`, `tcp8` | Five seconds of iperf3 with one or eight TCP connections. Counted are the bytes that arrived, in the time of the receiver. |
+| `udp` | Five seconds at 1 Gbit/s with 1,200 bytes in each packet. Look at what arrived and what was lost. |
+| `small` | 64 bytes in each packet, as fast as possible. Look at packets per second and at the loss. |
+| `idle`, `loaded` | 250 pings, one every 10 ms, alone or beside a TCP connection. Each run gives p50 and p99 and the missing ones. |
 
-UDP loss compares actual sent and received payload bytes, including missing
-packets at the end. The requested rate can exceed what the sender achieved.
-Inspect `raw.client_end.sum_sent` before attributing low delivery to the network.
-Use `raw.kernel_delta` to check for link drops, socket buffer errors and
-retransmissions. An endpoint's counters cover both the tunnel and its payload.
-The table summarizes per-run percentiles. It does not pool the latency samples.
+**Each measurement is a JSON file** with versions, commit, checksums of the programs, CPU, kernel, MTU, load and raw results. If one fails, the others go on. The table at the end says how many failed or were disturbed, and uses only those with the status `ok`. The program then ends with an error.
 
-**Compare adapters using the `whole VM` CPU row.** It divides busy CPU seconds
-across the Linux VM by delivered decimal gigabytes. It includes both endpoints,
-traffic generators, kernel workers, software interrupts and any unrelated VM
-activity. WireGuard runs in the kernel. Adding process rows alone misses much of
-its CPU cost. The process rows help locate where user and system CPU time went.
-Idle latency has no bulk transfer to normalize against, so its CPU cost is blank.
-The relay now has its own `derper` row, so add it to `headscale` when comparing
-process costs with earlier runs that used Headscale's built-in relay.
+Before each measurement, the runner waits for a quiet second: less than one busy core, and less than half a core of other programs. If others use more than that during the run, or the container was slowed down, it keeps the file as disturbed and measures again. It can't see what runs outside the virtual machine of Docker.
 
-Long-running processes use Linux clock ticks over the traffic window. Short-lived
-tools use process accounting through exit. RSS is read from `/proc` one second
-into the workload. The JSON keeps Postgres processes separate. Summing their
-RSS counts shared pages more than once.
+A few things to know when you read the files:
 
-Before each measurement the runner waits for a one-second sample with less
-than one busy VM core and less than half a core of user time outside its
-cgroup. If outside user time averages at least half a core during the run,
-or the container is throttled, it keeps the disturbed JSON and repeats the arm.
-The Linux counters cannot identify competing work on the host outside the VM.
+- **Loss** compares what was really sent with what arrived. The sender can be slower than asked. Look at `raw.client_end.sum_sent` before you blame the network.
+- **Drops** in queues and sockets, and repeated packets, are in `raw.kernel_delta`. The counters of an end contain both the tunnel and its content.
+- **CPU:** take the row `whole VM`. It divides the time of all busy cores by the gigabytes that arrived. It includes both ends, the programs that send, and the kernel. WireGuard works in the kernel, so the rows of single programs miss most of it. They show where the time went. For `idle`, the field is empty, because nothing is sent.
+- **The relay** has a row of its own, `derper`. Earlier versions counted it in `headscale`.
+- **Memory** is read one second after the start. PostgreSQL has several processes that share memory, so don't add them up.
+- **Percentiles** are those of each run. The pings of several runs aren't thrown together.
+- `tailscale` measures only if the direct way works before and after.
 
 ## Interpret a laptop run
 
-The two endpoints share CPUs, memory and a kernel. Veth and TUN offloads
-can change how many packets each process handles. The direct case measures
-the local bridge and traffic generators. A paced UDP run can reach its cap
-on several adapters. Scheduling, host load and thermal changes can dominate
-small differences. Compare the ranges and inspect the raw counters before
-drawing conclusions. These runs do not establish WAN performance, physical
-NIC limits, relay throughput, or CPU cost on separate machines.
+Both ends share the processor, the memory and the kernel of one machine. The direct link measures only its bridge and the program that sends. UDP at a fixed rate reaches it with several links, so equal numbers say little. Other programs and heat can matter more than a small difference. Compare the ranges, and look into the raw counters before you conclude.
+
+Such a run says nothing about the internet, a real network card, the speed of a relay, or the effort on separate machines.
 
 ## Add a scenario
 
-Add a name to `SCENARIOS` in `testbed/bench/measure.py`. For another UDP load,
-add its payload size and iperf3 rate to `UDP`. For a different workload, start
-its commands through the endpoint hosts in `measure`, wait for readiness,
-record the raw observations and return numeric metrics with units in the names.
-Include a parser or calculation test in `testbed/bench/test_results.py`.
-Run the new scenario against direct and an overlay first. The matrix,
-repetitions, load checks and table are shared. CI runs neither the end-to-end
-tests nor a benchmark matrix. Run `./testbed/run e2e` before a pull request.
+1. Add a name to `SCENARIOS` in `testbed/bench/measure.py`. For another load of UDP, add its size and its iperf3 rate to `UDP`.
+2. For something else, start your commands on the two hosts in `measure`. Wait until they are ready, keep the raw output, and return numbers with the unit in their names.
+3. Test the calculation in `testbed/bench/test_results.py`. `./testbed/run e2e -k test_results` runs it.
+4. Try it with `direct` and one more link before you run everything.
+
+Order, repetition, the check for a quiet machine and the table come by themselves.
+
+## Clean up
+
+Nothing runs after a test. The image and the volume remain, so that the next run is fast. This removes those of the folder where you are:
+
+```bash
+name=nextmini-testbed-$(printf '%s' "$(pwd -P)" | cksum | cut -d' ' -f1)
+docker volume rm "$name-target"
+docker image rm "$name-env"
+```
+
+## What to remember
+
+- Test with real nodes before a pull request. CI doesn't.
+- `-k` picks tests by the words in their names.
+- A test makes a world, breaks something in it, and checks that Nextmini recovers.
+- Numbers from one machine compare links with each other. They don't say how fast a real network is.

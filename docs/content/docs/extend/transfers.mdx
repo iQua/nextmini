@@ -1,0 +1,93 @@
+---
+title: "Inside a lossless transfer"
+description: "How sender, relays and receivers of a transfer work together: the opening, credit on a long way, lost receivers and the threads behind it."
+---
+
+Node 1 sends a file to nodes 4 and 5. Node 2 passes it on. Then node 5 stops reading. Node 1 mustn't fill the memory of node 2, and node 4 should still get its file. How do four nodes agree on this without the controller?
+
+[Lossless transfers](/docs/how-it-works/lossless) shows the idea: a stream from hop to hop, and room in front of each. This page is for you if you want to change the code in `dataplane/src/node/transfer/`.
+
+| File | What it does |
+| --- | --- |
+| `source.rs`, `striped.rs` | Where blocks and symbols come from, and which tree gets the next one |
+| `mod.rs`, `tree.rs` | The sender and the relay: one branch for each next hop |
+| `actor.rs`, `actor/collect.rs` | The list of transfers that a node expects, and the receiver that puts blocks in order |
+| `link.rs` | The stream: credit, records and answers |
+| `wire.rs` | The [bytes on the wire](/docs/reference/wire-formats#lossless-transfer-streams) |
+| `fec.rs` | Coding with the library `raptorq` |
+
+## One transfer from start to end
+
+1. **The source** chooses the path of each tree and a fresh number for the transfer. It opens one stream to each next hop.
+2. **A relay** reads the opening, finds the path and opens the next streams. It begins to pass on records at once. It can be a receiver at the same time.
+3. **A receiver** looks for a registration with the same key: group and source for Python, number and ends of the flow for the controller. If it has one, it answers `Ready`.
+4. **The source** waits until all are ready, or for `ready_grace_ms`. With groups and coding, it then says who takes part.
+5. **Blocks** flow down the trees. Answers flow up on the same streams: `Here` for data that was read, `Missing` for symbols, `Done`, or `Lost`.
+6. **The source** reports who has confirmed.
+
+Each end of a stream has a task that reads and a task that writes. A queue of [`queue_records`](/docs/reference/lossless#fields) records lies in front of each writer. If it is full, the task that fills it waits, but still hears the answers.
+
+For a flow of the controller, `controller/lossless_unicast.rs` starts both ends. The source sends the same buffer of `0xaa` bytes again and again. It knows one path and one receiver. For a flow with a duration, both ends compute the same length: seconds times bytes per second, rounded.
+
+## Connections
+
+| | TCP links | QUIC links, and beside WireGuard |
+| --- | --- | --- |
+| Connection | A new one for each transfer, tree and hop | One for each neighbor, for all transfers |
+| Transfers at once to a neighbor | Limited by open files | 512. A further one waits for a place, at most 10 seconds. |
+| If it breaks | This transfer ends | All transfers on it end. The next one dials again. |
+
+Transfers arrive at the port of the links, or at `transfer_port` beside WireGuard links. At that port, the node refuses ordinary links, because they would replace the WireGuard link. The openings also say what they are, so the ports of max mode and split TCP refuse transfers.
+
+An opening whose path a node doesn't know yet waits. The connector keeps up to 1,024 of them for at most 10 seconds and tries again with each new route. Running transfers keep their streams when routes change.
+
+## How much is on its way
+
+On a path with a long round trip, much data must be on its way to keep it full. But what is on its way may have to wait in a node that is slow. So each stream has a limit:
+
+- On QUIC, it is 4 MiB for each full 10 ms of the round trip, from 4 to 32 MiB. At 80 ms, this allows about 3.4 Gbit/s. [Chapter 8](/docs/performance/queues#data-on-a-long-way) shows how it was found, and why more is slower on a short way.
+- The round trip is the time that the handshake of the connection took. This includes a few milliseconds of work at both ends. If the nodes are so busy that it takes 20 ms, or a packet of the handshake is lost, a short way gets a higher limit than it needs. The limit never changes while the connection lives.
+- All trees of a transfer share it. A record that is larger than the share of its tree is sent in parts. The receiver counts in steps of the tree's share of 4 MiB. Without a rate, each part is a multiple of a step, except for the last. With a rate, a part is at most what the rate allows at once, and never crosses a step.
+- Each hop can hold this much at the sender and again at the receiver, at most 64 MiB for each transfer.
+
+QUIC has limits of its own, which must be larger so that ours decides:
+
+| What the listener announces | Value | Why |
+| --- | --- | --- |
+| Streams | 576 for 512 transfers | QUIC returns free places in batches |
+| Window of a stream | 40 MiB | Room for 32 MiB and the headers of the records. A limit may use five quarters of its size. |
+| Window of the connection | 4 GiB | The most that the library allows |
+
+A finished stream can still hold data that nobody has read. With 4 MiB each, all 576 streams can stand still and leave room for others. With 32 MiB each, about 115 use up everything. Then all transfers on this link wait until someone reads or a branch is dropped, and a new one can be reported as lost after 10 seconds, because its opening doesn't arrive.
+
+The listener has to announce its windows before it knows whether a link or a transfer comes. So links get the same. For this reason, a link with `channel_backpressure` can hold up to 40 MiB in a slow node. What a node may send ahead on a stream is 3,750,000 bytes on a link that it dialed, 4 MiB on one that it accepted, and 40 MiB for a transfer. Split TCP has a listener of its own.
+
+## Who is still there?
+
+- Every reader says `Here` once a second, and on QUIC also after each quarter of its tree's share of 4 MiB. A slow neighbor further down doesn't stop these messages.
+- After 10 seconds without one, the node above drops the branch and reports its receivers as lost. The others go on.
+- A relay that is also a receiver gives up its own copy when its disk stands still for 10 seconds, and passes the data on.
+- If all trees that have reached a receiver break, but another one is still to come, the receiver keeps its blocks and waits for it, until 10 seconds after the first opening. Then the transfer fails there.
+- A receiver reports at most 65,536 missing pairs of block and number in one round.
+
+**Trust.** Each node believes what its next hop reports about receivers behind it. The key of a transfer can be guessed, and TCP checks nobody. So use TCP links only on a network that you trust.
+
+## Threads
+
+- **TCP:** the first transfer that a node passes on starts two threads that write to next hops. New connections get them in turn. Readers, and the writers of a source, stay on the common threads.
+- **QUIC:** reader, writer and answers of a stream run on the thread of its connection. The reader passes on up to 256 KiB or 64 pieces at once, through a queue with two places, and doesn't wait to fill a message.
+
+[Chapter 8](/docs/performance/threads#threads-for-lossless-transfers) explains why the two differ.
+
+## Rates and counters
+
+If a link has a [rate](/docs/reference/controller#link-rate-configuration), one task for each neighbor gives out the bytes that the writers of all transfers may send. This bucket is separate from that of the packets. Scheduler and weights have no part in it.
+
+At each hop, a transfer has the same flow number in the table `metrics`, also if the sender used a TUN address. It consists of both addresses and the number of the transfer, as [listed here](/docs/reference/wire-formats#flow-numbers-in-the-database). Only data counts, without headers.
+
+## What to remember
+
+- The stream brings the data down and the answers up. The controller isn't asked.
+- A full queue makes the sender wait. Nothing is dropped.
+- Data on its way is limited by us, before QUIC limits it.
+- Ten seconds of silence end a branch, not the transfer.

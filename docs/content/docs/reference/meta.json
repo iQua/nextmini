@@ -8,6 +8,9 @@
     "values",
     "environment",
     "example-configurations",
-    "python-api"
+    "commands",
+    "python-api",
+    "database",
+    "wire-formats"
   ]
 }

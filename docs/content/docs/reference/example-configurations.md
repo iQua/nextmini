@@ -1,11 +1,13 @@
 ---
 title: "Example configurations"
-description: "Collects practical TOML snippets for common Nextmini controller and dataplane setups."
+description: "Files to copy: the smallest ones, one with several routes, and two with many settings."
 ---
 
-## Minimal controller configuration
+Copy a file and change what differs. Each setting is explained under [Settings of the controller](/docs/reference/controller) and [Settings of a node](/docs/reference/node). The controller reads routes and flows only into an [empty database](/docs/reference/controller#restarts-and-new-experiments), so use a new one for each example.
 
-You can override individual `[db]` fields. If only the hostname differs from the [defaults](/docs/reference/controller#database-configuration), set just `host`. Use a new database for each example to load its configured routes and flows.
+## The smallest file for the controller [#minimal-controller-configuration]
+
+Four nodes, all linked. Only the machine of the database differs from the [defaults](/docs/reference/controller#database-configuration).
 
 ```toml
 [topology]
@@ -16,9 +18,9 @@ full_mesh_config = { n_nodes = 4 }
 host = "postgres"
 ```
 
-## Minimal dataplane configuration
+## The smallest file for a node [#minimal-dataplane-configuration]
 
-Give every node its own number.
+Give every node a number of its own.
 
 ```toml
 node_id = 1
@@ -63,7 +65,7 @@ route = [1, 2]
 route = [2, 1]
 ```
 
-The configuration omits `[routing]`, so the controller installs only the eight explicit routes. Each pair of adjacent nodes in a path becomes a directed edge. PostgreSQL stores the edge pairs in the `edges` JSONB column.
+There is no `[routing]`, so these eight are all routes. In the table [`routes`](/docs/reference/database#routes), each path is a list of its links:
 
 ```sql
 SELECT route_id, src_node_id, dst_node_id, edges
@@ -71,7 +73,7 @@ FROM routes
 ORDER BY route_id;
 ```
 
-On a fresh database the sequence starts at 1. Use the IDs from the query when working with an existing database.
+In a new database, the numbers begin at 1:
 
 | route_id | src_node_id | dst_node_id | edges |
 |----------|-------------|-------------|-------|
@@ -84,11 +86,9 @@ On a fresh database the sequence starts at 1. Use the IDs from the query when wo
 | 7 | 1 | 2 | `[[1, 2]]` |
 | 8 | 2 | 1 | `[[2, 1]]` |
 
-The controller sends each node an `InstallRoutes` message with a `next_hops` vector for each route that includes the node. For route 1, node 1 receives `[2]`, node 2 receives `[3]` and node 3 receives `[4]`. Node 4 receives its own ID, `[4]`, for local delivery.
+Each node learns only its next step. For route 1, node 1 gets `[2]`, node 2 gets `[3]` and node 3 gets `[4]`. Node 4 gets its own number, `[4]`, so it delivers the packet. Node 2 isn't on route 3 and gets nothing for it. For routes 2 and 3, node 1 gets the same step, `[3]`, although the two paths part behind node 3.
 
-Route 3 skips node 2, so node 2 receives no entry for that route. Node 1 receives `[3]` as its next hop for routes 2 and 3, even though the two paths differ after node 3.
-
-## Full controller configuration
+## A file for the controller with many settings [#full-controller-configuration]
 
 ```toml
 port = 3000
@@ -126,7 +126,7 @@ database = "nextmini"
 port = "5432"
 ```
 
-## Full dataplane configuration
+## A file for a node with many settings [#full-dataplane-configuration]
 
 ```toml
 controller_addr = "ws://192.168.1.1:3000"

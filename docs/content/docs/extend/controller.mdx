@@ -1,0 +1,123 @@
+---
+title: "Inside the controller"
+description: "How a node joins, how a changed row reaches the nodes, and where to add a table, a setting or a message."
+---
+
+You insert a row into the table `routes`, and a moment later four nodes send their packets another way. Nobody has restarted anything. How did the row reach them? And what happens if a node connects at just this moment?
+
+[The controller](/docs/how-it-works/controller) tells this from the outside. Here are the tasks and the files behind it. All paths begin in `controller/src/`.
+
+## The tasks
+
+<figure className="my-6">
+  <img
+    src="/images/controller-arch-light.svg"
+    alt="Inside the controller: a registry sends updates to one connection task per node, a database task passes on changes from PostgreSQL, and an optional Tailscale control server talks to Tailscale clients."
+    className="block w-full dark:hidden"
+  />
+  <img
+    src="/images/controller-arch-dark.svg"
+    alt="Inside the controller: a registry sends updates to one connection task per node, a database task passes on changes from PostgreSQL, and an optional Tailscale control server talks to Tailscale clients."
+    className="hidden w-full dark:block"
+  />
+  <figcaption className="mt-2 text-center text-sm text-fd-muted-foreground">
+    The controller, its database and its connections to the nodes.
+  </figcaption>
+</figure>
+
+| Task | In the code | What it owns |
+| --- | --- | --- |
+| One for each node | `handle_connection` in `main.rs` | The WebSocket of this node, for as long as it lives |
+| Registry | `nodes.rs` | The list of connected nodes, and a queue of 1,024 messages for each |
+| Database | `db_sync.rs`, `db/notifications.rs` | The connection that listens for changes |
+| Tailscale | `tailnet/` | The [second listener](/docs/tailscale/setup) and its machines |
+
+As in a node, they share no state. Two things are handed around: the configuration, which never changes, and a pool of connections to PostgreSQL, which has its own order inside. **What must last is in the database.** The registry only knows who is there now.
+
+Slow nodes can't stop the others. Each connection has its own task, so a slow start or a slow write holds up nobody. If the queue of a node is full, the registry closes its connection. The node comes back and gets everything again, which is easier than to remember what it has missed.
+
+## A node joins
+
+<Figure
+  name="extend-join"
+  width={792}
+  height={482}
+  alt="Node 1 is already there and node 2 joins. Node 2 sends StartUp. The controller registers it and tells node 1 its address. Then it sends node 2 its settings, the neighbor to dial, and routes, rates and flows. Node 2 dials node 1 and reports NodeTopologyReady."
+>
+  Node 1 was here first, so node 2 dials. Look at the order: the controller registers node 2 before it sends anything.
+</Figure>
+
+1. The node sends `StartUp` with its number, its addresses and its public keys. With [`require_invite`](/docs/run/invites), the connection uses TLS and the message carries a proof. The controller checks the proof first, before it looks at the number or the database.
+2. The registry takes the number. It refuses a number that is in use, a key that is malformed, weak or used by another node, and addresses that overlap with those of another node. The node gets the reason when its connection is closed.
+3. The address goes into the table `nodes`. Meanwhile, the number is already taken, and other nodes can join and leave.
+4. The registry tells the neighbors, and in the same step puts the new address into their queues. **Of two neighbors, the one that came later dials.** It gets `AddNode`, the other one `AddNodeAddress`. If [`max_server_port`](/docs/reference/controller#server-settings) is on or the links are WireGuard, all other nodes learn the address too.
+5. The node gets `StartUp` with its settings, and then the present state: addresses, rates, routes in the order of their numbers, groups with their trees, and the flows that it has to do with and that aren't finished. An empty table is sent as well, so that the node forgets old entries. If the experiment is already running, `TopologyReady` comes last.
+
+What if a route changes while step 5 reads the database? The node is already in the registry, so the news waits in its queue and arrives after the old state. That is why the registration comes first. Keep this order if you change something here.
+
+When a node has its routes and links, it reports `NodeTopologyReady`. When all expected nodes have done so, the controller sends the rates once more and then `TopologyReady`, and the flows begin. The rates come again because a node can limit a link best when it is there. A node that comes back later also makes the controller repeat the rates of its neighbors.
+
+If a node was restarted, it has a new key, which its neighbors learn even if the address is the same. After a mere break of the connection, the key is the same too. And if the end of an old connection is noticed late, it can't remove the new one: the registry compares the queues, not only the numbers.
+
+## A row changes
+
+PostgreSQL itself reports changes. A trigger in `db/schema.rs` sends a notification, `db/notifications.rs` receives it, and `db_sync.rs` decides what to do. The [table of triggers](/docs/reference/database#how-the-controller-notices-a-change) lists them.
+
+Take a route. The controller doesn't look at which row has changed. It reads all routes and sends each node its complete table. When the last row is gone, it sends an empty one. This is simple, and it can't drift apart.
+
+- **A flow** goes to its two nodes.
+- **A member of a group** changes the trees. The controller reads them, works out the next hops for each node and sends them, also to the member that has just left.
+- **A probe** for a node that isn't there is logged and dropped.
+
+A connection task finishes one message before it reads the next. So when a node gets the answer to a ping, everything that it sent before is stored. The node relies on this for its [reports](/docs/extend/node#when-the-controller-is-away).
+
+If you add a table that nodes should follow, you need three things: a trigger, an event in `db/events.rs` with its handling in `db_sync.rs`, and the state for step 5 above. The last one is easy to forget. Without it, everything works until a node connects again.
+
+## From rows to messages
+
+`utils.rs` turns the configuration and the rows into messages. These functions have no tasks and no network, so they are easy to test.
+
+| Function | What it gives |
+| --- | --- |
+| `build_startup_response` | The answer `StartUp`. A node without an entry in `[[nodes]]` gets normal mode and no split TCP. |
+| `merge_all_routes` | The routes that you wrote, followed by the computed ones |
+| `build_routes_from_topology` | Shortest paths between all pairs, in both directions. Without `[routing]`, none. |
+| `build_routes_for_node` | `InstallRoutes` for one node. The next hops are its outgoing links, or itself at the end. |
+| `build_flows_for_node` | `AddFlows` with the flows of this node |
+| `allocate_multicast_ip` | The address of a group |
+| `canonicalize_group_route_trees` | The trees of a group, checked and in order |
+| `build_group_routes_for_node_multitree` | The entries for one node. A member gets itself as a further next hop. |
+| `tree_path_number` | The [number of a tree](/docs/reference/wire-formats#path-numbers) |
+
+The tests at the end of the file show small networks and the messages that come out. Do you want another way to choose paths? Write a sister of `build_routes_from_topology`, add a value to `RoutingProtocol` in `config.rs`, and test it here without starting a node.
+
+`routing.rs` has the shortest paths, and `topology/` the shapes, one file for each. `config.rs` reads the file and checks it. All messages are in the crate `messages`. They are written in MessagePack, and [listed here](/docs/reference/wire-formats#messages-between-controller-and-nodes). A flow is checked there too, in `FlowSpec::validate`, so a wrong one is refused wherever it comes from.
+
+## Groups
+
+A [multicast group](/docs/traffic/multicast-groups) has one source, a number, an address and a name. Programs send to the address, and the nodes copy the packets along the trees.
+
+1. **Create.** A node asks with `CreateGroup`. The controller stores the group, takes the next address from the pool and answers `GroupCreated`. All nodes learn number and address. The name must be new.
+2. **Set the trees.** Only the source may do this. The controller checks them and stores them in `group_routes`. It doesn't invent a tree itself: an experiment should know its trees.
+3. **Join and leave.** A change in `group_members` makes the controller work out the next hops again. A node gets only what concerns itself.
+4. **Deliver.** Each node copies packets to its next hops, and a member also to itself.
+
+Nobody can delete a group. It stays until you [reset the database](/docs/reference/controller#restarts-and-new-experiments). There is also no group with several sources, and the nodes take no part in the multicast of the local network (IGMP).
+
+A few rules that programs rely on:
+
+- **A refusal is an answer.** `GroupRefused` names the call and the reason, and the Python call raises an error. Nodes that don't know this message don't get it. They said so in `StartUp`.
+- **Each new setting of trees is reported**, even if nothing has changed. The same holds for a member that leaves and comes back. So a program that waits always gets its answer.
+- **After a reconnect, the same trees are no news.** Running transfers go on, and Python gets no event. New groups come along, and empty lists remove old trees.
+- **Calls while the controller is away** wait in the node. A call that was written just before the break can be lost. It isn't repeated.
+
+With `RUST_LOG=info`, a node logs new groups, routes and members. In `metrics`, each copy counts on its own link, so the sum grows where a tree branches.
+
+The tests for all this are in `utils.rs`, in `tests/`, and for the tables of a node in `dataplane/src/node/route.rs`. [Test multicast](/docs/extend/test-multicast) runs the whole chain.
+
+## What to remember
+
+- Each node has a task in the controller, and what must last is in the database.
+- A node is registered first and gets the state afterwards, so that no news is lost.
+- After a change, nodes get a complete new table, not the difference.
+- Whatever you add must also reach a node that connects later.

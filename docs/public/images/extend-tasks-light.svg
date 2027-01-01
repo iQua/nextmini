@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="802" height="474" viewBox="0 0 802 474">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="6.00" width="790.00" height="462.00" rx="14.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="22.00" y="33.55" font-size="18.00" fill="#1e1e1e" text-anchor="start" dominant-baseline="alphabetic">Node 2</text>
+<rect x="30.00" y="56.00" width="240.00" height="64.00" rx="14.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="150.00" y="83.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">controller connection</text>
+<text x="150.00" y="103.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">messages that wait</text>
+<rect x="296.00" y="56.00" width="210.00" height="64.00" rx="14.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="401.00" y="83.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">controller messages</text>
+<text x="401.00" y="103.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">what was said so far</text>
+<rect x="566.00" y="56.00" width="210.00" height="64.00" rx="14.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="671.00" y="83.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">statistics</text>
+<text x="671.00" y="103.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">bytes, starts, ends</text>
+<rect x="30.00" y="202.00" width="200.00" height="64.00" rx="14.00" fill="#ffe8cc" stroke="#d9880f" stroke-width="2.00"/>
+<text x="130.00" y="229.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">TUN reader</text>
+<text x="130.00" y="249.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">last TCP flows</text>
+<rect x="30.00" y="306.00" width="200.00" height="64.00" rx="14.00" fill="#ffe8cc" stroke="#d9880f" stroke-width="2.00"/>
+<text x="130.00" y="343.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">TUN writer</text>
+<rect x="312.00" y="186.00" width="200.00" height="168.00" rx="14.00" fill="#fffffe" stroke="#5f6367" stroke-width="2.00"/>
+<rect x="304.00" y="194.00" width="200.00" height="168.00" rx="14.00" fill="#fffffe" stroke="#5f6367" stroke-width="2.00"/>
+<rect x="296.00" y="202.00" width="200.00" height="168.00" rx="14.00" fill="#fffffe" stroke="#5f6367" stroke-width="2.00"/>
+<text x="396.00" y="245.55" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">processors</text>
+<text x="396.00" y="279.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">each with its own</text>
+<text x="396.00" y="299.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">routing table</text>
+<text x="396.00" y="319.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">and its own queue</text>
+<rect x="566.00" y="186.00" width="210.00" height="64.00" rx="14.00" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<text x="671.00" y="213.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">queue of link 1</text>
+<text x="671.00" y="233.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">packets, rate, weights</text>
+<rect x="566.00" y="268.00" width="210.00" height="64.00" rx="14.00" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<text x="671.00" y="295.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">queue of link 2</text>
+<text x="671.00" y="315.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">packets, rate, weights</text>
+<rect x="566.00" y="350.00" width="210.00" height="40.00" rx="10.00" fill="#ffe8cc" stroke="#d9880f" stroke-width="2.00"/>
+<text x="671.00" y="375.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">readers of the links</text>
+<rect x="296.00" y="406.00" width="200.00" height="44.00" rx="11.00" fill="#fffffe" stroke="#5f6367" stroke-width="2.00"/>
+<text x="396.00" y="433.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">connector</text>
+<path d="M 278.00 88.00 L 288.00 88.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 296.00 88.00 L 282.00 92.80 L 282.00 83.20 Z" fill="#1e1e1e" stroke="none"/><path d="M 270.00 88.00 L 284.00 83.20 L 284.00 92.80 Z" fill="#1e1e1e" stroke="none"/>
+<path d="M 401.00 120.00 L 401.00 178.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 401.00 186.00 L 396.20 172.00 L 405.80 172.00 Z" fill="#1e1e1e" stroke="none"/>
+<path d="M 230.00 234.00 L 288.00 234.00" fill="none" stroke="#3b6fb6" stroke-width="3.00"/><path d="M 296.00 234.00 L 279.50 240.20 L 279.50 227.80 Z" fill="#3b6fb6" stroke="none"/>
+<path d="M 296.00 338.00 L 238.00 338.00" fill="none" stroke="#3b6fb6" stroke-width="3.00"/><path d="M 230.00 338.00 L 246.50 331.80 L 246.50 344.20 Z" fill="#3b6fb6" stroke="none"/>
+<path d="M 512.00 218.00 L 558.00 218.00" fill="none" stroke="#3b6fb6" stroke-width="3.00"/><path d="M 566.00 218.00 L 549.50 224.20 L 549.50 211.80 Z" fill="#3b6fb6" stroke="none"/>
+<path d="M 496.00 300.00 L 558.00 300.00" fill="none" stroke="#3b6fb6" stroke-width="3.00"/><path d="M 566.00 300.00 L 549.50 306.20 L 549.50 293.80 Z" fill="#3b6fb6" stroke="none"/>
+<path d="M 566.00 364.00 L 504.00 364.00" fill="none" stroke="#3b6fb6" stroke-width="3.00"/><path d="M 496.00 364.00 L 512.50 357.80 L 512.50 370.20 Z" fill="#3b6fb6" stroke="none"/>
+<path d="M 671.00 186.00 L 671.00 128.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 671.00 120.00 L 675.80 134.00 L 666.20 134.00 Z" fill="#1e1e1e" stroke="none"/>
+<path d="M 396.00 370.00 L 396.00 398.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 396.00 406.00 L 391.20 392.00 L 400.80 392.00 Z" fill="#1e1e1e" stroke="none"/>
+</g></svg>
