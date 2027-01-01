@@ -160,6 +160,8 @@ Without encryption, the same task sends the packets with their header and makes 
 
 The entry node for Tailscale clients has one more task, in `network/derp.rs`. It owns the connection to [Tailscale's kind of relay](/docs/tailscale/reach-nodes#what-you-should-know). Two channels with room for 256 packets each join it with the WireGuard task. A packet that finds no room is dropped, so a slow relay holds up nobody.
 
+The WireGuard task also looks for a direct way to these clients. `network/disco.rs` reads and writes the messages with which Tailscale's apps do this. A client without a direct way names its addresses over the relay, and the entry pings them. This opens the router in front of the entry. Then the entry asks the relay for its own outer address (`network/stun.rs`) and sends it to the client. A client can so make the entry send pings to addresses of its choice. That's why there are limits: 8 addresses in 4 seconds for each client, and none in the network of the nodes or on the entry's own machine. A ping never changes where the entry sends packets. Only a valid WireGuard message does.
+
 Transfers and split TCP beside WireGuard never use this thread. They have threads of their own.
 
 ## TCP inside a node
