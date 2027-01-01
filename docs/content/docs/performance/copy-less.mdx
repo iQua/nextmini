@@ -145,7 +145,7 @@ The relay has a third less to do, and still the data is only 5% faster. Is that 
   height={114}
   alt="When copying, the relay uses 1.02 seconds of CPU time for each gigabyte and both ends together 3.03. With splice, the relay uses 0.66 and both ends 2.81."
 >
-  CPU time of the three nodes for each gigabyte. `splice` can shorten only the blue part.
+  CPU time of the three nodes for each gigabyte. `splice` changes only the blue part. The orange one became a little shorter too, and we haven't looked for the reason.
 </Figure>
 
 Nodes 1 and 4 have a TUN interface. They turn packets into a stream and back into packets. For a gigabyte, that takes 2.81 seconds or more, on average 1.4 for each end. The relay needs less than that even when it copies. So the relay was probably never the [slowest part](/docs/performance/time-budget#the-slowest-thread-sets-the-speed), and a faster relay could hardly raise the speed.
