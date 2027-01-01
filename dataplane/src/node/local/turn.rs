@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::node::config::LocalConfig;
 
@@ -48,6 +48,8 @@ pub(crate) enum Command {
     Listen(u16),
     /// The split path works: hand over the held SYN.
     Turn(Key, u64),
+    /// Lets a socket of this node reach a local server with the address of the distant client.
+    Dial(Key, u16, oneshot::Sender<Turned>),
     End {
         key: Key,
         id: u64,
@@ -99,8 +101,7 @@ pub(super) enum Verdict {
 
 /// The reader's table. Only the reader touches it.
 pub struct Turner {
-    own: Ipv4Addr,
-    netmask: u32,
+    config: LocalConfig,
     listener: Option<u16>,
     table: HashMap<Key, Entry>,
     failed: HashMap<(Ipv4Addr, u16), Instant>,
@@ -132,8 +133,7 @@ impl Turner {
             commands: tasks.clone(),
         };
         let turner = Self {
-            own: config.local_address,
-            netmask: config.local_netmask.to_bits(),
+            config: config.clone(),
             listener: None,
             table: HashMap::new(),
             failed: HashMap::new(),
@@ -189,16 +189,19 @@ impl Turner {
         (ip[0] >> 4 == 4
             && ip[9] == 6
             && !fragment
-            && ip[12..16] == self.own.octets()
+            && ip[12..16] == self.config.local_address.octets()
             && (20..=ip.len() - 20).contains(&header))
         .then_some(VNET + header)
     }
 
     fn hold(&mut self, key: Key, frame: &[u8]) -> Verdict {
         let (source, peer, target) = key;
-        let outside = (peer.to_bits() ^ self.own.to_bits()) & self.netmask != 0;
+        let difference = peer.to_bits() ^ self.config.local_address.to_bits();
+        let outside = difference & self.config.local_netmask.to_bits() != 0;
+        // The entry node passes its packets on. It has no socket of this client.
+        let client = self.config.client(peer).is_some();
         let failed = self.failed.get(&(peer, target));
-        if outside || failed.is_some_and(|until| Instant::now() < *until) {
+        if outside || client || failed.is_some_and(|until| Instant::now() < *until) {
             return Verdict::Tunnel;
         }
         let ports = self.listener.map(|listener| (source, listener));
@@ -279,6 +282,11 @@ impl Turner {
                 let tcp = self.own_tcp(&frame)?;
                 turn(&mut frame, tcp, ports);
                 return Some((Verdict::Turned, frame));
+            }
+            Command::Dial(key, server, reply) => {
+                if let Some(turned) = self.insert(key, (key.2, server)) {
+                    let _ = reply.send(turned);
+                }
             }
             Command::End { key, id, failed } => {
                 if failed {
@@ -654,5 +662,62 @@ mod tests {
         pass(&mut turner, 5000, 80, RST, 101, 0, 0);
         assert_eq!(turner.check(&mut syn(6000, 80)), Verdict::Kept);
         assert_eq!(turner.table.len(), 2 * MAX_CONNECTIONS);
+    }
+
+    fn dial(turner: &mut Turner, turns: &Turns, own: u16) -> oneshot::Receiver<Turned> {
+        let (reply, answer) = oneshot::channel();
+        let command = Command::Dial((own, PEER, 5000), 80, reply);
+        turns.commands.send(command).unwrap();
+        assert!(next(turner).is_none());
+        answer
+    }
+
+    #[test]
+    fn a_registered_dial_shows_a_local_server_the_address_of_the_client() {
+        // A socket at port 6000 connects to the client's address, and reaches port 80 here.
+        let (mut turner, turns) = turner();
+        let turned = dial(&mut turner, &turns, 6000).try_recv().unwrap();
+        let mut syn = syn(6000, 5000);
+        assert_eq!(turner.check(&mut syn), Verdict::Turned);
+        assert_eq!(ends(&syn), [(PEER, 5000), (OWN, 80)]);
+        let mut server = segment(80, 5000, SYN | ACK, 900, 101, 0);
+        assert_eq!(turner.check(&mut server), Verdict::Turned);
+        assert_eq!(ends(&server), [(PEER, 5000), (OWN, 6000)]);
+        // A second stream can't claim the same client and server.
+        assert!(dial(&mut turner, &turns, 6001).try_recv().is_err());
+        drop(turned);
+    }
+
+    #[test]
+    fn a_dial_that_was_given_up_leaves_the_answer_of_the_server_to_the_tunnel() {
+        let (mut turner, turns) = turner();
+        let turned = dial(&mut turner, &turns, 6000).try_recv().unwrap();
+        pass(&mut turner, 6000, 5000, SYN, 100, 0, 0);
+        drop(turned);
+        assert!(next(&mut turner).is_none());
+        let mut server = segment(80, 5000, SYN | ACK, 900, 101, 0);
+        assert_eq!(turner.check(&mut server), Verdict::Tunnel);
+        // The task can also end before the reader has answered.
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        let command = Command::Dial((6000, PEER, 5000), 80, reply);
+        turns.commands.send(command).unwrap();
+        assert!(next(&mut turner).is_none() && next(&mut turner).is_none());
+        assert!(turner.table.is_empty());
+    }
+
+    #[test]
+    fn a_connection_to_a_tailscale_client_takes_the_tunnel_at_once() {
+        let (mut turner, _turns) = turner();
+        let client = || {
+            let to = ([10, 0, 128, 1].into(), 80);
+            Segment { to, ..first(OWN) }.frame()
+        };
+        turner.config.entry = Some(2);
+        assert_eq!(turner.check(&mut client()), Verdict::Tunnel);
+        assert_eq!(turner.check(&mut syn(5000, 80)), Verdict::Kept);
+        // Without an entry node, this is the address of a node.
+        turner.config.entry = None;
+        assert_eq!(turner.check(&mut client()), Verdict::Kept);
     }
 }

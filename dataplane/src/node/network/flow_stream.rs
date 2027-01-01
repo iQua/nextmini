@@ -15,8 +15,8 @@ use s2n_quic::provider::limits::Limits;
 use s2n_quic::stream::{BidirectionalStream, ReceiveStream, SendStream};
 use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::{debug, error, warn};
 
@@ -147,6 +147,8 @@ pub(crate) struct Flows {
     pub(crate) processors: ProcessorHandle,
     pub(crate) stats: FlowStatsReporterHandle,
     pub(crate) metrics: ControllerReporterHandle,
+    /// The TUN reader, on a node that splits every connection.
+    pub(crate) reader: Option<mpsc::UnboundedSender<Command>>,
 }
 
 impl Flows {
@@ -340,17 +342,26 @@ impl Flows {
         deadline: Instant,
     ) {
         let mut report = Report::new(&self, id);
-        let outgoing = match &mut next {
-            Ok(Some((node, header, link))) => {
-                report.up.peer = Some(*node);
-                if a.rebind_client().is_err() {
-                    return;
-                }
-                link.open(*header, id, deadline).await
+        if let Ok(Some((node, _, _))) = &next {
+            report.up.peer = Some(*node);
+            if a.rebind_client().is_err() {
+                return;
             }
-            Ok(None) if id.dst_ip() == self.config.local_address => connect_server(id).await,
-            Ok(None) => Err(DENIED),
-            Err(code) => Err(*code),
+        }
+        let outgoing = async {
+            match &mut next {
+                Ok(Some((_, header, link))) => link.open(*header, id, deadline).await,
+                Ok(None) if id.dst_ip() == self.config.local_address => {
+                    self.connect_server(id).await
+                }
+                Ok(None) => Err(DENIED),
+                Err(code) => Err(*code),
+            }
+        };
+        let outgoing = tokio::select! {
+            biased;
+            outgoing = outgoing => outgoing,
+            () = a.gone() => return,
         };
         let mut b = match outgoing {
             Ok(side) => side,
@@ -382,6 +393,39 @@ impl Flows {
                 tokio::join!(a.abort(), b.abort());
             }
         }
+    }
+
+    async fn connect_server(&self, id: FlowId) -> Result<Side, u8> {
+        // Declared first, so that the reader hears of the end after the socket has closed.
+        let mut turned = None;
+        let client = (id.src_ip(), id.src_port());
+        let own = self.config.local_address;
+        let connect = async {
+            let reader = self.reader.as_ref().filter(|_| client.0 != own);
+            let Some(reader) = reader else {
+                return TcpStream::connect((id.dst_ip(), id.dst_port())).await;
+            };
+            // This socket dials the client, and the reader turns its packets to the server. So the
+            // server sees the client's address.
+            let socket = TcpSocket::new_v4()?;
+            SockRef::from(&socket).set_linger(Some(Duration::ZERO))?;
+            socket.bind((own, 0).into())?;
+            let key = (socket.local_addr()?.port(), client.0, client.1);
+            let (reply, registered) = oneshot::channel();
+            let _ = reader.send(Command::Dial(key, id.dst_port(), reply));
+            // Before the answer, the reader would take this for a program's new connection.
+            turned = Some(registered.await.map_err(|_| io::ErrorKind::AddrInUse)?);
+            socket.connect(client.into()).await
+        };
+        let mut server = match timeout(HANDSHAKE, connect).await {
+            Ok(Ok(tcp)) => Side::tcp(tcp).map_err(|_| FAILED)?,
+            Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                return Err(REFUSED);
+            }
+            _ => return Err(FAILED),
+        };
+        server.1 = turned;
+        Ok(server)
     }
 }
 
@@ -428,14 +472,6 @@ impl FlowLink {
     }
 }
 
-async fn connect_server(id: FlowId) -> Result<Side, u8> {
-    match timeout(HANDSHAKE, TcpStream::connect((id.dst_ip(), id.dst_port()))).await {
-        Ok(Ok(tcp)) => Side::tcp(tcp).map_err(|_| FAILED),
-        Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => Err(REFUSED),
-        _ => Err(FAILED),
-    }
-}
-
 enum Socket {
     Tcp(TcpStream),
     /// A program's SYN that the TUN reader holds. The connection comes after the turn.
@@ -479,6 +515,14 @@ impl Side {
             other => other,
         };
         Ok(())
+    }
+
+    /// Waits until the previous node gives up its stream. It sends nothing before it has an answer.
+    async fn gone(&mut self) {
+        match &mut self.0 {
+            Some(Socket::Quic(stream)) => drop(stream.read.receive().await),
+            _ => pending().await,
+        }
     }
 
     fn finish(mut self) {
@@ -939,6 +983,7 @@ mod tests {
                 processors,
                 stats,
                 metrics,
+                reader: None,
             }),
             reports,
         )
@@ -1121,6 +1166,40 @@ mod tests {
         assert!(sender.receive().await.unwrap().is_none());
         sender.close().await.unwrap();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn giving_up_an_opening_gives_up_the_rest_of_the_way() {
+        let (relay, _reports) = node(2).await;
+        let (before, mut incoming) = pair(4096, 2).await;
+        let (after, mut next) = pair(4096, 2).await;
+        let mut sender = stream(&before).await;
+        tcp_max::write_opening(&mut sender, PATH, STREAM, id(80))
+            .await
+            .unwrap();
+        let mut received = incoming
+            .accept_bidirectional_stream()
+            .await
+            .unwrap()
+            .unwrap();
+        expect_opening(&mut received, id(80)).await;
+        let task = tokio::spawn(relay.dispatch(
+            id(80),
+            Side::quic(received),
+            FlowRoute::Next(1, PATH, after.clone()),
+            None,
+            Instant::now() + OPEN_TIMEOUT,
+        ));
+        let mut onward = next.accept_bidirectional_stream().await.unwrap().unwrap();
+        expect_opening(&mut onward, id(80)).await;
+        assert!(!task.is_finished());
+        // The next node hasn't answered yet.
+        drop(Side::quic(sender));
+        timeout(WAIT, task)
+            .await
+            .expect("the relay still waits")
+            .unwrap();
+        reset(&mut onward).await;
     }
 
     #[tokio::test]

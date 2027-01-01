@@ -159,6 +159,7 @@ impl Conductor {
                 processors: self.processors.clone(),
                 stats: self.flowstats.clone(),
                 metrics: self.reporter.clone(),
+                reader: turns.as_ref().map(|turns| turns.commands.clone()),
             }
             .listen(turns)
             .await
