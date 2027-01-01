@@ -23,7 +23,7 @@ the same addresses.
   key or [approval from the operator](#join-with-a-login-link).
 - A client can use only its own IPv4 and IPv6 addresses. The controller
   offers no subnet routers or exit nodes.
-- Access rules cannot select groups, tags, addresses or individual machines.
+- Access rules cannot select groups, tags or individual machines of users.
   Nextmini does not support Tailscale's legacy `acls`, SSH rules or policy tests.
 - A machine cannot renew its key early, and nothing warns its user before
   [the key expires](#let-machine-keys-expire).
@@ -32,8 +32,9 @@ the same addresses.
 ## Reach Nextmini nodes
 
 One Nextmini node, the entry, can let the machines of one user reach every
-node of the network. The machines run the standard Tailscale client and need
-no other settings. This example starts with two empty Debian 13 machines on
+node of the network. For several users, or only some ports,
+[write rules for nodes](#write-rules-for-nodes). The machines run the standard
+Tailscale client and need no other settings. This example starts with two empty Debian 13 machines on
 a trusted network and ends with a `ping` from a Tailscale client.
 
 - `192.168.1.10` runs PostgreSQL, the controller, the relay and node 1, the entry.
@@ -177,7 +178,8 @@ and encrypts them again. Nodes behind it see each machine under its own address,
 from `100.96.128.1` on. They can also open connections to it.
 
 - Only machines of `entry_user` see the entry. They cannot reach each other
-  through it, nor other addresses on its network. All ports of all nodes are open to them.
+  through it, nor other addresses on its network. All ports of all nodes are open to them,
+  unless you [write rules](#write-rules-for-nodes).
 - `tailscale ping` needs `--icmp`. Without it, the command gets no answer.
 - The names are `nextmini-N` and `nextmini-N.tailnet.internal`. Do not give a
   machine of the same user such a name.
@@ -193,7 +195,6 @@ from `100.96.128.1` on. They can also open connections to it.
 - A node can reach a machine that has not sent anything only if no NAT is
   between it and the entry. Clients need an IPv4 path to the entry's UDP port.
   The entry has no relay yet.
-- The controller refuses `entry` together with `policy`.
 
 Only Linux clients with version 1.104.7 were tested.
 
@@ -523,6 +524,71 @@ startup. To restore the default, remove the `policy` setting and restart.
 Clients apply the new rules when they reconnect to the controller. If the
 machines remain peers, an established TCP connection can stay open after
 you remove its port. Test the change with a new connection.
+
+### Write rules for nodes
+
+Alice runs a web server on node 2, and both Alice and Bob want to open it from
+their laptops. Only Alice may log in there over SSH. Node 2 also sends its logs to
+port 514 of Alice's laptop. How do you write that?
+
+With an [entry node](#reach-nextmini-nodes), a rule names a node by its address.
+In the `[tailnet]` section of the example there, replace the line `entry_user = "alice"`.
+
+```toml
+entry = 1
+policy = "policy.json"
+```
+
+Save this as `policy.json` in the same directory.
+
+```json
+{
+  "grants": [
+    {"src": ["alice", "bob"], "dst": ["100.96.0.2"], "ip": ["tcp:443"]},
+    {"src": ["alice"], "dst": ["100.96.0.2"], "ip": ["tcp:22"]},
+    {"src": ["100.96.0.2"], "dst": ["alice"], "ip": ["udp:514"]}
+  ]
+}
+```
+
+**With a policy, the grants alone decide who may use the entry.** The controller
+refuses `entry_user` beside `policy`, and it refuses `entry` without one of the two.
+Alice's own machines now need the grant with `"autogroup:self"` from above to reach each other.
+
+- An address or a prefix in `src` or `dst` names nodes. `"100.96.0.0/17"` names all
+  nodes of this network. The controller refuses addresses that belong to no node.
+- `"*"` also includes all nodes. `"autogroup:member"` and `"autogroup:self"` do not.
+- Each grant needs a user on one side. Nodes always reach each other.
+- A user without a grant to or from a node does not see the entry. The others see
+  it as `nextmini-1`, and get the names of only those nodes that their grants name.
+- Without a grant to open connections, a machine can still answer a node that opens one.
+
+**Update and restart the entry before you set `policy`.** An entry from before these
+rules cannot read them. It loses the controller, and the clients that it already knows
+keep access to all nodes until it restarts.
+
+After you edit the file, restart the controller. The entry uses the new rules as
+soon as it has reconnected, and keeps the old ones until then.
+
+| What you removed | Open TCP connections | New connections |
+| --- | --- | --- |
+| One port of a node | continue | fail |
+| The last grant between a user and a node | stop | fail |
+
+UDP stops in both cases. A machine can still answer UDP packets that a node sends by a grant.
+
+A refused connection gets no answer and ends with a timeout. To find the reason,
+look for `not allowed by the access rules` in the log of the entry. The line names
+the machine, the node and the port. Here Bob's laptop tried SSH. It has the address
+`100.64.0.2` and is `100.96.128.2` for the nodes:
+
+```text
+WARN nextmini::node::network::wireguard::filter: Dropped packet drops=1 reason="not allowed by the access rules" source=100.96.128.2 destination=100.96.0.2 port=22
+```
+
+The entry writes at most two such lines per second, and `drops` counts all packets
+that it has dropped. What a node may not open towards a machine is refused by that machine
+itself, so the entry shows nothing.
 
 ## Reach a machine by name
 

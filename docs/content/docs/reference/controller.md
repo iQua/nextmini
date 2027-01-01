@@ -28,8 +28,9 @@ your own relay. Leave out `[tailnet]` to keep it off.
 
 Set `entry` to the number of one node and `entry_user` to a user to let the
 machines of this user [reach all nodes](/docs/tailscale/setup#reach-nextmini-nodes).
-Without these two settings, clients reach only each other. With QUIC links the entry
-also needs [`entry_port`](/docs/tailscale/setup#use-other-links). The tailnet page
+With `policy` in place of `entry_user`, [rules](/docs/tailscale/setup#write-rules-for-nodes)
+decide who reaches which node and port. Without `entry`, clients reach only each other.
+With QUIC links the entry also needs [`entry_port`](/docs/tailscale/setup#use-other-links). The tailnet page
 explains the other settings in `[tailnet]`.
 
 ## Node invites
