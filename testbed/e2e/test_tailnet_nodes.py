@@ -1,7 +1,9 @@
 """Stock Tailscale clients reach Nextmini nodes through the entry node."""
 
+import json
 import re
 import socket
+import struct
 import time
 from contextlib import contextmanager
 from functools import partial
@@ -63,8 +65,20 @@ protocol = "shortest_path"
             self.arguments = ("--reset-db",)
         super().start(relay)
         # After a reset nobody has a key. The controller runs and says how to issue one.
-        assert ("controller tailnet-key --user" in self.server.logs()) == first
+        expected = first and "entry_user" in self.tailnet_settings
+        assert ("controller tailnet-key --user" in self.server.logs()) == expected
         self.arguments = ()
+
+
+class WithRules(WithEntry):
+    def __init__(self, endpoint, links):
+        super().__init__(endpoint, links)
+        self.tailnet_settings = 'entry = 1\npolicy = "policy.json"'
+
+
+def write_rules(lab, *grants):
+    grants = [{"src": [src], "dst": [dst], "ip": [ip]} for src, dst, ip in grants]
+    (lab.path / "policy.json").write_text(json.dumps({"grants": grants}))
 
 
 class Network:
@@ -72,10 +86,10 @@ class Network:
 
     max_port = 8081
 
-    def __init__(self, lab, links):
+    def __init__(self, lab, links, server=WithEntry):
         self.links = links
         self.lan = lab.segment("lan")
-        self.net = tailscale.Tailnet(lab, self.lan, server=partial(WithEntry, links=links))
+        self.net = tailscale.Tailnet(lab, self.lan, server=partial(server, links=links))
         self.control = self.net.control
         self.hosts = {}
         self.nodes = {}
@@ -291,6 +305,104 @@ def test_the_split_tcp_proxy_reaches_nodes_beside_the_clients(network, client):
     with far.bind("127.0.0.1") as sender:
         assert connect(network, sender, (client_ip(client), 9)) == 2
     assert client.host.ping(node_ip(FAR))
+
+
+@contextmanager
+def connection(source, target, address, port):
+    with target.bind(port=port) as server, source.bind() as sender:
+        server.listen()
+        for sock in (server, sender):
+            sock.settimeout(2)
+        sender.connect((address, port))
+        with server.accept()[0] as accepted:
+            accepted.settimeout(2)
+            # Closing resets the connection, so the port is free for the next call at once.
+            accepted.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            yield sender, accepted
+
+
+def opens(source, target, address, port):
+    try:
+        with connection(source, target, address, port):
+            return True
+    except OSError:
+        # A timeout, or no route while the client waits for the entry after a restart.
+        return False
+
+
+def answers(source, target, address, port):
+    """Whether a UDP question to this port arrives, and its answer comes back."""
+    kind = socket.SOCK_DGRAM
+    with target.bind(kind=kind, port=port) as server, source.bind(kind=kind) as sender:
+        for sock in (server, sender):
+            sock.settimeout(2)
+        sender.sendto(b"question", (address, port))
+        try:
+            server.sendto(b"answer", server.recvfrom(16)[1])
+        except TimeoutError:
+            return False
+        return sender.recv(16) == b"answer"
+
+
+@pytest.mark.parametrize("links", ["wireguard", "tcp"])
+def test_rules_decide_who_opens_what_on_which_node(links):
+    with Lab() as lab:
+        write_rules(
+            lab,
+            ("alice", node_ip(ENTRY), "tcp:443"),
+            ("alice", node_ip(FAR), "tcp:443"),
+            ("alice", node_ip(FAR), "udp:80-81"),
+            (node_ip(RELAY), "alice", "tcp:22"),
+            (node_ip(RELAY), "alice", "udp:53"),
+        )
+        network = Network(lab, links, WithRules)
+        alice, bob = (
+            network.client(i, key=network.control.join_key(user))
+            for i, user in enumerate(("alice", "bob"), 1)
+        )
+        entry, relay, far = network.hosts.values()
+        own = client_ip(alice)
+        until(lambda: opens(alice.host, far, node_ip(FAR), 443), "first connection")
+        assert not opens(alice.host, far, node_ip(FAR), 80)
+        for port in (22, 443):
+            assert not opens(alice.host, relay, node_ip(RELAY), port)
+        assert alice.host.ping(node_ip(FAR)) and not alice.host.ping(node_ip(RELAY))
+
+        assert opens(relay, alice.host, own, 22) and relay.ping(own)
+        assert not opens(relay, alice.host, own, 80)
+        assert not opens(far, alice.host, own, 22)
+
+        assert answers(alice.host, far, node_ip(FAR), 80)
+        assert answers(alice.host, far, node_ip(FAR), 81)
+        assert not answers(alice.host, far, node_ip(FAR), 82)
+        assert answers(relay, alice.host, own, 53)
+        assert not answers(alice.host, relay, node_ip(RELAY), 53)
+
+        assert not bob.status().get("Peer")
+        bob.host.run("ip", "route", "add", "100.96.0.0/16", "dev", "tailscale0")
+        assert not bob.host.ping(node_ip(FAR)) and not far.ping(client_ip(bob))
+        log = network.nodes[ENTRY].log.read_text()
+        refused = r"Dropped packet.*not allowed by the access rules.*100\.96\.128\.1.*100\.96\.0\.\d"
+        assert re.search(refused, re.sub(r"\x1b\[[\d;]*m", "", log))
+
+        with (
+            connection(alice.host, entry, node_ip(ENTRY), 443) as to_entry,
+            connection(alice.host, far, node_ip(FAR), 443) as to_far,
+        ):
+            network.restart_controller(
+                during=lambda: write_rules(
+                    lab, ("alice", node_ip(FAR), "tcp:80"), ("bob", node_ip(FAR), "tcp:443")
+                )
+            )
+            until(lambda: opens(alice.host, far, node_ip(FAR), 80), "new rules", timeout=30)
+            exchange(*to_far)
+            to_entry[0].sendall(b"x")
+            with pytest.raises(TimeoutError):
+                to_entry[1].recv(1)
+        assert not opens(alice.host, far, node_ip(FAR), 443)
+        assert not opens(relay, alice.host, own, 22)
+        until(lambda: opens(bob.host, far, node_ip(FAR), 443), "the second user")
+        assert not opens(bob.host, far, node_ip(FAR), 80)
 
 
 @pytest.mark.parametrize("links", LINKS)
