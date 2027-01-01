@@ -1,0 +1,184 @@
+---
+title: "Let machines leave"
+description: "List the machines, remove one, give it to somebody else, and let their keys end after some time."
+---
+
+Alice has lost her laptop in a train. Whoever finds it can reach her desktop computer. What do you do, and how fast does it work?
+
+You take the laptop off the list. That helps within seconds. For the day when nobody notices that a machine is gone, there is a second way: keys that end by themselves.
+
+## Before you begin
+
+This block builds [the same network again](/docs/tailscale/first-network): a laptop and a desktop of Alice, and a laptop of Bob.
+
+```bash
+cd ~/nextmini/examples
+cp -r private-network my-tailnet
+cd my-tailnet
+./start.sh
+```
+
+## Who is in the list
+
+```bash
+docker compose exec controller controller tailnet-nodes
+```
+
+```text
+NAME         IPv4        IPv6                                   USER   EPHEMERAL  JOINED                       HOME RELAY
+laptop       100.64.0.1  fd7a:115c:a1e0:ab12:4843:cd96:6240:1   alice  false      2027-01-01T03:14:54.256712Z  999
+desktop      100.64.0.2  fd7a:115c:a1e0:ab12:4843:cd96:6240:2   alice  false      2027-01-01T03:14:54.474645Z  999
+bobs-laptop  100.64.0.3  fd7a:115c:a1e0:ab12:4843:cd96:6240:3   bob    false      2027-01-01T03:14:54.686766Z  999
+```
+
+The command reads the database and shows the machines of all users. `HOME RELAY` is the number of the relay where others find the machine. The list doesn't say who is online at the moment, and it doesn't say when a key ends. For both, ask a machine with `tailscale status`, as you will do below.
+
+## Remove a machine
+
+```bash
+docker compose exec controller controller tailnet-nodes --remove laptop
+sleep 2
+docker compose exec desktop tailscale status
+docker compose exec laptop ping -c 1 -W 2 100.64.0.2
+```
+
+```text
+100.64.0.2  desktop  alice  linux  -
+```
+
+```text
+1 packets transmitted, 0 received, 100% packet loss, time 0ms
+```
+
+The controller told all others at once to forget the laptop. The desktop now throws away whatever comes from it. The laptop keeps its old list for a while, but this doesn't help it.
+
+Two things stay, and you should know them:
+
+- **A connection to the relay that is open already stays open** until one side ends it. New ones are refused. The relay can't bring the laptop back, because the other machines don't accept its packets any more.
+- **A reusable key stays valid until it expires.** If the finder has such a key, they can join again. A key can't be taken back. So give reusable keys a short life.
+
+**The laptop is found.** It comes back as a new machine, with a new key and a new address:
+
+```bash
+(umask 077; docker compose exec -T controller controller tailnet-key --user alice > laptop.join)
+docker compose cp laptop.join laptop:/tmp/laptop.join
+docker compose exec laptop tailscale up --login-server=https://control.lab:8443 --auth-key=file:/tmp/laptop.join
+docker compose exec laptop tailscale ip -4
+```
+
+```text
+100.64.0.4
+```
+
+With [links](/docs/tailscale/join#a-link-in-place-of-a-key) in place of keys, `tailscale up` may believe that nothing has changed and show no link. Then add `--force-reauth`.
+
+## Give a machine to another user
+
+A machine keeps its user as long as it is in the list, whatever key it shows. So take it off the list first. Then the next key decides anew. Alice gives the laptop to Bob:
+
+```bash
+docker compose exec controller controller tailnet-nodes --remove laptop
+(umask 077; docker compose exec -T controller controller tailnet-key --user bob > laptop.join)
+docker compose cp laptop.join laptop:/tmp/laptop.join
+docker compose exec laptop tailscale up --login-server=https://control.lab:8443 --auth-key=file:/tmp/laptop.join
+sleep 2
+docker compose exec laptop tailscale status
+```
+
+```text
+100.64.0.5  laptop       bob  linux  -
+100.64.0.3  bobs-laptop  bob  linux  -
+```
+
+The machine can also do the first step itself. `tailscale logout` removes it from the list. Look at the list afterwards: on Linux, this command sometimes ends with `failed to resolve`, because the app gives up its settings for names a moment too early. Then the machine is still there, and `--remove` helps.
+
+## Keys that end [#keys-that-end]
+
+Each machine proves with its **node key** who it is. This isn't the join key: that one is used up, and the node key stays. Normally it is valid until you remove the machine. Let it end after 90 days, and a forgotten machine loses its access by itself:
+
+```bash
+echo 'node_key_days = 90' >> config.toml
+docker compose restart controller
+```
+
+The days count from the moment when a machine joins or is approved again. Machines that are in the list already get no end. So take a new one, the computer in Alice's office:
+
+```bash
+(umask 077; docker compose exec -T controller controller tailnet-key --user alice > office.join)
+docker compose cp office.join office:/tmp/office.join
+docker compose exec office tailscale up --login-server=https://control.lab:8443 --auth-key=file:/tmp/office.join
+docker compose exec office sh -c "tailscale status --json | grep -m 1 KeyExpiry"
+docker compose exec office tailscale ip -4
+```
+
+```text
+    "KeyExpiry": "2027-04-01T03:29:35Z"
+100.64.0.6
+```
+
+This is the only place where the date is visible. **Nobody gets a warning before it, and the machine can't renew its key earlier.** To be connected again and again doesn't move the date. So write it into your calendar.
+
+What happens on that day? You don't want to wait for 90 days. Put the date in the database to "in five seconds", and give the controller the sign to read it:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "UPDATE tailnet_nodes SET key_expires_at = now() + interval '5 seconds' WHERE name = 'office'" \
+  -c "NOTIFY tailnet_removed"
+```
+
+Wait thirty seconds, then ask the computer in the office:
+
+```bash
+docker compose exec office tailscale status
+```
+
+```text
+Logged out.
+```
+
+At the deadline, the others forgot the machine at once. This works even if the database is offline. The relay refuses new connections from it, and here too, one that is open stays open. The app itself noticed the end about ten seconds later. Newer versions are faster: 1.106.6 says so at once, and adds that the device "has been removed from the tailnet". That isn't quite true. The machine keeps its name, its address and its user, and can come back. The app looks at its own clock too, so this clock must be right.
+
+Bring the computer back with a new key **for the same user**:
+
+```bash
+(umask 077; docker compose exec -T controller controller tailnet-key --user alice > office.join)
+docker compose cp office.join office:/tmp/office.join
+docker compose exec office tailscale up --login-server=https://control.lab:8443 --auth-key=file:/tmp/office.join
+docker compose exec office tailscale ip -4
+```
+
+```text
+100.64.0.6
+```
+
+It has the same address as before. Three things can go wrong here:
+
+- **Too early.** As long as the app doesn't say `Logged out.`, `tailscale up` can end without an error and do nothing. Wait for these words.
+- **The key of another user.** The answer is `Invalid or expired auth key`, and the key stays unused. To give the machine to somebody else, [remove the machine first](#give-a-machine-to-another-user).
+- **A link approved for another user.** The machine shows a new link.
+
+## A server without an end
+
+A server that should always be reachable can't ask anybody for a new key. Switch off the end for this machine only, with its name from the list:
+
+```bash
+docker compose exec controller controller tailnet-nodes --no-expiry office
+```
+
+It counts at once, and no restart is needed. **If the key has ended already, this command gives the machine its access back**, usually within 30 seconds and without a new approval. So look at the name twice.
+
+If you change `node_key_days` or remove it, the dates that are set already stay. And a machine with an [`--ephemeral` key](/docs/tailscale/join#what-a-key-allows) is removed after 30 minutes without a connection, whether its key has ended or not.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -rf my-tailnet
+```
+
+## What to remember
+
+- `--remove` takes away the access of a machine within seconds. Reusable join keys stay valid.
+- `node_key_days` ends the access of each new machine after some time, without a warning.
+- To come back after that, a machine needs a new key of the same user.

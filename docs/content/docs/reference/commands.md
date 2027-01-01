@@ -14,7 +14,7 @@ Nextmini has two programs, `controller` and `nextmini`, and a Python module. In 
 | `controller` | Starts the controller. It [continues](/docs/run/results#why-the-old-results-are-still-there) the experiment in the database. |
 | `controller --reset-db` | Removes all its tables, also those for Tailscale, and starts a new experiment |
 | `controller invite` | Prints the [invite](/docs/run/invites) for the nodes and ends. It needs `require_invite = true`, but no database. |
-| `controller tailnet-key --user NAME` | Prints a join key for a [Tailscale machine](/docs/tailscale/setup) of this user. `--expires 1h` sets how long it is valid, with `s`, `m`, `h` or `d`. `--reusable` lets several machines use it. With `--ephemeral`, a machine is removed when it is gone. |
+| `controller tailnet-key --user NAME` | Prints a join key for a [Tailscale machine](/docs/tailscale/join) of this user. `--expires 1h` sets how long it is valid, with `s`, `m`, `h` or `d`. `--reusable` lets several machines use it. With `--ephemeral`, a machine is removed when it is gone. |
 | `controller tailnet-approve ID --user NAME` | Approves a login that waits |
 | `controller tailnet-nodes` | Lists the Tailscale machines. `--remove NAME` removes one, and with `--no-expiry NAME` its key never expires. |
 

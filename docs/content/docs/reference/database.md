@@ -158,7 +158,7 @@ A request to a node that isn't connected is logged and lost.
 
 ## Tables for Tailscale
 
-They exist only after you have used [`[tailnet]`](/docs/tailscale/setup).
+They exist only after you have used [`[tailnet]`](/docs/tailscale).
 
 | Table | A row is |
 | --- | --- |

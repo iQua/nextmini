@@ -86,7 +86,7 @@ The test with WireGuard in the kernel is skipped, with a reason, if the kernel h
 
 ## Test a private tailnet
 
-These tests are for you if you change `controller/src/tailnet/`. They run unchanged Tailscale 1.104.7 clients, once against the [Nextmini controller](/docs/tailscale/setup) and once against Headscale 0.29.7, and expect the same from both.
+These tests are for you if you change `controller/src/tailnet/`. They run unchanged Tailscale 1.104.7 clients, once against the [Nextmini controller](/docs/tailscale) and once against Headscale 0.29.7, and expect the same from both.
 
 ```bash
 ./testbed/run e2e -k test_tailnet -v --durations=0

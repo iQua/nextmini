@@ -1,0 +1,127 @@
+---
+title: "Let machines join"
+description: "Join keys with their limits, and a link that you approve for somebody who has no key."
+---
+
+Alice has a third computer, in her office. Who may bring it into the network, and how do you keep others out?
+
+A machine never comes in by itself. Either it shows a key that you made before, or it asks and you say yes. Each way has its moment: a key is right if you sit at both machines, a link if somebody else sits at the new one.
+
+## Before you begin
+
+This block builds [the network of the last page](/docs/tailscale/first-network): a laptop and a desktop of Alice, and a laptop of Bob. The computer in the office, `office`, runs too, but it belongs to nobody yet.
+
+```bash
+cd ~/nextmini/examples
+cp -r private-network my-tailnet
+cd my-tailnet
+./start.sh
+```
+
+## What a key allows
+
+You have used this command before. Now give the key a very short life, and come too late:
+
+```bash
+(umask 077; docker compose exec -T controller controller tailnet-key --user alice --expires 1s > office.join)
+sleep 2
+docker compose cp office.join office:/tmp/office.join
+docker compose exec office tailscale up --login-server=https://control.lab:8443 --auth-key=file:/tmp/office.join
+```
+
+```text
+backend error: Invalid or expired auth key
+```
+
+You get the same answer if another machine has used the key before. This is what a key allows, and how you change it:
+
+| | Without an option | With an option |
+| --- | --- | --- |
+| How long is it valid? | 1 hour | `--expires 30m`, a whole number with `s`, `m`, `h` or `d` |
+| For how many machines? | one | `--reusable`: for any number, until it expires |
+| What if the machine goes away? | It stays in the list. | `--ephemeral`: it is removed after 30 minutes without a connection to the controller. |
+
+`--ephemeral` is for machines that live only for a day, such as a container in a test. If it comes back within the 30 minutes, it stays. If the controller restarts, the time begins again. An app can also ask for this treatment itself.
+
+**The controller prints a key only once.** The database has only a checksum of it, so nobody can read it there later. The end of a key ends nothing for the machine that has used it: the machine stays until [you remove it](/docs/tailscale/leave).
+
+**A key belongs to a user, and a user is no more than a name.** Who has a key for `alice` joins as Alice, and reaches all of Alice's machines. So use one name for each person, and send a key only in a way that nobody else can read.
+
+A machine keeps its first user. If Alice's laptop shows a key of Bob, it remains Alice's. To change that, [take it off the list first](/docs/tailscale/leave#give-a-machine-to-another-user).
+
+## A link in place of a key
+
+Now somebody else sits at the new machine. You could send a key, but on the way it could be copied. The other way round is safer: the machine shows a link, and you approve it.
+
+This is off at first. Switch it on and restart the controller:
+
+```bash
+echo 'login = "operator"' >> config.toml
+docker compose restart controller
+```
+
+Links need a control server with `https://`, as this one has. Keys still work beside them. In the office, join without a key. The command waits for your answer, so it runs in the background here, and writes into a file:
+
+```bash
+docker compose exec -T office tailscale up --login-server=https://control.lab:8443 > link.txt 2>&1 &
+sleep 5
+cat link.txt
+```
+
+```text
+To authenticate, visit:
+
+	https://control.lab:8443/login/9a0cfbf4c0bc494a4110a9dfeb97b59397e664e4844983ac9b14cd4e459790ad
+```
+
+On a real machine, you open this link in a browser that trusts your certificate. Here, the laptop fetches the page:
+
+```bash
+docker compose exec laptop curl -s "$(grep -o 'https://.*' link.txt)"
+```
+
+```text
+<p>The machine says its name is <bdi>office</bdi>.</p><p>Opening this page grants no access. As the operator, verify the requester and ID over a trusted channel. Replace NAME with the owner's name and run this command.</p><pre>controller tailnet-approve 9a0cfbf4… --user NAME</pre>
+```
+
+**Opening the link lets nobody in.** Only the command does, and only you can run it, beside the controller. Before you do, call the person. Is it really their machine, and do they read the same number to you? The name on the page proves nothing, because every machine can claim every name.
+
+```bash
+id=$(grep -o '[0-9a-f]\{64\}' link.txt)
+docker compose exec controller controller tailnet-approve "$id" --user alice
+sleep 2
+cat link.txt
+docker compose exec laptop tailscale status
+```
+
+```text
+Approved login for "office"
+```
+
+Now `link.txt` ends with `Success.`, and the laptop sees the new machine:
+
+```text
+100.64.0.1  laptop   alice  linux  -
+100.64.0.2  desktop  alice  linux  -
+100.64.0.4  office   alice  linux  -
+```
+
+What you should know about links:
+
+- A link works once and is valid for five minutes. After that, the machine shows a new one. Check its number again.
+- A machine can wait with one link only, and all machines together with 200. If there are more, the oldest request from the network with the most requests is dropped.
+- The link is also in the log of the app. Keep this log private.
+- A machine with a wrong key gets an error and no link.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -rf my-tailnet
+```
+
+## What to remember
+
+- A key is for one machine and one hour, unless you say otherwise. Who has it joins as its user.
+- A link gives no access until you approve it. Check its number with the person first.

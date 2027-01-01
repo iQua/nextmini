@@ -121,7 +121,7 @@ The queue itself is in `scheduler/queue.rs`, and [your first change](/docs/exten
 Who gets a packet that ends here? `Processor::send_packet` asks in this order:
 
 1. **The TUN interface**, if the packet is for the address of the node. The program behind it gets the packet from the kernel.
-2. **A Tailscale machine**, if this node is the [entry](/docs/tailscale/setup#reach-nextmini-nodes) and the address belongs to one.
+2. **A Tailscale machine**, if this node is the [entry](/docs/tailscale/reach-nodes) and the address belongs to one.
 3. **A Python program**, if it has registered for the flow and has room in its queue.
 4. **A TCP flow of the controller** that is already running here.
 5. **The task that starts [TCP servers](#tcp-inside-a-node)**, if the packet is for their port. Otherwise, it is dropped.
