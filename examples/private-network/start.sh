@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Builds the network of the page "Your first private network": a controller, a relay, two machines of alice
-# and one of bob. Run it in a copy of this folder, because it writes secret keys.
+# and one of bob. Run it in a copy of this folder, because it writes secret keys. A second run in the same
+# folder keeps the certificates: machines that run already would not trust new ones.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 for name in control.lab relay.lab; do
+  [ -e "$name.crt" ] && continue
   openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=$name" \
     -addext "subjectAltName=DNS:$name" -keyout "$name.key" -out "$name.crt" 2> openssl.log
 done
+chmod 600 ./*.key
 pin=$(openssl x509 -in relay.lab.crt -outform der | openssl dgst -sha256 | sed 's/.* //')
 cat > relays.json <<JSON
 {"Regions": {"999": {"RegionID": 999, "RegionCode": "lab", "RegionName": "Lab", "Nodes": [{

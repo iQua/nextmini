@@ -31,6 +31,7 @@ for name in control.lab relay.lab; do
   openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=$name" \
     -addext "subjectAltName=DNS:$name" -keyout $name.key -out $name.crt
 done
+chmod 600 *.key
 ls
 ```
 
@@ -39,7 +40,9 @@ Dockerfile          control.lab.key     relay.lab.crt
 control.lab.crt     docker-compose.yml  relay.lab.key
 ```
 
-The `.crt` files are public, the `.key` files are secret. Nobody else has signed these certificates, so no machine trusts them by itself. Therefore `docker-compose.yml` gives each machine the file `control.lab.crt` and tells it to trust it.
+The `.crt` files are public, the `.key` files are secret. So only you may read them: the controller refuses a key that others can read. Nobody else has signed these certificates, so no machine trusts them by itself. Therefore `docker-compose.yml` gives each machine the file `control.lab.crt` and tells it to trust it.
+
+Do this step only once. Programs that run already keep the old certificates, and after the next restart they would no longer trust each other.
 
 ## Step 2: the list of relays
 
@@ -163,7 +166,7 @@ Bob is in the same tailnet, but he sees only himself. **From the start, machines
 
 ## The same with one command
 
-The next pages begin with exactly this network. So that you don't have to type it each time, the folder `examples/private-network` contains all files and the script `start.sh`, which does steps 1 to 6.
+The next pages begin with exactly this network. So that you don't have to type it each time, the folder `examples/private-network` contains all files and the script `start.sh`, which does steps 1 to 6. Copy the folder first, as the next pages do, because the script writes secret keys into it. If a start fails, you can run the script again in the same copy: it keeps the certificates.
 
 ## Clean up
 

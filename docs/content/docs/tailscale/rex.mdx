@@ -37,7 +37,7 @@ User:
   ID:       1542618457563584
 ```
 
-Nobody can pretend to have this address. WireGuard accepts a packet from `100.64.0.1` only if it is locked with the key of the laptop. So for a program, this answer is as good as a password.
+No other machine can pretend to have this address. WireGuard accepts a packet from `100.64.0.1` only if it is locked with the key of the laptop. Two can still deceive the program: whoever runs the control server, and whoever can use Alice's laptop.
 
 ## Start Rex on the desktop
 
@@ -136,5 +136,5 @@ The next start of this chapter builds the machines without Rex again.
 
 ## What to remember
 
-- A program can ask the app which user is calling. Nobody can forge the answer.
+- A program can ask the app whose machine is calling. No other machine can forge the answer.
 - Rex lets in the machines of the same user, without a password. So a join key opens the terminals too.

@@ -111,6 +111,10 @@ For each further machine, make a new key and repeat step 7. For all commands of 
 
 The machines can also reach [the nodes of an experiment](/docs/tailscale/reach-nodes). Here, node 1 runs on the server and is the entry. Node 2 runs on another Linux machine, `192.168.1.11`. The laptop never talks to it directly. UDP port 51820 must be open between the two, and TCP port 3000 on the server for node 2. Open UDP port 51820 on the server for the laptop too if you can. If not, for example because a router is in between, the laptop reaches node 1 over the relay. It then needs only the ports of the control server and of the relay.
 
+**Node 1 can read everything between your machines and the nodes, and every node can open every port of Alice's machines.** [Rules](/docs/tailscale/node-rules) can limit the second.
+
+**Whoever reaches port 3000 can join as a node.** In a network that you don't trust, [let only invited nodes join](/docs/run/invites) before you start the first one.
+
 1. On the server, stop the controller with `Ctrl+C`. Put these lines at the beginning of `config.toml`.
 
    ```toml
@@ -164,17 +168,22 @@ The machines can also reach [the nodes of an experiment](/docs/tailscale/reach-n
    ping -c 3 nextmini-2
    ```
 
-If the nodes reach the controller over a network that you don't trust, [let only invited nodes join](/docs/run/invites).
-
 ## From anywhere
 
-Now the control server gets a name, `control.example.com`, and the relay gets `relay.example.com`. Both names can lead to the same computer. Don't choose names that end with `tailnet.internal`, because the apps use those [for the machines](/docs/tailscale/names). These ports must be open for everybody:
+Now the control server gets a name, `control.example.com`, and the relay gets `relay.example.com`. Both names can lead to the same computer. Don't choose names that end with `tailnet.internal`, because the apps use those [for the machines](/docs/tailscale/names).
+
+**Keep TCP port 3000 closed to the Internet.** The controller opens it for nodes on all addresses, even if you have none. Without [invites](/docs/run/invites), whoever reaches it can take the number of a node that is away. If that is the entry, they read everything between your machines and the nodes. If nodes come from outside, set `require_invite = true` before you open the port.
+
+Only these ports must be open for everybody:
 
 | Port | For |
 | --- | --- |
 | TCP 8443 | the control server |
 | TCP 443, UDP 3478 | the relay |
 | TCP 80 | the relay, if it gets its certificate from Let's Encrypt |
+| UDP 51820 | the entry, if you have added nodes. If this port stays closed, the machines use the relay. |
+
+If node 1 is the entry, write the public IPv4 address of the server as `public_network_addr` into `node1.toml`, and restart node 1. The machines use this address. If node 1 runs elsewhere, behind a router and without an open port, it needs no such line: it meets the machines at the relay.
 
 **The certificate of the control server.** You need a certificate for its name that the machines trust, with the whole chain, and the secret key for it, both as PEM files. Let only the account of the controller read the key: `chmod 600`. Then change the section `[tailnet]`:
 
@@ -237,9 +246,9 @@ The controller reads `relays.json` when it starts, and stops if something in it 
 
 **With [nodes](#add-nodes), use one region.** The entry connects only to the one with the lowest number. A machine at home in another region can't be reached by a node until it sends something itself. The entry also checks the certificate of the relay. Without a pin, it accepts only one from a public authority, such as Let's Encrypt.
 
-Restart the controller. The machines now join with `--login-server=https://control.example.com:8443`.
+Restart the controller. New machines join with `--login-server=https://control.example.com:8443`. A machine that joined with the old address needs a new key of the same user, and `--force-reauth` in the same command. It keeps its name and its address.
 
-**If you signed the certificate of the control server yourself**, each machine and also the relay must trust it. Install the certificate of your authority among those of the system. On Linux, you can also set `SSL_CERT_FILE` to its path, in the environment of `tailscaled` and of `derper`. If you forget it, `tailscale up` can wait forever without a word. Look for the reason in the log of `tailscaled`. A relay that doesn't trust the controller refuses all new connections.
+**If you signed the certificate of the control server yourself**, each machine and also the relay must trust it. Install the certificate of your authority among those of the system. On Linux, you can also set `SSL_CERT_FILE` to its path, in the environment of `tailscaled` and of `derper`. For the relay, write it behind `sudo`: `sudo SSL_CERT_FILE=/path/ca.pem derper ...`. If you forget it, `tailscale up` can wait forever without a word. Look for the reason in the log of `tailscaled`. A relay that doesn't trust the controller refuses all new connections.
 
 ## What the app still asks Tailscale
 
@@ -280,5 +289,6 @@ On `192.168.1.11`, remove `node2.toml` and `/usr/local/bin/nextmini`. Rust, Go, 
 ## What to remember
 
 - `http://` is only for a private address in a network that you trust. Everywhere else, the control server needs a name and a certificate.
+- Port 3000 stays closed to the Internet, unless you require invites.
 - Keep a copy of `key_file`. It is the identity of the control server.
 - The app still asks some servers of Tailscale, but never for your data.

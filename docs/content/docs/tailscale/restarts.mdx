@@ -87,7 +87,7 @@ docker compose exec controller controller tailnet-key --user alice
 Error: Cannot connect to the configured PostgreSQL database
 ```
 
-Everything that changes the list has to wait: new keys, new machines, other names, logging out. Start the database again:
+Everything that changes the list has to wait: new keys, new machines, other names, removals, logging out. Start the database again:
 
 ```bash
 docker compose start postgres
@@ -97,8 +97,8 @@ docker compose start postgres
 
 | Away | What goes on | What has to wait |
 | --- | --- | --- |
-| The controller | All connections between machines that run. Connections to the relay that are open. | New machines, machines that restart, new connections to the relay, new rules. The controller also passes on no new addresses. |
-| The database | The same, and machines that restart, if their key has not [ended](/docs/tailscale/leave#keys-that-end) and their name is the same | New machines and keys, other names, logging out |
+| The controller | All connections between machines that run. Connections to the relay that are open. | New machines, machines that restart, new connections to the relay, new rules, [removals](/docs/tailscale/leave#remove-a-machine). The controller also passes on no new addresses. |
+| The database | The same, and machines that restart, if their key has not [ended](/docs/tailscale/leave#keys-that-end) and their name is the same | New machines and keys, other names, removals, logging out |
 | The relay | Direct connections | Connections that need the relay, and new direct ways through a router |
 | The [entry](/docs/tailscale/reach-nodes) | Everything between your machines | The way to all nodes |
 
