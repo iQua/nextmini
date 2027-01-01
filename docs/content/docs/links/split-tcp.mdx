@@ -242,7 +242,9 @@ With `"all"`:
 
 ## Would QUIC links help as well?
 
-Yes. A QUIC link [repairs losses by itself](/docs/links/quic), so the ordinary connection above it doesn't see them. With `protocol = "quic"`, the download of 10 MB with the same losses took 1.7 to 2.5 seconds, without split TCP and with the default setting.
+As much as split TCP with CUBIC. A QUIC link [repairs losses by itself](/docs/links/quic), so the ordinary connection above it doesn't see them. But CUBIC, the default there too, slows the link down after each loss. With `protocol = "quic"` and without split TCP, the download of 10 MB with the same losses took 12 to 17 seconds.
+
+**If you try this, the delay must be there before the links connect.** QUIC remembers the shortest round trip of each connection, and CUBIC takes it as the measure for how fast to recover. Our links that had connected without the delay needed only about 2 seconds, and no real long way is like that.
 
 ## What you should know
 
