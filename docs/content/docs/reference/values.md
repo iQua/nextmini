@@ -33,7 +33,7 @@ Write these values exactly as they stand here, also their capital letters. In th
 | [`scheduler_drop_strategy`](/docs/reference/node#transport-and-scheduling) | `TailDrop` (default) | A full queue [drops the new packet](/docs/network/queues#fill-a-queue) |
 | | `Red` | It [begins earlier](/docs/network/queues#drop-earlier), before it is full |
 | [`quic_congestion_control`](/docs/reference/node#transport-and-scheduling) | `cubic` (default) | CUBIC |
-| | `bbr` | [BBR](/docs/links/quic#congestion-control), for connections that others open to this node |
+| | `bbr` | [BBR](/docs/links/quic#congestion-control) |
 | [`session_mode`](/docs/reference/lossless#fields) | `plain` (default) | Blocks on one tree |
 | | `fec` | Coded symbols on several trees |
 | | `cloudcast` | A share of the blocks on each tree |

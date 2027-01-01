@@ -18,7 +18,7 @@ use nextmini_messages::{
     GroupDirectoryEntry, GroupRoutingTableEntry, RoutingTableEntry, TokenBucketSpec,
 };
 
-use crate::node::config::{LocalConfig, QuicIdentity};
+use crate::node::config::{CongestionControl, LocalConfig, QuicIdentity};
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::Header;
@@ -99,6 +99,7 @@ pub struct Connector {
     limits: AHashMap<NodeId, Limiter>,
     metrics: Option<(NodeId, ControllerReporterHandle)>,
     quic: Option<Arc<QuicIdentity>>,
+    congestion: CongestionControl,
 
     /// the queues of the flows that start or end at this node
     flows: AHashMap<FlowId, mpsc::Sender<Packet>>,
@@ -126,6 +127,7 @@ impl Connector {
             tcp_max_client: None,
             backpressure: config.channel_backpressure,
             quic: config.quic.clone(),
+            congestion: config.quic_congestion_control,
             options: Options::new(&config),
             waiting: VecDeque::new(),
             transfers: Actor::new(config.node_id as u32),
@@ -351,6 +353,7 @@ impl Connector {
                             transfer::WINDOW,
                             transfer::STREAMS,
                             id,
+                            self.congestion,
                             self.quic.clone(),
                         )
                     };
@@ -416,7 +419,7 @@ impl Connector {
         let Some(address) = self.node_addresses.get(&next) else {
             return (FlowRoute::None, None);
         };
-        let dial = || flow_stream::dial(address.clone(), next, self.quic.clone());
+        let dial = || flow_stream::dial(address.clone(), next, self.congestion, self.quic.clone());
         let link = self.flow_links.entry(next).or_insert_with(dial);
         if link.has_changed().is_err() {
             *link = dial();
@@ -792,10 +795,11 @@ mod tests {
     }
 
     fn flow_connector() -> Connector {
-        let config = LocalConfig {
-            node_id: 1,
-            ..Default::default()
-        };
+        connector_with(LocalConfig::default())
+    }
+
+    fn connector_with(mut config: LocalConfig) -> Connector {
+        config.node_id = 1;
         let mut connector = Connector::new(mpsc::channel(1).1, mpsc::channel(1).1, config);
         let route = |src, dst, next| RoutingTableEntry {
             route_id: src * 10 + dst,
@@ -1020,6 +1024,38 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(start.elapsed().as_secs(), 10);
+    }
+
+    #[tokio::test]
+    async fn split_tcp_and_transfers_send_with_the_chosen_congestion_control() {
+        use crate::node::config::{test_identity, test_signer};
+        use crate::node::network::quic::test_server;
+        let ca = test_signer();
+        let server = test_server(&test_identity(&ca, 2), None, transfer::limits().unwrap());
+        let address = server.local_addr().unwrap().to_string();
+        for choice in [CongestionControl::Cubic, CongestionControl::Bbr] {
+            let bbr = choice == CongestionControl::Bbr;
+            let mut node = connector_with(LocalConfig {
+                protocol: nextmini_messages::Protocol::Quic,
+                quic: Some(test_identity(&ca, 1).into()),
+                quic_congestion_control: choice,
+                ..Default::default()
+            });
+            let add = ConnectorMessage::AddNodeAddress(2, address.clone(), address.clone());
+            node.handle_message(add);
+            let (src, dst) = ([10, 0, 0, 1].into(), [10, 0, 0, 2].into());
+            node.route_flow(Packet::flow_id_from_parts(src, 1000, dst, 80), None);
+            node.transfer_hops([2].into_iter().collect());
+            for (kind, links) in [
+                ("split TCP", &node.flow_links),
+                ("transfers", &node.transfer_links),
+            ] {
+                let mut dial = links[&2].clone();
+                let link = timeout(WAIT, dial.wait_for(Option::is_some)).await.unwrap();
+                let link = link.unwrap().clone().unwrap();
+                assert_eq!(link.sends_with_bbr(), bbr, "{kind}");
+            }
+        }
     }
 
     #[tokio::test]

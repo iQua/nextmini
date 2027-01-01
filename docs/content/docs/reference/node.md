@@ -88,7 +88,7 @@ A queue with `TailDrop` has [256 more places](/docs/performance/queues#a-reserve
 | Setting | Default | Values and meaning |
 | --- | --- | --- |
 | `scheduler_drop_strategy` | `"TailDrop"` | What a full queue drops. `"Red"` begins [earlier](/docs/network/queues#drop-earlier). On the command line: `tail-drop`, `red`. A flow in max mode doesn't use this queue. Its own one drops the newest packet. |
-| `quic_congestion_control` | `"cubic"` | [`"cubic"` or `"bbr"`](/docs/links/quic#congestion-control) for QUIC connections that other nodes open to this one. Those that it opens itself use CUBIC. |
+| `quic_congestion_control` | `"cubic"` | [`"cubic"` or `"bbr"`](/docs/links/quic#congestion-control) for everything that this node sends over QUIC |
 
 ## User-space ports
 

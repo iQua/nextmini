@@ -105,6 +105,7 @@ async fn hop(from: usize, to: usize, quic: bool) -> (Link, JoinHandle<link::Sock
         transfer::WINDOW,
         transfer::STREAMS,
         to,
+        Default::default(),
         Some(test_identity(&ca, from).into()),
     );
     let accept = tokio::spawn(async move {
@@ -1229,6 +1230,7 @@ async fn two_streams(quic: bool) -> (Link, mpsc::Receiver<link::Socket>, JoinHan
         transfer::WINDOW,
         transfer::STREAMS,
         2,
+        Default::default(),
         Some(test_identity(&ca, 1).into()),
     );
     let task = tokio::spawn(async move {
@@ -1277,6 +1279,7 @@ async fn a_long_path_carries_more_than_4_mib_before_the_first_report() {
         transfer::WINDOW,
         transfer::STREAMS,
         2,
+        Default::default(),
         Some(test_identity(&ca, 1).into()),
     );
     let open = opening(6 << 20, 65536);
@@ -1327,6 +1330,7 @@ async fn send_large_blocks(trees: u16, delay: Duration, rate: Option<usize>) {
             transfer::WINDOW,
             transfer::STREAMS,
             2,
+            Default::default(),
             Some(test_identity(&ca, 1).into()),
         );
         let mut open = open;

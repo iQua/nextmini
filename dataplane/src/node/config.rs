@@ -26,11 +26,10 @@ use crate::node::{FlowId, FlowIdExt, MAX_MTU, NodeId, NodeIdExt};
 pub(crate) const WIREGUARD_QUEUE: usize = 4000;
 
 /// The choice of congestion control algorithm in QUIC. Only BBR and CUBIC are supported by s2n-quic.
-#[derive(Clone, Default, Debug, PartialEq, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum CongestionControl {
     Bbr,
-    // Match the congestion controller that the QUIC client uses when dialing.
     #[default]
     Cubic,
 }
@@ -286,7 +285,7 @@ pub struct LocalConfig {
     #[arg(long)]
     pub mtu: Option<i32>,
 
-    /// Congestion control for accepted QUIC links. Dialed links always use CUBIC.
+    /// How this node sends over QUIC: on links, in split TCP and in transfers.
     #[default(Default::default())]
     #[arg(long, value_enum)]
     pub quic_congestion_control: CongestionControl,
