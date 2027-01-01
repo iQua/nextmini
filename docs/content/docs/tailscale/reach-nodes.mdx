@@ -136,7 +136,7 @@ Use the last two only in a network that you trust.
 - **`tailscale ping` needs `--icmp`** for a node. Without it, you get no answer. The ordinary `ping` works.
 - **Who begins?** A node can reach a machine that hasn't sent anything yet only if no router with address translation (NAT) is between it and the entry. So begin on the laptop.
 - **The entry needs an IPv4 address that the machines reach directly.** The relay doesn't help here yet.
-- **A node in max mode** is possible, but not as the entry: the controller refuses `operating_mode = "max"` there. The other nodes then open a TCP connection for each connection of a machine, without a limit on their number, and close it [after some silence](/docs/extend/node#max-mode).
+- **A node in max mode** is possible, but not as the entry: the controller refuses `operating_mode = "max"` there. The other nodes then open a TCP connection for each connection of a machine, without a limit on their number, and close it [after some silence](/docs/reference/transport#max-mode).
 - **The proxy of [split TCP](/docs/links/split-tcp)** on a node reaches the nodes, but not your machines.
 - **In [namespace mode](/docs/run/namespace-mode)**, a machine on the same computer reaches the entry. Others don't reach it yet, because its address exists only on that computer.
 - We tested this with Tailscale 1.104.7 on Linux only.
