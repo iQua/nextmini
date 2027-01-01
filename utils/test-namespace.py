@@ -146,6 +146,16 @@ class Namespace(unittest.TestCase):
         self.finish(process, signal.SIGINT)
         self.assertEqual(links(), before)
 
+    def test_a_node_that_dies_during_startup_is_reported_at_once(self):
+        before = links()
+        process = self.start(interval_between_spawn=60000)
+        self.wait_for(process, count=1)
+        node, = children(children(process.pid)[0])
+        os.kill(node, signal.SIGKILL)
+        self.wait_for(process, b"node 1 exited on signal SIGKILL", 1)
+        self.finish(process, signal.SIGINT)
+        self.assertEqual(links(), before)
+
     def test_kill_between_nodes_cleans_up(self):
         before = links()
         process = self.start(interval_between_spawn=60000)
