@@ -26,6 +26,8 @@ A node consists of many small programs that run side by side, the **tasks**. Eac
 | Controller messages | `controller/interface.rs` | What the controller has said so far: neighbors, routes, groups, flows |
 | Processor, one for each CPU | `processor.rs`, `route.rs` | Its own copy of the routing table, the flows that end here, and a queue of packets |
 | TUN reader and writer, one each for a queue | `local/` | The last TCP flows that it has reported |
+| Neighbor, one for each that this node was told to dial | `network/neighbor.rs` | The connection that it dialed, and when it dials again |
+| Links, one for the node | `links.rs` | Which TCP or QUIC link to each neighbor is the newest |
 | Link queue, one for each TCP or QUIC link | `scheduler/link.rs` | The waiting packets, the rate and the weights |
 | Link reader, one for each TCP or QUIC link | `network/tcp.rs`, `network/quic.rs` | A half-finished packet |
 | WireGuard, one for the node | `network/wireguard/owner.rs` | The secret key, all sessions and all sockets |
@@ -54,6 +56,11 @@ Why so strict, what does it cost, and when is a new task not worth it? [Every pi
 4. `Conductor::start` listens for the neighbors. All ports are open on `0.0.0.0`, except for the SOCKS5 proxy of split TCP on `127.0.0.1`. If the private and the public port are equal, it listens once, otherwise twice. With `max_server_port` or `transfer_port` at 0, that listener is missing.
 5. The controller names the neighbors, and the node dials those that [joined before it](/docs/extend/controller#a-node-joins). With WireGuard, both ends do.
 
+With TCP and QUIC, each neighbor to dial gets a task in `network/neighbor.rs` that keeps the two connected. It asks the task in `links.rs` for the newest link, whichever side dialed it. While that link works, it only waits for its end. Then it [dials again](/docs/how-it-works/links#when-a-node-was-asleep).
+
+- **Two dials can cross.** After a restart, both neighbors can have such a task. Then the node with the higher number dials once more, and the other one closes its own link. So one link remains.
+- **Only `links.rs` hands TCP and QUIC links to the processors**, dialed and accepted ones. If two tasks did it, two processors could get two links in opposite orders, and each would end the link that the other one sends on. WireGuard links all come from the one task that owns them. At the [entry](/docs/tailscale/setup#reach-nextmini-nodes) of a TCP or QUIC network, that task serves only the Tailscale machines and adds no links.
+
 If a listener ends, the whole node stops. `main` stops it on `Ctrl+C` or `SIGTERM`. In a Python program, the same `Conductor` runs without step 3.
 
 ## When the controller is away
@@ -62,7 +69,7 @@ The connection belongs to one task in `controller/connection.rs`, and nothing el
 
 - The node sends a ping every 10 seconds, or after 256 messages, and then waits for the answer. After 30 seconds without a sign of life, both sides close. The controller also gives up a write after 30 seconds.
 - Reports about flows are kept until a ping that was sent after them is answered. After a break, they are sent again in order. Metrics, results of probes and calls for groups are written once and never repeated, because a second call could do something twice.
-- A new connection gets the whole state again: neighbors, routes, groups, flows. The node compares. Equal routes change nothing, so running flows keep their paths. A neighbor at the same address keeps its link. A flow with a number that the node knows isn't started again.
+- A new connection gets the whole state again: neighbors, routes, groups, flows. The node compares. Equal routes change nothing, so running flows keep their paths. A neighbor at the same address keeps its link, and a broken link comes back without the controller too. A flow with a number that the node knows isn't started again.
 - If the new `StartUp` differs from the first, the node logs it and keeps its settings. Nobody has written the code to change them while packets are on their way.
 
 So if you add something that the controller sends, **ask what happens when it comes twice.** It will.
