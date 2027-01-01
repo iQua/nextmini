@@ -31,7 +31,7 @@ The [steps before you start](/docs/install#before-you-start). The file is sparse
    docker compose up
    ```
 
-   Wait until the log shows `--- End Metrics ---`. The client waits 30 seconds before the download, so that all nodes are linked.
+   Wait until the log shows `--- End Metrics ---`. The client waits 30 seconds before the download, so that all nodes have started.
 
 3. In terminal 2, print the client's result.
 

@@ -1,9 +1,9 @@
 protocol = "tcp"
 
-# Three Netxmini dataplane nodes in the topology
+# The controller waits for this many nodes. Their numbers begin at 2, because 1 is the client.
+# They need no links: for each connection through the proxy, a node connects to the next one.
 [topology]
-type = "full_mesh"
-full_mesh_config = { n_nodes = 5 }
+n_nodes = 5
 
 # [routing]
 # protocol = "shortest_path"
