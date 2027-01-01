@@ -30,7 +30,7 @@ use tracing::{error, info, warn};
 
 use super::TailnetConfig;
 use super::address::user_id;
-use super::entry::Entry;
+use super::entry::{Entry, Network};
 use super::frame;
 use super::keys::{MachineKey, NodeKey, ServerKey};
 use super::messages::{
@@ -150,10 +150,10 @@ impl Clients {
 }
 
 impl Server {
-    pub async fn bind(config: &TailnetConfig) -> Result<Self> {
+    pub async fn bind(config: &TailnetConfig, network: Option<&Network>) -> Result<Self> {
         let tls = config.tls()?;
         let relays = config.relays()?;
-        let policy = config.policy()?;
+        let policy = config.policy(network)?;
         let key_days = config.node_key_days()?;
         let key = Arc::new(ServerKey::load_or_create(&config.key_file)?);
         let listener = TcpListener::bind(config.listen)
@@ -171,13 +171,12 @@ impl Server {
     }
 
     pub async fn start(mut self, pool: PgPool, entry: Option<Entry>) -> Result<()> {
-        if let Some(entry) = &entry {
-            let user = &entry.network.user;
-            if !store::has_user(&pool, user).await? {
-                warn!(
-                    "Nobody can use the entry node yet. Run `controller tailnet-key --user {user:?}`"
-                );
-            }
+        if let Some(user) = entry.as_ref().and_then(|entry| entry.network.user.as_ref())
+            && !store::has_user(&pool, user).await?
+        {
+            warn!(
+                "Nobody can use the entry node yet. Run `controller tailnet-key --user {user:?}`"
+            );
         }
         let state = Tailnet::start(
             pool.clone(),

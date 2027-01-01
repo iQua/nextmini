@@ -11,7 +11,7 @@ use gotatun_noise::errors::WireGuardError;
 use gotatun_noise::handshake::parse_handshake_anon;
 use gotatun_noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter};
 use gotatun_packet::{Decoder, Ipv4, Ipv4Decoder, Ipv4Options, Packet, WgKind};
-use nextmini_messages::{TailnetClient, first_client};
+use nextmini_messages::{Access, TailnetClient, first_client};
 use tokio::time::Instant;
 use tracing::warn;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -19,6 +19,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::node::header::WIREGUARD;
 use crate::node::{NodeId, config::LocalConfig, packet::Packet as IpPacket};
 
+mod filter;
 pub(crate) mod owner;
 #[cfg(test)]
 mod owner_tests;
@@ -86,6 +87,8 @@ struct Peer {
     disco_key: Option<String>,
     /// The client has restarted and lost its keys.
     renew: bool,
+    /// None if this client may reach every node and port, and always None for a node.
+    rules: Option<filter::Rules>,
 }
 
 impl Peer {
@@ -224,8 +227,9 @@ impl Peers {
         self.learn(id, hint);
     }
 
-    /// Takes the new list of Tailscale clients. A client that is missing loses its session.
-    fn set_clients(&mut self, clients: Vec<TailnetClient>) {
+    /// Takes the new list of Tailscale clients. A client that is missing loses its session, and
+    /// one that is missing in the rules reaches no node.
+    fn set_clients(&mut self, clients: Vec<TailnetClient>, access: Option<Vec<Access>>) {
         let keyed = |c: TailnetClient| Some((c.number, (node_key(&c.node_key)?, c)));
         let clients: AHashMap<_, _> = clients.into_iter().filter_map(keyed).collect();
         let stays = |id, p: &Peer| clients.get(id).is_some_and(|(key, _)| *key == p.key);
@@ -256,6 +260,22 @@ impl Peers {
             self.install(id, key.into(), hint, vec![address]);
             let peer = self.peers.get_mut(&id).unwrap();
             (peer.client, peer.disco_key) = (true, client.disco_key);
+        }
+        let rules = access.map(|groups| {
+            let mut rules = AHashMap::<_, Arc<[_]>>::new();
+            for Access { clients, nodes } in groups {
+                let nodes = Arc::from(nodes);
+                rules.extend(clients.into_iter().map(|id| (id, Arc::clone(&nodes))));
+            }
+            rules
+        });
+        for (id, peer) in self.peers.iter_mut().filter(|(_, p)| p.client) {
+            let of_client = |rules: &AHashMap<_, _>| rules.get(id).cloned().unwrap_or_default();
+            let nodes = rules.as_ref().map(of_client);
+            // The list comes with every change of any client. UDP flows outlast it.
+            if nodes.as_ref() != peer.rules.as_ref().map(|rules| &rules.nodes) {
+                peer.rules = nodes.map(filter::Rules::new);
+            }
         }
     }
 

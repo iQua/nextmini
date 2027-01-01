@@ -8,14 +8,16 @@ use bytes::{Buf, BytesMut};
 use futures_util::FutureExt;
 use gotatun_noise::TunnResult;
 use gotatun_packet::Packet;
-use nextmini_messages::{FIRST_TREE_PATH, Protocol, RoutingTableEntry, TailnetClient, TunnelPeer};
+use nextmini_messages::{
+    Access, FIRST_TREE_PATH, Protocol, RoutingTableEntry, TailnetClient, TunnelPeer,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use super::{Endpoint, Peer, Peers, charge, ipv4, node_key, socket::Socket, well_formed};
+use super::{Endpoint, Peer, Peers, charge, filter, ipv4, node_key, socket::Socket, well_formed};
 use crate::node::config::{LocalConfig, WIREGUARD_QUEUE};
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::{Header, IPV4, WIREGUARD};
@@ -43,7 +45,7 @@ pub(crate) enum Update {
         neighbour: Option<SocketAddr>,
     },
     Routes(Vec<RoutingTableEntry>),
-    Clients(Vec<TailnetClient>),
+    Clients(Vec<TailnetClient>, Option<Vec<Access>>),
 }
 
 impl Update {
@@ -337,8 +339,8 @@ impl Owner {
                 }
                 return;
             }
-            Update::Clients(clients) => {
-                self.peers.set_clients(clients);
+            Update::Clients(clients, access) => {
+                self.peers.set_clients(clients, access);
                 self.next_tick = Instant::now();
                 return;
             }
@@ -435,11 +437,9 @@ impl Owner {
             .peers
             .receive(from, source, message)
             .ok_or("WireGuard message refused")?;
+        let mut arrived = None;
         match result {
-            TunnResult::WriteToTunnel(mut ip) if !ip.is_empty() => {
-                let bytes = PacketBuf::from_bytes_mut(std::mem::take(ip.buf_mut()));
-                self.arrived.push(IpPacket::new(bytes.len(), bytes));
-            }
+            TunnResult::WriteToTunnel(ip) if !ip.is_empty() => arrived = Some(ip),
             TunnResult::WriteToNetwork(reply) if source.is_none() => {
                 self.ports[from.0].outgoing.push((from.1, reply.into()));
                 self.ports[from.0].accounts.push(None);
@@ -447,9 +447,21 @@ impl Owner {
             TunnResult::WriteToNetwork(reply) => self.relay_control(id, reply.into())?,
             _ => {}
         }
-        if let Some(peer) = self.peers.peers.get_mut(&id)
-            && peer.confirmed
-        {
+        let Some(peer) = self.peers.peers.get_mut(&id) else {
+            return Ok(());
+        };
+        if let Some(mut ip) = arrived {
+            let base = self.config.virtual_base_addr;
+            if let Some(rules) = &peer.rules
+                && !rules.client_sends(base, &ip)
+            {
+                filter::record(&mut self.drops, &ip);
+            } else {
+                let bytes = PacketBuf::from_bytes_mut(std::mem::take(ip.buf_mut()));
+                self.arrived.push(IpPacket::new(bytes.len(), bytes));
+            }
+        }
+        if peer.confirmed {
             for (hop, packet) in std::mem::take(&mut peer.waiting) {
                 self.transmit(hop, Batch::from_iter([packet]));
             }
@@ -497,6 +509,12 @@ impl Owner {
         }
         let to = header.destination as NodeId;
         let peer = self.peers.peers.get_mut(&to).ok_or("unknown destination")?;
+        if let Some(rules) = &mut peer.rules
+            && !rules.node_sends(self.config.virtual_base_addr, packet.bytes())
+        {
+            filter::record(&mut self.drops, packet.bytes());
+            return Ok(());
+        }
         if !peer.confirmed {
             if peer.waiting.len() == WAITING {
                 return Err("no session with the destination yet");

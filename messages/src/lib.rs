@@ -607,6 +607,10 @@ pub enum ControllerToDataplane {
     /// its access.
     SetClients {
         clients: Vec<TailnetClient>,
+        /// What each client may reach. None allows all nodes and ports, and a client that is
+        /// missing here gets nothing. Nodes from before this field refuse a message with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<Vec<Access>>,
     },
     /// Instructs a node to send probe traffic to a neighbor and measure bandwidth.
     ProbeLink {
@@ -625,6 +629,23 @@ pub struct TailnetClient {
     /// A new one means that the client has restarted and lost its sessions.
     pub disco_key: Option<String>,
     pub endpoint: Option<String>,
+}
+
+/// The nodes that clients with the same rules share a grant with.
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+pub struct Access {
+    pub clients: Vec<usize>,
+    /// Sorted by number, without overlaps.
+    pub nodes: Vec<NodeAccess>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
+pub struct NodeAccess {
+    pub first: usize,
+    pub last: usize,
+    /// The IP protocol with its first and last port. Without any, only the nodes may open
+    /// connections, and the clients answer.
+    pub services: Vec<(u8, u16, u16)>,
 }
 
 /// Routing table entry: route_id → next_hop, with source and destination node IDs.
@@ -677,6 +698,46 @@ mod tests {
         }));
         let bytes = rmp_serde::to_vec(&keyed).unwrap();
         assert_eq!(decode(&bytes).unwrap(), keyed);
+        assert!(rmp_serde::from_slice::<Old>(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_client_list_without_rules_keeps_its_old_bytes_and_an_older_node_refuses_rules() {
+        use super::{Access, NodeAccess, TailnetClient};
+        use serde::{Deserialize, Serialize};
+        #[derive(Serialize, Deserialize, Debug)]
+        #[serde(tag = "type")]
+        enum Old {
+            SetClients { clients: Vec<TailnetClient> },
+        }
+        let clients = vec![TailnetClient {
+            number: 32_769,
+            node_key: "nodekey:ab".into(),
+            disco_key: None,
+            endpoint: None,
+        }];
+        let list = |access| ControllerToDataplane::SetClients {
+            clients: clients.clone(),
+            access,
+        };
+        let old = rmp_serde::to_vec(&Old::SetClients {
+            clients: clients.clone(),
+        });
+        let old = old.unwrap();
+        assert_eq!(rmp_serde::to_vec(&list(None)).unwrap(), old);
+        let decode = |bytes: &[u8]| rmp_serde::from_slice::<ControllerToDataplane>(bytes).unwrap();
+        assert_eq!(decode(&old), list(None));
+
+        let rules = list(Some(vec![Access {
+            clients: vec![32_769],
+            nodes: vec![NodeAccess {
+                first: 3,
+                last: 3,
+                services: vec![(6, 443, 443)],
+            }],
+        }]));
+        let bytes = rmp_serde::to_vec(&rules).unwrap();
+        assert_eq!(decode(&bytes), rules);
         assert!(rmp_serde::from_slice::<Old>(&bytes).is_err());
     }
 

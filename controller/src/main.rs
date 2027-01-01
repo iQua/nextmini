@@ -149,7 +149,9 @@ async fn run(args: Vec<std::ffi::OsString>) -> AnyResult<()> {
         (None, None)
     };
     let tailnet_server = match &config.tailnet {
-        Some(settings) => Some(tailnet::server::Server::bind(settings).await?),
+        Some(settings) => {
+            Some(tailnet::server::Server::bind(settings, config.entry().as_ref()).await?)
+        }
         None => None,
     };
     let expected_node_count = config.topology.n_nodes.unwrap_or(1024);

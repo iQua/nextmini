@@ -1,13 +1,15 @@
 //! Only the state task needs the grants. Resolve names against current registrations,
 //! so a user can be named before their first machine joins.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use anyhow::{Context, Result, ensure};
+use nextmini_messages::{NodeAccess, first_client};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use super::entry::Network;
 use super::messages::{FilterRule, NetPortRange, PortRange};
 use super::store::{Device, check_user};
 
@@ -26,13 +28,38 @@ struct Grant {
 }
 
 type Sources = BTreeMap<Service, Vec<(i64, i64)>>;
+/// The numbers of nodes, from the first to the last.
+type Nodes = (usize, usize);
+
+/// A grant with its users and its nodes apart. `*` names all of both.
+struct Rule {
+    from: Vec<Nodes>,
+    users: Vec<String>,
+    to: Vec<Nodes>,
+    services: Vec<Service>,
+}
+
+impl Rule {
+    fn reaches(&self, src: Option<&str>, dst: &str) -> bool {
+        self.users.iter().any(|user| match user.as_str() {
+            "*" => true,
+            "autogroup:self" => src == Some(dst),
+            name => name == dst,
+        })
+    }
+}
+
+fn is_address(selector: &str) -> bool {
+    selector.contains('/') || selector.parse::<IpAddr>().is_ok()
+}
 
 #[derive(Default)]
 pub(super) struct Policy {
     inbound: HashMap<String, Sources>,
     sources: HashMap<String, Vec<usize>>,
     everyone: Vec<usize>,
-    grants: Vec<(Vec<String>, Vec<Service>)>,
+    grants: Vec<Rule>,
+    network: Option<Network>,
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -74,7 +101,8 @@ impl Service {
 }
 
 impl Policy {
-    pub fn parse(text: &str) -> Result<Self> {
+    /// Only with the network of an entry node can grants name nodes.
+    pub fn parse(text: &str, network: Option<&Network>) -> Result<Self> {
         // Serde also accepts positional arrays for structs. Require both levels to be objects.
         ensure!(
             text.trim_start().starts_with('{'),
@@ -82,7 +110,10 @@ impl Policy {
         );
         let doc: Document = serde_json::from_str(text)?;
         ensure!(!doc.grants.is_empty(), "empty grants list");
-        let mut policy = Self::default();
+        let mut policy = Self {
+            network: network.cloned(),
+            ..Self::default()
+        };
         for (i, raw) in doc.grants.iter().enumerate() {
             ensure!(
                 raw.get().starts_with('{'),
@@ -93,13 +124,21 @@ impl Policy {
             for (field, selectors) in [("src", &src), ("dst", &dst)] {
                 ensure!(!selectors.is_empty(), "empty grants[{i}].{field}");
                 for (j, name) in selectors.iter().enumerate() {
+                    if let Some(network) = network.filter(|_| is_address(name)) {
+                        ensure!(
+                            network.numbers(name).is_some(),
+                            "grants[{i}].{field}[{j}]: {name} lies outside the addresses of nodes, which are {}",
+                            network.nodes()
+                        );
+                        continue;
+                    }
                     let valid = match name.as_str() {
                         "*" => true,
                         "autogroup:member" => field == "src",
                         "autogroup:self" => field == "dst",
                         _ => {
-                            !name.contains([':', '*', '/'])
-                                && name.parse::<IpAddr>().is_err()
+                            !name.contains([':', '*'])
+                                && !is_address(name)
                                 && check_user(name).is_ok()
                         }
                     };
@@ -107,8 +146,13 @@ impl Policy {
                 }
             }
             ensure!(
-                !src.iter().any(|s| s == "*") || !dst.iter().any(|d| d == "autogroup:self"),
-                "grants[{i}].src: use autogroup:member instead of * with autogroup:self"
+                !src.iter().any(|s| s == "*" || is_address(s))
+                    || !dst.iter().any(|d| d == "autogroup:self"),
+                "grants[{i}].src: use only users or autogroup:member with autogroup:self"
+            );
+            ensure!(
+                !src.iter().chain(&dst).all(|s| is_address(s)),
+                "grants[{i}]: nodes always reach each other. Name a user in src or dst"
             );
             ensure!(!ip.is_empty(), "empty grants[{i}].ip");
             let mut services = Vec::new();
@@ -118,6 +162,16 @@ impl Policy {
                         .with_context(|| format!("invalid grants[{i}].ip[{j}]"))?,
                 );
             }
+            let split = |selectors: Vec<String>| {
+                let numbers = |s: &String| match s.as_str() {
+                    "*" => network.map(|n| (1, first_client(n.net_mask) - 1)),
+                    _ => network.and_then(|n| n.numbers(s)),
+                };
+                let nodes: Vec<_> = selectors.iter().filter_map(numbers).collect();
+                let users = selectors.into_iter().filter(|s| !is_address(s));
+                (nodes, users.collect::<Vec<_>>())
+            };
+            let ((from, src), (to, users)) = (split(src), split(dst));
             if src
                 .iter()
                 .any(|s| matches!(s.as_str(), "*" | "autogroup:member"))
@@ -128,26 +182,72 @@ impl Policy {
                     policy.sources.entry(user).or_default().push(i);
                 }
             }
-            policy.grants.push((dst, services));
+            policy.grants.push(Rule {
+                from,
+                users,
+                to,
+                services,
+            });
         }
         Ok(policy)
     }
 
-    fn services<'a>(&'a self, src: &'a str, dst: &'a str) -> impl Iterator<Item = &'a Service> {
+    fn granted(&self, src: &str) -> impl Iterator<Item = &Rule> {
         self.sources
             .get(src)
             .into_iter()
             .flatten()
             .chain(&self.everyone)
             .map(|&i| &self.grants[i])
-            .filter(move |(targets, _)| {
-                targets.iter().any(|target| match target.as_str() {
-                    "*" => true,
-                    "autogroup:self" => src == dst,
-                    name => name == dst,
+    }
+
+    fn services<'a>(&'a self, src: &'a str, dst: &'a str) -> impl Iterator<Item = &'a Service> {
+        self.granted(src)
+            .filter(move |rule| rule.reaches(Some(src), dst))
+            .flat_map(|rule| &rule.services)
+    }
+
+    /// The nodes that share a grant with the machines of this user, and what the user may open
+    /// on them.
+    pub fn access(&self, user: &str) -> Vec<NodeAccess> {
+        let mut parts: Vec<(Nodes, &[Service])> = Vec::new();
+        for rule in self.granted(user) {
+            parts.extend(rule.to.iter().map(|&nodes| (nodes, &rule.services[..])));
+        }
+        for rule in self.grants.iter().filter(|rule| rule.reaches(None, user)) {
+            parts.extend(rule.from.iter().map(|&nodes| (nodes, &[][..])));
+        }
+        // Between two of these numbers, all nodes have the same grants.
+        let edges = parts.iter().flat_map(|&((a, b), _)| [a, b + 1]);
+        let edges: Vec<_> = edges.collect::<BTreeSet<_>>().into_iter().collect();
+        let mut access: Vec<NodeAccess> = Vec::new();
+        for pair in edges.windows(2) {
+            let (first, last) = (pair[0], pair[1] - 1);
+            let holds = |&&((a, b), _): &&(Nodes, _)| a <= first && last <= b;
+            if !parts.iter().any(|part| holds(&part)) {
+                continue;
+            }
+            // Ping needs no entry of its own. It passes if any port is granted.
+            let services = parts.iter().filter(holds).flat_map(|(_, list)| *list);
+            let services: BTreeSet<_> = services
+                .flat_map(|s| {
+                    s.protocols
+                        .iter()
+                        .map(|&p| (p, s.ports.first, s.ports.last))
                 })
-            })
-            .flat_map(|(_, services)| services)
+                .filter(|(protocol, ..)| matches!(protocol, 6 | 17))
+                .collect();
+            let services: Vec<_> = services.into_iter().collect();
+            match access.last_mut() {
+                Some(l) if l.last + 1 == first && l.services == services => l.last = last,
+                _ => access.push(NodeAccess {
+                    first,
+                    last,
+                    services,
+                }),
+            }
+        }
+        access
     }
 
     pub fn allows(&self, src: &str, dst: &str) -> bool {
@@ -219,6 +319,147 @@ impl Policy {
                 });
             }
         }
+        if let Some(network) = &self.network {
+            let named = |rule: &&Rule| !rule.from.is_empty() && rule.reaches(None, &me.user_name);
+            let range = |&(a, b): &Nodes| match a == b {
+                true => network.address(a).to_string(),
+                false => format!("{}-{}", network.address(a), network.address(b)),
+            };
+            for rule in self.grants.iter().filter(named) {
+                rules.extend(rule.services.iter().map(|service| FilterRule {
+                    src_ips: rule.from.iter().map(range).collect(),
+                    // The client filters after it has put its own address in place of the one
+                    // that nodes use.
+                    dst_ports: vec![NetPortRange {
+                        ip: me.addresses.0.to_string(),
+                        ports: service.ports,
+                    }],
+                    ip_proto: service.protocols.to_vec(),
+                }));
+            }
+        }
         rules
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn parse(grants: Value) -> Result<Policy> {
+        let network = Network {
+            entry: 1,
+            user: None,
+            port: None,
+            base_addr: [100, 96, 0, 0].into(),
+            net_mask: [255, 255, 0, 0].into(),
+            others: vec![],
+        };
+        Policy::parse(&json!({"grants":grants}).to_string(), Some(&network))
+    }
+
+    fn grant(src: &str, dst: &str, ip: &str) -> Value {
+        json!({"src":[src], "dst":[dst], "ip":[ip]})
+    }
+
+    #[test]
+    fn grants_to_and_from_nodes_become_sorted_ranges_for_each_user() {
+        let all = [(6, 0, 65_535), (17, 0, 65_535)];
+        let web = (6, 443, 443);
+        let node = "100.96.0.3";
+        for (grants, user, expected) in [
+            (
+                json!([grant("alice", node, "tcp:443")]),
+                "alice",
+                vec![(3, 3, vec![web])],
+            ),
+            (json!([grant("alice", node, "tcp:443")]), "bob", vec![]),
+            (
+                json!([grant("alice", "100.96.0.0/17", "*")]),
+                "alice",
+                vec![(1, 32_767, all.to_vec())],
+            ),
+            (
+                json!([grant("autogroup:member", "*", "*")]),
+                "bob",
+                vec![(1, 32_767, all.to_vec())],
+            ),
+            // A node that only opens connections itself.
+            (
+                json!([grant(node, "alice", "tcp:22")]),
+                "alice",
+                vec![(3, 3, vec![])],
+            ),
+            (json!([grant(node, "alice", "tcp:22")]), "bob", vec![]),
+            (
+                json!([grant("*", "alice", "udp:7")]),
+                "alice",
+                vec![(1, 32_767, vec![])],
+            ),
+            (
+                json!([grant("autogroup:member", "autogroup:self", "*")]),
+                "alice",
+                vec![],
+            ),
+            (
+                json!([grant("autogroup:member", "alice", "*")]),
+                "alice",
+                vec![],
+            ),
+            (
+                json!([
+                    grant("alice", "100.96.0.4/30", "tcp:443"),
+                    grant("alice", "100.96.0.6", "udp:5-6"),
+                    grant("alice", "100.96.0.6", "tcp:443"),
+                    grant("100.96.0.7", "alice", "*"),
+                    grant("100.96.0.8/31", "*", "*"),
+                ]),
+                "alice",
+                vec![
+                    (4, 5, vec![web]),
+                    (6, 6, vec![web, (17, 5, 6)]),
+                    (7, 7, vec![web]),
+                    (8, 9, vec![]),
+                ],
+            ),
+        ] {
+            let access = parse(grants.clone()).unwrap().access(user);
+            let access: Vec<_> = access
+                .into_iter()
+                .map(|n| (n.first, n.last, n.services))
+                .collect();
+            assert_eq!(access, expected, "{grants} for {user}");
+        }
+    }
+
+    #[test]
+    fn only_addresses_of_nodes_are_accepted_and_every_grant_needs_a_user() {
+        for (src, dst, reason) in [
+            ("alice", "100.64.0.1", "100.96.0.0/17"),
+            ("alice", "100.96.128.1", "100.96.0.0/17"),
+            ("alice", "100.96.0.0", "100.96.0.0/17"),
+            ("alice", "100.96.0.0/16", "100.96.0.0/17"),
+            ("alice", "100.96.0.3/24", "100.96.0.0/17"),
+            ("alice", "100.96.0.0/33", "100.96.0.0/17"),
+            ("alice", "0.0.0.0/0", "100.96.0.0/17"),
+            ("fd7a::1", "alice", "100.96.0.0/17"),
+            ("nobody/24", "alice", "100.96.0.0/17"),
+            ("100.96.0.3", "100.96.0.4", "nodes always reach each other"),
+            ("100.96.0.3", "autogroup:self", "autogroup:member"),
+        ] {
+            let error = parse(json!([grant(src, dst, "*")]))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains(reason) && error.contains("grants[0]"),
+                "{error}"
+            );
+        }
+        // Without an entry node, an address names nothing.
+        let text = json!({"grants":[grant("alice", "100.96.0.3", "*")]}).to_string();
+        assert!(Policy::parse(&text, None).is_err());
     }
 }

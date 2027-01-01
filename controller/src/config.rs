@@ -339,11 +339,11 @@ fn check_entry(config: &Config) -> Result<()> {
     let Some(tailnet) = &config.tailnet else {
         return Ok(());
     };
-    ensure!(
-        tailnet.entry.is_some() == tailnet.entry_user.is_some(),
-        "Set tailnet.entry and tailnet.entry_user together."
-    );
     let Some(network) = config.entry() else {
+        ensure!(
+            tailnet.entry_user.is_none(),
+            "tailnet.entry_user needs tailnet.entry. Set both or remove the user."
+        );
         ensure!(
             tailnet.entry_port.is_none(),
             "tailnet.entry_port needs tailnet.entry. Set both or remove the port."
@@ -351,8 +351,12 @@ fn check_entry(config: &Config) -> Result<()> {
         return Ok(());
     };
     ensure!(
-        tailnet.policy.is_none(),
-        "tailnet.entry does not work with tailnet.policy yet. Remove one of the two."
+        network.user.is_some() || tailnet.policy.is_some(),
+        "tailnet.entry needs tailnet.entry_user or tailnet.policy, which say who may use it."
+    );
+    ensure!(
+        network.user.is_none() || tailnet.policy.is_none(),
+        "tailnet.entry_user does not work with tailnet.policy, because the grants say who may use the entry. Remove one of the two."
     );
     ensure!(
         config
@@ -412,7 +416,7 @@ impl Config {
     /// The network that Tailscale clients enter through one node.
     pub fn entry(&self) -> Option<Network> {
         let tailnet = self.tailnet.as_ref()?;
-        let (entry, user) = tailnet.entry.zip(tailnet.entry_user.clone())?;
+        let entry = tailnet.entry?;
         let ends = self.topology.edges.iter().flat_map(|&(a, b)| [a, b]);
         let mut others: Vec<_> = ends.map(|node| node as usize).collect();
         others.sort_unstable();
@@ -420,7 +424,7 @@ impl Config {
         others.retain(|node| *node != entry);
         Some(Network {
             entry,
-            user,
+            user: tailnet.entry_user.clone(),
             port: tailnet.entry_port.map(NonZeroU16::get),
             base_addr: self.base_addr,
             net_mask: self.net_mask,
@@ -558,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_needs_a_user_a_free_port_and_node_numbers_in_the_lower_half() {
+    fn an_entry_needs_a_user_or_a_policy_a_free_port_and_node_numbers_in_the_lower_half() {
         let load = |top: &str, tailnet: &str, rest: &str| {
             let protocol = if top.contains("protocol") {
                 ""
@@ -579,19 +583,19 @@ mod tests {
                 "",
                 "entry = 2",
                 LINE,
-                "Set tailnet.entry and tailnet.entry_user together",
+                "needs tailnet.entry_user or tailnet.policy",
             ),
             (
                 "",
                 "entry_user = 'alice'",
                 LINE,
-                "Set tailnet.entry and tailnet.entry_user together",
+                "entry_user needs tailnet.entry",
             ),
             (
                 "",
                 &format!("{ENTRY}\npolicy = 'x.json'"),
                 LINE,
-                "does not work with tailnet.policy",
+                "entry_user does not work with tailnet.policy",
             ),
             ("", "entry_port = 9", LINE, "entry_port needs tailnet.entry"),
             ("", with_port, LINE, "clients use the port of the links"),
@@ -637,7 +641,7 @@ mod tests {
             .unwrap()
             .entry()
             .unwrap();
-        assert_eq!((network.entry, &*network.user), (2, "alice"));
+        assert_eq!((network.entry, network.user.as_deref()), (2, Some("alice")));
         assert_eq!((network.others, network.port), (vec![1, 3], None));
         // A TCP port of the same number is no clash, and neither is a port that nobody uses.
         for (top, tailnet, port) in [
@@ -650,6 +654,8 @@ mod tests {
             assert_eq!(config.entry().unwrap().port, port);
         }
         assert!(load("", "", LINE).unwrap().entry().is_none());
+        let config = load("", "entry = 2\npolicy = 'x.json'", LINE).unwrap();
+        assert!(config.entry().unwrap().user.is_none());
     }
 
     #[test]

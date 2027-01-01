@@ -280,8 +280,8 @@ impl ControllerToDataplaneReceiver {
                 _ => self.set_node_address(remote_node_id, remote_addr).await,
             },
 
-            ControllerToDataplane::SetClients { clients } => match &self.tunnel {
-                Some(tunnel) => tunnel.update(Update::Clients(clients)).await,
+            ControllerToDataplane::SetClients { clients, access } => match &self.tunnel {
+                Some(tunnel) => tunnel.update(Update::Clients(clients, access)).await,
                 None => error!("Ignored Tailscale clients, because this node is not the entry"),
             },
 
