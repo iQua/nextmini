@@ -1399,6 +1399,7 @@ mod tests {
         let (events, queue) = mpsc::unbounded_channel();
         let start = Instant::now();
         let _task = AbortOnDropHandle::new(tokio::spawn(receiver.run(queue)));
+        let report = tokio::spawn(async move { (reports.recv().await, start.elapsed()) });
 
         let out_of_reach = |id| ControllerToDataplane::AddNode {
             remote_node_id: id,
@@ -1437,7 +1438,7 @@ mod tests {
                 _ => {}
             }
         }
-        let report = reports.recv().await;
+        let (report, reported) = report.await.unwrap();
         assert!(
             matches!(
                 report,
@@ -1448,6 +1449,7 @@ mod tests {
         assert!(routes.unwrap() < Duration::from_secs(5), "{routes:?}");
         let expected = FIRST_LINK_TIMEOUT..FIRST_LINK_TIMEOUT + Duration::from_secs(5);
         assert!(expected.contains(&flow.unwrap()), "{flow:?}");
+        assert!(expected.contains(&reported), "{reported:?}");
     }
 
     #[cfg(feature = "python-extension")]
