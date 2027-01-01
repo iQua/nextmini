@@ -1,5 +1,7 @@
+import errno
 import hashlib
 import os
+import re
 import select
 import socket
 import struct
@@ -334,3 +336,249 @@ def test_ports_that_are_off_add_no_sockets_or_threads(protocol, size, monkeypatc
             # on QUIC links a dial to the preceding node.
             assert 0 < len(names) <= 5 + dials, names
             assert "quic-flow" not in names
+
+
+RESET = struct.pack("ii", 1, 0)
+
+
+@pytest.fixture(scope="module", params=[("quic", 2), ("quic", 3), ("wireguard", 3)],
+                ids=lambda p: f"{p[0]}-{p[1]}")
+def everywhere(request):
+    """Every node splits the connections of its programs, which know nothing of a proxy."""
+    with Nextmini(*request.param, split="all") as net:
+        yield net
+
+
+def is_split(source, client):
+    """Linux ends a split connection at a second socket of the same node, which sees the server's
+    address and the port of the program."""
+    ip, _ = client.getpeername()
+    port = client.getsockname()[1]
+    return bool(source.run("ss", "-Htn", "src", client.getsockname()[0], "dst", ip, "dport", "=", f":{port}"))
+
+
+def accept_from(listener, client):
+    """Skips a split connection that came too late and has ended, and returns the one that lives."""
+    client.sendall(b"hello")
+    while True:
+        server, peer = listener.accept()
+        server.settimeout(12)
+        try:
+            if read_exact(server, 5) == b"hello":
+                # A reset at the end frees the port for the next connection.
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, RESET)
+                return server, peer
+        except (AssertionError, ConnectionResetError):
+            server.close()
+
+
+@contextmanager
+def connection(net, source=0, target=-1, *, split=True, within=0.9, port=0, source_port=0, seen=None):
+    """A program connects without a proxy. Checks the way, the time and the address that the server sees."""
+    with (
+        net.hosts[target].bind(net.address(target), port=port) as listener,
+        net.hosts[source].bind(port=source_port) as client,
+    ):
+        for sock in (listener, client):
+            sock.settimeout(12)
+        listener.listen()
+        started = time.monotonic()
+        client.connect(listener.getsockname())
+        took = time.monotonic() - started
+        assert took < within, f"connected after {took:.2f} s"
+        server, peer = accept_from(listener, client)
+        with server:
+            assert is_split(net.hosts[source], client) == split
+            assert client.getpeername() == server.getsockname()
+            assert peer == client.getsockname() if seen is None else peer[0] == seen
+            yield client, server
+
+
+@contextmanager
+def dropping(host, *rule):
+    """Drops what matches the rule, like a firewall."""
+    host.run("iptables", "-I", *rule, "-j", "DROP")
+    try:
+        yield
+    finally:
+        host.run("iptables", "-D", *rule, "-j", "DROP")
+
+
+@pytest.mark.parametrize(("source", "target"), [(0, -1), (-1, 0)], ids=["forth", "back"])
+def test_large_data_passes_both_ways_and_each_side_can_end_first(everywhere, source, target):
+    with connection(everywhere, source, target) as ends, ThreadPoolExecutor(2) as pool:
+        data = [os.urandom(8 * 1024 * 1024 + i) for i in range(2)]
+        sends = [pool.submit(end.sendall, block) for end, block in zip(ends, data)]
+        for end, block in zip(reversed(ends), data):
+            assert hashlib.sha256(read_exact(end, len(block))).digest() == hashlib.sha256(block).digest()
+        for send in sends:
+            send.result()
+    for first in (0, 1):
+        with connection(everywhere, source, target) as ends:
+            a, b = ends[first], ends[1 - first]
+            a.sendall(b"question")
+            a.shutdown(socket.SHUT_WR)
+            assert read_exact(b, 8) == b"question" and b.recv(1) == b""
+            b.sendall(b"x" * 300_000)
+            b.shutdown(socket.SHUT_WR)
+            assert len(read_exact(a, 300_000)) == 300_000 and a.recv(1) == b""
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_reset_reaches_the_other_program_and_no_other_connection(everywhere, reverse):
+    with connection(everywhere) as (a, b), connection(everywhere) as other:
+        if reverse:
+            a, b = b, a
+        exchange(a, b)
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, RESET)
+        a.close()
+        with pytest.raises(ConnectionResetError):
+            b.recv(1)
+        exchange(*other)
+
+
+def test_the_same_two_ports_can_connect_again_at_once(everywhere):
+    # An entry that outlives its connection would catch or refuse the next one.
+    client_port, server_port = (everywhere.hosts[i].port() for i in (0, -1))
+    for _ in range(20):
+        with connection(everywhere, port=server_port, source_port=client_port) as (client, server):
+            exchange(client, server)
+            for end in (server, client):
+                end.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, RESET)
+            # The program hears of the reset before it uses its port again.
+            server.close()
+            with pytest.raises(ConnectionResetError):
+                client.recv(1)
+
+
+def test_a_refusal_comes_from_the_server_and_is_not_remembered(everywhere):
+    with everywhere.hosts[-1].bind(everywhere.address(-1)) as closed:
+        port = closed.getsockname()[1]
+        for _ in range(2):
+            with everywhere.hosts[0].bind() as client, pytest.raises(ConnectionRefusedError):
+                client.settimeout(0.9)
+                client.connect(closed.getsockname())
+    with connection(everywhere, port=port) as ends:
+        exchange(*ends)
+
+
+def test_a_server_that_does_not_answer_is_left_to_the_tunnel_for_a_minute(everywhere):
+    last = everywhere.hosts[-1]
+    port = last.port()
+    with dropping(last, "INPUT", "-p", "tcp", "--dport", str(port)), everywhere.hosts[0].bind() as client:
+        client.settimeout(3)
+        with pytest.raises(TimeoutError):
+            client.connect((everywhere.address(-1), port))
+    with connection(everywhere, port=port, split=False) as ends:
+        exchange(*ends)
+    # That says nothing about another server on the same node.
+    with connection(everywhere) as ends:
+        exchange(*ends)
+
+
+def test_without_a_split_path_the_tunnel_carries_the_connection(everywhere):
+    port = everywhere.hosts[-1].port()
+    # New streams get no answer, and the links go on.
+    with dropping(everywhere.hosts[-1], "INPUT", "-p", "udp", "--dport", str(everywhere.max_port)):
+        with connection(everywhere, port=port, split=False, within=2.5) as ends:
+            exchange(*ends)
+        with connection(everywhere, port=port, split=False, within=0.5) as ends:
+            exchange(*ends)
+
+
+@pytest.mark.parametrize("late", ["the server answers the last node too late", "the last node's answer is lost"])
+def test_after_a_late_answer_the_same_connection_works_in_the_tunnel(everywhere, late):
+    last = everywhere.hosts[-1]
+    port = last.port()
+    # The links between the nodes for split streams are open now.
+    with connection(everywhere, port=port) as ends:
+        exchange(*ends)
+    port = last.port()
+    with last.bind(everywhere.address(-1), port=port) as listener, everywhere.hosts[0].bind() as client:
+        listener.listen()
+        listener.settimeout(5)
+        client.settimeout(5)
+        rule = ("OUTPUT", "-p", "udp", "--sport", str(everywhere.max_port))
+        if "server" in late:
+            # Only the first SYN gets lost, the one of the last node. Its next one would follow after 1 s.
+            rule = ("INPUT", "-i", "nm0", "-p", "tcp", "--syn", "--dport", str(port),
+                    "-m", "limit", "--limit", "1/hour", "--limit-burst", "1")
+        with dropping(last, *rule):
+            started = time.monotonic()
+            client.connect((everywhere.address(-1), port))
+            took = time.monotonic() - started
+            assert 0.9 < took < 2.5, f"connected after {took:.2f} s"
+            assert not is_split(everywhere.hosts[0], client)
+            server, peer = accept_from(listener, client)
+            with server:
+                assert peer == client.getsockname()
+                exchange(client, server)
+
+
+def test_a_firewall_that_drops_new_connections_does_not_stop_a_program(everywhere):
+    port = everywhere.hosts[-1].port()
+    with dropping(everywhere.hosts[0], "INPUT", "-i", "nm0", "-p", "tcp", "--syn"):
+        with connection(everywhere, port=port, split=False, within=4) as ends:
+            exchange(*ends)
+        with connection(everywhere, port=port, split=False, within=0.5) as ends:
+            exchange(*ends)
+
+
+def test_ping_and_udp_keep_using_the_tunnel(everywhere):
+    target = everywhere.address(-1)
+    assert everywhere.hosts[0].ping(target)
+    with (
+        everywhere.hosts[-1].bind(target, socket.SOCK_DGRAM) as server,
+        everywhere.hosts[0].bind(kind=socket.SOCK_DGRAM) as client,
+    ):
+        for sock in (server, client):
+            sock.settimeout(5)
+        client.sendto(b"x" * 1200, server.getsockname())
+        data, peer = server.recvfrom(2000)
+        server.sendto(data, peer)
+        assert client.recv(2000) == data and peer[0] == everywhere.address(0)
+
+
+def test_the_listener_serves_nobody_else(everywhere):
+    (line,) = [l for l in everywhere.hosts[0].run("ss", "-Hlnt").splitlines() if everywhere.address(0) in l]
+    port = int(re.search(rf"{re.escape(everywhere.address(0))}:(\d+)", line)[1])
+    for host in everywhere.hosts:
+        with host.bind() as stranger:
+            stranger.settimeout(5)
+            try:
+                stranger.connect((everywhere.address(0), port))
+                assert stranger.recv(1) == b""
+            except OSError as error:
+                assert error.errno in (errno.ECONNRESET, errno.ECONNREFUSED)
+    with connection(everywhere) as ends:
+        exchange(*ends)
+
+
+@pytest.mark.parametrize("node", [1, 2], ids=["relay", "last"])
+def test_a_node_that_dies_resets_the_programs_that_are_left(node):
+    with Nextmini("quic", 3, split="all") as net, connection(net) as (client, server):
+        exchange(client, server)
+        net.nodes[node].stop(kill=True)
+        for end in (client, server) if node == 1 else (client,):
+            end.settimeout(35)
+            with pytest.raises(ConnectionResetError):
+                end.recv(1)
+
+
+def test_a_last_node_without_the_setting_shows_its_own_address():
+    with Nextmini("quic", 2, split={1: "all"}) as net:
+        with connection(net, seen=net.address(1)) as ends:
+            exchange(*ends)
+        # The programs on node 2 use the tunnel, and their peer on node 1 answers there.
+        with connection(net, 1, 0, split=False) as ends:
+            exchange(*ends)
+
+
+def test_the_controller_warns_and_the_node_refuses_what_cannot_work():
+    with Nextmini("wireguard", 2, split="all") as net:
+        log = net.controller.log.read_text()
+        assert log.count("Relays can read the TCP connections") == 1
+        assert "Rates, queues and weights" not in log
+    with pytest.raises(RuntimeError, match="Set num_tun_queues = 1 here"):
+        with Nextmini("quic", 2, split="all", extra_node_config="num_tun_queues = 2\n"):
+            pass

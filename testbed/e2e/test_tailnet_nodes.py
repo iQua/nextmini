@@ -14,7 +14,7 @@ from testbed import tailscale
 from testbed.control import Nextmini
 from testbed.lab import Lab, until
 
-from testbed.e2e.test_split_tcp import connect, exchange
+from testbed.e2e.test_split_tcp import connect, exchange, is_split
 from testbed.e2e.test_tailnet import host, move_key_deadline, start_resolver
 
 ENTRY, RELAY, FAR = 1, 2, 3
@@ -46,6 +46,8 @@ class WithEntry(Nextmini):
         if links == "max":
             mode, nodes = 'operating_mode = "max"', [RELAY, FAR]
         nodes = "\n".join(f"[[nodes]]\nnode_id = {i}\n{mode}" for i in nodes)
+        if links not in ("tcp", "max"):
+            nodes += f'\n[[nodes]]\nnode_id = {RELAY}\nsplit_tcp = "all"'
         self.network_settings = f"""base_addr = "100.96.0.0"
 {LINKS[links]}
 [topology]
@@ -309,6 +311,23 @@ def test_the_split_tcp_proxy_reaches_nodes_beside_the_clients(network, client):
     with far.bind("127.0.0.1") as sender:
         assert connect(network, sender, (client_ip(client), 9)) == 2
     assert client.host.ping(node_ip(FAR))
+
+
+def test_a_node_that_splits_every_connection_reaches_a_client_through_the_tunnel_at_once(network, client):
+    if network.links in ("tcp", "max"):
+        pytest.skip("split TCP needs QUIC or WireGuard links")
+    relay = network.hosts[RELAY]
+    for target, address, split in (
+        (client.host, client_ip(client), False),
+        (network.hosts[ENTRY], node_ip(ENTRY), True),
+    ):
+        with target.bind() as server, relay.bind() as sender:
+            server.listen()
+            sender.settimeout(0.5)
+            sender.connect((address, server.getsockname()[1]))
+            with server.accept()[0] as accepted:
+                exchange(sender, accepted)
+                assert is_split(relay, sender) == split
 
 
 @contextmanager

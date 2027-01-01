@@ -12,7 +12,7 @@ import pytest
 
 from testbed.adapters import TRANSFER_PORT
 from testbed.e2e.test_nextmini import transfer
-from testbed.e2e.test_split_tcp import exchange, pair
+from testbed.e2e.test_split_tcp import connection, exchange, pair
 from testbed.lab import Host, Lab, run, until
 from testbed.postgres import Postgres
 
@@ -61,7 +61,7 @@ class Namespaces:
             self.ready()
 
     def tun(self, mode, count=3):
-        protocol = {"max": "tcp", "split": "quic", "split-wireguard": "wireguard"}.get(mode, mode)
+        protocol = {"max": "tcp", "split": "quic", "split-all": "quic", "split-wireguard": "wireguard"}.get(mode, mode)
         topology = 'n_nodes = 3\nedges = [[1, 2], [2, 3]]'
         if count != 3:
             topology = f'type = "ring"\nring_config = {{ n_nodes = {count} }}'
@@ -76,7 +76,9 @@ protocol = "shortest_path"
             for node in (1, 2, 3):
                 controller += f'[[nodes]]\nnode_id = {node}\noperating_mode = "max"\n'
         if mode.startswith("split"):
-            controller += '[[nodes]]\nnode_id = 1\nsplit_tcp = "proxy"\n'
+            value = "all" if mode == "split-all" else "proxy"
+            for node in (1, 3) if mode == "split-all" else (1,):
+                controller += f'[[nodes]]\nnode_id = {node}\nsplit_tcp = "{value}"\n'
         self.start(controller, f'''n_nodes = {count}
 controller_addr = "127.0.0.1:{self.port}"
 private_network_name = "ns"
@@ -118,7 +120,7 @@ def net():
         yield Namespaces(lab)
 
 
-@pytest.mark.parametrize("mode", ["tcp", "quic", "max", "split", "split-wireguard", "wireguard"])
+@pytest.mark.parametrize("mode", ["tcp", "quic", "max", "split", "split-all", "split-wireguard", "wireguard"])
 def test_two_hops_across_controller_restart(net, mode):
     net.tun(mode)
     for restart in (False, True):
@@ -127,7 +129,10 @@ def test_two_hops_across_controller_restart(net, mode):
             net.start_controller()
             net.ready()
         until(lambda: net.hosts[0].ping(net.address(-1)), "ping over node 2")
-        if mode.startswith("split"):
+        if mode == "split-all":
+            with connection(net) as endpoints:
+                exchange(*endpoints)
+        elif mode.startswith("split"):
             with pair(net) as endpoints:
                 exchange(*endpoints)
         else:
