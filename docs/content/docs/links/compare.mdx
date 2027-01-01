@@ -1,0 +1,69 @@
+---
+title: "Compare the links"
+description: "TCP, QUIC and WireGuard side by side, and how to choose in one minute."
+---
+
+You build a network for an experiment. Its nodes stand on your laptop today and in three cities tomorrow. Which kind of link should they use, and can you change your mind later?
+
+The second answer is easy: yes. The kind is one line at the top of the controller's file, it holds for all links, and nothing else in your description has to change.
+
+```toml
+protocol = "quic"  # tcp (default), quic or wireguard
+```
+
+So begin with TCP, and change when you have a reason. These are the reasons.
+
+## Three questions
+
+**1. May somebody read along?** On your laptop, nobody can. In a network with strangers, take QUIC or WireGuard. If even your own relays must not read the packets, only WireGuard is left.
+
+**2. What should happen when the network below loses a packet?** TCP and QUIC send it again, and the packets behind it wait. WireGuard goes on without it. We let node 2 lose one packet in a hundred and sent pings and UDP packets over it:
+
+| Links | UDP packets lost | Slowest of 200 pings |
+| --- | ---: | ---: |
+| TCP | none | 21 to 223 ms |
+| QUIC | none | 22 to 63 ms |
+| WireGuard | about 1% | 1 ms |
+
+Nothing is missing with TCP and QUIC, but now and then a packet is late. With WireGuard, nothing is late, but some of it is missing. If you study what loss does to a program, you want the last row. The next three pages show each run.
+
+**3. Which features do you need?** Not every one works on every link.
+
+| | TCP | QUIC | WireGuard |
+| --- | :---: | :---: | :---: |
+| [Routes](/docs/network/routes), [rates](/docs/network/link-rates) and [queues](/docs/network/queues) | yes | yes | yes |
+| [Multicast groups](/docs/traffic/multicast-groups) | yes | yes | no |
+| [Lossless transfers](/docs/traffic/lossless-transfers) | yes | yes | over QUIC beside the links |
+| [Several trees](/docs/how-it-works/trees) for a transfer | yes | yes | over QUIC beside the links |
+| [Max mode](/docs/links/max-mode) | yes | no | no |
+| [Split TCP](/docs/links/split-tcp) | no | yes | over QUIC beside the links |
+| Waiting instead of dropping, [backpressure](/docs/how-it-works/queues#let-the-waiting-travel-back) | yes | yes | no |
+| A relay counts each flow | yes | yes | no |
+| Largest network | no fixed limit | no fixed limit | 512 nodes |
+| Largest packet, unless you change it | 1,400 bytes | 1,400 bytes | 1,280 bytes |
+
+## Where each one runs
+
+All three run in Docker, in [Linux namespaces](/docs/run/namespace-mode) and between [several machines](/docs/run/several-machines). What the network below must let through is different:
+
+| | Must be open between neighbors |
+| --- | --- |
+| TCP | the TCP port of the node, 8080 by default |
+| QUIC | the same number for UDP |
+| WireGuard | the same number for UDP, and packets that are up to 88 bytes larger than yours |
+
+For the speed, don't choose by the name. It depends on the machine and on what you send. [How fast is it?](/docs/performance) has the measurements.
+
+## In one sentence each
+
+- **TCP** for everything on one machine or in a network that you trust.
+- **QUIC** between machines on the Internet, when the relays are yours.
+- **WireGuard** when relays must not read, or when loss below should stay visible.
+
+You may miss plain UDP links. Nextmini had them once. WireGuard links [without encryption](/docs/links/wireguard#look-inside-for-an-experiment) have taken their place.
+
+## What to remember
+
+- One line chooses the kind of link for the whole network.
+- TCP and QUIC hide the loss below and deliver late. WireGuard delivers on time or not at all.
+- Encryption with QUIC ends at each relay. With WireGuard, it goes through.

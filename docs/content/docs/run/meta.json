@@ -1,11 +1,17 @@
 {
   "pages": [
+    "where-to-run",
     "many-containers",
     "namespace-mode",
+    "own-program",
     "namespace-ring",
+    "stop-and-clean-up",
     "namespace-flows",
     "namespace-lossless",
     "several-machines",
-    "measure-a-link"
+    "invites",
+    "results",
+    "measure-a-link",
+    "when-it-fails"
   ]
 }

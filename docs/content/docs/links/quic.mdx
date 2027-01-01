@@ -1,0 +1,153 @@
+---
+title: "QUIC links"
+description: "Encrypted on every link, and repaired like TCP. The relays can still read."
+---
+
+Tomorrow your nodes stand in three cities, and the Internet is between them. TCP links would show every packet to everybody on the way. What does it take to lock them?
+
+One line: `protocol = "quic"`. QUIC is the protocol below most of today's web pages. It runs over UDP, encrypts everything and repairs what is lost.
+
+## Start the five nodes
+
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 5 minutes.
+
+```bash
+cd ~/nextmini/examples
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+cat > controller-config.toml <<'TOML'
+protocol = "quic"
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+TOML
+docker compose up --build --wait --wait-timeout 90
+```
+
+## Listen again
+
+This is the experiment of the [last page](/docs/links/tcp#listen-at-the-cable). A script listens at the cable of node 2, while node 1 sends a line of text to node 4.
+
+```bash
+docker build -t network-tools - <<'DOCKER'
+FROM alpine
+RUN apk add --no-cache iproute2-tc tcpdump
+DOCKER
+cat > at-node2.sh <<'SH'
+docker run --rm --network "container:$(docker compose ps -q node2)" \
+  --cap-add NET_ADMIN --cap-add NET_RAW network-tools "$@"
+SH
+cat > listen.sh <<'SH'
+bash at-node2.sh timeout 8 tcpdump -i eth0 -n -A > seen.txt 2> /dev/null &
+sleep 3
+docker compose exec -T node1 sh -c 'echo "the secret word is banana" | nc -u -w 1 10.0.0.4 9000'
+wait
+echo "$(grep -a -c ' > ' seen.txt) packets seen"
+grep -a -o -m 1 "the secret word is [a-z]*" seen.txt || echo "no secret word"
+SH
+bash listen.sh
+```
+
+```text
+25 packets seen
+no secret word
+```
+
+The packets are there, but the text isn't. A listener sees only that node 1 and node 2 exchange something, how much and when.
+
+## Who still reads: the relay
+
+Is the text safe from node 2 as well? No. Each link has its own lock. Node 2 opens the one from node 1, looks up the path and locks the packet again for node 4. In between, it has the packet in its hands.
+
+You can see this in the database. Send something with TCP:
+
+```bash
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -t 2 | grep receiver
+```
+
+Wait ten seconds, so that the nodes have reported. Then ask which flows node 2 has passed on:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT DISTINCT encode(flow_id, 'hex') AS flow FROM metrics WHERE local_node_id = 2 AND remote_node_id = 4;"
+```
+
+```text
+               flow
+----------------------------------
+ 0a0000010a000004c220145100000000
+ 0a0000010a000004c22e145100000000
+ 0a0000010a000004f657232800000000
+(3 rows)
+```
+
+These lines come from node 2. The first eight digits are the source, `0a000001` or 10.0.0.1. Then come the destination and the two ports. `1451` is 5201, the port of `iperf3`. The last line is the secret text, which went to port 9000. The relay knows exactly who talks to whom.
+
+If all nodes are yours, this is fine, and even useful: a relay that sees the flows can count them. If it isn't, use [WireGuard links](/docs/links/wireguard).
+
+## Lose one packet in a hundred
+
+```bash
+bash at-node2.sh tc qdisc add dev eth0 root netem loss 1% limit 100000
+docker compose exec node1 ping -c 200 -i 0.02 10.0.0.4 | tail -2
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -u -b 10M -l 1200 -t 10 | grep receiver
+```
+
+```text
+200 packets transmitted, 200 received, 0% packet loss, time 4177ms
+rtt min/avg/max/mdev = 0.102/2.075/63.292/8.424 ms, pipe 4
+[  4]   0.00-10.00  sec  11.9 MBytes  10.0 Mbits/sec  0.054 ms  0/10418 (0%)  receiver
+```
+
+Nothing is missing here either, and the slowest ping took 63 milliseconds. A QUIC link repairs a loss as a [TCP link](/docs/links/tcp#lose-one-packet-in-a-hundred) does, and the packets behind it wait in the same way.
+
+## Who is at the other end?
+
+An encrypted connection to the wrong machine is worth nothing. So each node of a QUIC network has a certificate, and you never see it. This happens at the start:
+
+1. The node makes a key. The secret part never leaves its memory.
+2. It registers with the controller, and the controller signs the public part: "this is node 2".
+3. When node 1 connects, it checks the signature and the number.
+
+The controller keeps its own key in `signer.pem` beside its file. Keep this file private, and keep it across restarts.
+
+All of this is only as good as the way to the controller. By default, the nodes speak to it without encryption, and it accepts everybody who asks for a free number. **Between machines that others can reach, let only [invited nodes](/docs/reference/controller#node-invites) join.** An invite proves that a node belongs to you, and it encrypts the way to the controller.
+
+## Congestion control
+
+How fast may a link send when nobody tells it the rate of the network below? QUIC finds out by itself, with CUBIC, like most TCP connections. On long paths with some loss, BBR can be better. You choose it at a node, for the connections that this node accepts:
+
+```toml
+quic_congestion_control = "bbr"
+```
+
+The side that dials always uses CUBIC. [How a QUIC link sends](/docs/reference/transport#dataplane-settings) describes this and the buffers.
+
+## When a link doesn't come up
+
+QUIC needs **UDP** on the port of the node, 8080 by default. Firewalls often open only TCP. A node tries up to ten times and writes the address and the error into its log, so look there first with `docker compose logs node1`.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+docker image rm network-tools
+cd ..
+rm -r my-network
+```
+
+## What to remember
+
+- `protocol = "quic"` encrypts every link. A listener sees sizes and times, and no content.
+- Relays open each packet. They can read it and count its flow.
+- The controller says who is who. Protect the way to it with invites.

@@ -1,0 +1,153 @@
+---
+title: "Error correction over several trees"
+description: "1 GB for two receivers over two trees. Then you stop a relay in the middle, and the file still arrives."
+---
+
+Your transfer has been running for an hour, and a relay in the middle fails. With one tree, you begin again. What if there is a second tree, and the pieces are made so that any of them will do?
+
+[Several trees and coded blocks](/docs/how-it-works/trees) explains the idea. Here you try it with a large file, and then you break it.
+
+Node 1 sends a tensor of 1 GB to nodes 4 and 5. Tree 0 branches at node 2, tree 1 at node 3. The two trees aren't equal. The link from node 1 to node 2 carries 12.5 MB per second, and the one to node 3 carries 37.5.
+
+<Figure
+  name="trees-two"
+  width={677}
+  height={310}
+  alt="Tree 0 leads from node 1 to node 2 and on to nodes 4 and 5. Tree 1 leads from node 1 to node 3 and on to nodes 4 and 5."
+>
+  The two trees have no link in common. If node 2 or node 3 fails, the other tree still reaches both receivers.
+</Figure>
+
+**Together, both trees carry 50 MB per second. 1,074 MB should take 21.5 seconds.** With the faster tree alone, it would be 28.6.
+
+## What you need
+
+The [steps before you start](/docs/install#before-you-start) and [`uv`](https://docs.astral.sh/uv/getting-started/installation/). The tensor and its two copies take 3 GB. Compiling the Python module took 2 to 4 minutes on our machine. The whole page takes 10 minutes.
+
+## Run it
+
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/multicast-docker
+   docker compose build
+   ```
+
+2. Start everything and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   The five node containers first compile the Python module. Then the source writes a random tensor, creates the group `demo-multicast` and waits for the receivers. Wait until the log shows `Wrote payload to /artifacts/receiver-4.bin`. Wait until it also shows `Wrote payload to /artifacts/receiver-5.bin`.
+
+3. In terminal 2, check that both files arrived.
+
+   ```bash
+   cd ~/nextmini/examples/multicast-docker
+   ls -lh artifacts
+   test -s artifacts/receiver-4.bin && test -s artifacts/receiver-5.bin && echo "Both files are there."
+   ```
+
+4. Compare their checksums.
+
+   ```bash
+   uv run scripts/verify_received_files.py
+   ```
+
+5. Look at the group and at the size of the tensor.
+
+   ```bash
+   cat artifacts/group-info.json; echo
+   cat artifacts/tensor-metadata.json; echo
+   ```
+
+## Check the result
+
+The script finds two files with one checksum:
+
+```text
+Total files: 2
+Unique checksums: 1
+
+VERIFICATION PASSED: All receivers got identical data
+```
+
+The tensor has 1073743450 bytes. The tensor comes from a fixed random seed, so repeating the run with the same image gives the same checksum. Another PyTorch version or processor may give another one.
+
+How long did it take? The source knows:
+
+```bash
+docker compose logs --no-log-prefix source | grep "Transfer completed"
+```
+
+```text
+[22:50:07] Transfer completed in 22.120 seconds. Throughput: 46.29 MiB/s (388.34 Mbps)
+```
+
+We expected 21.5 seconds.
+
+## Stop a relay in the middle
+
+Do it again, and this time stop node 2 while the file is on its way.
+
+1. In terminal 1, press `Ctrl+C`. Remove the containers and the results, but keep the compiled module, and start again:
+
+   ```bash
+   docker compose rm --stop --force --volumes
+   rm -f artifacts/*.pt artifacts/*.bin artifacts/*.json
+   docker compose up
+   ```
+
+2. In terminal 2, wait for the start of the transfer, count to five and stop node 2:
+
+   ```bash
+   until docker compose logs source | grep -q "Started lossless send"; do sleep 1; done
+   sleep 5
+   docker compose kill router_2
+   ```
+
+3. Calculate while you wait. **In 5 seconds, both trees have carried 250 MB. The other 824 MB have only the tree over node 3, and at 37.5 MB per second they need 22 seconds.** Together, that makes 27.
+
+4. When the log shows both `Wrote payload` lines, ask again and compare the files:
+
+   ```bash
+   docker compose logs --no-log-prefix source | grep -E "Transfer completed|Lossless transfer tree"
+   uv run scripts/verify_received_files.py
+   ```
+
+```text
+… Lossless transfer tree node_id=1 … tree=0 records=286094 extra_symbols=0 …
+… Lossless transfer tree node_id=1 … tree=1 records=3756365 extra_symbols=123 …
+[22:57:29] Transfer completed in 27.487 seconds. Throughput: 37.25 MiB/s (312.51 Mbps)
+```
+
+`records` is the number of pieces that each tree carried. A piece has 266 bytes here, because the example cuts each block of 8,500 bytes into 32. `extra_symbols` counts the extra pieces: 123 of them were enough to replace everything that was lost in node 2. And the files are still equal.
+
+We also stopped node 3, the faster one:
+
+| Case | Expected | Measured |
+| --- | ---: | ---: |
+| Both trees | 21.5 s | 22.1 s |
+| Node 2 stopped after 5 s | 27 s | 27.5 s |
+| Node 3 stopped after 7 s | 65 s | 66.3 s |
+
+If both relays fail, no tree is left, and the source reports the receivers that didn't get everything.
+
+## Repeat it or change it
+
+Clean up first. To send a file of your own or to use other nodes, change the `command` lines in `docker-compose.yml`. The two trees are in `controller-config.toml`. For the messages behind this example, see the [multicast groups](/docs/traffic/multicast-groups#the-messages-in-detail) and the [integration guide](/docs/extend/test-multicast).
+
+## Clean up
+
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network, the database and the compiled module. Then remove the 3 GB of results.
+
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   rm -f artifacts/*.pt artifacts/*.bin artifacts/*.json
+   git status --short .
+   ```
+
+   `ps` prints only the header line, and `git status` prints nothing.

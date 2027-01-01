@@ -1,0 +1,132 @@
+---
+title: "Max mode"
+description: "A TCP connection for each flow, joined in the kernel of the relay. Fast, and blind to everything you set."
+---
+
+A relay reads each packet, looks up its path and puts it into a queue. For a flow of one gigabyte, it does this more than 700,000 times, and the answer is always the same. Can't it just let the flow through?
+
+It can, in **max mode**. The first node opens a TCP connection for each flow. The relay accepts it, reads once where it goes, opens a second connection to the next node and joins the two. From then on, the kernel of Linux moves the bytes, and the program of the relay doesn't touch them.
+
+<Figure
+  name="max-mode"
+  width={772}
+  height={366}
+  alt="In normal mode, node 2 reads, routes and queues every packet of one shared link. In max mode, each flow has a connection of its own, and node 2 joins the two halves in the kernel."
+>
+  Compare what node 2 has to do. In max mode, the flows pass through it like two pipes that somebody joined.
+</Figure>
+
+Here node 1 runs in max mode and sends 1 GB over node 2 to node 3. Nodes 2 and 3 run in normal mode. Only the node where a flow begins needs the setting:
+
+```toml
+[[nodes]]
+node_id = 1
+operating_mode = "max"
+```
+
+## What you need
+
+The [steps before you start](/docs/install#before-you-start) and nothing else. The images are the same as in the [first example](/docs/first-run). When they are built, the example takes 2 minutes.
+
+## Run it
+
+1. In terminal 1, build the images.
+
+   ```bash
+   cd ~/nextmini/examples/simple-max
+   docker compose build
+   ```
+
+2. Start the network and leave it running.
+
+   ```bash
+   docker compose up
+   ```
+
+   Wait until the log shows `Broadcasting topology-ready signal`. The controller then starts the flow.
+
+3. In terminal 2, look at the settings: node 1 has `operating_mode = "max"`, the route is `[1,2,3]` and the flow has 1,000,000,000 bytes.
+
+   ```bash
+   cd ~/nextmini/examples/simple-max
+   grep -nE "operating_mode|route =|flow_len" controller-config.toml
+   ```
+
+4. Check that all three nodes registered. The count is `3`.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT COUNT(*) AS nodes_registered FROM nodes;"
+   ```
+
+5. Ping node 3 from node 1.
+
+   ```bash
+   docker compose exec node1 ping -c 3 10.0.0.3
+   ```
+
+6. Look at the flow.
+
+   ```bash
+   docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT id, flow_len_bytes, is_finished, finish_time - start_time AS milliseconds FROM flows;"
+   ```
+
+## Check the result
+
+The ping has 0% packet loss, and the flow is finished (`t`):
+
+```text
+ id | flow_len_bytes | is_finished | milliseconds
+----+----------------+-------------+--------------
+  1 |     1000000000 | t           |         1860
+(1 row)
+```
+
+If it still says `f`, repeat step 6 after a few seconds. The time depends on your machine.
+
+How do you know that node 2 didn't handle the packets? The nodes report every five seconds what they have sent. Wait ten seconds, then ask what each node counted:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT local_node_id AS from_node, remote_node_id AS to_node, encode(flow_id, 'hex') AS flow, sum(bytes) AS bytes FROM metrics GROUP BY 1, 2, 3 ORDER BY 1, 2;"
+```
+
+```text
+ from_node | to_node |               flow               |   bytes
+-----------+---------+----------------------------------+------------
+         1 |       2 | c0a80001c0a80003b1e022b800000000 | 1038575844
+         2 |       1 | c0a80003c0a8000122b8b1e000000000 |   19288784
+         3 |       2 | c0a80003c0a8000122b8b1e000000000 |   19288784
+(3 rows)
+```
+
+Node 1 gave the gigabyte to node 2. But there is no line for the way from node 2 to node 3, because node 2 never saw a packet. The answers in the other direction, about 19 MB, begin at node 3. It runs in normal mode, so they travel over the shared links, and node 2 counts them. Your list also has small lines for the ping.
+
+## Repeat it or change it
+
+Clean up first, because the controller doesn't repeat a finished flow. To compare with normal mode, put `#` before the active `operating_mode` line in `controller-config.toml`, then begin again with step 2. `git checkout -- controller-config.toml` restores the file.
+
+We ran both. In max mode, the gigabyte took 1.1 to 1.2 seconds, in normal mode 1.4 to 1.7. And in normal mode, node 2 has a line for the way to node 3.
+
+## What you give up
+
+A relay that doesn't look at packets can't do anything with them. In max mode, these don't work for the flow:
+
+- **Rates and queues.** [Link rates](/docs/network/link-rates), schedulers and weights have no effect. If you measure a slow link, stay in normal mode.
+- **Counting at the relay**, as you saw.
+- **Other links than TCP.** The controller refuses max mode with QUIC or WireGuard.
+- **Safety on a shared network.** Nodes accept these connections on port 8081 and ask nobody who they are.
+
+A relay also keeps two connections open for each flow, and closes them when the flow has been silent for a while. With thousands of flows, raise its limit of open files. [How max mode works](/docs/extend/node#max-mode) has the times and all limits.
+
+So max mode answers one question: how fast can the path be, if nothing stands in the way? The [next page](/docs/links/splice) measures it over three nodes.
+
+## Clean up
+
+1. Press `Ctrl+C` in terminal 1.
+2. In terminal 2, remove the containers, the network and the database:
+
+   ```bash
+   docker compose down --volumes
+   docker compose ps --all
+   ```
+
+   The last command prints only the header line.

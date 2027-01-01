@@ -374,6 +374,7 @@ async fn send_initial_state(
         .iter()
         .find(|node| node.node_id == node_id)
         .cloned();
+    let tailnet = config.tailnet.as_ref();
     let response = build_startup_response(StartupResponseParams {
         node_id,
         net_mask: config.net_mask,
@@ -387,7 +388,11 @@ async fn send_initial_state(
         quic,
         transfer_port: config.transfer_port,
         wireguard_encryption: config.wireguard_encryption.unwrap_or(true),
-        entry: config.tailnet.as_ref().and_then(|tailnet| tailnet.entry),
+        entry: tailnet.and_then(|tailnet| tailnet.entry),
+        entry_port: tailnet
+            .filter(|tailnet| tailnet.entry == Some(node_id))
+            .and_then(|tailnet| tailnet.entry_port)
+            .map(Into::into),
     });
     // Registration precedes these writes. Concurrent updates stay queued until
     // the node has received StartUp and its initial state, in that order.

@@ -1,0 +1,126 @@
+---
+title: "Your own programs"
+description: "Every program can send over Nextmini, without a change. How to bring it to a node, and which address to give it."
+---
+
+You have a program: a web server, a database, a video player, something that you wrote. You want to see how it behaves in a network with a slow link and a long way. Do you have to rewrite it for Nextmini?
+
+No. A node gives its machine a network interface called `utun`. To a program, this looks like any other network card. If the program sends to an address that begins with `10.`, the operating system hands the packets to the node. [The way of a packet](/docs/how-it-works/packet) shows what happens then.
+
+So there are only two questions. How does the program get to the node, and which address does it use?
+
+## Three places for a program
+
+<Figure
+  name="program-places"
+  width={794}
+  height={260}
+  alt="A program can run in the container of the node, in a container of its own that shares the network of the node, or outside of the network, where it reaches the first node as a proxy."
+>
+  In the first two places, the program uses `utun` like any network card. Outside, there is no `utun`, so it speaks to a node as to a proxy.
+</Figure>
+
+1. **In the container of the node.** `ping`, `iperf3`, `wget` and `nc` are there already. You used them this way in the chapters before.
+2. **In a container of its own that borrows the node's network.** This is the way for everything else. You take any image and don't have to change the one of the node.
+3. **Outside of the network**, over a [proxy](/docs/traffic/curl). This is for clients and servers that shouldn't be nodes.
+
+The rest of this page shows the second way.
+
+## Start the five nodes
+
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 5 minutes. The link from node 1 to node 2 gets a rate of 10 MB per second in both directions, so that you have something to calculate:
+
+```bash
+cd ~/nextmini/examples
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+cat > controller-config.toml <<'TOML'
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+
+[[link_rates]]
+src_node_id = 1
+dst_node_id = 2
+rate = 10_000_000
+bucket_size = 100_000
+
+[[link_rates]]
+src_node_id = 2
+dst_node_id = 1
+rate = 10_000_000
+bucket_size = 100_000
+TOML
+docker compose up --build --wait --wait-timeout 90
+```
+
+## A web server on node 4
+
+The web server comes with Python, and the image of the node has no Python. So start the official Python image in the network of node 4:
+
+```bash
+docker run --rm -d --name my-server --network "container:$(docker compose ps -q node4)" python:3.13-alpine \
+  sh -c "mkdir /files && truncate -s 50M /files/file && python3 -m http.server 8000 --directory /files"
+```
+
+The important part is `--network container:…`. The new container gets no network of its own. It sees the interfaces of node 4, `utun` among them, and its programs have the address `10.0.0.4`. The files stay separate.
+
+Is it so? Ask it for its addresses:
+
+```bash
+docker exec my-server ip -4 address show utun
+```
+
+```text
+3: utun: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1400 qdisc mq state UNKNOWN qlen 500
+    inet 10.0.0.4/16 scope global utun
+       valid_lft forever preferred_lft forever
+```
+
+## A client on node 1
+
+Now download the file on node 1, with `curl` from its own image:
+
+```bash
+docker run --rm --network "container:$(docker compose ps -q node1)" curlimages/curl \
+  -s -o /dev/null -w "%{size_download} bytes in %{time_total} s\n" http://10.0.0.4:8000/file
+```
+
+**The file has 52.4 MB, and the headers of the packets make it about 54.5. At 10 MB per second, that takes 5.5 seconds.**
+
+```text
+52428800 bytes in 5.439009 s
+```
+
+The server and the client know nothing about Nextmini, and still they got exactly the link that you described.
+
+## What your program should know
+
+- **Use the addresses, not the names.** `http://node4:8000` works too, but it goes [around Nextmini](/docs/network/addresses).
+- **A server must listen on all addresses**, `0.0.0.0`, or on its `10.` address. If it listens only on `127.0.0.1`, no other node reaches it.
+- **Both directions need a route.** TCP answers every few packets.
+- **A packet can have 1,400 bytes**, or 1,280 with WireGuard links. TCP finds this out by itself. A UDP program that sends larger packets makes the operating system cut them into pieces.
+- **The clock is the real one.** Nextmini doesn't simulate. If your laptop is busy with something else, the program feels it.
+
+## Clean up
+
+```bash
+docker stop my-server
+docker compose down --volumes
+cd ..
+rm -r my-network
+```
+
+## What to remember
+
+- A program needs no change. The address decides that it goes through Nextmini.
+- With `--network container:…`, any image becomes a program on a node.
+- For clients and servers outside of the network, there is the [proxy](/docs/traffic/curl).

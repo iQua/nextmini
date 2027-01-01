@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="598" height="364" viewBox="0 0 598 364">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="198.80" y="6.00" width="200.00" height="58.00" rx="14.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="298.80" y="42.00" font-size="20.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Controller</text>
+<ellipse cx="58.80" cy="242.00" rx="32.00" ry="32.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="58.80" y="249.70" font-size="22.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">1</text>
+<ellipse cx="538.80" cy="242.00" rx="32.00" ry="32.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="538.80" y="249.70" font-size="22.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">2</text>
+<ellipse cx="298.80" cy="242.00" rx="32.00" ry="32.00" fill="#191d1a" stroke="#f0a63a" stroke-width="2.00" stroke-dasharray="10 7"/>
+<text x="298.80" y="249.70" font-size="22.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">?</text>
+<path d="M 82.61 206.50 L 220.99 75.50" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 226.80 70.00 L 218.23 88.58 L 207.78 77.54 Z" fill="#74aef2" stroke="none"/><path d="M 76.80 212.00 L 85.37 193.42 L 95.82 204.46 Z" fill="#74aef2" stroke="none"/>
+<path d="M 514.99 206.50 L 376.61 75.50" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 370.80 70.00 L 389.82 77.54 L 379.37 88.58 Z" fill="#74aef2" stroke="none"/><path d="M 520.80 212.00 L 501.78 204.46 L 512.23 193.42 Z" fill="#74aef2" stroke="none"/>
+<text x="130.80" y="129.60" font-size="16.00" fill="#74aef2" text-anchor="end" dominant-baseline="alphabetic">encrypted,</text>
+<text x="130.80" y="149.60" font-size="16.00" fill="#74aef2" text-anchor="end" dominant-baseline="alphabetic">with the invite</text>
+<text x="466.80" y="129.60" font-size="16.00" fill="#74aef2" text-anchor="start" dominant-baseline="alphabetic">encrypted,</text>
+<text x="466.80" y="149.60" font-size="16.00" fill="#74aef2" text-anchor="start" dominant-baseline="alphabetic">with the invite</text>
+<path d="M 298.80 206.00 L 298.80 130.00" fill="none" stroke="#f0a63a" stroke-width="3.00" stroke-dasharray="7 6"/>
+<path d="M 288.80 110.00 L 308.80 130.00" fill="none" stroke="#f0a63a" stroke-width="3.00"/>
+<path d="M 308.80 110.00 L 288.80 130.00" fill="none" stroke="#f0a63a" stroke-width="3.00"/>
+<text x="298.80" y="297.60" font-size="16.00" fill="#f0a63a" text-anchor="middle" dominant-baseline="alphabetic">no invite: refused</text>
+<path d="M 58.80 276.00 L 58.80 328.00 L 538.80 328.00 L 538.80 276.00" fill="none" stroke="#a9adb1" stroke-width="3.00"/>
+<text x="298.80" y="353.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">the link between the nodes: protected only with QUIC or WireGuard</text>
+</g></svg>

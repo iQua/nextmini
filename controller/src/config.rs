@@ -2,6 +2,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::net::Ipv4Addr;
+use std::num::NonZeroU16;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -333,7 +334,7 @@ pub fn get_config(filename: &str) -> Result<Config> {
     Ok(config)
 }
 
-/// Nodes and Tailscale clients share one subnet, and only encrypted links know who sends.
+/// Nodes and Tailscale clients share one subnet, and clients need a UDP port of the entry.
 fn check_entry(config: &Config) -> Result<()> {
     let Some(tailnet) = &config.tailnet else {
         return Ok(());
@@ -343,6 +344,10 @@ fn check_entry(config: &Config) -> Result<()> {
         "Set tailnet.entry and tailnet.entry_user together."
     );
     let Some(network) = config.entry() else {
+        ensure!(
+            tailnet.entry_port.is_none(),
+            "tailnet.entry_port needs tailnet.entry. Set both or remove the port."
+        );
         return Ok(());
     };
     ensure!(
@@ -350,13 +355,24 @@ fn check_entry(config: &Config) -> Result<()> {
         "tailnet.entry does not work with tailnet.policy yet. Remove one of the two."
     );
     ensure!(
-        config.protocol == Protocol::WireGuard && config.wireguard_encryption != Some(false),
-        "tailnet.entry works only with encrypted WireGuard links. Set protocol = \"wireguard\"."
+        config
+            .nodes
+            .iter()
+            .all(|n| n.node_id != network.entry || n.operating_mode == OperatingMode::Normal),
+        "tailnet.entry does not work with operating_mode = \"max\" on the same node. Change one of the two."
     );
-    ensure!(
-        config.nodes.iter().all(|n| n.split_tcp == SplitTcp::Off),
-        "tailnet.entry does not work with split_tcp = \"proxy\" yet. Remove one of the two."
-    );
+    match (&config.protocol, network.port) {
+        (Protocol::Quic, None) => bail!(
+            "tailnet.entry needs tailnet.entry_port with protocol = \"quic\", because the links use UDP too."
+        ),
+        (Protocol::Quic, Some(port)) if port == config.max_server_port => bail!(
+            "tailnet.entry_port and max_server_port are both {port}. Use two different ports."
+        ),
+        (Protocol::WireGuard, Some(_)) => bail!(
+            "tailnet.entry_port does not work with protocol = \"wireguard\", because clients use the port of the links. Remove the line."
+        ),
+        _ => {}
+    }
     let first = first_client(config.net_mask);
     ensure!(
         config.base_addr & !config.net_mask == Ipv4Addr::UNSPECIFIED,
@@ -405,6 +421,7 @@ impl Config {
         Some(Network {
             entry,
             user,
+            port: tailnet.entry_port.map(NonZeroU16::get),
             base_addr: self.base_addr,
             net_mask: self.net_mask,
             others,
@@ -541,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_needs_encrypted_wireguard_links_a_user_and_node_numbers_in_the_lower_half() {
+    fn an_entry_needs_a_user_a_free_port_and_node_numbers_in_the_lower_half() {
         let load = |top: &str, tailnet: &str, rest: &str| {
             let protocol = if top.contains("protocol") {
                 ""
@@ -556,6 +573,7 @@ mod tests {
         };
         const LINE: &str = "[topology]\nedges = [[1, 2], [2, 3]]";
         const ENTRY: &str = "entry = 2\nentry_user = 'alice'";
+        let with_port = &format!("{ENTRY}\nentry_port = 9");
         for (top, tailnet, rest, reason) in [
             (
                 "",
@@ -575,19 +593,21 @@ mod tests {
                 LINE,
                 "does not work with tailnet.policy",
             ),
+            ("", "entry_port = 9", LINE, "entry_port needs tailnet.entry"),
+            ("", with_port, LINE, "clients use the port of the links"),
+            ("protocol = 'quic'", ENTRY, LINE, "needs tailnet.entry_port"),
             (
-                "wireguard_encryption = false",
-                ENTRY,
-                LINE,
-                "encrypted WireGuard links",
+                "protocol = 'quic'\nmax_server_port = 9",
+                with_port,
+                &format!("{LINE}\n[[nodes]]\nnode_id = 3\nsplit_tcp = 'proxy'"),
+                "tailnet.entry_port and max_server_port are both 9",
             ),
             (
-                "protocol = 'quic'",
+                "protocol = 'tcp'",
                 ENTRY,
-                LINE,
-                "encrypted WireGuard links",
+                &format!("{LINE}\n[[nodes]]\nnode_id = 2\noperating_mode = 'max'"),
+                "operating_mode",
             ),
-            ("protocol = 'tcp'", ENTRY, LINE, "encrypted WireGuard links"),
             (
                 "",
                 "entry = 4\nentry_user = 'alice'",
@@ -606,12 +626,6 @@ mod tests {
                 &format!("{LINE}\n[[nodes]]\nnode_id = 40000"),
                 "node 40000",
             ),
-            (
-                "",
-                ENTRY,
-                &format!("{LINE}\n[[nodes]]\nnode_id = 3\nsplit_tcp = 'proxy'"),
-                "split_tcp",
-            ),
             ("base_addr = '10.0.0.1'", ENTRY, LINE, "base_addr"),
             ("base_addr = '100.64.0.0'", ENTRY, LINE, "100.96.0.0"),
             ("net_mask = '255.255.255.252'", ENTRY, LINE, "net_mask"),
@@ -624,7 +638,17 @@ mod tests {
             .entry()
             .unwrap();
         assert_eq!((network.entry, &*network.user), (2, "alice"));
-        assert_eq!(network.others, [1, 3]);
+        assert_eq!((network.others, network.port), (vec![1, 3], None));
+        // A TCP port of the same number is no clash, and neither is a port that nobody uses.
+        for (top, tailnet, port) in [
+            ("wireguard_encryption = false", ENTRY, None),
+            ("protocol = 'tcp'", ENTRY, None),
+            ("protocol = 'tcp'\nmax_server_port = 9", with_port, Some(9)),
+            ("protocol = 'quic'\nmax_server_port = 9", with_port, Some(9)),
+        ] {
+            let config = load(top, tailnet, LINE).unwrap();
+            assert_eq!(config.entry().unwrap().port, port);
+        }
         assert!(load("", "", LINE).unwrap().entry().is_none());
     }
 

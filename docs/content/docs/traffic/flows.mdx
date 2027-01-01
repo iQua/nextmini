@@ -1,0 +1,152 @@
+---
+title: "Flows from the controller"
+description: "Exact amounts, exact rates, started by one line in a file or in the database. No program needed."
+---
+
+You want to know how the network copes with 50 MB from node 1 to node 4, starting at a moment that you choose. Which program should you use for that? You could write one, copy it to the nodes and start it on both sides. For ten such transfers between ten pairs, you would write a second program that starts the first.
+
+Let the controller do it. You write down who sends how much to whom, and the nodes make the data themselves. Such a transfer is called a **flow** here.
+
+## What a flow looks like
+
+```toml
+[[flows]]
+src_node_id = 1
+dst_node_id = 4
+flow_spec = { flow_len = { Bytes = 50_000_000 }, flow_rate = 10_000_000 }
+```
+
+- `flow_len` is an amount, `{ Bytes = 50_000_000 }`, or a time, `{ Duration = 3 }` in seconds.
+- `flow_rate` holds the flow back to so many bytes per second. Leave it out, and the flow is as fast as the network allows.
+- `flow_weight` gives the flow a larger or smaller [share of a link](/docs/traffic/weighted-flows).
+
+The flows start by themselves as soon as all nodes are there.
+
+## Two flows, one of them held back
+
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 5 minutes. Both flows have 50 MB, and the second one has a rate of 10 MB per second:
+
+```bash
+cd ~/nextmini/examples
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+cat > controller-config.toml <<'TOML'
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+
+[[flows]]
+src_node_id = 1
+dst_node_id = 4
+flow_spec = { flow_len = { Bytes = 50_000_000 } }
+
+[[flows]]
+src_node_id = 1
+dst_node_id = 4
+flow_spec = { flow_len = { Bytes = 50_000_000 }, flow_rate = 10_000_000 }
+TOML
+docker compose up --build --wait --wait-timeout 90
+```
+
+**The second one should take 5 seconds.** Wait ten seconds, then look:
+
+```bash
+cat > flows.sh <<'SH'
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT id, dst_node_id AS dst, flow_len_bytes AS bytes, is_finished AS done, finish_time - start_time AS milliseconds
+   FROM flows ORDER BY id;"
+SH
+bash flows.sh
+```
+
+```text
+ id | dst |  bytes   | done | milliseconds
+----+-----+----------+------+--------------
+  1 |   4 | 50000000 | t    |           65
+  2 |   4 | 50000000 | t    |         5001
+(2 rows)
+```
+
+The first flow took what it could get and was finished after 65 milliseconds. The second kept to its rate.
+
+Every node writes the times into the database, so you don't have to measure anything. The clock of the source counts, in milliseconds.
+
+## Start one now
+
+The flows of the file start once, at the beginning. For a flow at a moment of your choice, add a row to the table while the network runs. This starts a flow of 100 MB, and one that sends for 3 seconds:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes)
+   VALUES (1, 4, 'bytes', 100000000);"
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_duration, flow_rate)
+   VALUES (1, 4, 'duration', 3, 10000000);"
+sleep 6
+bash flows.sh
+```
+
+```text
+ id | dst |   bytes   | done | milliseconds
+----+-----+-----------+------+--------------
+  1 |   4 |  50000000 | t    |           65
+  2 |   4 |  50000000 | t    |         5001
+  3 |   4 | 100000000 | t    |          120
+  4 |   4 |           | t    |         3001
+(4 rows)
+```
+
+A script of yours can do the same: insert a row, wait for `is_finished`, insert the next one. So a list of experiments runs without you. `tools/insert-flow-test/sequential_flows.py` does exactly this.
+
+## What if it never finishes?
+
+Ask for a flow to node 5. This network has no route there:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "INSERT INTO flows (src_node_id, dst_node_id, flow_len_type, flow_len_bytes) VALUES (1, 5, 'bytes', 1000000);"
+sleep 3
+docker compose logs --no-log-prefix node1 | grep -a "No route" | tail -1
+```
+
+The flow stays at `f`, and the source says why:
+
+```text
+Dropped packet drops=1 reason="No route ids available for route key"
+```
+
+So don't wait for `is_finished` forever in a script. Give it a time limit, and look into the log of the source when it is reached.
+
+## How a flow is different from a program
+
+A flow uses TCP, but not the one of the operating system. The node has a TCP of its own inside. That is why flows need no program, no ports and no `utun`, and why their addresses begin with `192.168.0.` in the tables. On the links, they are ordinary packets: rates, queues and routes treat them like all others.
+
+Each node can receive 256 such flows at once.
+
+Choose a **flow** when the network is what you study: exact amounts, many pairs, repeatable starts. Choose [a program](/docs/traffic/programs) when the program is what you study.
+
+## Run it again
+
+The database remembers flows. If you change the file and start the controller again, it [keeps the old ones](/docs/how-it-works/controller). So remove the database before each new experiment: `docker compose down --volumes`.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -r my-network
+```
+
+## What to remember
+
+- A flow is one entry: from, to, how much, and how fast if you like.
+- A new row in the table `flows` starts a flow at once.
+- The result is in the same row. If it stays unfinished, the log of the source knows why.

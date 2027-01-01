@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
 PAGES = sorted((ROOT / "docs/content/docs").rglob("*.md*"))
 # This page removes a bridge that a killed run left behind, by its exact name.
-AFTER_A_KILLED_RUN = ROOT / "docs/content/docs/run/namespace-mode.mdx"
+AFTER_A_KILLED_RUN = ROOT / "docs/content/docs/run/stop-and-clean-up.mdx"
 
 
 def has_compose():

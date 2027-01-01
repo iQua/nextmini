@@ -12,6 +12,7 @@ use super::keys::NodeKey;
 pub struct Network {
     pub entry: usize,
     pub user: String,
+    pub port: Option<u16>,
     pub base_addr: Ipv4Addr,
     pub net_mask: Ipv4Addr,
     /// The nodes behind the entry.
@@ -53,6 +54,7 @@ pub struct EntryNode {
 /// The end of the node registry.
 pub struct Clients {
     pub entry: usize,
+    pub port: Option<u16>,
     pub node: watch::Sender<Option<EntryNode>>,
     pub list: watch::Receiver<Vec<TailnetClient>>,
 }
@@ -67,9 +69,13 @@ pub struct Entry {
 pub fn channels(network: Network) -> (Clients, Entry) {
     let (node, node_updates) = watch::channel(None);
     let (clients, list) = watch::channel(Vec::new());
-    let entry = network.entry;
     (
-        Clients { entry, node, list },
+        Clients {
+            entry: network.entry,
+            port: network.port,
+            node,
+            list,
+        },
         Entry {
             network,
             node: node_updates,

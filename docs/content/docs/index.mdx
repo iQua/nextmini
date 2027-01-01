@@ -30,18 +30,18 @@ Packets never go through the controller. They travel from node to node over TCP,
 ## What you can do [#core-capabilities]
 
 - **Run ordinary programs** over the network, from `ping` to the [training of a neural network](/docs/traffic/pytorch).
-- **Choose the way.** Give two nodes [several routes](/docs/network/topology-and-routes#define-the-routes), let every TCP connection take one of them, and change the routes while the network runs.
+- **Choose the way.** Give two nodes [several routes](/docs/network/routes#two-ways-for-one-pair), let every TCP connection take one of them, and change the routes while the network runs.
 - **Limit and share links.** Set a rate for each link and [weights for the flows](/docs/traffic/weighted-flows) on it.
 - **Create traffic of an exact size.** The controller [starts flows](/docs/traffic/flows) and records when the last byte was confirmed.
-- **Send to many receivers at once**, over [one tree or several](/docs/traffic/multicast-file), without loss, with error correction if you want it.
+- **Send to many receivers at once**, over [one tree or several](/docs/traffic/error-correction), without loss, with error correction if you want it.
 - **Write a node in Python.** Your program [is then the node](/docs/reference/python-api) and sends or receives packets itself.
-- **Grow.** One Linux machine has run [10,000 nodes](/docs/run/namespace-mode#measured-startup-time-and-memory). A network can also span [several machines](/docs/run/several-machines).
+- **Grow.** One Linux machine has run [10,000 nodes](/docs/run/namespace-ring#measured-startup-time-and-memory). A network can also span [several machines](/docs/run/several-machines).
 - **Connect Tailscale apps.** The controller can be the [control server](/docs/tailscale/setup) for standard Tailscale clients. They reach each other, and Nextmini's nodes through [one entry node](/docs/tailscale/setup#reach-nextmini-nodes).
 
 ## What it isn't
 
 - **Not a simulator.** Time is real, and the nodes of one machine share its processors. A busy machine slows the network down, and two runs never give exactly the same times.
-- **Not private by default.** The standard links use TCP without encryption, and the controller accepts every node that can reach it. Use a network that you trust, or choose [encrypted links](/docs/links/transport) and [invite your nodes](/docs/reference/controller#node-invites).
+- **Not private by default.** The standard links use TCP without encryption, and the controller accepts every node that can reach it. Use a network that you trust, or choose [encrypted links](/docs/links/compare) and [invite your nodes](/docs/reference/controller#node-invites).
 
 The nodes in this book run on Linux. On a Mac, they run in Docker.
 

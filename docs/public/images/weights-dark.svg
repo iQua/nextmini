@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="748" height="194" viewBox="0 0 748 194">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<text x="6.00" y="23.55" font-size="18.00" fill="#ececec" text-anchor="start" dominant-baseline="alphabetic">Flow A, weight 1</text>
+<rect x="6.00" y="36.00" width="36.00" height="36.00" rx="0.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="24.00" y="59.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="42.00" y="36.00" width="36.00" height="36.00" rx="0.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="60.00" y="59.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="78.00" y="36.00" width="36.00" height="36.00" rx="0.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="96.00" y="59.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="114.00" y="36.00" width="36.00" height="36.00" rx="0.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="132.00" y="59.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="150.00" y="36.00" width="36.00" height="36.00" rx="0.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="168.00" y="59.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<text x="6.00" y="139.55" font-size="18.00" fill="#ececec" text-anchor="start" dominant-baseline="alphabetic">Flow B, weight 2</text>
+<rect x="6.00" y="152.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="24.00" y="175.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="42.00" y="152.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="60.00" y="175.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="78.00" y="152.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="96.00" y="175.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="114.00" y="152.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="132.00" y="175.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="150.00" y="152.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="168.00" y="175.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="266.00" y="84.00" width="96.00" height="58.00" rx="14.00" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="314.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">scheduler</text>
+<path d="M 190.00 54.00 L 257.21 95.78" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 264.00 100.00 L 249.58 96.69 L 254.64 88.53 Z" fill="#ececec" stroke="none"/>
+<path d="M 190.00 170.00 L 257.12 130.09" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 264.00 126.00 L 254.42 137.28 L 249.51 129.03 Z" fill="#ececec" stroke="none"/>
+<path d="M 366.00 113.00 L 406.00 113.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 414.00 113.00 L 400.00 117.80 L 400.00 108.20 Z" fill="#ececec" stroke="none"/>
+<rect x="418.00" y="95.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="436.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="454.00" y="95.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="472.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="490.00" y="95.00" width="36.00" height="36.00" rx="0.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="508.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="526.00" y="95.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="544.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="562.00" y="95.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="580.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="598.00" y="95.00" width="36.00" height="36.00" rx="0.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="616.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<rect x="634.00" y="95.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="652.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="670.00" y="95.00" width="36.00" height="36.00" rx="0.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="688.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">B</text>
+<rect x="706.00" y="95.00" width="36.00" height="36.00" rx="0.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="724.00" y="118.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">A</text>
+<text x="580.00" y="77.60" font-size="16.00" fill="#a9adb1" text-anchor="middle" dominant-baseline="alphabetic">on the link</text>
+<text x="580.00" y="159.60" font-size="16.00" fill="#a9adb1" text-anchor="middle" dominant-baseline="alphabetic">A gets a third, B two thirds</text>
+</g></svg>

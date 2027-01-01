@@ -544,6 +544,7 @@ mod tests {
             user: "alice".into(),
             base_addr: [100, 96, 0, 0].into(),
             net_mask: [255, 255, 0, 0].into(),
+            port: None,
             others: vec![1, 3],
         }
     }

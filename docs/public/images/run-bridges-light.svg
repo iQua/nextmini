@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="792" height="316" viewBox="0 0 792 316">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="6.00" width="780.00" height="304.00" rx="14.00" fill="transparent" stroke="#5f6367" stroke-width="2.00"/>
+<text x="20.00" y="31.60" font-size="16.00" fill="#5f6367" text-anchor="start" dominant-baseline="alphabetic">One Linux machine</text>
+<path d="M 64.00 190.00 L 64.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<ellipse cx="64.00" cy="164.00" rx="28.00" ry="28.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="64.00" y="169.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">1</text>
+<path d="M 132.00 190.00 L 132.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<ellipse cx="132.00" cy="164.00" rx="28.00" ry="28.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="132.00" y="169.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">2</text>
+<path d="M 200.00 190.00 L 200.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<ellipse cx="200.00" cy="164.00" rx="28.00" ry="28.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="200.00" y="169.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">3</text>
+<path d="M 268.00 190.00 L 268.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<text x="268.00" y="175.45" font-size="22.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">…</text>
+<path d="M 336.00 190.00 L 336.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<ellipse cx="336.00" cy="164.00" rx="28.00" ry="28.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="336.00" y="169.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">1020</text>
+<rect x="30.00" y="218.00" width="340.00" height="42.00" rx="10.50" fill="#ffe8cc" stroke="#d9880f" stroke-width="2.00"/>
+<text x="200.00" y="244.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">First bridge, 172.16.8.1</text>
+<text x="200.00" y="283.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">1,020 nodes at most</text>
+<path d="M 456.00 190.00 L 456.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<ellipse cx="456.00" cy="164.00" rx="28.00" ry="28.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="456.00" y="169.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">1021</text>
+<path d="M 524.00 190.00 L 524.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<ellipse cx="524.00" cy="164.00" rx="28.00" ry="28.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="524.00" y="169.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">1022</text>
+<path d="M 592.00 190.00 L 592.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<ellipse cx="592.00" cy="164.00" rx="28.00" ry="28.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="592.00" y="169.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">1023</text>
+<path d="M 660.00 190.00 L 660.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<text x="660.00" y="175.45" font-size="22.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">…</text>
+<path d="M 728.00 190.00 L 728.00 218.00" fill="none" stroke="#5f6367" stroke-width="2.00"/>
+<ellipse cx="728.00" cy="164.00" rx="28.00" ry="28.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="728.00" y="169.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">2040</text>
+<rect x="422.00" y="218.00" width="340.00" height="42.00" rx="10.50" fill="#ffe8cc" stroke="#d9880f" stroke-width="2.00"/>
+<text x="592.00" y="244.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Second bridge, 172.16.12.1</text>
+<text x="592.00" y="283.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">1,020 nodes at most</text>
+<path d="M 200.00 123.00 L 200.00 66.00 L 592.00 66.00 L 592.00 123.00" fill="none" stroke="#3b6fb6" stroke-width="3.00"/><path d="M 592.00 131.00 L 585.80 114.50 L 598.20 114.50 Z" fill="#3b6fb6" stroke="none"/><path d="M 200.00 131.00 L 193.80 114.50 L 206.20 114.50 Z" fill="#3b6fb6" stroke="none"/>
+<text x="396.00" y="55.60" font-size="16.00" fill="#3b6fb6" text-anchor="middle" dominant-baseline="alphabetic">the machine itself passes packets from bridge to bridge</text>
+</g></svg>

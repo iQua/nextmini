@@ -2,7 +2,9 @@
   "pages": [
     "controller",
     "node",
+    "transport",
     "lossless",
+    "namespace",
     "values",
     "environment",
     "example-configurations",

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -33,6 +34,8 @@ pub struct TailnetConfig {
     /// The node through which the machines of `entry_user` reach Nextmini's nodes.
     pub entry: Option<usize>,
     pub entry_user: Option<String>,
+    /// The entry's UDP port for these machines. Without one, it is the number of the link port.
+    pub entry_port: Option<NonZeroU16>,
     node_key_days: Option<i32>,
     #[serde(default)]
     login: Login,

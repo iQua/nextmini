@@ -1,0 +1,219 @@
+---
+title: "Routes and several paths"
+description: "Let the controller find the way, write it yourself, or give two nodes several ways at once."
+---
+
+There are two ways from node 1 to node 4, over node 2 and over node 3. Which one do your packets take? That is for you to say. You can leave the choice to the controller, pick one yourself, or use both.
+
+Links only say what is possible. A **route** says which way is used, and without one, [nothing moves](/docs/own-experiment#step-1-nodes-and-links).
+
+## Prepare the folder
+
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 10 minutes.
+
+```bash
+cd ~/nextmini/examples
+mkdir my-network
+cd my-network
+cp ../five-nodes/docker-compose.yml .
+```
+
+## Let the controller find the way
+
+With `[routing]`, the controller computes a shortest path for every pair of nodes, in both directions.
+
+```bash
+cat > controller-config.toml <<'TOML'
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[routing]
+protocol = "shortest_path"
+TOML
+docker compose up --build --wait --wait-timeout 90
+```
+
+The routes are rows in the database. Look at those that begin at node 1:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT src_node_id, dst_node_id, edges FROM routes WHERE src_node_id = 1 ORDER BY dst_node_id;"
+```
+
+```text
+ src_node_id | dst_node_id |      edges
+-------------+-------------+------------------
+           1 |           2 | [[1, 2]]
+           1 |           3 | [[1, 3]]
+           1 |           4 | [[1, 3], [3, 4]]
+           1 |           5 | [[1, 3], [3, 5]]
+(4 rows)
+```
+
+Five nodes have 20 such pairs, so there are 20 routes, and every node can reach every other. This is the quickest way to a network in which everything works.
+
+But look at the route to node 4. Why over node 3? Both ways have two links, so both are shortest. With the same list of links, the controller always chooses the same one. But nothing in the file says which one it will be. A shortest path also doesn't look at the load, so a link can be crowded while another one is idle. [Compare topologies](/docs/studies/compare-topologies) shows such a case. **If your experiment depends on the way, write it yourself.**
+
+## Write the way yourself
+
+A route is the list of its nodes. One for each direction:
+
+```toml
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [4, 2, 1]
+```
+
+The way back doesn't have to be the same. `[4, 3, 1]` would be just as good, and then `ping` goes out over node 2 and comes back over node 3.
+
+You can combine both: with `[routing]` and `[[routes]]` in one file, the controller installs your routes and the computed ones. A pair then has two routes, and both are used. That may be what you want, but it is rarely what you expect.
+
+## Two ways for one pair
+
+What if a pair has two routes on purpose? Write a new file with both ways to node 4 and one way back:
+
+```bash
+cat > controller-config.toml <<'TOML'
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[[routes]]
+route = [1, 2, 4]
+
+[[routes]]
+route = [1, 3, 4]
+
+[[routes]]
+route = [4, 2, 1]
+TOML
+docker compose down --volumes
+docker compose up --wait --wait-timeout 90
+```
+
+Now open 20 TCP connections at once, for five seconds:
+
+```bash
+docker compose exec -d node4 iperf3 -s -1
+docker compose exec node1 iperf3 -c 10.0.0.4 -t 5 -P 20 | tail -4
+```
+
+Wait ten seconds, so that the nodes have reported. Then ask what node 1 gave to each neighbor:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "SELECT remote_node_id, count(DISTINCT flow_id) AS flows, round(sum(bytes) / 1000000) AS megabytes
+   FROM metrics WHERE local_node_id = 1 GROUP BY 1 ORDER BY 1;"
+```
+
+```text
+ remote_node_id | flows | megabytes
+----------------+-------+-----------
+              2 |    11 |      2136
+              3 |    10 |      2211
+(2 rows)
+```
+
+There are 21 flows: the 20 connections and one more with which `iperf3` controls the test. Node 1 divided them, 11 over node 2 and 10 over node 3. That was a good run. In another one, it was 8 and 13. Node 1 doesn't take turns. It computes the choice from the addresses and ports of each flow, so the division is even only with many flows. One connection alone always stays on one path. [The way of a packet](/docs/how-it-works/packet#two-flows-two-paths) shows why that is good for TCP.
+
+## What each node learns
+
+The controller knows the whole routes. A node gets only its next step on each one, together with the number of the path.
+
+<Figure
+  name="route-entries"
+  width={745}
+  height={342}
+  alt="Node 1 knows that path 1 goes on to node 2 and path 2 to node 3. Node 2 knows only path 1, node 3 only path 2. Node 4 knows that both end there. Node 5 knows nothing."
+>
+  Nodes 2 and 3 each know one of the two paths. Node 5 is on none of them and learns nothing.
+</Figure>
+
+The number of a path is the `route_id` in the table `routes`. Node 4 gets its own number as the next step. That tells it that the packet has arrived.
+
+The numbers begin at 1 in a fresh database. In the code, the message to the nodes is called `InstallRoutes`, and the next steps are `next_hops`. If two paths leave node 1 over the same neighbor and part later, node 1 has the same next step for both. A [larger example](/docs/reference/example-configurations#several-routes-for-a-pair-of-nodes) has eight routes with all their entries.
+
+## Change routes while the network runs
+
+You don't have to stop the network to change its routes. Change the table, and the nodes have the new routes a moment later. Take the way over node 3 away:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "DELETE FROM routes WHERE route_id = 2;"
+docker compose exec node1 ping -c 3 10.0.0.4
+```
+
+All flows go over node 2 now. Add another way, a long one over three relays:
+
+```bash
+docker compose exec postgres psql -U pgusr -d nextmini -c \
+  "INSERT INTO routes (src_node_id, dst_node_id, edges) VALUES (1, 4, '[[1, 3], [3, 5], [5, 2], [2, 4]]');"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT * FROM routes ORDER BY route_id;"
+```
+
+```text
+ route_id | src_node_id | dst_node_id |              edges
+----------+-------------+-------------+----------------------------------
+        1 |           1 |           4 | [[1, 2], [2, 4]]
+        3 |           4 |           1 | [[4, 2], [2, 1]]
+        4 |           1 |           4 | [[1, 3], [3, 5], [5, 2], [2, 4]]
+(3 rows)
+```
+
+In the table, a route is a list of links, not of nodes. To move a route, change its row with `UPDATE` instead of deleting and inserting it. It then keeps its number, and packets that are on their way still find their path.
+
+This is how an algorithm of yours can control the network: read the results from the database, compute better routes, write them back.
+
+## One route that branches
+
+There is a second way to use several paths. A single route can branch and come together again. Then you write it as a list of links:
+
+```toml
+[[routes]]
+route = [[1, 2], [2, 4], [1, 3], [3, 4]]
+```
+
+With 20 connections, this gave the same picture: 11 flows went over node 2 and 10 over node 3. What is the difference? With two routes, the source chooses. With a route that branches, each node with several next steps chooses, again by the flow. In a network with many branches, that is shorter to write than every single path.
+
+A branching route can't have a circle, and it has exactly one beginning and one end. If you try to reach nodes 4 and 5 with one route, the controller refuses to start:
+
+```text
+Error: config.toml: routes[0].route: a route needs exactly one source and one destination, found sources [1] and destinations [4, 5]
+```
+
+To bring the same data to several nodes, use a [multicast group](/docs/traffic/multicast-groups).
+
+## When a route doesn't work
+
+A route may only use links that exist. The controller doesn't check this. If you write `[1, 4]` for the five nodes, the network starts, but every packet is lost at node 1. Its log says why:
+
+```text
+Dropped packet drops=1 reason="no link to the next hop"
+```
+
+And if there is no route at all:
+
+```text
+Dropped packet drops=1 reason="No route ids available for route key"
+```
+
+So when a `ping` fails, look first into the log of the source with `docker compose logs node1`. Then check the way back, because `ping` needs both.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -r my-network
+```
+
+## What to remember
+
+- `[routing]` finds a shortest way for every pair. If two are equally short, your file doesn't say which one it takes.
+- With several routes for one pair, each flow takes one of them and stays on it.
+- Routes are rows in the database. Change a row, and the running network follows.

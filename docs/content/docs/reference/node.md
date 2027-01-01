@@ -48,7 +48,7 @@ Restart the nodes after changing the topology or other controller settings. A ru
 |-------|------|---------|----------|-------------|
 | `node_id` | `usize` | `0` | `--node-id` | Unique node number, starting at 1. See below for the default. |
 | `n_nodes` | `usize` | `1` | `--n-nodes` | Number of nodes this process starts. A value above 1 selects [namespace mode](/docs/run/namespace-mode), which requires Linux. The controller sets the size of the experiment. |
-| `node_id_offset` | `usize` | `0` | `--node-id-offset` | Offset added to the node numbers in [namespace mode](/docs/run/namespace-mode#settings). |
+| `node_id_offset` | `usize` | `0` | `--node-id-offset` | Offset added to the node numbers in [namespace mode](/docs/reference/namespace#settings). |
 
 The controller does not assign node numbers. A single node with `node_id = 0` subtracts `external_base_addr` from its private IPv4 address. With the defaults, `172.16.8.4` becomes node 1 and `172.16.8.5` becomes node 2. The Docker examples without a `node_id` rely on this. The address must be above the base and in the same subnet under `local_netmask`. This only happens if `private_network_addr` is unset and the node finds the address itself. In every other case the node is left without a number. The controller refuses node 0 and the dataplane exits with that reason, so set `node_id` yourself on any other network.
 
@@ -82,7 +82,7 @@ For node ID inference before the controller handshake, the file also accepts `ex
 
 ## Transport and scheduling
 
-The [controller](/docs/reference/controller) selects the link protocol and scheduling discipline for all nodes. Each dataplane configures its own queue drop strategy and [QUIC congestion control](/docs/links/transport).
+The [controller](/docs/reference/controller) selects the link protocol and scheduling discipline for all nodes. Each dataplane configures its own queue drop strategy and [QUIC congestion control](/docs/reference/transport).
 
 | Field | Type | Default | CLI Flag | Description |
 |-------|------|---------|----------|-------------|
@@ -135,7 +135,7 @@ The node rejects the following fields in its configuration file. It also rejects
 
 ## Namespace mode configuration
 
-With `n_nodes` above 1, the node file describes many nodes on one Linux machine. [Namespace mode](/docs/run/namespace-mode#settings) lists the settings for its bridge, addresses, start-up delays, forwarding and NAT.
+With `n_nodes` above 1, the node file describes many nodes on one Linux machine. [Namespace mode](/docs/reference/namespace#settings) lists the settings for its bridge, addresses, start-up delays, forwarding and NAT.
 
 ## Lossless session configuration
 

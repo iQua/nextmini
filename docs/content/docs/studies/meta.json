@@ -1,1 +1,10 @@
-{ "pages": ["tree-program", "spring"] }
+{
+  "pages": [
+    "compare-topologies",
+    "tree-program",
+    "spring",
+    "spring-plan",
+    "spring-figures",
+    "spring-machines"
+  ]
+}
