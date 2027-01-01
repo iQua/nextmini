@@ -1021,6 +1021,7 @@ async fn a_client_is_reached_where_it_was_heard_last_and_over_the_relay_after_si
     assert!(entry.peers[&CLIENT].confirmed);
     assert_eq!((way(&entry), entry.copy_way(CLIENT)), (RELAY, None));
 
+    let [nowhere, moved] = [None, Some(addr(2))].map(|at| vec![client(&stock, "a", at)]);
     let mut send = |entry: &mut Peers, from| {
         let ip = plain(number(CLIENT), REMOTE);
         let message = stock.seal(1, ip).unwrap();
@@ -1055,8 +1056,12 @@ async fn a_client_is_reached_where_it_was_heard_last_and_over_the_relay_after_si
     entry.relay = true;
     // The client has left the address that it reported.
     send(&mut entry, addr(0));
-    entry.set_clients(vec![client(&stock, "a", None)], None);
+    entry.set_clients(nowhere, None);
     assert_eq!(way(&entry), RELAY);
+    // Nobody knows yet whether the relay still finds it in its new network.
+    send(&mut entry, over_relay);
+    entry.set_clients(moved, None);
+    assert_eq!(entry.copy_way(CLIENT), Some((0, addr(2).1)));
 }
 
 #[test]
