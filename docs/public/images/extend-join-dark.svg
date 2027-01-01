@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="792" height="482" viewBox="0 0 792 482">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="6.00" width="160.00" height="44.00" rx="11.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="86.00" y="34.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Node 1</text>
+<path d="M 86.00 50.00 L 86.00 476.00" fill="none" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="7 6"/>
+<rect x="316.00" y="6.00" width="160.00" height="44.00" rx="11.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="396.00" y="34.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Controller</text>
+<path d="M 396.00 50.00 L 396.00 476.00" fill="none" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="7 6"/>
+<rect x="626.00" y="6.00" width="160.00" height="44.00" rx="11.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="706.00" y="34.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Node 2</text>
+<path d="M 706.00 50.00 L 706.00 476.00" fill="none" stroke="#a9adb1" stroke-width="2.00" stroke-dasharray="7 6"/>
+<text x="551.00" y="89.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">StartUp: I am node 2</text>
+<path d="M 700.00 98.00 L 410.00 98.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 402.00 98.00 L 416.00 93.20 L 416.00 102.80 Z" fill="#ececec" stroke="none"/>
+<rect x="322.00" y="118.00" width="148.00" height="42.00" rx="10.50" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="396.00" y="144.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">registered</text>
+<text x="241.00" y="187.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">AddNodeAddress: node 2</text>
+<path d="M 390.00 196.00 L 100.00 196.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 92.00 196.00 L 106.00 191.20 L 106.00 200.80 Z" fill="#ececec" stroke="none"/>
+<text x="551.00" y="227.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">StartUp: your settings</text>
+<path d="M 402.00 236.00 L 692.00 236.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 700.00 236.00 L 686.00 240.80 L 686.00 231.20 Z" fill="#ececec" stroke="none"/>
+<text x="551.00" y="281.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">AddNode: node 1, dial it</text>
+<path d="M 402.00 290.00 L 692.00 290.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 700.00 290.00 L 686.00 294.80 L 686.00 285.20 Z" fill="#ececec" stroke="none"/>
+<text x="551.00" y="335.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">routes, rates, flows</text>
+<path d="M 402.00 344.00 L 692.00 344.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 700.00 344.00 L 686.00 348.80 L 686.00 339.20 Z" fill="#ececec" stroke="none"/>
+<text x="396.00" y="389.60" font-size="16.00" fill="#58b46b" text-anchor="middle" dominant-baseline="alphabetic"></text>
+<path d="M 700.00 398.00 L 100.00 398.00" fill="none" stroke="#58b46b" stroke-width="2.00"/><path d="M 92.00 398.00 L 106.00 393.20 L 106.00 402.80 Z" fill="#58b46b" stroke="none"/>
+<text x="241.00" y="389.60" font-size="16.00" fill="#58b46b" text-anchor="middle" dominant-baseline="alphabetic">node 2 dials node 1</text>
+<text x="551.00" y="443.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">NodeTopologyReady</text>
+<path d="M 700.00 452.00 L 410.00 452.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 402.00 452.00 L 416.00 447.20 L 416.00 456.80 Z" fill="#ececec" stroke="none"/>
+</g></svg>

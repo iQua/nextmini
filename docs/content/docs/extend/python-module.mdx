@@ -1,0 +1,80 @@
+---
+title: "Inside the Python module"
+description: "How a Python program becomes a node, how packets and events cross the border between Python and Rust, and how to add a call."
+---
+
+Your program calls `dp.send_to_node(4, frozen)`, and a packet leaves over a QUIC link. Python knows nothing about QUIC, routes or the controller. Where does the work happen, and what would you do to add a call of your own?
+
+The module `nextmini_py` is thin. It starts the same node that the program `nextmini` starts, and hands calls over. All of it is in two files, `python-api/src/lib.rs` and `python-api/src/buffer.rs`. Routes, links and transfers stay in the node. **If you want new behavior, change the node, and let the module only pass it on.** The [Python API](/docs/reference/python-api) lists the calls.
+
+<Figure
+  name="extend-python"
+  width={792}
+  height={312}
+  alt="On the left the threads of the Python program with the calls send_to_node, recv, create_group and group_is_ready. On the right the node with its processors and controller tasks. Arrows between them are channels: send_to_node and create_group go in, recv and group_is_ready get something out."
+>
+  Each call is one end of a channel. At the other end is a task of the node that knows nothing about Python.
+</Figure>
+
+## The program starts a node
+
+`Dataplane(path)` reads the node file, turns the TUN interface off, and calls `Conductor::new`, like a [node of its own](/docs/extend/node#from-start-to-end). It returns when the controller has answered. Then the node runs in the background, on threads with the name `nextmini-py`.
+
+The object keeps four things: the configuration, the handle of the processors, the handle of the controller connection, and a list of transfers. With the handles, it talks to the tasks of the node as any other task does.
+
+When the last reference is gone, a thread of its own stops the node, so the program doesn't wait. A new `Dataplane` waits until the ports are free.
+
+## A packet goes out and comes in
+
+**Out.** `send_to_node` builds an IPv4 packet with a TCP header around your data. Addresses and ports come from the configuration unless you give them. It hands the packet to `ProcessorHandle::process_packet` and returns when the packet is in the queue. From there, it travels like every other packet.
+
+**In.** `register_receiver_from_node` and `register_receiver_for_group` work out the number of the flow from addresses and ports. They make a channel, give one end to every processor, and keep the other in the `PacketReceiver`. A processor looks at its waiting messages before it delivers, so you get each packet that arrives after the call.
+
+**If your program is too slow**, the channel fills. With `channel_backpressure`, the processor then waits. Without it, your program doesn't get the packet. The processor offers it to a [TCP flow](/docs/extend/node#local-delivery-and-max-mode) instead, and if none wants it, it is lost.
+
+`recv` waits outside the lock of the Python interpreter (the GIL), so other threads run on. Every 50 ms it looks for `Ctrl+C`. `recv_async` waits for the same channel and gives you something to `await`.
+
+## Calls that the controller answers
+
+`create_group` sends a message to the controller and returns at once. The answer comes as an event, perhaps in the middle of others. What if you wait for the routes of group 1, but the event of group 2 comes first?
+
+Each wait looks for its own event in a list of those that came earlier, the **stash**. If it isn't there, it takes the next event from the channel. If that one belongs to somebody else, it goes into the stash, and other waiting threads are woken to look. So no event is lost, in whatever order you wait.
+
+- `group_is_ready`, `wait_for_local_membership`, `wait_for_group_routes` and `wait_for_topology_ready` all use `wait_for_event_matching`. It raises an error if the controller has refused the call.
+- Before a repeated call for the same group, old refusals are thrown away. They belong to an earlier call.
+- `leave_group` puts an event of its own into the channel, so a program needn't wait for the controller.
+
+## Transfers
+
+Transfers run in the node, in [streams of their own](/docs/extend/transfers). The module keeps a list of them in one task, `SessionRegistry`.
+
+`send_data` and `receive_data` both compute a key from the number of the group and its source. This is how the two sides find each other. What you get back is another number, which counts only in this process. The list keeps each result until you have waited for it, then the last 1,024 of them. Data that you haven't fetched stays.
+
+A file that you send is mapped into memory and never copied into Python. A `PacketView` is read-only: `slice` and `memoryview` show the same memory, and only `read` copies. `PacketBuilder.freeze` moves its memory into the view and is empty afterwards.
+
+## The one exception to the rule
+
+Tasks of a node share nothing. But a Python object can be used by several threads of your program at the same time, and nobody can forbid that. So the objects of the module have locks inside: the receiver, so that two threads take packets in turn, and the stash of events. **Keep them in the module.** The node behind it needs none.
+
+## Forks and the end of the program
+
+A process that Python forks has the objects, but not the threads behind them. So every call first asks whether it is still in the process that made the first one, and raises an error if not. In such a child, objects are never cleaned up, because closing a socket there could disturb the parent.
+
+At the end of the program, Python calls `finish_calls`. It gives calls that are still waiting up to a second to hand over their answers. After that, none may touch the interpreter.
+
+## Add a call
+
+1. Write a method in the block `#[pymethods] impl Dataplane`. Give optional arguments a default with `#[pyo3(signature = (…))]`.
+2. Begin with `let node = self.0.get()?;`. It checks for the fork.
+3. Wait with `node.block_on(py, …)`, never with a plain wait. It frees the interpreter and hears `Ctrl+C`.
+4. Turn errors into `PyRuntimeError` with a sentence that says what to do.
+5. Build the module, and try the call in `python-api/tests/smoke.py` or in an [end-to-end test](/docs/extend/testbed). `testbed/e2e/test_python_transfer.py` is a good model.
+
+Without `RUST_LOG`, the module logs everything from `debug` upward. Set `RUST_LOG=info` if this is too much.
+
+## What to remember
+
+- The module starts a normal node without a TUN interface.
+- Packets and events cross the border in channels.
+- Waits look into the stash first, so the order of events doesn't matter.
+- New behavior belongs in the node, and a thin call in the module.
