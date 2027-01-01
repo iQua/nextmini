@@ -873,12 +873,8 @@ async fn of_two_crossed_links_the_node_with_the_higher_number_keeps_its_own() {
 
 #[tokio::test]
 async fn both_nodes_of_a_pair_settle_on_one_link_after_dialing_at_the_same_time() {
-    for (protocol, backpressure) in [
-        (Protocol::Tcp, false),
-        (Protocol::Tcp, true),
-        (Protocol::Quic, false),
-        (Protocol::Quic, true),
-    ] {
+    let settle_pair = |protocol: Protocol, backpressure: bool| async move {
+        let setting = format!("{protocol:?}, backpressure {backpressure}");
         let (mut a, a_server) = Node::bind_with(1, protocol.clone(), backpressure).await;
         let (mut b, b_server) = Node::bind_with(2, protocol, backpressure).await;
         let keep = |node: &Node, peer: &Node| {
@@ -913,10 +909,17 @@ async fn both_nodes_of_a_pair_settle_on_one_link_after_dialing_at_the_same_time(
             tokio::join!(a_settles, b_settles)
         })
         .await
-        .expect("the nodes go on replacing each other's link");
+        .unwrap_or_else(|_| panic!("{setting}: the nodes go on replacing each other's link"));
         a.delivers_to(&b).await;
         b.delivers_to(&a).await;
-    }
+    };
+    // Each pair waits for four seconds of quiet, so the four wait side by side.
+    tokio::join!(
+        settle_pair(Protocol::Tcp, false),
+        settle_pair(Protocol::Tcp, true),
+        settle_pair(Protocol::Quic, false),
+        settle_pair(Protocol::Quic, true),
+    );
 }
 
 #[tokio::test(start_paused = true)]
