@@ -98,6 +98,8 @@ docker compose exec node4 ping -c 2 100.96.128.1
 2 packets transmitted, 2 received, 0% packet loss, time 1042ms
 ```
 
+**This holds for every port.** With `entry_user`, each node can open connections to each of Alice's machines. If you don't trust all nodes, [write rules](/docs/tailscale/node-rules).
+
 **The addresses are divided in the middle.** In this network, they all begin with `100.96`. Nodes have the lower half: number 1 to 32767, from `100.96.0.1` on. Machines have the upper half, from `100.96.128.1` on, in the order in which they came. There is room for 32766 machines of all users at once. When all numbers are taken, `tailscale up` ends with an error, until you [remove a machine](/docs/tailscale/leave).
 
 Why `100.96` and not the `10.0` of the other chapters? Because the Tailscale app shows an address of a node, and prints it with `tailscale ip`, only if it lies between `100.64.0.0` and `100.127.255.255`. The machines themselves begin at `100.64.0.1`, so the controller refuses everything below `100.96.0.0` in this range. The usual `base_addr` `10.0.0.0` works too, but those places stay empty. And the laptop then sends everything from `10.0.0.0` to `10.0.127.255` to the entry. If your network at home or in the office uses such addresses, you don't reach it any more. This also happens if you only add `entry` to an experiment that runs already.

@@ -1,7 +1,7 @@
 name: nextmini-private-network
 
-# No container can reach the Internet, and no other network can reach the containers.
-# So the database needs no password.
+# No container can reach the Internet, and only this computer can reach the containers.
+# So the database needs no password. Don't use this file on a computer that you share.
 networks:
   default:
     internal: true
