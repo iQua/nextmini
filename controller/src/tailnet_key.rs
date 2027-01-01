@@ -48,6 +48,15 @@ async fn connect(config: &Config) -> Result<PgConnection> {
         .context("Cannot connect to the configured PostgreSQL database")
 }
 
+/// Says on one line what waits when no controller hears of a change.
+async fn note_unheard(db: &mut PgConnection, waits: &str) -> Result<()> {
+    if !store::controller_listens(db).await? {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "No controller is connected to this database, {waits}")?;
+    }
+    Ok(())
+}
+
 pub async fn issue(args: &[std::ffi::OsString]) -> Result<()> {
     let cmd = KeyCommand::parse_from(args);
     let config = get_config("config.toml")?;
@@ -93,7 +102,8 @@ pub async fn approve(args: &[std::ffi::OsString]) -> Result<()> {
         .await?
         .context("Login ID is unknown or expired")?;
     writeln!(std::io::stdout().lock(), "Approved login for {host:?}")?;
-    Ok(())
+    let waits = "so the machine can join only if one connects before the login expires.";
+    note_unheard(&mut db, waits).await
 }
 
 #[derive(Parser)]
@@ -119,7 +129,12 @@ pub async fn nodes(args: &[std::ffi::OsString]) -> Result<()> {
             store::never_expire(&mut db, name).await?
         };
         ensure!(found, "No tailnet node named {name:?}");
-        return Ok(());
+        let waits = if cmd.remove.is_some() {
+            "so the machine keeps its access until one is."
+        } else {
+            "so this takes effect when one is."
+        };
+        return note_unheard(&mut db, waits).await;
     }
     let nodes = store::load_nodes(&mut db).await?;
     let mut out = std::io::stdout().lock();

@@ -711,6 +711,20 @@ pub async fn delete_node(
 // The registry reloads all nodes on this notification.
 pub(super) const REMOVALS: &str = "tailnet_removed";
 
+/// The `application_name` of the connection on which a running controller waits for changes.
+pub(super) const LISTENER: &str = "nextmini-tailnet";
+
+/// Whether a controller is connected to this database and hears of a change now.
+pub async fn controller_listens(db: impl PgExecutor<'_>) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_stat_activity
+         WHERE datname = current_database() AND application_name = $1)",
+    )
+    .bind(LISTENER)
+    .fetch_one(db)
+    .await
+}
+
 pub async fn never_expire(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<bool> {
     let result = sqlx::query(
         "UPDATE tailnet_nodes SET key_expires_at = NULL WHERE name = $1 RETURNING pg_notify($2, '')",

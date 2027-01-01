@@ -297,6 +297,10 @@ async fn loopback_splits_gro_and_rechecks_a_full_batch_once() -> std::io::Result
     let mut buffers = Default::default();
     let mut batch = batch(to, 20);
     batch[9].1.truncate(35); // Three sendmmsg slots, with GSO on either side.
+    // macOS delivers loopback datagrams on a thread of its own, so they can still be on their way
+    // when `send` returns. One that is sent after them, to another socket, arrives after them.
+    let after = tokio::net::UdpSocket::bind(addr(0).1).await?;
+    let marker = [(after.local_addr()?, Packet::copy_from(&[0][..]))];
     let run = async {
         for packets in [1, 20] {
             let mut seen = vec![];
@@ -304,6 +308,8 @@ async fn loopback_splits_gro_and_rechecks_a_full_batch_once() -> std::io::Result
                 let sent = socket.send(group, |r| r.unwrap()).await.unwrap();
                 assert_eq!(sent, group.len());
             }
+            socket.send(&marker, |r| r.unwrap()).await?;
+            after.recv_from(&mut [0]).await?;
             socket.receive(&mut buffers, |_, p| seen.push(p[0])).await?;
             if packets == 1 {
                 assert_eq!(seen.len(), 16);

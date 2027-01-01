@@ -265,6 +265,7 @@ impl NamespaceManager {
         let mut children = Children {
             nodes: HashMap::new(),
             group_cleanup: self.program.as_ref().map(|_| JoinSet::new()),
+            failed: false,
         };
         let result = self.spawn_nodes(&rt, launcher, &shutdown, &mut network, &mut children);
         rt.block_on(async {
@@ -306,6 +307,11 @@ impl NamespaceManager {
             outbound_interface()?
         } else {
             None
+        };
+        // A node that ends while others still start is reported at once.
+        let exited = {
+            let _guard = rt.enter();
+            signal_fd(Signal::SIGCHLD.into())?
         };
         let outbound = outbound.as_deref();
         let nat = if self.config.auto_add_nat {
@@ -412,12 +418,22 @@ impl NamespaceManager {
             rt.block_on(network.join_veth_to_ns(peer, child.as_raw() as u32))?;
 
             let ready = rt.block_on(async {
-                tokio::select! {
-                    result = shutdown.readable() => {
-                        let _ready = result?;
-                        Ok(false)
+                let started = self.wait_for_node(network, master, parent);
+                tokio::pin!(started);
+                loop {
+                    tokio::select! {
+                        result = shutdown.readable() => {
+                            let _ready = result?;
+                            break Ok(false);
+                        }
+                        result = child_signal(&exited) => {
+                            result?;
+                            reap_children(children, None)?;
+                        }
+                        result = &mut started => break result.map(|()| true).map_err(|e| {
+                            Box::<dyn Error>::from(format!("Node {node_id} did not start: {e}"))
+                        }),
                     }
-                    result = self.wait_for_node(network, master, parent) => result.map(|()| true),
                 }
             })?;
             if !ready {
@@ -504,23 +520,24 @@ fn signal_fd(signals: SigSet) -> io::Result<AsyncFd<SignalFd>> {
 struct Children {
     nodes: HashMap<Pid, usize>,
     group_cleanup: Option<JoinSet<()>>,
+    failed: bool,
 }
 
 const GRACE: Duration = Duration::from_secs(2);
 
-async fn wait_for_children(children: &mut Children, shutdown: Option<Instant>) -> io::Result<()> {
-    let mut failed = false;
-    let exited = signal_fd(Signal::SIGCHLD.into())?;
-    // A child may already have exited, and one SIGCHLD can cover several exits.
+async fn child_signal(exited: &AsyncFd<SignalFd>) -> io::Result<()> {
+    let mut ready = exited.readable().await?;
+    if exited.get_ref().read_signal()?.is_none() {
+        ready.clear_ready();
+    }
+    Ok(())
+}
+
+/// Reports and forgets every node that has ended by now.
+fn reap_children(children: &mut Children, shutdown: Option<Instant>) -> io::Result<()> {
     while !children.nodes.is_empty() {
         let (pid, success, reason) = match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::StillAlive) => {
-                let mut ready = exited.readable().await?;
-                if exited.get_ref().read_signal()?.is_none() {
-                    ready.clear_ready();
-                }
-                continue;
-            }
+            Ok(WaitStatus::StillAlive) => break,
             Ok(WaitStatus::Exited(pid, code)) => (pid, code == 0, format!("with code {code}")),
             Ok(WaitStatus::Signaled(pid, sig, _)) => (pid, false, format!("on signal {sig}")),
             Ok(_) | Err(Errno::EINTR) => continue,
@@ -529,7 +546,7 @@ async fn wait_for_children(children: &mut Children, shutdown: Option<Instant>) -
         let Some(node) = children.nodes.remove(&pid) else {
             continue;
         };
-        failed |= !success;
+        children.failed |= !success;
         if shutdown.is_none() && (!success || children.group_cleanup.is_none()) {
             warn!(%pid, "Namespace node {node} exited {reason}");
         }
@@ -545,9 +562,22 @@ async fn wait_for_children(children: &mut Children, shutdown: Option<Instant>) -
             });
         }
     }
+    Ok(())
+}
+
+async fn wait_for_children(children: &mut Children, shutdown: Option<Instant>) -> io::Result<()> {
+    let exited = signal_fd(Signal::SIGCHLD.into())?;
+    loop {
+        // A child may already have exited, and one SIGCHLD can cover several exits.
+        reap_children(children, shutdown)?;
+        if children.nodes.is_empty() {
+            break;
+        }
+        child_signal(&exited).await?;
+    }
     match (shutdown, children.group_cleanup.is_some()) {
         (None, false) => Err(io::Error::other("All namespace nodes exited")),
-        (None, true) if failed => Err(io::Error::other("A namespace program failed")),
+        (None, true) if children.failed => Err(io::Error::other("A namespace program failed")),
         _ => Ok(()),
     }
 }
@@ -611,7 +641,8 @@ fn child_process(args: ChildProcessArgs<'_>) -> isize {
         bridge_ip,
     } = args;
 
-    info!("Child process started with node_id {}.", config.node_id);
+    let node_id = config.node_id;
+    info!("Child process started with node_id {node_id}.");
 
     // sets hostname for this namespace
     let ns_hostname = format!("nextmini-{}", random_suffix(5));
@@ -703,7 +734,7 @@ fn child_process(args: ChildProcessArgs<'_>) -> isize {
     });
 
     if let Err(e) = process {
-        error!("Child process error: {}.", e);
+        error!("Child process of node {node_id} failed: {e}.");
         return 1;
     }
 

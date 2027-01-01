@@ -15,7 +15,6 @@ x-node: &node
   depends_on: [controller]
   cap_add: [NET_ADMIN]
   devices: [/dev/net/tun]
-  init: true
 
 services:
   postgres:
