@@ -95,11 +95,14 @@ class Network:
         self.nodes = {}
         for i in (ENTRY, RELAY, FAR):
             self.hosts[i] = lab.host(f"nm{i}")
-            self.hosts[i].connect(self.lan, f"192.0.2.{100 + i}/24")
+            self.connect(i)
         self.block(self.hosts[ENTRY], FAR)
         self.block(self.hosts[FAR], ENTRY)
         for i in self.hosts:
             self.start_node(i)
+
+    def connect(self, i):
+        self.hosts[i].connect(self.lan, f"192.0.2.{100 + i}/24")
 
     def block(self, machine, *nodes):
         for i in nodes:
@@ -129,8 +132,8 @@ tun_interface_name = "nm0"
         during()
         self.control.start(self.net.relay)
 
-    def client(self, number, **options):
-        machine = host(self.net, number)
+    def client(self, number, nat=None, **options):
+        machine = host(self.net, number, nat)
         self.block(machine, RELAY, FAR)
         client = self.net.client(machine, f"node{number}", locked=False, **options)
         client.wait_ready()
@@ -207,7 +210,8 @@ def test_ping_tcp_and_names_work_in_both_directions(network, client):
         for name in (f"nextmini-{i}", f"nextmini-{i}.tailnet.internal"):
             assert client.host.run("getent", "ahostsv4", name).split()[0] == node_ip(i)
     client.cli("set", "--accept-dns=false")
-    assert "pong" in client.cli("ping", "--icmp", "-c", "1", node_ip(ENTRY))
+    for kind in ((), ("--icmp",)):
+        assert "pong" in client.cli("ping", *kind, "-c", "1", node_ip(ENTRY))
 
 
 def test_other_users_and_other_machines_stay_apart(network, client):
@@ -415,7 +419,10 @@ def test_a_client_on_the_same_machine_reaches_namespaces(links):
 controller_addr = "127.0.0.1:{net.control.port}"
 private_network_name = "ns"
 tun_interface_name = "nm0"
+auto_enable_ip_forward = true
+auto_add_nat = true
 """)
+        machine.run("ip", "route", "add", "default", "dev", "eth0")
         machine.start("launcher", "nextmini", "--config-path", config)
         log = net.control.server.log
         until(lambda: "Broadcasting topology-ready" in log.read_text(), "nodes", timeout=30)
@@ -423,3 +430,7 @@ tun_interface_name = "nm0"
         client.wait_ready()
         for i in (ENTRY, FAR):
             until(lambda: machine.ping(node_ip(i)), f"node {i}")
+        # Other machines have no route to the entry. They meet it at the relay.
+        other = net.client(host(net, 2), "node2", locked=False)
+        other.wait_ready()
+        until(lambda: other.host.ping(node_ip(FAR)), "a client on another machine")

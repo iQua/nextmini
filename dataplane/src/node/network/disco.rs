@@ -31,6 +31,7 @@ pub(crate) fn open(key: &SalsaBox, sealed: &[u8]) -> Option<Vec<u8>> {
 /// Answers the clients. The node key serves as the disco key too.
 pub(crate) struct Disco {
     secret: SecretKey,
+    public: PublicKey,
     /// The disco key of each client with the key that both sides share. Computing it is the
     /// expensive part, so a stranger's message costs only a lookup.
     clients: AHashMap<[u8; 32], SalsaBox>,
@@ -38,8 +39,10 @@ pub(crate) struct Disco {
 
 impl Disco {
     pub fn new(secret: [u8; 32]) -> Self {
+        let secret = SecretKey::from(secret);
         Self {
-            secret: secret.into(),
+            public: secret.public_key(),
+            secret,
             clients: AHashMap::new(),
         }
     }
@@ -73,10 +76,8 @@ impl Disco {
         };
         let port = from.port().to_be_bytes();
         let pong = [&[PONG, 0], number, &ip.octets(), &port].concat();
-        let own = self.secret.public_key();
-        Ok(Some(
-            [&MAGIC, &own.as_bytes()[..], &seal(key, &pong)].concat(),
-        ))
+        let own = &self.public.as_bytes()[..];
+        Ok(Some([&MAGIC, own, &seal(key, &pong)].concat()))
     }
 }
 
