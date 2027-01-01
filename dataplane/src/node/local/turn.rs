@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::node::config::LocalConfig;
 
@@ -48,8 +48,6 @@ pub(crate) enum Command {
     Listen(u16),
     /// The split path works: hand over the held SYN.
     Turn(Key, u64),
-    /// Lets a socket of this node reach a local server with the address of the distant client.
-    Dial(Key, u16, oneshot::Sender<Turned>),
     End {
         key: Key,
         id: u64,
@@ -281,11 +279,6 @@ impl Turner {
                 let tcp = self.own_tcp(&frame)?;
                 turn(&mut frame, tcp, ports);
                 return Some((Verdict::Turned, frame));
-            }
-            Command::Dial(key, server, reply) => {
-                if let Some(turned) = self.insert(key, (key.2, server)) {
-                    let _ = reply.send(turned);
-                }
             }
             Command::End { key, id, failed } => {
                 if failed {
@@ -661,42 +654,5 @@ mod tests {
         pass(&mut turner, 5000, 80, RST, 101, 0, 0);
         assert_eq!(turner.check(&mut syn(6000, 80)), Verdict::Kept);
         assert_eq!(turner.table.len(), 2 * MAX_CONNECTIONS);
-    }
-
-    #[test]
-    fn a_registered_dial_shows_a_local_server_the_address_of_the_client() {
-        // A socket at port 6000 connects to the client's address, and reaches port 80 here.
-        let (mut turner, turns) = turner();
-        let (reply, mut answer) = oneshot::channel();
-        let key = (6000, PEER, 5000);
-        turns.commands.send(Command::Dial(key, 80, reply)).unwrap();
-        assert!(next(&mut turner).is_none());
-        let turned = answer.try_recv().unwrap();
-        let mut dial = syn(6000, 5000);
-        assert_eq!(turner.check(&mut dial), Verdict::Turned);
-        assert_eq!(ends(&dial), [(PEER, 5000), (OWN, 80)]);
-        let mut server = segment(80, 5000, SYN | ACK, 900, 101, 0);
-        assert_eq!(turner.check(&mut server), Verdict::Turned);
-        assert_eq!(ends(&server), [(PEER, 5000), (OWN, 6000)]);
-
-        // The same client can't reach this server over a second stream.
-        let (reply, mut answer) = oneshot::channel();
-        let again = Command::Dial((6001, PEER, 5000), 80, reply);
-        turns.commands.send(again).unwrap();
-        assert!(next(&mut turner).is_none());
-        assert!(answer.try_recv().is_err());
-        drop(turned);
-    }
-
-    #[test]
-    fn a_dial_that_was_given_up_before_the_answer_leaves_no_entry() {
-        let (mut turner, turns) = turner();
-        let (reply, answer) = oneshot::channel();
-        drop(answer);
-        let key = (6000, PEER, 5000);
-        turns.commands.send(Command::Dial(key, 80, reply)).unwrap();
-        assert!(next(&mut turner).is_none());
-        assert!(next(&mut turner).is_none());
-        assert!(turner.table.is_empty());
     }
 }

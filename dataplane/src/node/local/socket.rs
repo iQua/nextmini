@@ -191,7 +191,7 @@ impl Actor for ReadBatch {
         tokio::select! {
             biased;
             // A busy interface must not delay the connections that wait.
-            held = Turner::answer(&mut self.turner) => self.release(device.get_ref(), held),
+            held = Turner::answer(&mut self.turner), if self.turner.is_some() => self.release(device.get_ref(), held),
             n = read => self.read(device.get_ref(), n?),
         }
     }

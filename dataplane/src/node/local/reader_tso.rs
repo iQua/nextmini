@@ -48,7 +48,7 @@ impl LocalReader {
                     return;
                 }
                 size = self.device.recv(&mut batch.raw) => size.and_then(|n| batch.read(&**self.device, n)),
-                held = Turner::answer(&mut batch.turner) => batch.release(&**self.device, held),
+                held = Turner::answer(&mut batch.turner), if batch.turner.is_some() => batch.release(&**self.device, held),
             };
             match cut {
                 Ok(_) => batch.forward().await,
