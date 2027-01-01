@@ -655,8 +655,7 @@ mod tests {
             let mut connector = Connector::new(packet_receiver, message_receiver, config.clone());
             tokio::spawn(async move { connector.run().await });
 
-            let (processors, delivered) =
-                ProcessorHandle::new_sequential_stub_for_test(config.clone());
+            let (processors, delivered) = ProcessorHandle::new_stub_for_test(config.clone());
             let (controller, _reports) = ControllerInterfaceHandle::test_handle();
             let reporter = ControllerReporterHandle::new(controller, 60);
             let mut source = RoutingTable::new(config.clone());

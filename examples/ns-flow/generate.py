@@ -121,7 +121,6 @@ num_packet_processors = 8
 channel_capacity = 4000
 channel_backpressure = true
 queue_capacity = 3000
-feature = "concurrent"
 # Disable per-node TUN interface for the namespace flows example.
 enable_local_interface = false
 controller_addr = "{args.controller_addr}"

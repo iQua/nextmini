@@ -44,8 +44,7 @@ struct Client {
 
 impl Client {
     fn new(config: LocalConfig, flows: Vec<Flow>) -> Self {
-        let (mut processors, output) =
-            ProcessorHandle::new_sequential_stub_for_test(config.clone());
+        let (mut processors, output) = ProcessorHandle::new_stub_for_test(config.clone());
         let mut events = processors.watch_workers();
         let (controller, reports) = ControllerInterfaceHandle::test_handle();
         let stats = FlowStatsReporterHandle::new(controller, config.clone());
@@ -352,12 +351,10 @@ async fn graceful_server_teardown_allows_another_handshake_on_the_same_port() {
 
 #[tokio::test(start_paused = true)]
 async fn a_port_serves_one_flow_after_another_behind_several_workers() {
-    use crate::node::config::Feature;
     use crate::node::scheduler::sched::{SchedulerHandle, SchedulerMessage};
     use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
 
     let mut cfg = config(2);
-    cfg.feature = Feature::Concurrent;
     cfg.num_packet_processors = 4;
     let workers = ProcessorHandle::new(cfg.clone());
     let route = |route_id, src_node_id, dst_node_id| RoutingTableEntry {

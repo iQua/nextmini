@@ -245,7 +245,6 @@ num_packet_processors = {args.packet_processors}
 channel_capacity = {args.channel_capacity}
 channel_backpressure = true
 queue_capacity = {args.queue_capacity}
-feature = "sequential"
 enable_local_interface = false
 controller_addr = "{args.controller_addr}"
 metrics_collection_interval = 3600

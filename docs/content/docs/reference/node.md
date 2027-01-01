@@ -90,24 +90,6 @@ A queue with `TailDrop` has [256 more places](/docs/performance/queues#a-reserve
 | `scheduler_drop_strategy` | `"TailDrop"` | What a full queue drops. `"Red"` begins [earlier](/docs/network/queues#drop-earlier). On the command line: `tail-drop`, `red`. A flow in max mode doesn't use this queue. Its own one drops the newest packet. |
 | `quic_congestion_control` | `"cubic"` | [`"cubic"` or `"bbr"`](/docs/links/quic#congestion-control) for QUIC connections that other nodes open to this one. Those that it opens itself use CUBIC. |
 
-## Processing mode
-
-| Setting | Default | Values and meaning |
-| --- | --- | --- |
-| `feature` | `"sequential"` | `"sequential"`: one processor for each flow, and packets stay in order. `"concurrent"`: all processors share all packets, which can overtake each other. |
-
-[Many flows](/docs/performance/many-flows) compares the two.
-
-## TCP reordering configuration
-
-The last node can put the TCP packets of a flow back in order before the program gets them.
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `enforce_tcp_order` | `true` | `false` delivers them as they come |
-| `delay_tolerance` | `500` | Longest wait for a missing packet, in microseconds |
-| `backlog_tolerance` | `0` (off) | Number of waiting packets after which it stops waiting |
-
 ## User-space ports
 
 | Setting | Default | Meaning |
@@ -129,7 +111,7 @@ The last node can put the TCP packets of a flow back in order before the program
 
 ## Lossless session configuration
 
-The section `[lossless_runtime_config]` also has [its own page](/docs/reference/lossless). Transfers don't pass through processors and queues, so these settings don't change them: `num_packet_processors`, `feature`, `channel_backpressure`, `fanout_pending_capacity`, `queue_capacity` and `scheduler_drop_strategy`. Link rates do apply.
+The section `[lossless_runtime_config]` also has [its own page](/docs/reference/lossless). Transfers don't pass through processors and queues, so these settings don't change them: `num_packet_processors`, `channel_backpressure`, `fanout_pending_capacity`, `queue_capacity` and `scheduler_drop_strategy`. Link rates do apply.
 
 ## What the node gets from the controller [#runtime-populated-dataplane-state]
 

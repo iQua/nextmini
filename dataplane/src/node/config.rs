@@ -1,7 +1,6 @@
 use std::ffi::OsString;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio_tungstenite::tungstenite::{Error, Message};
 
@@ -34,21 +33,6 @@ pub enum CongestionControl {
     // Match the congestion controller that the QUIC client uses when dialing.
     #[default]
     Cubic,
-}
-
-/// The processing mode for processing packets
-#[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Feature {
-    /// The sequential feature guarantees that no packets are reordered throughout the entire path,
-    /// by processing packets consistently using one of the packet processors.
-    #[default]
-    Sequential,
-    /// The concurrent feature allows packets to be processed in parallel by multiple packet processors,
-    /// therefore packets may be reordered. They are put back in order before being sent to the TUN interface.
-    /// This feature is useful for high throughput applications, when a flow can be split into multiple
-    /// paths over the network.
-    Concurrent,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Deserialize)]
@@ -302,22 +286,6 @@ pub struct LocalConfig {
     #[arg(long)]
     pub mtu: Option<i32>,
 
-    /// Maximum microseconds to hold a flow waiting for a missing TCP segment before emitting newer data.
-    #[default(500)]
-    #[arg(long)]
-    pub delay_tolerance: u64,
-
-    /// Maximum number of queued TCP data packets to tolerate before forcing delivery.
-    /// Set to 0 to disable backlog-based advancement.
-    #[default(0)]
-    #[arg(long)]
-    pub backlog_tolerance: u64,
-
-    /// If true, reorder TCP packets locally based on sequence numbers before delivery.
-    #[default(true)]
-    #[arg(long)]
-    pub enforce_tcp_order: bool,
-
     /// Congestion control for accepted QUIC links. Dialed links always use CUBIC.
     #[default(Default::default())]
     #[arg(long, value_enum)]
@@ -384,11 +352,6 @@ pub struct LocalConfig {
     #[default(DropStrategy::TailDrop)]
     #[arg(long, value_enum)]
     pub scheduler_drop_strategy: DropStrategy,
-
-    /// The processing mode for processing packets.
-    #[default(Feature::Sequential)]
-    #[arg(long, value_enum)]
-    pub feature: Feature,
 
     /// The operating mode.
     #[default(OperatingMode::Normal)]
@@ -624,22 +587,6 @@ impl LocalConfig {
         } else {
             Some((src_node_id, dst_node_id))
         }
-    }
-
-    /// Returns the effective settings for TCP reordering tolerance.
-    pub fn reorder_tolerances(&self) -> (bool, Option<Duration>, usize) {
-        let enforce = self.enforce_tcp_order;
-        let gap_timeout = match (enforce, self.delay_tolerance) {
-            (true, micros) if micros > 0 => Some(Duration::from_micros(micros)),
-            _ => None,
-        };
-        let backlog = if enforce && self.backlog_tolerance > 0 {
-            self.backlog_tolerance.min(usize::MAX as u64) as usize
-        } else {
-            0
-        };
-
-        (enforce, gap_timeout, backlog)
     }
 
     fn from_args(mut args: Args) -> Result<(Self, Option<NamespaceProgram>), String> {
@@ -1220,7 +1167,6 @@ mod tests {
     use clap_serde_derive::ClapSerde;
     use serde::Deserialize;
     use std::net::Ipv4Addr;
-    use std::time::Duration;
 
     fn start(
         protocol: super::Protocol,
@@ -1654,16 +1600,6 @@ mod tests {
     }
 
     #[test]
-    fn default_reorder_tolerances_match_defaults() {
-        let cfg = LocalConfig::default();
-        let (enforce, gap, backlog) = cfg.reorder_tolerances();
-        assert!(enforce);
-        assert_eq!(gap, Some(Duration::from_micros(500)));
-        // Default backlog tolerance is disabled (0) when enforcement is enabled.
-        assert_eq!(backlog, 0);
-    }
-
-    #[test]
     fn fanout_pending_capacity_defaults_to_channel_capacity() {
         let cfg = LocalConfig {
             channel_capacity: 37,
@@ -1695,34 +1631,6 @@ mod tests {
 
         assert_eq!(cfg.fanout_pending_capacity, Some(1));
         assert_eq!(cfg.effective_fanout_pending_capacity(), 1);
-    }
-
-    #[test]
-    fn unordered_mode_disables_tolerances() {
-        let cfg = LocalConfig {
-            enforce_tcp_order: false,
-            delay_tolerance: 123,
-            backlog_tolerance: 99,
-            ..Default::default()
-        };
-
-        let (enforce, gap, backlog) = cfg.reorder_tolerances();
-        assert!(!enforce);
-        assert_eq!(gap, None);
-        assert_eq!(backlog, 0);
-    }
-
-    #[test]
-    fn zero_tolerances_disable_components() {
-        let cfg = LocalConfig {
-            delay_tolerance: 0,
-            backlog_tolerance: 0,
-            ..Default::default()
-        };
-
-        let (_, gap, backlog) = cfg.reorder_tolerances();
-        assert_eq!(gap, None);
-        assert_eq!(backlog, 0);
     }
 
     #[test]

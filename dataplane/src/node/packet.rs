@@ -162,7 +162,7 @@ impl Packet {
     }
 
     /// Payload bytes in an IPv4 fragment can look like TCP flags or options.
-    /// Only complete datagrams participate in TCP reordering and flow reporting.
+    /// Only complete datagrams count as TCP, for flow reporting and when the writer joins packets.
     fn tcp_offset(&self) -> Option<usize> {
         let buf = self.bytes();
         if buf.len() < Self::IP_HLEN || buf[0] >> 4 != 4 || buf[9] != 6 || Self::is_fragment(buf) {
@@ -172,6 +172,7 @@ impl Packet {
         (offset >= Self::IP_HLEN && buf.len() >= offset + Self::TCP_BASE_HLEN).then_some(offset)
     }
 
+    #[cfg(target_os = "linux")]
     pub fn seq_num(&self) -> u32 {
         let buf = self.bytes();
         self.tcp_offset().map_or(0, |offset| {
@@ -192,11 +193,6 @@ impl Packet {
     pub fn is_tcp_syn(&self) -> bool {
         self.tcp_flags()
             .is_some_and(|flags| flags & Self::TCP_SYN != 0)
-    }
-
-    pub fn is_tcp_fin_or_rst(&self) -> bool {
-        self.tcp_flags()
-            .is_some_and(|flags| flags & (Self::TCP_FIN | Self::TCP_RST) != 0)
     }
 
     pub(crate) fn tcp_reset_flow(&self) -> Option<FlowId> {
@@ -411,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn fragments_do_not_enter_tcp_reordering_or_signal_a_finished_flow() {
+    fn fragments_have_no_tcp_data_and_signal_no_finished_flow() {
         let packet = Packet::build_ipv4_tcp_packet(
             [10, 0, 0, 1].into(),
             1000,
@@ -423,7 +419,7 @@ mod tests {
         bytes[33] = Packet::TCP_FIN;
         let whole = Packet::from_vec(bytes.clone());
         assert!(whole.is_tcp_data());
-        assert!(whole.is_tcp_fin_or_rst());
+        assert_eq!(whole.tcp_flags(), Some(Packet::TCP_FIN));
         for fragment in [0x2000_u16, 1] {
             bytes[6..8].copy_from_slice(&fragment.to_be_bytes());
             let packet = Packet::from_vec(bytes.clone());

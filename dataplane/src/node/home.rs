@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::config::{Feature, LocalConfig};
+use super::config::LocalConfig;
 
 /// The links propose their sockets here, and the lanes hear which one is the home now.
 #[derive(Clone, Debug)]
@@ -39,10 +39,7 @@ impl Drop for Owner {
 }
 
 pub(super) fn channel(config: &LocalConfig) -> Option<Homes> {
-    (cfg!(target_os = "linux")
-        && config.protocol == Protocol::Quic
-        && !(config.feature == Feature::Concurrent && config.enforce_tcp_order))
-        .then(Homes::start)
+    (cfg!(target_os = "linux") && config.protocol == Protocol::Quic).then(Homes::start)
 }
 
 impl Homes {
@@ -249,18 +246,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn linux_quic_moves_workers_without_a_reorder_buffer_in_both_deployments() {
+    async fn linux_quic_moves_workers_in_both_deployments() {
         let mut config = LocalConfig::default();
         assert!(channel(&config).is_none());
         config.protocol = Protocol::Quic;
         assert_eq!(channel(&config).is_some(), cfg!(target_os = "linux"));
         config.n_nodes = 2;
-        assert_eq!(channel(&config).is_some(), cfg!(target_os = "linux"));
-        config.n_nodes = 1;
-        config.feature = Feature::Concurrent;
-        config.enforce_tcp_order = true;
-        assert!(channel(&config).is_none());
-        config.enforce_tcp_order = false;
         assert_eq!(channel(&config).is_some(), cfg!(target_os = "linux"));
     }
 

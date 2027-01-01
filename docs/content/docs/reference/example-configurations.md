@@ -133,16 +133,11 @@ node_id = 1
 mtu = 1400
 
 scheduler_drop_strategy = "TailDrop"
-feature = "sequential"
 
 num_tun_queues = 1
 num_packet_processors = 0
 channel_capacity = 1000
 queue_capacity = 1000
-
-enforce_tcp_order = true
-delay_tolerance = 500
-backlog_tolerance = 0
 
 [lossless_runtime_config]
 default_block_size = 8500

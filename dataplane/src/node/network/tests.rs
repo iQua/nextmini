@@ -19,7 +19,7 @@ use super::neighbor::Neighbor;
 use super::quic::{self, QuicServer};
 use super::tcp::TcpServer;
 use super::tcp_max::TcpMaxServer;
-use crate::node::config::{Feature, LocalConfig, test_identity, test_signer};
+use crate::node::config::{LocalConfig, test_identity, test_signer};
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::MAX_HOPS;
@@ -943,15 +943,13 @@ async fn a_silent_quic_neighbor_is_dialed_for_ever_without_a_growing_number_of_f
     let config = LocalConfig {
         node_id: 1,
         protocol: Protocol::Quic,
-        feature: Feature::Concurrent,
-        enforce_tcp_order: true,
         quic: Some(test_identity(&test_signer(), 1).into()),
         ..Default::default()
     };
     let neighbor = Neighbor {
         id: 2,
         address: silent.local_addr().unwrap().to_string(),
-        processors: ProcessorHandle::new(config.clone()),
+        processors: ProcessorHandle::new_stub_for_test(config.clone()).0,
         reporter: reporter(),
         config,
     };
@@ -1239,7 +1237,7 @@ async fn dial_tcp() -> (
         protocol: Protocol::Tcp,
         ..Default::default()
     };
-    let (processors, packets) = ProcessorHandle::new_sequential_stub_for_test(config.clone());
+    let (processors, packets) = ProcessorHandle::new_stub_for_test(config.clone());
     let link = NetworkInterfaceHandle::new_as_client(
         config,
         3,
@@ -1488,7 +1486,7 @@ async fn an_old_lossless_packet_is_dropped_and_the_largest_ip_packet_after_it_ar
         let _server = AbortOnDropHandle::new(tokio::spawn(server));
         a.config.channel_backpressure = true;
         let mut packets;
-        (a.processors, packets) = ProcessorHandle::new_sequential_stub_for_test(a.config.clone());
+        (a.processors, packets) = ProcessorHandle::new_stub_for_test(a.config.clone());
         a.messages = a.processors.watch_workers();
         a.dial(&b).await;
         b.link_added().await;

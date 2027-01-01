@@ -77,7 +77,7 @@ So if you add something that the controller sends, **ask what happens when it co
 
 ## Processors
 
-Every processor is one task with one queue for packets and one without a limit for control messages. In `"sequential"` mode, a hash of addresses and ports picks the processor, so a flow always meets the same one and stays in order. In `"concurrent"` mode, all processors take packets from one common queue.
+Every processor is one task with one queue for packets and one without a limit for control messages. A hash of addresses and ports picks the processor, so a flow always meets the same one and stays in order.
 
 Before it delivers a packet to a Python program or to a flow inside the node, a processor reads all waiting control messages. At other times, the packets that already wait can pass before a new message counts.
 
@@ -90,7 +90,7 @@ Two kinds of traffic never see a processor: packets that start here in [max mode
 One read from the TUN interface can bring 40 packets of one flow. Passing each through the channels alone would cost more than the work on it. So they travel as a **run**, a `Run` in `run.rs`. [Chapter 8](/docs/performance/batches#packets-of-one-flow-travel-as-a-run) shows what this brings. If you touch the code, know the rules:
 
 - A run has packets of one flow on one path. It takes one place in a channel for each eight packets, rounded up: nine packets take two. A channel with 1,000 places can therefore hold 8,000 packets.
-- Runs exist only in `"sequential"` mode without `channel_backpressure`. Otherwise every packet travels alone.
+- Runs exist only without `channel_backpressure`. Otherwise every packet travels alone.
 - If a run doesn't fit, its packets are queued one by one until the channel is full. The rest is dropped and counted. The log gets the total at most twice a second.
 - On a QUIC link, a full header begins a run, and records without one continue it. The reader looks only at the first packet to know the flow. So the last node checks the addresses of every packet before it writes them to the TUN interface, and drops the whole run if one is wrong.
 - The packets of a run can share one piece of memory. One packet that still waits keeps all of it alive. The QUIC reader therefore copies runs of fewer than seven packets, and a single packet is always stored alone.
@@ -146,7 +146,7 @@ The TUN reader and writer also watch TCP connections for the [table `app_flows`]
 
 With TCP links, and on macOS always, all tasks run on the common threads of Tokio. With QUIC and WireGuard links on Linux, some get threads of their own. [Which thread does what](/docs/performance/threads) explains why and measures it. The code is in `home.rs`.
 
-- **QUIC:** one thread for each link that the node dials, and one for each port on which it listens. Dialing 64 neighbors takes 64 threads. The processors move to the newest link, each between two packets, and stay there when it breaks until another one comes. With `"concurrent"` and `enforce_tcp_order`, nothing moves.
+- **QUIC:** one thread for each link that the node dials, and one for each port on which it listens. Dialing 64 neighbors takes 64 threads. The processors move to the newest link, each between two packets, and stay there when it breaks until another one comes.
 - **Order:** when a link is replaced, packets that were on the old one can arrive after those on the new one.
 - **TUN:** reader and writer move to a thread of their own when they handle 64 packets within 1 ms, and return when they handle fewer than 64 in 100 ms. Each finishes its work first.
 - **The controller, the connector and namespace mode** change nothing in this. Nodes in namespaces and in Python programs do the same as single ones.

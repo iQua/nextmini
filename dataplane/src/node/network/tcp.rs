@@ -238,8 +238,7 @@ mod tests {
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
         let (reader, _writer) = tokio::io::split(server);
-        let (processors, mut output) =
-            ProcessorHandle::new_sequential_stub_for_test(Default::default());
+        let (processors, mut output) = ProcessorHandle::new_stub_for_test(Default::default());
         let task = tokio::spawn(TcpReader::new(reader, processors, 1, None).run());
 
         let packet = |data: &[u8]| {

@@ -76,7 +76,6 @@ class DemoTests(unittest.TestCase):
 
     def test_spring_uses_separate_lanes_and_no_pacing_weights(self) -> None:
         config = tomllib.loads(node_config(1, [5, 3], "fec", 4))
-        self.assertEqual(config["feature"], "sequential")
         self.assertGreaterEqual(config["num_packet_processors"], 3)
         self.assertTrue(config["channel_backpressure"])
         self.assertEqual(config["channel_capacity"], 4)
