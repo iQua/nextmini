@@ -19,7 +19,11 @@ Start with one small test, in the folder of the repository:
 
 The first time, this takes a while: it downloads the tools and builds everything in release mode. Later, only your changes are built.
 
-@@OUTPUT@@
+```text
+testbed/e2e/test_nextmini.py::test_ping[tcp-2] PASSED                    [100%]
+
+====================== 1 passed, 385 deselected in 0.88s =======================
+```
 
 What has happened? `testbed/run` built an image and compiled the code into a Docker volume. Then it started a container without any network and ran pytest in it. The test made a network for two nodes, started a controller and both nodes, and sent a ping in each direction. In the end, everything was gone again. If a process or an interface is left behind, the run fails.
 

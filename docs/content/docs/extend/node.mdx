@@ -42,7 +42,7 @@ What does this mean for your change?
 - **Don't wait in a circle.** If task A waits for room in the channel to B, and B for room in the channel to A, both stand still. So the channels for routes, rates and links have no limit, and a busy processor misses no update.
 - **`Arc` only for what never changes**, such as the configuration, a certificate or the TUN device. You will find no `Mutex`, no `RwLock` and no atomic number between the tasks of a node. Keep it so.
 
-Why so strict? Two tasks that change one table have to wait for each other, and mistakes show up only now and then. With one owner, you can read a task from top to bottom and test it alone.
+Why so strict, what does it cost, and when is a new task not worth it? [Every piece of state has one owner](/docs/performance/one-owner) answers this with measurements, and with three places where our own code once broke the rule.
 
 ## From start to end
 

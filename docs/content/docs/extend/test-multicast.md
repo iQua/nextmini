@@ -29,7 +29,11 @@ The [testbed](/docs/extend/testbed) sends files along trees between real nodes, 
 ./testbed/run e2e -k 'plain_transfer or coded_transfer or python_transfer' -v
 ```
 
-@@E2E@@
+```text
+testbed/e2e/test_plain_transfer.py::test_relay_and_two_leaves_receive_a_plain_file[tcp] PASSED [ 70%]
+…
+================ 20 passed, 366 deselected in 68.46s (0:01:08) =================
+```
 
 ## Step 3: 1 GB in Docker
 

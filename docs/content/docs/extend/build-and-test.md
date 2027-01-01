@@ -160,7 +160,7 @@ DATABASE_URL="postgres://postgres@127.0.0.1:$port/postgres" \
 docker stop "$db"
 ```
 
-@@PG@@
+That makes 87 tests more, about 1400 in all. With them, the run took 25 seconds on the same laptop.
 
 Any other server works too, if its user may create databases. Set `DATABASE_URL` to its address.
 
