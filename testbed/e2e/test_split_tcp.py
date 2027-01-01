@@ -395,13 +395,13 @@ def connection(net, source=0, target=-1, *, split=True, within=0.9, port=0, sour
 
 
 @contextmanager
-def dropping(host, *rule):
-    """Drops what matches the rule, like a firewall."""
-    host.run("iptables", "-I", *rule, "-j", "DROP")
+def dropping(host, *rule, answer=("DROP",)):
+    """Drops what matches the rule, like a firewall, or answers it."""
+    host.run("iptables", "-I", *rule, "-j", *answer)
     try:
         yield
     finally:
-        host.run("iptables", "-D", *rule, "-j", "DROP")
+        host.run("iptables", "-D", *rule, "-j", *answer)
 
 
 @pytest.mark.parametrize(("source", "target"), [(0, -1), (-1, 0)], ids=["forth", "back"])
@@ -449,6 +449,45 @@ def test_the_same_two_ports_can_connect_again_at_once(everywhere):
             server.close()
             with pytest.raises(ConnectionResetError):
                 client.recv(1)
+
+
+def test_a_connection_that_meets_the_remains_of_an_old_one_is_split_too(everywhere):
+    first, last = everywhere.hosts[0], everywhere.hosts[-1]
+    source = first.port()
+    with ExitStack() as stack:
+        listeners = [stack.enter_context(last.bind(everywhere.address(-1), port=last.port())) for _ in range(2)]
+        for listener in listeners:
+            listener.settimeout(5)
+            listener.listen()
+        for listener in 10 * listeners:
+            with first.bind(port=source) as client:
+                client.settimeout(5)
+                client.connect(listener.getsockname())
+                server, peer = listener.accept()
+                with server:
+                    assert peer == client.getsockname() and is_split(first, client)
+                    exchange(client, server)
+                # As with HTTP/1.0, the server closes first. Linux remembers the connection for a minute.
+                assert client.recv(1) == b""
+            until(lambda: not first.run("ss", "-Htan", "sport", "=", f":{source}"), "the free port")
+
+
+def test_a_closed_port_that_the_node_gets_for_itself_does_not_stop_it(everywhere):
+    last = everywhere.hosts[-1]
+    setting = "/proc/sys/net/ipv4/ip_local_port_range"
+    before = last.run("cat", setting)
+    port = 40001
+    # The last node dials from a port that Linux chooses. Now there is only the one that the program asks for.
+    last.run("sh", "-c", f"echo {port} {port} > {setting}")
+    try:
+        with everywhere.hosts[0].bind() as client, pytest.raises(ConnectionRefusedError):
+            client.settimeout(5)
+            client.connect((everywhere.address(-1), port))
+    finally:
+        last.run("sh", "-c", f"echo {before} > {setting}")
+    assert last.ping(everywhere.address(0))
+    with connection(everywhere) as ends:
+        exchange(*ends)
 
 
 def test_a_refusal_comes_from_the_server_and_is_not_remembered(everywhere):
@@ -517,9 +556,10 @@ def test_after_a_late_answer_the_same_connection_works_in_the_tunnel(everywhere,
                 exchange(client, server)
 
 
-def test_a_firewall_that_drops_new_connections_does_not_stop_a_program(everywhere):
+@pytest.mark.parametrize("answer", [("DROP",), ("REJECT", "--reject-with", "tcp-reset")], ids=["drops", "resets"])
+def test_a_firewall_that_stops_new_connections_does_not_stop_a_program(everywhere, answer):
     port = everywhere.hosts[-1].port()
-    with dropping(everywhere.hosts[0], "INPUT", "-i", "nm0", "-p", "tcp", "--syn"):
+    with dropping(everywhere.hosts[0], "INPUT", "-i", "nm0", "-p", "tcp", "--syn", answer=answer):
         with connection(everywhere, port=port, split=False, within=4) as ends:
             exchange(*ends)
         with connection(everywhere, port=port, split=False, within=0.5) as ends:

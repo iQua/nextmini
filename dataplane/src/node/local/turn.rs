@@ -174,6 +174,10 @@ impl Turner {
             return Verdict::Kept;
         }
         let ports = entry.ports;
+        // The node's listener never refuses, so this is a firewall. The tunnel may still work.
+        if flags & RST != 0 && !entry.open && Some(key.0) == self.listener {
+            return Verdict::Kept;
+        }
         if entry.closing || flags & (SYN | FIN | RST) != 0 {
             self.follow(key, ports, frame, tcp);
         }
@@ -216,11 +220,12 @@ impl Turner {
         Verdict::Kept
     }
 
-    /// Makes the entries of both directions, unless one is in use or the table is full.
+    /// Makes the entries of both directions, unless one is in use, both are the same, or the table is
+    /// full. Linux can give a dial the very port that the client asked for.
     fn insert(&mut self, key: Key, ports: (u16, u16)) -> Option<Turned> {
         let back = partner(key, ports);
         let used = [key, back].iter().any(|key| self.table.contains_key(key));
-        if used || self.table.len() >= 2 * MAX_CONNECTIONS {
+        if used || key == back || self.table.len() >= 2 * MAX_CONNECTIONS {
             return None;
         }
         self.next_id += 1;
@@ -250,13 +255,18 @@ impl Turner {
     /// The table forgets a connection with its reset, or when both ends have got the other's FIN.
     fn follow(&mut self, key: Key, ports: (u16, u16), frame: &[u8], tcp: usize) {
         let flags = frame[tcp + 13];
-        if flags & RST != 0 {
-            return self.remove(key);
-        }
         let back = partner(key, ports);
         let [Some(this), Some(other)] = self.table.get_disjoint_mut([&key, &back]) else {
             return;
         };
+        if flags & RST != 0 {
+            // A refusal also has ACK. A bare reset before the handshake only ends an old connection
+            // that answered the SYN, and the socket goes on connecting.
+            if this.open || flags & ACK != 0 {
+                self.remove(key);
+            }
+            return;
+        }
         if flags & (SYN | ACK) == SYN | ACK {
             (this.open, other.open) = (true, true);
         }
@@ -704,6 +714,60 @@ mod tests {
         turns.commands.send(command).unwrap();
         assert!(next(&mut turner).is_none() && next(&mut turner).is_none());
         assert!(turner.table.is_empty());
+    }
+
+    #[test]
+    fn a_dial_from_the_very_port_that_the_client_asked_for_is_refused() {
+        // Both directions would have the same key.
+        let (mut turner, turns) = turner();
+        let (reply, mut answer) = oneshot::channel();
+        let command = Command::Dial((40001, PEER, 5000), 40001, reply);
+        turns.commands.send(command).unwrap();
+        assert!(next(&mut turner).is_none());
+        assert!(answer.try_recv().is_err());
+        assert_eq!(turner.check(&mut syn(40001, 5000)), Verdict::Kept);
+        assert_eq!(turner.table.len(), 2);
+    }
+
+    #[test]
+    fn a_socket_that_still_connects_keeps_its_entry_when_it_resets_an_old_connection() {
+        // At the first node, the listener's old connection answers the program's SYN.
+        let (mut turner, mut turns) = turner();
+        assert_eq!(turner.check(&mut syn(5000, 80)), Verdict::Kept);
+        let turned = turns.asks.try_recv().unwrap();
+        turned.turn();
+        assert!(next(&mut turner).is_some());
+        pass(&mut turner, LISTENER, 5000, ACK, 7, 8, 0);
+        pass(&mut turner, 5000, 80, RST, 8, 0, 0);
+        pass(&mut turner, 5000, 80, SYN, 100, 0, 0);
+        // At the last node, it is the server's old connection, and the node's own dial.
+        let _dial = dial(&mut turner, &turns, 6000).try_recv().unwrap();
+        pass(&mut turner, 6000, 5000, SYN, 100, 0, 0);
+        pass(&mut turner, 80, 5000, ACK, 7, 8, 0);
+        pass(&mut turner, 6000, 5000, RST, 8, 0, 0);
+        pass(&mut turner, 6000, 5000, SYN, 100, 0, 0);
+        assert!(turns.asks.try_recv().is_err(), "asked for another path");
+        // A refusal by the server still ends it.
+        pass(&mut turner, 80, 5000, RST | ACK, 0, 101, 0);
+        assert_eq!(turner.table.len(), 2);
+    }
+
+    #[test]
+    fn a_firewall_that_resets_the_turned_syn_is_not_taken_for_the_server() {
+        let (mut turner, mut turns) = turner();
+        assert_eq!(turner.check(&mut syn(5000, 80)), Verdict::Kept);
+        let mut turned = turns.asks.try_recv().unwrap();
+        turned.turn();
+        assert!(next(&mut turner).is_some());
+        for _ in 0..2 {
+            let mut reset = segment(LISTENER, 5000, RST | ACK, 0, 101, 0);
+            assert_eq!(turner.check(&mut reset), Verdict::Kept);
+            pass(&mut turner, 5000, 80, SYN, 100, 0, 0);
+        }
+        turned.failed = true;
+        drop(turned);
+        assert!(next(&mut turner).is_none());
+        assert_eq!(turner.check(&mut syn(5000, 80)), Verdict::Tunnel);
     }
 
     #[test]
