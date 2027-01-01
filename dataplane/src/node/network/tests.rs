@@ -15,6 +15,7 @@ use tokio_util::task::AbortOnDropHandle;
 use super::hello;
 use super::interface::NetworkInterfaceHandle;
 use super::listener::MAX_PENDING_HANDSHAKES;
+use super::neighbor::Neighbor;
 use super::quic::{self, QuicServer};
 use super::tcp::TcpServer;
 use super::tcp_max::TcpMaxServer;
@@ -736,6 +737,192 @@ async fn nodes_that_dial_each_other_over_tcp_deliver_both_ways() {
 #[tokio::test]
 async fn nodes_that_dial_each_other_over_quic_deliver_both_ways() {
     simultaneous_dials_deliver_both_ways(Protocol::Quic).await;
+}
+
+impl Node {
+    /// Keeps node 2 connected, which the test plays itself.
+    async fn keep(&self, peer: &TcpListener) -> (AbortOnDropHandle<()>, TcpStream) {
+        let task = self.neighbor(peer).keep(false).0;
+        (task, accept_link(peer).await)
+    }
+
+    fn neighbor(&self, peer: &TcpListener) -> Neighbor {
+        Neighbor {
+            config: self.config.clone(),
+            id: 2,
+            address: peer.local_addr().unwrap().to_string(),
+            processors: self.processors.clone(),
+            reporter: reporter(),
+        }
+    }
+
+    async fn gets_link_from_node_2(&mut self) -> TcpStream {
+        while self.messages.try_recv().is_ok() {}
+        let mut link = TcpStream::connect(self.addr).await.unwrap();
+        link.write_all(&hello::encode(2)).await.unwrap();
+        link.read_exact(&mut [0; 8]).await.unwrap();
+        // Only this loop's messages could keep a replaced link alive.
+        while !matches!(
+            timeout(WAIT, self.messages.recv()).await.unwrap(),
+            Some(ProcessorMessage::AddNode { .. })
+        ) {}
+        link
+    }
+}
+
+async fn accept_link(peer: &TcpListener) -> TcpStream {
+    let (mut link, _) = timeout(WAIT, peer.accept())
+        .await
+        .expect("no dial")
+        .unwrap();
+    link.read_exact(&mut [0; 8]).await.unwrap();
+    link.write_all(&hello::encode(2)).await.unwrap();
+    link
+}
+
+async fn closes(link: &mut TcpStream) -> bool {
+    let read = timeout(2 * WAIT, link.read(&mut [0])).await;
+    matches!(read, Ok(Ok(0) | Err(_)))
+}
+
+async fn dials_again(peer: &TcpListener) -> bool {
+    timeout(Duration::from_secs(2), peer.accept()).await.is_ok()
+}
+
+#[tokio::test]
+async fn a_link_that_ends_is_dialed_again_and_keeps_its_rate() {
+    use nextmini_messages::TokenBucketSpec;
+    let (node, _) = Node::bind(1, Protocol::Tcp).await;
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_task, first) = node.keep(&peer).await;
+    let route = RoutingTableEntry {
+        route_id: 1,
+        next_hops: vec![2],
+        src_node_id: 1,
+        dst_node_id: 2,
+        forward_mode: RouteForwardingMode::Unicast,
+    };
+    node.processors.update_routing_table(vec![route]).await;
+    let limit = TokenBucketSpec {
+        rate: 1000,
+        bucket_size: 1000,
+    };
+    node.processors.limit_rate(2, limit).await;
+    drop(first);
+    let mut second = accept_link(&peer).await;
+    while node.processors.link(2).await.unwrap().unwrap().is_closed() {}
+    let to = (node.address().to_bits() + 1).into();
+    let packet = Packet::build_ipv4_tcp_packet(node.address(), 1, to, 2, &[0; 960]);
+    let start = std::time::Instant::now();
+    for _ in 0..3 {
+        node.processors.process_packet(packet.clone()).await;
+    }
+    let mut records = Default::default();
+    for _ in 0..3 {
+        let read = super::framing::read_record(&mut second, &mut records);
+        timeout(WAIT, read).await.unwrap().unwrap();
+    }
+    assert!(start.elapsed() > Duration::from_secs(1), "lost the rate");
+}
+
+#[tokio::test]
+async fn a_node_dials_when_the_link_that_its_neighbor_dialed_ends() {
+    let (mut node, server) = Node::bind(1, Protocol::Tcp).await;
+    let _server = AbortOnDropHandle::new(tokio::spawn(server));
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let accepted = node.gets_link_from_node_2().await;
+    let (_task, connected) = node.neighbor(&peer).keep(false);
+    timeout(WAIT, connected).await.unwrap().unwrap();
+    assert!(!dials_again(&peer).await, "dialed beside a working link");
+    drop(accepted);
+    accept_link(&peer).await;
+}
+
+// Two nodes that replace each other's link for ever, or that both give way, would leave the pair
+// without a stable link.
+#[tokio::test]
+async fn of_two_crossed_links_the_node_with_the_higher_number_keeps_its_own() {
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut low, server) = Node::bind(1, Protocol::Tcp).await;
+    let _low = AbortOnDropHandle::new(tokio::spawn(server));
+    let (_task, mut own) = low.keep(&peer).await;
+    let accepted = low.gets_link_from_node_2().await;
+    assert!(closes(&mut own).await, "two links stay open");
+    assert!(!dials_again(&peer).await, "the lower node dialed again");
+    drop(accepted);
+    accept_link(&peer).await;
+
+    let (mut high, server) = Node::bind(3, Protocol::Tcp).await;
+    let _high = AbortOnDropHandle::new(tokio::spawn(server));
+    let (_task, mut own) = high.keep(&peer).await;
+    let _accepted = high.gets_link_from_node_2().await;
+    let _last = accept_link(&peer).await;
+    assert!(closes(&mut own).await, "two links stay open");
+    assert!(!dials_again(&peer).await, "the higher node went on dialing");
+}
+
+#[tokio::test]
+async fn both_nodes_of_a_pair_settle_on_one_link_after_dialing_at_the_same_time() {
+    for protocol in [Protocol::Tcp, Protocol::Quic] {
+        let (mut a, a_server) = Node::bind(1, protocol.clone()).await;
+        let (mut b, b_server) = Node::bind(2, protocol).await;
+        let keep = |node: &Node, peer: &Node| {
+            let mut config = node.config.clone();
+            let signer = peer.signer.as_ref();
+            config.quic = signer.map(|s| test_identity(s, config.node_id).into());
+            let neighbor = Neighbor {
+                config,
+                id: peer.config.node_id,
+                address: peer.addr.to_string(),
+                processors: node.processors.clone(),
+                reporter: reporter(),
+            };
+            neighbor.keep(false).0
+        };
+        let _links = [keep(&a, &b), keep(&b, &a)];
+        let _servers =
+            [a_server, b_server].map(|server| AbortOnDropHandle::new(tokio::spawn(server)));
+        // Read every message, because an unread one keeps its link.
+        let settle = |node: &mut Node| {
+            let mut messages = std::mem::replace(&mut node.messages, mpsc::unbounded_channel().1);
+            async move {
+                let quiet = Duration::from_secs(4);
+                while let Ok(Some(message)) = timeout(quiet, async {
+                    loop {
+                        let message = messages.recv().await;
+                        if !matches!(message, Some(ProcessorMessage::Link(..))) {
+                            return message;
+                        }
+                    }
+                })
+                .await
+                {
+                    drop(message);
+                }
+            }
+        };
+        let (a_settles, b_settles) = (settle(&mut a), settle(&mut b));
+        timeout(Duration::from_secs(20), async {
+            tokio::join!(a_settles, b_settles)
+        })
+        .await
+        .expect("the nodes go on replacing each other's link");
+        a.delivers_to(&b).await;
+        b.delivers_to(&a).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_neighbor_out_of_reach_is_logged_once_a_minute() {
+    let (_log, mut lines) = capture_logs();
+    let (node, _) = Node::bind(1, Protocol::Tcp).await;
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let neighbor = node.neighbor(&peer);
+    drop(peer);
+    let _task = neighbor.keep(false);
+    tokio::time::sleep(Duration::from_secs(150)).await;
+    let log = read_log(&mut lines);
+    assert_eq!(log.matches("Cannot dial a neighbor").count(), 3, "{log}");
 }
 
 #[cfg(target_os = "linux")]

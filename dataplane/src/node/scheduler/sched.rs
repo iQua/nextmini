@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tracing::error;
 
 use nextmini_messages::TokenBucketSpec;
@@ -41,6 +42,9 @@ pub enum SchedulerUpdate {
     LinkProbePackets(Vec<Packet>),
 }
 
+/// Closes when its link has ended or has been replaced.
+pub(crate) type LinkSender = mpsc::Sender<SchedulerMessage>;
+
 /// The handle for the scheduler actor, which is between the processors and the network interface.
 #[derive(Clone, Debug)]
 pub struct SchedulerHandle {
@@ -55,7 +59,15 @@ pub struct SchedulerHandle {
 impl SchedulerHandle {
     const DROP_REASON: &str = "scheduler channel full or closed";
 
-    pub fn new(config: LocalConfig, mut link: NetworkInterfaceHandle) -> Self {
+    pub fn new(config: LocalConfig, link: NetworkInterfaceHandle) -> Self {
+        Self::start(config, link).0
+    }
+
+    /// Aborting the task closes the link, even one that has been replaced and only receives.
+    pub(crate) fn start(
+        config: LocalConfig,
+        mut link: NetworkInterfaceHandle,
+    ) -> (Self, AbortHandle) {
         let (packets, input) = mpsc::channel(config.channel_capacity);
         let (updates, update_receiver) = mpsc::unbounded_channel();
         let backpressure = config.channel_backpressure;
@@ -64,7 +76,7 @@ impl SchedulerHandle {
         let mut scheduler = LinkScheduler::new(&config, link, input, update_receiver);
         let (in_use, replaced) = oneshot::channel::<()>();
         let node_id = config.node_id;
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             // The network reader can finish while a send is blocked. Dropping the
             // scheduler then releases the socket.
             tokio::select! {
@@ -88,13 +100,18 @@ impl SchedulerHandle {
             }
         });
 
-        Self {
+        let handle = Self {
             packets,
             updates,
             backpressure,
             drops: Drops::default(),
             _in_use: Arc::new(in_use),
-        }
+        };
+        (handle, task.abort_handle())
+    }
+
+    pub(crate) fn sender(&self) -> LinkSender {
+        self.packets.clone()
     }
 
     #[cfg(test)]

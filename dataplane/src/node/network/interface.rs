@@ -1,7 +1,7 @@
 use std::io::Error;
 
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::task::AbortOnDrop;
 
 use s2n_quic::stream::BidirectionalStream;
@@ -100,13 +100,13 @@ impl NetworkInterfaceHandle {
         addr: String,
         processors: ProcessorHandle,
         reporter: ControllerReporterHandle,
-    ) -> std::io::Result<SchedulerHandle> {
+    ) -> std::io::Result<(SchedulerHandle, AbortHandle)> {
         let homes = processors.homes().cloned();
         home::on_socket(homes.as_ref(), move |socket| async move {
             let Some(socket) = socket else {
                 let link =
                     Self::new_as_client(config.clone(), peer, addr, processors, reporter).await?;
-                return Ok(SchedulerHandle::new(config, link));
+                return Ok(SchedulerHandle::start(config, link));
             };
             let client = QuicClient {
                 config: config.clone(),
@@ -122,7 +122,7 @@ impl NetworkInterfaceHandle {
                 LinkPeer::Dialed(peer),
             )
             .await;
-            let scheduler = SchedulerHandle::new(config, link);
+            let scheduler = SchedulerHandle::start(config, link);
             socket.established(&homes);
             Ok(scheduler)
         })
@@ -237,7 +237,7 @@ impl NetworkInterface {
         let config = self.config.clone();
         let (peer, addr) = (remote_node_id, remote_addr.as_str());
         let stream = match config.protocol {
-            Protocol::Tcp => NetworkStream::Tcp(TcpClient { config }.connect(peer, addr).await),
+            Protocol::Tcp => NetworkStream::Tcp(TcpClient { config }.connect(peer, addr).await?),
             Protocol::Quic => NetworkStream::Quic(QuicClient { config }.connect(peer, addr).await?),
             Protocol::WireGuard => return Err(std::io::ErrorKind::Unsupported.into()),
         };

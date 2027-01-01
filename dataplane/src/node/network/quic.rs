@@ -1,4 +1,4 @@
-use std::io::Error;
+use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -274,8 +274,12 @@ pub struct QuicClient {
 fn link_client_limits() -> Result<Limits> {
     // The shared listener advertises a larger transfer window. Bound ordinary
     // unacknowledged data to the default stream window at the sender instead.
+    // Dialing again is cheap, so notice soon that a peer was asleep or out of reach. The
+    // listener follows the shorter timeout, for this connection only.
     Limits::default()
         .with_max_send_buffer_size(3_750_000)
+        .and_then(|limits| limits.with_max_keep_alive_period(Duration::from_secs(3)))
+        .and_then(|limits| limits.with_max_idle_timeout(Duration::from_secs(10)))
         .map_err(Error::other)
 }
 
@@ -294,21 +298,12 @@ impl QuicClient {
         remote_addr: &str,
         socket: Option<Home>,
     ) -> Result<BidirectionalStream> {
-        let addr = remote_addr.parse().map_err(Error::other)?;
+        let addr = remote_addr
+            .parse()
+            .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
         let client = client(socket, link_client_limits()?, self.config.quic.as_deref())
             .map_err(Error::other)?;
-        let mut attempt = 1;
-        let connection = loop {
-            match dial(&client, addr, remote_node_id).await {
-                Ok(conn) => break conn,
-                Err(error) if attempt < 10 => {
-                    info!(remote_node_id, %addr, %error, attempt, "QUIC dial failed, retrying in 1 second");
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let connection = dial(&client, addr, remote_node_id).await?;
         let stream = open_link(connection, self.config.node_id).await?;
         info!("Connected to node {} with QUIC.", remote_node_id);
         Ok(stream)
