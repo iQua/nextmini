@@ -19,7 +19,7 @@ use super::neighbor::Neighbor;
 use super::quic::{self, QuicServer};
 use super::tcp::TcpServer;
 use super::tcp_max::TcpMaxServer;
-use crate::node::config::{LocalConfig, test_identity, test_signer};
+use crate::node::config::{Feature, LocalConfig, test_identity, test_signer};
 use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::MAX_HOPS;
@@ -541,7 +541,7 @@ async fn opening_burst(protocol: Protocol) {
         for key in 0..=MAX_PENDING_HANDSHAKES {
             let open = Opening::plain(header, id, key as u64, 1, 1);
             if let Some(client) = &client {
-                let mut conn = quic::dial(client, to.addr, dst).await.unwrap();
+                let mut conn = quic::dial(client.clone(), to.addr, dst).await.unwrap();
                 let mut stream = conn.open_bidirectional_stream().await.unwrap();
                 open.write(&mut stream, WAIT).await.unwrap();
                 held.push(Box::new(stream));
@@ -595,7 +595,7 @@ async fn beside_wireguard_links_the_quic_server_refuses_a_packet_link() {
     let _server = AbortOnDropHandle::new(tokio::spawn(server));
     let identity = test_identity(node.signer.as_ref().unwrap(), 7);
     let client = quic::client(None, Default::default(), Some(&identity)).unwrap();
-    let mut conn = quic::dial(&client, node.addr, 1).await.unwrap();
+    let mut conn = quic::dial(client, node.addr, 1).await.unwrap();
     let mut stream = conn.open_bidirectional_stream().await.unwrap();
     let hello = Bytes::copy_from_slice(&hello::encode(7));
     stream.send(hello).await.unwrap();
@@ -932,6 +932,41 @@ async fn a_neighbor_out_of_reach_is_logged_once_a_minute() {
     let log = read_log(&mut lines);
     assert_eq!(log.matches("Cannot dial a neighbor").count(), 3, "{log}");
 }
+// The time of a socket with its own thread does not stand still, so this node has none.
+#[tokio::test(start_paused = true)]
+async fn a_silent_quic_neighbor_is_dialed_for_ever_without_a_growing_number_of_files() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let config = LocalConfig {
+        node_id: 1,
+        protocol: Protocol::Quic,
+        feature: Feature::Concurrent,
+        enforce_tcp_order: true,
+        quic: Some(test_identity(&test_signer(), 1).into()),
+        ..Default::default()
+    };
+    let neighbor = Neighbor {
+        id: 2,
+        address: silent.local_addr().unwrap().to_string(),
+        processors: ProcessorHandle::new(config.clone()),
+        reporter: reporter(),
+        config,
+    };
+    let _task = neighbor.keep(false);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = quic::open_files();
+    let mut dialers = std::collections::HashSet::new();
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        while let Ok((_, from)) = silent.recv_from(&mut [0; 2048]) {
+            dialers.insert(from);
+        }
+    }
+    assert!(dialers.len() >= 15, "only {} attempts", dialers.len());
+    let after = quic::open_files();
+    assert!(after <= before + 4, "{before} files, later {after}");
+}
+
 
 #[cfg(target_os = "linux")]
 async fn assert_stopped(task: tokio::task::JoinHandle<()>) {
