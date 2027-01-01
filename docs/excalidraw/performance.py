@@ -75,31 +75,133 @@ def cipher():
 
 
 @drawing
+def owners():
+    """One packet, three tasks, and what each of them owns."""
+    p = Page()
+    W, GAP, top = 184, 122, 30
+    tasks = (
+        ("Reads TUN", "the end that reads", "recent connections"),
+        ("Processor", "the routes", "flows it has seen"),
+        ("Link to node 2", "the queue", "the end that sends"),
+    )
+    for i, (name, *own) in enumerate(tasks):
+        x = i * (W + GAP)
+        p.box(x, top, W, 150, "", TASK)
+        p.text(x + W / 2, top + 10, name, 18)
+        for j, words in enumerate(own):
+            p.box(x + 12, top + 44 + j * 50, W - 24, 40, words, GREEN)
+        if i < 2:
+            cx = x + W + (GAP - 48) / 2
+            p.text(x + W + GAP / 2, top + 30, "channel", 16, PURPLE[1])
+            for c in range(3):
+                p.box(cx + c * 16, top + 58, 16, 32, "", BLUE if c == 1 else PURPLE, round=False)
+            p.arrow((x + W + 3, top + 74), (cx - 3, top + 74), **WAY)
+            p.arrow((cx + 51, top + 74), (x + W + GAP - 3, top + 74), **WAY)
+    mid = W + GAP + W / 2
+    p.box(mid - 110, 246, 220, 40, "Talks to the controller", TASK)
+    p.arrow((mid, 243), (mid, top + 153), color=ORANGE[1], width=3)
+    p.text(mid + 14, 202, "a new route", 16, ORANGE[1], "left")
+    return p
+
+
+@drawing
+def route_copies():
+    p = Page()
+    W, GAP = 82, 14
+    for left, title in ((0, "One table for all, with a lock"), (430, "A table for each processor")):
+        p.text(left, 0, title, 18, INK, "left")
+        for i in range(4):
+            p.box(left + i * (W + GAP), 34, W, 40 if left == 0 else 104, "", TASK)
+            p.text(left + i * (W + GAP) + W / 2, 44, f"Proc. {i + 1}", 16)
+    xs = [i * (W + GAP) + W / 2 for i in range(4)]
+    p.box(66, 142, 238, 44, "routes", ORANGE)
+    for i, x in enumerate(xs):
+        end = 110 + i * 50
+        if i == 1:
+            p.arrow((x, 77), (end, 139), **WAY)
+        else:
+            p.line((x, 77), (end, 139), color=ORANGE[1], dashed=True)
+    p.text(185, 194, "processor 2 is at it, three wait", 16, ORANGE[1])
+    for x in xs:
+        p.box(430 + x - 33, 84, 66, 40, "routes", GREEN)
+        p.arrow((430 + 185, 196), (430 + x, 141), color=BLUE[1], width=3)
+    p.box(430 + 105, 198, 160, 36, "a new route", BLUE)
+    return p
+
+
+@drawing
+def link_task():
+    p = Page()
+
+    def cells(x, y):
+        for i in range(6):
+            p.box(x + i * 18, y, 18, 36, "", PURPLE, round=False)
+
+    p.text(0, 0, "Before: two tasks change one queue", 18, INK, "left")
+    p.box(60, 34, 170, 60, "First task\nputs packets in", TASK)
+    cells(310, 46)
+    p.box(498, 34, 170, 60, "Second task\ntakes them out", TASK)
+    p.arrow((2, 64), (57, 64), **WAY)
+    p.arrow((233, 64), (307, 64), **WAY)
+    p.arrow((421, 64), (495, 64), **WAY)
+    p.arrow((671, 64), (726, 64), **WAY)
+    p.text(364, 98, "shared counters, a bell,\na count of free places", 16, ORANGE[1])
+    p.text(0, 166, "Now: one task owns it", 18, INK, "left")
+    p.box(60, 198, 608, 92, "", TASK)
+    p.text(145, 226, "takes them in", 16)
+    cells(310, 218)
+    p.text(583, 226, "sends them", 16)
+    p.arrow((2, 236), (57, 236), **WAY)
+    p.arrow((233, 236), (307, 236), **WAY)
+    p.arrow((421, 236), (495, 236), **WAY)
+    p.arrow((671, 236), (726, 236), **WAY)
+    p.text(364, 262, "while a send waits, it goes on taking packets in", 16, GREEN[1])
+    return p
+
+
+@drawing
+def small_task():
+    """To scale: 330 pixels are one microsecond."""
+    p = Page()
+    left, scale = 150, 330
+    parts = (("question", 0.65, ORANGE), ("choose", 0.41, BLUE), ("answer", 0.65, ORANGE))
+    p.text(0, 9, "Ask a route task", 18, INK, "left")
+    x = left
+    for words, time, look in parts:
+        p.box(x, 0, time * scale, 40, words, look, round=False)
+        x += time * scale
+    p.text(x + 10, 9, "1.71 µs", 18, ORANGE[1], "left")
+    p.text(0, 69, "Own table", 18, INK, "left")
+    p.box(left, 60, 0.41 * scale, 40, "choose", BLUE, round=False)
+    p.text(left + 0.41 * scale + 10, 69, "0.41 µs", 18, BLUE[1], "left")
+    return p
+
+
+@drawing
 def quic_threads():
     p = Page()
-    W, GAP, H = 122, 12, 44
+    W, GAP, H = 134, 32, 44
     tasks = (
-        ("TUN reader", ORANGE), ("Processor", TASK), ("Queue", PURPLE), ("Writer", TASK),
-        ("QUIC library", TASK), ("UDP socket", ORANGE),
+        ("TUN reader", ORANGE), ("Processor", TASK), ("Link task", TASK), ("QUIC library", TASK), ("UDP socket", ORANGE),
     )
 
     def tasks_at(y):
         for i, (name, look) in enumerate(tasks):
             p.box(i * (W + GAP) + 8, y, W - 16, H, name, look)
-        for i in range(5):
+        for i in range(4):
             x = i * (W + GAP) + W - 8
-            p.arrow((x + 2, y + H / 2), (x + 26, y + H / 2), **WAY)
+            p.arrow((x + 3, y + H / 2), (x + GAP + 13, y + H / 2), **WAY)
 
-    p.text(0, 0, "Before: every task on any core", 18, INK, "left")
-    for i in range(6):
+    p.text(0, 0, "On the workers: every task on any core", 18, INK, "left")
+    for i in range(5):
         p.box(i * (W + GAP), 30, W, 96, "", PLAIN, dashed=True)
         p.text(i * (W + GAP) + W / 2, 38, f"core {i + 1}", 16, MUTED)
     tasks_at(68)
     p.text(0, 156, "Now: one thread for the link, one for TUN", 18, INK, "left")
     p.box(0, 186, W, 96, "", GREEN)
     p.text(W / 2, 194, "tun", 16, GREEN[1])
-    p.box(W + GAP, 186, 5 * W + 4 * GAP, 96, "", GREEN)
-    p.text(W + GAP + (5 * W + 4 * GAP) / 2, 194, "quic", 16, GREEN[1])
+    p.box(W + GAP, 186, 4 * W + 3 * GAP, 96, "", GREEN)
+    p.text(W + GAP + (4 * W + 3 * GAP) / 2, 194, "quic", 16, GREEN[1])
     tasks_at(224)
     return p
 
