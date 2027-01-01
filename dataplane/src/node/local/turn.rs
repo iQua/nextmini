@@ -15,8 +15,6 @@ const VNET: usize = 10;
 const NEEDS_CSUM: u8 = 1;
 const MAX_CONNECTIONS: usize = 4096;
 const RETRY_AFTER: Duration = Duration::from_secs(60);
-/// Linux gives up a closed socket that can't deliver its last bytes after about this time.
-const ORPHAN: Duration = Duration::from_secs(120);
 
 const FIN: u8 = 1;
 const SYN: u8 = 2;
@@ -26,13 +24,13 @@ const ACK: u8 = 16;
 /// A packet's own port, its peer, and the peer's port.
 pub(crate) type Key = (u16, Ipv4Addr, u16);
 
+/// One direction of a connection. It lasts as long as the two sockets that it joins, and both are on
+/// this node: Linux announces the end of each with a reset or a FIN.
 #[derive(Default)]
 struct Entry {
     id: u64,
     /// The source and target port after the turn.
     ports: (u16, u16),
-    /// The number of the SYN tells a repeated one from a new connection.
-    syn: Option<u32>,
     /// The SYN, while the split path is being opened.
     held: Option<Vec<u8>>,
     /// The socket of this node has answered, or got an answer.
@@ -43,8 +41,6 @@ struct Entry {
     closing: bool,
     /// This direction's FIN has arrived.
     done: bool,
-    /// The task has dropped the node's socket, but Linux can still have bytes to deliver.
-    ended: Option<Instant>,
 }
 
 pub(crate) enum Command {
@@ -170,11 +166,11 @@ impl Turner {
         let peer = Ipv4Addr::from_bits(be32(frame, VNET + 16));
         let key = (be16(frame, tcp), peer, be16(frame, tcp + 2));
         let flags = frame[tcp + 13];
-        if flags & (SYN | ACK) == SYN && self.is_new(key, be32(frame, tcp + 4)) {
-            return self.hold(key, frame, tcp);
-        }
         let Some(entry) = self.table.get(&key) else {
-            return Verdict::Tunnel;
+            return match flags & (SYN | ACK) {
+                SYN => self.hold(key, frame),
+                _ => Verdict::Tunnel,
+            };
         };
         if entry.held.is_some() {
             return Verdict::Kept;
@@ -200,34 +196,18 @@ impl Turner {
         .then_some(VNET + header)
     }
 
-    fn is_new(&mut self, key: Key, syn: u32) -> bool {
-        let Some(entry) = self.table.get_mut(&key) else {
-            return true;
-        };
-        let new = *entry.syn.get_or_insert(syn) != syn;
-        if new {
-            self.remove(key);
-        }
-        new
-    }
-
-    fn hold(&mut self, key: Key, frame: &[u8], tcp: usize) -> Verdict {
+    fn hold(&mut self, key: Key, frame: &[u8]) -> Verdict {
         let (source, peer, target) = key;
-        let inside = (peer.to_bits() ^ self.own.to_bits()) & self.netmask == 0;
-        let (Some(listener), true) = (self.listener, inside) else {
-            return Verdict::Tunnel;
-        };
-        if let Some(until) = self.failed.get(&(peer, target))
-            && Instant::now() < *until
-        {
+        let outside = (peer.to_bits() ^ self.own.to_bits()) & self.netmask != 0;
+        let failed = self.failed.get(&(peer, target));
+        if outside || failed.is_some_and(|until| Instant::now() < *until) {
             return Verdict::Tunnel;
         }
-        let Some(turned) = self.insert(key, (source, listener)) else {
+        let ports = self.listener.map(|listener| (source, listener));
+        let Some(turned) = ports.and_then(|ports| self.insert(key, ports)) else {
             return Verdict::Tunnel;
         };
-        let entry = self.table.get_mut(&key).unwrap();
-        entry.syn = Some(be32(frame, tcp + 4));
-        entry.held = Some(frame.to_vec());
+        self.table.get_mut(&key).unwrap().held = Some(frame.to_vec());
         if self.asks.try_send(turned).is_err() {
             self.remove(key);
             return Verdict::Tunnel;
@@ -238,7 +218,8 @@ impl Turner {
     /// Makes the entries of both directions, unless one is in use or the table is full.
     fn insert(&mut self, key: Key, ports: (u16, u16)) -> Option<Turned> {
         let back = partner(key, ports);
-        if self.table.contains_key(&key) || self.table.contains_key(&back) || self.is_full() {
+        let used = [key, back].iter().any(|key| self.table.contains_key(key));
+        if used || self.table.len() >= 2 * MAX_CONNECTIONS {
             return None;
         }
         self.next_id += 1;
@@ -257,15 +238,6 @@ impl Turner {
             failed: false,
             commands: self.tasks.clone(),
         })
-    }
-
-    fn is_full(&mut self) -> bool {
-        let full = |table: &HashMap<_, _>| table.len() >= 2 * MAX_CONNECTIONS;
-        if full(&self.table) {
-            self.table
-                .retain(|_, entry| entry.ended.is_none_or(|at| at.elapsed() < ORPHAN));
-        }
-        full(&self.table)
     }
 
     fn remove(&mut self, key: Key) {
@@ -320,13 +292,9 @@ impl Turner {
                     self.remember_failure((key.1, key.2));
                 }
                 let entry = self.table.get_mut(&key).filter(|entry| entry.id == id)?;
-                let (ports, held) = (entry.ports, entry.held.take());
-                if held.is_none() && entry.open {
-                    // Its last packets still have to pass.
-                    for key in [key, partner(key, ports)] {
-                        self.table.get_mut(&key)?.ended = Some(Instant::now());
-                    }
-                } else {
+                let held = entry.held.take();
+                // The last packets of an open connection still have to pass.
+                if !entry.open {
                     self.remove(key);
                 }
                 return held.map(|frame| (Verdict::Tunnel, frame));
@@ -607,17 +575,14 @@ mod tests {
     }
 
     #[test]
-    fn a_new_connection_from_the_same_port_replaces_a_stale_entry() {
+    fn the_late_end_of_an_old_task_leaves_a_new_connection_from_the_same_port_alone() {
         let (mut turner, mut turns) = turner();
         let old = open(&mut turner, &mut turns);
-        let mut other = segment(5000, 80, SYN, 7777, 0, 0);
-        assert_eq!(turner.check(&mut other), Verdict::Kept);
+        pass(&mut turner, 5000, 80, RST, 101, 0, 0);
+        assert_eq!(turner.check(&mut syn(5000, 80)), Verdict::Kept);
         drop(old);
-        assert!(
-            next(&mut turner).is_none(),
-            "the old task ended the new entry"
-        );
-        assert_eq!(turner.check(&mut other), Verdict::Kept);
+        assert!(next(&mut turner).is_none());
+        assert_eq!(turner.check(&mut syn(5000, 80)), Verdict::Kept);
         turns.asks.try_recv().unwrap().turn();
         assert_eq!(next(&mut turner).unwrap().0, Verdict::Turned);
     }
@@ -685,20 +650,15 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_uses_the_tunnel_and_drops_only_connections_that_ended_long_ago() {
+    fn a_full_table_uses_the_tunnel_until_a_connection_ends() {
         let (mut turner, mut turns) = turner();
-        let turned = open(&mut turner, &mut turns);
+        let _turned = open(&mut turner, &mut turns);
         let mut held = Vec::new();
         for port in 1..MAX_CONNECTIONS as u16 {
             held.push(turner.insert((port, PEER, 81), (port, LISTENER)).unwrap());
         }
         assert_eq!(turner.check(&mut syn(6000, 80)), Verdict::Tunnel);
-        drop(turned);
-        assert!(next(&mut turner).is_none());
-        assert_eq!(turner.check(&mut syn(6000, 80)), Verdict::Tunnel);
-        for entry in turner.table.values_mut() {
-            entry.ended = entry.ended.map(|at| at - ORPHAN);
-        }
+        pass(&mut turner, 5000, 80, RST, 101, 0, 0);
         assert_eq!(turner.check(&mut syn(6000, 80)), Verdict::Kept);
         assert_eq!(turner.table.len(), 2 * MAX_CONNECTIONS);
     }

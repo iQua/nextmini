@@ -96,13 +96,11 @@ impl ReadBatch {
 
     /// Takes the frame of `n` bytes in `raw`. Returns how many packets it stands for.
     pub(super) fn read(&mut self, device: impl AsFd, n: usize) -> io::Result<usize> {
-        if let Some(turner) = &mut self.turner {
-            let verdict = turner.check(&mut self.raw[..n]);
-            if verdict != Verdict::Tunnel {
-                return self.keep(device, verdict, n);
-            }
-        }
-        self.cut(n)
+        let verdict = match &mut self.turner {
+            Some(turner) => turner.check(&mut self.raw[..n]),
+            None => Verdict::Tunnel,
+        };
+        self.pass(device, verdict, n)
     }
 
     /// Sends a held SYN on its way, if a task has just decided about one.
@@ -113,23 +111,18 @@ impl ReadBatch {
     ) -> io::Result<usize> {
         let (verdict, frame) = held.unwrap_or((Verdict::Kept, Vec::new()));
         self.raw[..frame.len()].copy_from_slice(&frame);
-        match verdict {
-            Verdict::Tunnel => self.cut(frame.len()),
-            _ => self.keep(device, verdict, frame.len()),
-        }
+        self.pass(device, verdict, frame.len())
     }
 
-    /// Writes a turned frame straight back. A TUN interface takes each write at once.
-    fn keep(&mut self, device: impl AsFd, verdict: Verdict, n: usize) -> io::Result<usize> {
+    fn pass(&mut self, device: impl AsFd, verdict: Verdict, n: usize) -> io::Result<usize> {
         self.count = 0;
-        if verdict == Verdict::Turned {
-            nix::unistd::write(device, &self.raw[..n])?;
+        if verdict != Verdict::Tunnel {
+            if verdict == Verdict::Turned {
+                // A TUN interface takes each write at once.
+                nix::unistd::write(device, &self.raw[..n])?;
+            }
+            return Ok(n / self.buffers[0].len() + 1);
         }
-        Ok(n / self.buffers[0].len() + 1)
-    }
-
-    fn cut(&mut self, n: usize) -> io::Result<usize> {
-        self.count = 0;
         let (header, data) = self.raw[..n]
             .split_at_mut_checked(VIRTIO_NET_HDR_LEN)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Short TUN frame"))?;
