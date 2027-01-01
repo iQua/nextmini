@@ -87,6 +87,8 @@ docker compose exec node1 ping -c 3 10.7.0.4
 PING 10.7.0.4 (10.7.0.4) 56(84) bytes of data.
 ```
 
+Do the answers take about 100 milliseconds? The five nodes come with a slow link and a flow of 50 MB, which starts by itself. For the first five seconds, your `ping` waits behind it.
+
 Nothing else had to change. Your description speaks only of node numbers.
 
 ## Three kinds of addresses

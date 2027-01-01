@@ -29,7 +29,9 @@ Take the route `[1, 2, 4]` from [your own experiment](/docs/own-experiment). The
 
 A node never has to ask the controller about a packet. It has all it needs in its own memory, and that is why the controller doesn't slow down the traffic. At 8 Gbit/s, node 2 passes on about 700,000 full packets per second. A question for each of them would be far too much.
 
-The database holds what must survive: the nodes, the routes, the flows and the results. You can read it with ordinary SQL, during the run and after it. You can also [change routes there](/docs/how-it-works/controller#you-change-a-row).
+Sometimes a node gets a little more: the addresses of nodes that aren't its neighbors. That happens with [WireGuard links](/docs/links/wireguard), and with two other ways to carry TCP connections, [max mode](/docs/links/max-mode) and [split TCP](/docs/links/split-tcp).
+
+The database holds what must survive: the nodes, the routes, the flows and the results. You can read it with ordinary SQL, during the run and after it. You, or an algorithm of yours, can also [change routes there](/docs/how-it-works/controller#you-change-a-row).
 
 ## What is inside a node
 
@@ -37,7 +39,7 @@ The database holds what must survive: the nodes, the routes, the flows and the r
   name="birds-eye-view"
   width={920}
   height={786}
-  alt="The control plane with the controller, PostgreSQL and your algorithms is connected with each node. In the node, the TUN interface, user-space flows and the Python API are connected with the processor tasks, which use network interfaces to reach other nodes."
+  alt="The control plane with the controller, PostgreSQL and your algorithms is connected with each node. In the node, the TUN interface, user-space flows and the Python API are connected with the processor tasks, which reach other nodes over one link for each neighbor."
 >
   One node and its surroundings. Three doors lead into it: for programs, for flows of the controller and for Python.
 </Figure>
@@ -68,5 +70,5 @@ The overlay is the reason why you can have any shape you like. All five containe
 ## What to remember
 
 - The controller decides and records. Nodes carry packets, and no packet waits for the controller.
-- Each node knows its neighbors and its own steps of the routes. With WireGuard links, max mode or split TCP, it also knows the addresses of the other nodes.
+- Each node knows its neighbors and its own steps of the routes. In a few cases, it also knows the addresses of other nodes.
 - Nextmini's network lies on top of a real one. Its shape comes from your description alone.

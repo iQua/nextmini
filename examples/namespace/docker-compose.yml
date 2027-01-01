@@ -30,7 +30,8 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - 3000:3000
+      # The nodes run on this computer, outside Docker.
+      - "127.0.0.1:3000:3000"
     # The launcher can override the ring size without writing to the host.
     command:
       - /bin/sh
