@@ -31,14 +31,21 @@ def check_both_ways(network, client):
 class HiddenEntry(Network):
     """The entry is behind a NAT, so its address is of no use to the clients."""
 
+    def __init__(self, lab, nat):
+        self.nat = nat
+        super().__init__(lab, "wireguard")
+
     def connect(self, i):
         if i != ENTRY:
             return super().connect(i)
         lab, machine = self.net.lab, self.hosts[i]
         inside = lab.segment("entry-lan")
-        gateway = lab.host("entry-gateway", router=True)
+        self.gateway = gateway = lab.host("entry-gateway", router=True)
         gateway.connect(inside, "192.168.77.1/24")
-        gateway.nat(gateway.connect(self.lan, "192.0.2.77/24"), "easy")
+        uplink = gateway.connect(self.lan, "192.0.2.77/24")
+        gateway.nat(uplink, self.nat)
+        # As at the clients' gateways.
+        gateway.run("iptables", "-I", "INPUT", "-i", uplink, "-p", "udp", "-j", "DROP")
         machine.connect(inside, "192.168.77.2/24")
         machine.run("ip", "route", "add", "default", "via", "192.168.77.1")
 
@@ -77,16 +84,46 @@ def test_a_client_changes_to_the_relay_and_back_when_udp_closes_and_opens():
             network.net.relay.daemon.stop()
 
 
-def test_clients_and_an_entry_behind_nat_meet_at_the_relay():
+@pytest.mark.parametrize("entry", ["easy", "hard"])
+def test_routers_on_both_sides_let_a_direct_way_through_if_they_keep_their_ports(entry):
     with Lab() as lab:
-        network = HiddenEntry(lab, "wireguard")
-        outside = network.client(1)
-        until(lambda: outside.host.ping(node_ip(FAR)), "first ping")
-        check_both_ways(network, outside)
-        # This one has sent nothing to the entry when the node speaks first.
-        silent = network.client(2, nat="easy")
-        until(lambda: network.hosts[FAR].ping(client_ip(silent)), "a silent client")
-        check_both_ways(network, silent)
+        network = HiddenEntry(lab, entry)
+        for number, nat in enumerate((None, "easy", "hard"), 1):
+            client = network.client(number, nat=nat)
+            # It has sent nothing to the entry when the node speaks first.
+            until(lambda: network.hosts[FAR].ping(client_ip(client)), "a silent client")
+            if nat is None or nat == entry == "easy":
+                until(lambda: "via 192.0.2.77:" in route(client), f"direct way, {nat}")
+            else:
+                # The client calls every 5 s.
+                ways = client.cli("ping", "--until-direct=false", "-c", "12", node_ip(ENTRY))
+                assert ways.count("via DERP(lab)") == 12, ways
+            check_both_ways(network, client)
+
+
+def test_the_way_changes_without_a_gap_when_a_router_opens_and_within_seconds_when_it_closes():
+    with Lab() as lab:
+        network = HiddenEntry(lab, "easy")
+
+        def closed(change):
+            # The router drops the packets in silence. The links between the nodes stay.
+            for side in ("-s", "-d"):
+                network.gateway.run(
+                    "iptables", change, "FORWARD", "-p", "udp", side, "192.0.2.1", "-j", "DROP"
+                )
+
+        closed("-I")
+        client = network.client(1, nat="easy")
+        until(lambda: client.host.ping(node_ip(FAR)), "first ping")
+        assert "via DERP(lab)" in route(client)
+        with silence(client.host, node_ip(FAR), limit=1):
+            closed("-D")
+            until(lambda: "via 192.0.2.77:" in route(client), "the direct way")
+        # The client trusts the last answer over the direct way for 6.5 s.
+        with silence(client.host, node_ip(FAR), limit=8):
+            closed("-I")
+        assert "via DERP(lab)" in route(client)
+        check_both_ways(network, client)
 
 
 def test_a_client_that_lost_its_direct_way_in_silence_is_reached_over_the_relay():

@@ -2,6 +2,7 @@
 //! The relay passes on sealed packets by node key. It sees who talks to whom, but no content.
 use std::future::poll_fn;
 use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -46,9 +47,13 @@ const NOTE_PREFERRED: u8 = 7;
 const PING: u8 = 0x12;
 const PONG: u8 = 0x13;
 
+/// Every relay here answers STUN on the usual port.
+const STUN: u16 = 3478;
+
 #[derive(Debug)]
 pub(crate) enum Event {
-    Connected,
+    /// With the address where the same server answers STUN.
+    Connected(SocketAddr),
     Disconnected,
     /// The relay names the sender by its node key. Nothing proves it.
     Packet([u8; KEY], Packet),
@@ -115,12 +120,12 @@ impl Connection {
             for server in self.servers.clone() {
                 let login = timeout(LOGIN, self.login(&server)).await;
                 let error = match login.unwrap_or_else(|_| Err("no answer in 10 s".into())) {
-                    Ok(link) => {
+                    Ok((link, stun)) => {
                         info!(relay = server.name, "Connected to the relay");
                         warned = false;
                         // They waited for an older connection. Nobody needs them any more.
                         while self.queue.try_recv().is_ok() {}
-                        if self.events.send(Event::Connected).await.is_err() {
+                        if self.events.send(Event::Connected(stun)).await.is_err() {
                             return;
                         }
                         let error = self.carry(link).await;
@@ -139,13 +144,19 @@ impl Connection {
         }
     }
 
-    async fn login(&self, server: &RelayServer) -> Result<Link<TlsStream<TcpStream>>, String> {
+    async fn login(
+        &self,
+        server: &RelayServer,
+    ) -> Result<(Link<TlsStream<TcpStream>>, SocketAddr), String> {
         let name = ServerName::try_from(server.name.clone()).map_err(|e| e.to_string())?;
         let connector = connector(server)?;
         let text = |e: io::Error| e.to_string();
         let address = (server.address.as_str(), server.port);
         let tcp = TcpStream::connect(address).await.map_err(text)?;
         let _ = tcp.set_nodelay(true);
+        // A test relay can't have a fixed port.
+        let port = if cfg!(test) { server.port } else { STUN };
+        let stun = SocketAddr::new(tcp.peer_addr().map_err(text)?.ip(), port);
         let mut link = Link::new(connector.connect(name, tcp).await.map_err(text)?);
         // With this header the relay sends no HTTP answer and begins with its first frame.
         let request = format!(
@@ -166,7 +177,7 @@ impl Connection {
         let refused = |e| format!("the relay did not admit this node: {e}");
         link.expect(SERVER_INFO).await.map_err(refused)?;
         link.put(NOTE_PREFERRED, &[&[1]]);
-        Ok(link)
+        Ok((link, stun))
     }
 
     /// Returns when the connection has ended.
@@ -412,7 +423,7 @@ pub(crate) mod tests {
         let mut relay = start(vec![server.server.clone()]);
         let (key, stream) = server.accept().await;
         assert_eq!(key, *SecretKey::from(SECRET).public_key().as_bytes());
-        assert!(matches!(relay.recv().await, Some(Event::Connected)));
+        assert!(matches!(relay.recv().await, Some(Event::Connected(_))));
         (server, relay, stream)
     }
 
@@ -456,7 +467,7 @@ pub(crate) mod tests {
         assert!(matches!(ended, Ok(Some(Event::Disconnected))));
         relay.send(PEER, Packet::copy_from(&b"old"[..])).unwrap();
         let (_, mut stream) = server.accept().await;
-        assert!(matches!(relay.recv().await, Some(Event::Connected)));
+        assert!(matches!(relay.recv().await, Some(Event::Connected(_))));
         relay.send(PEER, Packet::copy_from(&b"new"[..])).unwrap();
         let sent = [&PEER[..], b"new"].concat();
         assert_eq!(read(&mut stream).await, (SEND_PACKET, sent));
@@ -477,7 +488,7 @@ pub(crate) mod tests {
             }
         };
         tokio::join!(refused, right.accept());
-        assert!(matches!(relay.recv().await, Some(Event::Connected)));
+        assert!(matches!(relay.recv().await, Some(Event::Connected(_))));
     }
 
     #[tokio::test]

@@ -1,15 +1,26 @@
 //! Disco, the messages with which a Tailscale client looks for a direct way to this node. The
 //! client tries every address it knows and uses the one that answers.
-use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ahash::AHashMap;
 use crypto_box::{PublicKey, SalsaBox, SecretKey, aead::Aead};
+use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+use tokio::time::{Duration, Instant};
 
 const MAGIC: [u8; 6] = *b"TS\xf0\x9f\x92\xac";
 const NONCE: usize = 24;
 const PING: u8 = 1;
 const PONG: u8 = 2;
+const CALL_ME_MAYBE: u8 = 3;
+/// A call names more only if the client has very many interfaces. The outer address comes first.
+const MAX_CALL: usize = 2048;
+/// A client can make the entry send pings to addresses of its choice. So each call gets only so
+/// many, and each client only one round in this time. An honest one calls every 5 s.
+const MAX_PINGS: usize = 8;
+const ROUND: Duration = Duration::from_secs(4);
+/// How long the list of this machine's addresses counts.
+const INTERFACES: Duration = Duration::from_secs(30);
 
 pub(crate) fn is_disco(message: &[u8]) -> bool {
     message.starts_with(&MAGIC)
@@ -28,56 +39,159 @@ pub(crate) fn open(key: &SalsaBox, sealed: &[u8]) -> Option<Vec<u8>> {
     key.decrypt(&(*nonce).into(), text).ok()
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum Answer {
+    Pong(Vec<u8>),
+    /// The client with this disco key has no direct way, and can be tried at these addresses.
+    Call([u8; 32], Vec<SocketAddr>),
+}
+
+struct Client {
+    node_key: [u8; 32],
+    shared: SalsaBox,
+    called: Option<Instant>,
+}
+
 /// Answers the clients. The node key serves as the disco key too.
 pub(crate) struct Disco {
     secret: SecretKey,
     public: PublicKey,
     /// The disco key of each client with the key that both sides share. Computing it is the
     /// expensive part, so a stranger's message costs only a lookup.
-    clients: AHashMap<[u8; 32], SalsaBox>,
+    clients: AHashMap<[u8; 32], Client>,
+    /// Base and mask of this Nextmini network's addresses, which are never pinged.
+    networks: Vec<(Ipv4Addr, Ipv4Addr)>,
+    /// Nor are the addresses of this machine.
+    own: Option<(Instant, Vec<IpAddr>)>,
 }
 
 impl Disco {
-    pub fn new(secret: [u8; 32]) -> Self {
+    pub fn new(secret: [u8; 32], networks: Vec<(Ipv4Addr, Ipv4Addr)>) -> Self {
         let secret = SecretKey::from(secret);
         Self {
             public: secret.public_key(),
             secret,
             clients: AHashMap::new(),
+            networks,
+            own: None,
         }
     }
 
-    pub fn set_clients(&mut self, keys: HashSet<[u8; 32]>) {
-        self.clients.retain(|key, _| keys.contains(key));
-        for key in keys {
-            let shared = || SalsaBox::new(&PublicKey::from(key), &self.secret);
-            self.clients.entry(key).or_insert_with(shared);
+    /// From the disco key of each client to its node key.
+    pub fn set_clients(&mut self, keys: HashMap<[u8; 32], [u8; 32]>) {
+        self.clients.retain(|key, _| keys.contains_key(key));
+        for (key, node_key) in keys {
+            let client = self.clients.entry(key).or_insert_with(|| Client {
+                node_key,
+                shared: SalsaBox::new(&PublicKey::from(key), &self.secret),
+                called: None,
+            });
+            client.node_key = node_key;
         }
     }
 
-    /// The answer to a ping that came from this address. All other types need none.
+    /// What a message from this address needs, or from the relay if there is none. Only the relay
+    /// brings calls, so nobody else can repeat an old one.
     pub fn answer(
-        &self,
-        from: SocketAddr,
+        &mut self,
+        from: Option<SocketAddr>,
         message: &[u8],
-    ) -> Result<Option<Vec<u8>>, &'static str> {
+    ) -> Result<Option<Answer>, &'static str> {
+        if from.is_none() && message.len() > MAX_CALL {
+            return Err("disco message is too long");
+        }
         let body = message.get(MAGIC.len()..).unwrap_or_default();
         let (sender, sealed) = body.split_first_chunk().ok_or("short disco message")?;
-        let key = self.clients.get(sender);
-        let key = key.ok_or("disco message from an unknown machine")?;
-        let plain = open(key, sealed).ok_or("disco message with a wrong key")?;
-        // Type, version, and the number that the answer repeats.
-        let Some(([PING, _], number)) = plain.get(..14).and_then(<[u8]>::split_first_chunk) else {
-            return Ok(None);
+        let client = self.clients.get_mut(sender);
+        let client = client.ok_or("disco message from an unknown machine")?;
+        let plain = open(&client.shared, sealed).ok_or("disco message with a wrong key")?;
+        match (&plain[..], from) {
+            ([PING, _, rest @ ..], _) if rest.len() >= 12 => {
+                let from = from.unwrap_or((Ipv4Addr::UNSPECIFIED, 0).into());
+                let ip = match from.ip() {
+                    IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                    IpAddr::V6(ip) => ip,
+                };
+                // The answer repeats the number of the ping.
+                let parts = [&rest[..12], &ip.octets(), &from.port().to_be_bytes()];
+                let pong = self.seal(sender, PONG, &parts.concat());
+                Ok(pong.map(Answer::Pong))
+            }
+            ([CALL_ME_MAYBE, 0, addresses @ ..], None) => {
+                let now = Instant::now();
+                if client.called.is_some_and(|t| now - t < ROUND) {
+                    return Ok(None);
+                }
+                client.called = Some(now);
+                self.refresh_own(now);
+                let addresses = addresses.as_chunks::<18>().0.iter().filter_map(|bytes| {
+                    let (ip, port) = bytes.split_first_chunk::<16>()?;
+                    let ip = Ipv6Addr::from(*ip).to_ipv4_mapped()?;
+                    let port = u16::from_be_bytes(port.try_into().ok()?);
+                    (port != 0 && self.may_ping(ip)).then_some((ip, port).into())
+                });
+                let addresses = addresses.take(MAX_PINGS).collect();
+                Ok(Some(Answer::Call(*sender, addresses)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn refresh_own(&mut self, now: Instant) {
+        if self
+            .own
+            .as_ref()
+            .is_some_and(|(t, _)| now - *t < INTERFACES)
+        {
+            return;
+        }
+        let interfaces = NetworkInterface::show().unwrap_or_default();
+        let addresses = interfaces.iter().flat_map(|i| &i.addr).map(|a| a.ip());
+        self.own = Some((now, addresses.collect()));
+    }
+
+    /// Private addresses count, because the client can be in the same house.
+    fn may_ping(&self, ip: Ipv4Addr) -> bool {
+        let own = self.own.iter().flat_map(|(_, own)| own);
+        !(ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+            || self
+                .networks
+                .iter()
+                .any(|(base, mask)| ip & mask == base & mask)
+            || own.into_iter().any(|own| *own == ip))
+    }
+
+    /// A ping opens the router in front of this node, and shows its outer address.
+    pub fn ping(&self, client: &[u8; 32]) -> Option<Vec<u8>> {
+        let number: [u8; 12] = rand::random();
+        self.seal(
+            client,
+            PING,
+            &[&number[..], self.public.as_bytes()].concat(),
+        )
+    }
+
+    /// Asks the client for pings to this address. The result goes to its node key at the relay.
+    pub fn call(&self, client: &[u8; 32], address: SocketAddr) -> Option<([u8; 32], Vec<u8>)> {
+        let IpAddr::V4(ip) = address.ip() else {
+            return None;
         };
-        let ip = match from.ip() {
-            IpAddr::V4(ip) => ip.to_ipv6_mapped(),
-            IpAddr::V6(ip) => ip,
-        };
-        let port = from.port().to_be_bytes();
-        let pong = [&[PONG, 0], number, &ip.octets(), &port].concat();
-        let own = &self.public.as_bytes()[..];
-        Ok(Some([&MAGIC, own, &seal(key, &pong)].concat()))
+        let port = address.port().to_be_bytes();
+        let body = [&ip.to_ipv6_mapped().octets()[..], &port].concat();
+        let message = self.seal(client, CALL_ME_MAYBE, &body)?;
+        Some((self.clients[client].node_key, message))
+    }
+
+    fn seal(&self, client: &[u8; 32], kind: u8, body: &[u8]) -> Option<Vec<u8>> {
+        let sealed = seal(
+            &self.clients.get(client)?.shared,
+            &[&[kind, 0], body].concat(),
+        );
+        Some([&MAGIC, &self.public.as_bytes()[..], &sealed].concat())
     }
 }
 
@@ -98,42 +212,50 @@ mod tests {
         [&MAGIC[..], &body].concat()
     }
 
+    fn client() -> [u8; 32] {
+        hex::decode(CLIENT).unwrap().try_into().unwrap()
+    }
+
     fn entry() -> Disco {
-        let mut disco = Disco::new([7; 32]);
-        let key = hex::decode(CLIENT).unwrap().try_into().unwrap();
-        disco.set_clients([key].into());
+        let network = ([100, 96, 0, 0].into(), [255, 255, 0, 0].into());
+        let mut disco = Disco::new([7; 32], vec![network]);
+        disco.set_clients([(client(), [5; 32])].into());
         disco
+    }
+
+    fn key(disco: &Disco) -> &SalsaBox {
+        &disco.clients[&client()].shared
+    }
+
+    fn pong(answer: Result<Option<Answer>, &str>) -> Vec<u8> {
+        match answer {
+            Ok(Some(Answer::Pong(pong))) => pong,
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
     fn answers_a_real_ping_with_its_number_and_the_address_it_came_from() {
-        let disco = entry();
-        let from = "192.0.2.1:46095".parse().unwrap();
+        let mut disco = entry();
+        let from = "192.0.2.1:46095".parse().ok();
         let ping = real(REAL_PING);
-        let pong = disco.answer(from, &ping).unwrap().unwrap();
+        let pong = pong(disco.answer(from, &ping));
         assert!(is_disco(&ping) && is_disco(&pong) && pong.len() <= ping.len());
-        assert_eq!(
-            pong[6..38],
-            *SecretKey::from([7; 32]).public_key().as_bytes()
-        );
+        assert_eq!(pong[6..38], *disco.public.as_bytes());
 
-        let key = disco.clients.values().next().unwrap();
-        let number = &open(key, &ping[38..]).unwrap()[2..14];
-        let plain = open(key, &pong[38..]).unwrap();
+        let number = &open(key(&disco), &ping[38..]).unwrap()[2..14];
+        let plain = open(key(&disco), &pong[38..]).unwrap();
         assert_eq!((&plain[..2], &plain[2..14]), (&[2, 0][..], number));
         assert_eq!(plain[14..24], [0; 10]);
         assert_eq!(plain[24..], [255, 255, 192, 0, 2, 1, 180, 15]);
     }
 
     #[test]
-    fn other_types_strangers_and_damaged_messages_get_no_answer() {
+    fn strangers_and_damaged_or_unknown_messages_get_no_answer() {
         let mut disco = entry();
-        let from = "192.0.2.1:46095".parse().unwrap();
-        assert_eq!(disco.answer(from, &real(REAL_CALL_ME_MAYBE)), Ok(None));
-        let key = disco.clients.values().next().unwrap();
-        let header = &real("")[..];
+        let from = "192.0.2.1:46095".parse().ok();
         for plain in [&[][..], &[PING], &[PING, 0, 1], &[99, 0, 1, 2]] {
-            let message = [header, &seal(key, plain)].concat();
+            let message = [&real("")[..], &seal(key(&disco), plain)].concat();
             assert_eq!(disco.answer(from, &message), Ok(None));
         }
         let ping = real(REAL_PING);
@@ -143,8 +265,113 @@ mod tests {
         let mut damaged = ping.clone();
         damaged[123] ^= 1;
         assert!(disco.answer(from, &damaged).is_err());
-        disco.set_clients(HashSet::new());
+        disco.set_clients(HashMap::new());
         let stranger = Err("disco message from an unknown machine");
         assert_eq!(disco.answer(from, &ping), stranger);
+    }
+
+    fn call(disco: &Disco, addresses: &[&str]) -> Vec<u8> {
+        let mut plain = vec![CALL_ME_MAYBE, 0];
+        for address in addresses {
+            let address: SocketAddr = address.parse().unwrap();
+            let ip = match address.ip() {
+                IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                IpAddr::V6(ip) => ip,
+            };
+            plain.extend_from_slice(&ip.octets());
+            plain.extend_from_slice(&address.port().to_be_bytes());
+        }
+        [&real("")[..], &seal(key(disco), &plain)].concat()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_real_call_counts_over_the_relay_once_in_four_seconds() {
+        let mut disco = entry();
+        let message = real(REAL_CALL_ME_MAYBE);
+        let udp = "192.0.2.1:46095".parse().ok();
+        assert_eq!(disco.answer(udp, &message), Ok(None));
+        let called = Ok(Some(Answer::Call(client(), vec![udp.unwrap()])));
+        assert_eq!(disco.answer(None, &message), called);
+        tokio::time::advance(ROUND - Duration::from_millis(1)).await;
+        assert_eq!(disco.answer(None, &message), Ok(None));
+        // A new list of clients does not reset the limit.
+        disco.set_clients([(client(), [6; 32])].into());
+        assert_eq!(disco.answer(None, &message), Ok(None));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(disco.answer(None, &message), called);
+    }
+
+    #[test]
+    fn a_call_gets_at_most_eight_pings_and_none_to_this_network_or_machine() {
+        let refused = [
+            "0.0.0.0:1",
+            "127.0.0.1:1",
+            "169.254.0.1:1",
+            "224.0.0.1:1",
+            "255.255.255.255:1",
+            "192.0.2.1:0",
+            "[2001:db8::1]:1",
+            "100.96.0.2:1",
+            "100.96.128.1:1",
+            "198.51.100.7:1",
+        ];
+        let allowed = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|n| format!("192.168.1.{n}:{n}"));
+        let allowed: Vec<_> = allowed.iter().map(String::as_str).collect();
+        let mut disco = entry();
+        disco.own = Some((Instant::now(), vec![[198, 51, 100, 7].into()]));
+        let message = call(&disco, &[&refused[..], &allowed].concat());
+        let eight = allowed[..8].iter().map(|a| a.parse().unwrap()).collect();
+        let called = Ok(Some(Answer::Call(client(), eight)));
+        assert_eq!(disco.answer(None, &message), called);
+    }
+
+    #[test]
+    fn the_addresses_of_this_machine_are_read_again_after_a_while() {
+        let mut disco = entry();
+        disco.refresh_own(Instant::now());
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        assert!(disco.own.as_ref().unwrap().1.contains(&loopback));
+        for (age, kept) in [(29, true), (30, false)] {
+            let now = Instant::now();
+            disco.own = Some((now, vec![]));
+            disco.refresh_own(now + Duration::from_secs(age));
+            assert_eq!(disco.own.as_ref().unwrap().1.is_empty(), kept);
+        }
+    }
+
+    #[test]
+    fn a_call_of_more_than_two_kibibytes_is_refused_unopened() {
+        let mut disco = entry();
+        let fits = vec!["192.0.2.1:1"; (MAX_CALL - 6 - 32 - 24 - 16 - 2) / 18];
+        let longer = [&fits[..], &["192.0.2.1:1"]].concat();
+        let message = call(&disco, &longer);
+        assert!(message.len() > MAX_CALL);
+        let refused = Err("disco message is too long");
+        assert_eq!(disco.answer(None, &message), refused);
+        let message = call(&disco, &fits);
+        assert!(matches!(
+            disco.answer(None, &message),
+            Ok(Some(Answer::Call(_, a))) if a.len() == MAX_PINGS
+        ));
+    }
+
+    #[test]
+    fn own_pings_and_calls_have_the_form_that_clients_send() {
+        let mut disco = entry();
+        let ping = disco.ping(&client()).unwrap();
+        assert_eq!(ping.len(), real(REAL_PING).len());
+        let plain = open(key(&disco), &ping[38..]).unwrap();
+        assert_eq!(
+            (&plain[..2], &plain[14..]),
+            (&[1, 0][..], &disco.public.as_bytes()[..])
+        );
+        let address = "192.0.2.1:46095".parse().unwrap();
+        let (node_key, message) = disco.call(&client(), address).unwrap();
+        assert_eq!(node_key, [5; 32]);
+        let real = real(REAL_CALL_ME_MAYBE);
+        let plain = |message: &[u8]| open(key(&disco), &message[38..]).unwrap();
+        assert_eq!(plain(&message), plain(&real));
+        disco.set_clients(HashMap::new());
+        assert!(disco.ping(&client()).is_none() && disco.call(&client(), address).is_none());
     }
 }

@@ -641,6 +641,45 @@ async fn a_client_reaches_the_entry_over_the_relay_and_the_rules_count_there_too
     assert_eq!((hop, bytes), (CLIENT, 40));
 }
 
+/// What a client seals its disco messages with.
+struct DiscoClient {
+    own: crypto_box::PublicKey,
+    shared: crypto_box::SalsaBox,
+    entry: [u8; 32],
+}
+
+impl DiscoClient {
+    async fn new(entry: &Node, client: &Relayed) -> Self {
+        let secret = crypto_box::SecretKey::from([8; 32]);
+        let own = secret.public_key();
+        let mut known = tailnet_client(CLIENT, client.key(), None);
+        known.disco_key = Some(format!("discokey:{}", hex::encode(own.as_bytes())));
+        ControllerInterfaceHandle::receive(entry.updates.clone(), clients(vec![known])).await;
+        Self {
+            own,
+            shared: crypto_box::SalsaBox::new(&entry.key.into(), &secret),
+            entry: entry.key,
+        }
+    }
+
+    fn seal(&self, plain: &[u8]) -> Vec<u8> {
+        let header = [b"TS\xf0\x9f\x92\xac", &self.own.as_bytes()[..]].concat();
+        [header, disco::seal(&self.shared, plain)].concat()
+    }
+
+    fn open(&self, message: &[u8]) -> Vec<u8> {
+        assert_eq!(message[6..38], self.entry);
+        disco::open(&self.shared, &message[38..]).unwrap()
+    }
+}
+
+async fn datagram(socket: &tokio::net::UdpSocket) -> (Vec<u8>, SocketAddr) {
+    let mut bytes = [0; 200];
+    let received = timeout(Duration::from_secs(5), socket.recv_from(&mut bytes)).await;
+    let (len, from) = received.expect("no datagram").unwrap();
+    (bytes[..len].to_vec(), from)
+}
+
 #[tokio::test]
 async fn until_a_client_answers_over_the_relay_its_known_address_gets_a_copy() {
     let (mut entry, _relay, mut client) = relayed_client(vec![]).await;
@@ -692,32 +731,33 @@ async fn a_client_of_the_relay_gets_its_packets_directly_while_there_is_no_relay
 #[tokio::test]
 async fn pings_are_answered_on_the_way_they_came() {
     let (entry, _relay, mut client) = relayed_client(vec![]).await;
-    let secret = crypto_box::SecretKey::from([8; 32]);
-    let own = secret.public_key();
-    let mut known = tailnet_client(CLIENT, client.key(), None);
-    known.disco_key = Some(format!("discokey:{}", hex::encode(own.as_bytes())));
-    ControllerInterfaceHandle::receive(entry.updates.clone(), clients(vec![known])).await;
-    let shared = crypto_box::SalsaBox::new(&entry.key.into(), &secret);
-    let header = [b"TS\xf0\x9f\x92\xac", &own.as_bytes()[..]].concat();
-    let ping = |number| {
-        [
-            &header[..],
-            &disco::seal(&shared, &[&[1, 0][..], &[number; 12]].concat()),
-        ]
-        .concat()
-    };
-    let pong = |answer: &[u8]| {
-        assert_eq!(answer[6..38], entry.key);
-        disco::open(&shared, &answer[38..]).unwrap()[..14].to_vec()
-    };
+    let disco = DiscoClient::new(&entry, &client).await;
+    let ping = |number| disco.seal(&[&[1, 0][..], &[number; 12]].concat());
+    let pong = |number| [&[2, 0][..], &[number; 12]].concat();
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     udp.send_to(&ping(5), entry.socket).await.unwrap();
-    let mut answer = [0; 200];
-    let len = timeout(Duration::from_secs(5), udp.recv(&mut answer)).await;
-    let len = len.expect("no answer").unwrap();
-    assert_eq!(pong(&answer[..len]), [&[2, 0][..], &[5; 12]].concat());
+    assert_eq!(disco.open(&datagram(&udp).await.0)[..14], pong(5));
     client.send(&ping(6)).await;
-    assert_eq!(pong(&client.read().await), [&[2, 0][..], &[6; 12]].concat());
+    assert_eq!(disco.open(&client.read().await)[..14], pong(6));
+}
+
+#[tokio::test]
+async fn a_client_that_calls_hears_the_outer_address_of_the_socket_for_clients() {
+    let (entry, relay, mut client) = relayed_client(vec![]).await;
+    let disco = DiscoClient::new(&entry, &client).await;
+    let stun = tokio::net::UdpSocket::bind(("127.0.0.1", relay.server.port));
+    let stun = stun.await.unwrap();
+    client.send(&disco.seal(&[3, 0])).await;
+    let (question, from) = datagram(&stun).await;
+    assert_eq!(from, entry.socket);
+    // 203.0.113.5:7000, under the mask of STUN.
+    let address = [0, 1, 0x3a, 0x4a, 0xea, 0x12, 0xd5, 0x47];
+    let head = [&[1, 1, 0, 12], &question[4..20], &[0, 0x20, 0, 8]].concat();
+    let answer = [&head[..], &address].concat();
+    stun.send_to(&answer, from).await.unwrap();
+    let call = disco.open(&client.read().await);
+    assert_eq!(call[..2], [3, 0]);
+    assert_eq!(call[12..], [255, 255, 203, 0, 113, 5, 0x1b, 0x58]);
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! The task that owns the node's secret key, its peers, their sessions and the sockets.
 use std::collections::VecDeque;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 
 use blake2::Blake2sMac;
 use blake2::digest::{KeyInit, Mac, consts::U16};
@@ -26,8 +26,9 @@ use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::{Header, IPV4, WIREGUARD};
 use crate::node::home::Home;
 use crate::node::network::derp::{Event, Relay};
-use crate::node::network::disco::{self, Disco};
+use crate::node::network::disco::{self, Answer, Disco};
 use crate::node::network::framing::Drops;
+use crate::node::network::stun::{self, Outer};
 use crate::node::packet::{Envelope, Packet as IpPacket, PacketBuf};
 use crate::node::processor::ProcessorHandle;
 use crate::node::route::RoutingTable;
@@ -195,7 +196,9 @@ pub(crate) fn start(
     }
     let local = vec![config.local_address, config.user_space_address];
     let mtu = usize::from(config.mtu()).min(MAX_MTU);
-    let disco = Disco::new(secret.to_bytes());
+    let bases = [config.virtual_base_addr, config.user_space_base_addr];
+    let networks = bases.map(|base| (base, config.local_netmask)).to_vec();
+    let disco = Disco::new(secret.to_bytes(), networks);
     let mut peers = Peers::new(secret, local, mtu, 100);
     if config.protocol != Protocol::WireGuard {
         // For the queue of the clients.
@@ -225,6 +228,7 @@ pub(crate) fn start(
         sent: Vec::new(),
         relay: None,
         disco,
+        outer: Outer::default(),
         workers,
         updates,
         processors,
@@ -241,6 +245,7 @@ struct Owner {
     sent: Vec<FlowMetric>,
     relay: Option<Relay>,
     disco: Disco,
+    outer: Outer,
     workers: Handle, // for the relay, whose encryption must not use this task's thread
     updates: mpsc::Receiver<(Update, oneshot::Sender<()>)>,
     peers: Peers,
@@ -328,7 +333,10 @@ impl Owner {
                             self.drops.record(reason, None);
                         }
                     }
-                    Some(Event::Connected) => self.peers.relay = true,
+                    Some(Event::Connected(stun)) => {
+                        self.peers.relay = true;
+                        self.outer = Outer::new(Some(stun));
+                    }
                     Some(Event::Disconnected) => self.peers.relay = false,
                     None => break,
                 }
@@ -384,8 +392,10 @@ impl Owner {
                 return;
             }
             Update::Clients(clients, access) => {
-                let keys = clients.iter().filter_map(|c| c.disco_key.as_deref());
-                let keys = keys.filter_map(|key| public_key(key, "discokey:"));
+                let keys = clients.iter().filter_map(|client| {
+                    let key = public_key(client.disco_key.as_deref()?, "discokey:")?;
+                    Some((key, node_key(&client.node_key)?))
+                });
                 self.disco.set_clients(keys.collect());
                 self.peers.set_clients(clients, access);
                 self.next_tick = Instant::now();
@@ -439,15 +449,54 @@ impl Owner {
     /// The key tells senders apart like an address, and proves as little.
     fn accept_relayed(&mut self, key: [u8; 32], message: Packet) -> Result<(), &'static str> {
         if disco::is_disco(&message) {
-            let nowhere = (Ipv4Addr::UNSPECIFIED, 0).into();
-            if let (Some(pong), Some(relay)) = (self.disco.answer(nowhere, &message)?, &self.relay)
-            {
-                relay.send(key, Packet::copy_from(&pong[..]))?;
-            }
-            return Ok(());
+            return match self.disco.answer(None, &message)? {
+                Some(Answer::Pong(pong)) => self.relay_disco(key, &pong),
+                Some(Answer::Call(client, addresses)) => self.open_way(client, addresses),
+                None => Ok(()),
+            };
         }
         let ip = Ipv6Addr::from(*key.first_chunk::<16>().unwrap());
         self.accept((RELAY, (ip, 0).into()), message)
+    }
+
+    fn relay_disco(&self, key: [u8; 32], message: &[u8]) -> Result<(), &'static str> {
+        let relay = self.relay.as_ref().ok_or("no relay")?;
+        relay.send(key, Packet::copy_from(message))
+    }
+
+    /// First the pings open the router in front of this node for the client. Then the client
+    /// hears of the outer address, and its own pings open the router in front of it.
+    fn open_way(
+        &mut self,
+        client: [u8; 32],
+        addresses: Vec<SocketAddr>,
+    ) -> Result<(), &'static str> {
+        let ping = self.disco.ping(&client).unwrap_or_default();
+        for address in addresses {
+            self.send_disco(0, address, &ping);
+        }
+        if let Some(address) = self.outer.address() {
+            return self.call(client, address);
+        }
+        if let Some((server, question)) = self.outer.ask(client) {
+            self.send_disco(0, server, &question);
+        }
+        Ok(())
+    }
+
+    fn call(&self, client: [u8; 32], address: SocketAddr) -> Result<(), &'static str> {
+        match self.disco.call(&client, address) {
+            Some((key, message)) => self.relay_disco(key, &message),
+            None => Ok(()), // It has just lost its access.
+        }
+    }
+
+    fn send_disco(&mut self, port: usize, to: SocketAddr, message: &[u8]) {
+        let port = &mut self.ports[port];
+        if port.outgoing.len() < OUTGOING {
+            port.outgoing.push((to, Packet::copy_from(message)));
+            port.accounts.push(None);
+        }
     }
 
     /// Anybody can send these bytes. A relay reads only the outer header, and checks that it
@@ -456,13 +505,16 @@ impl Owner {
     /// the first byte tells their messages from the packets of a neighbour.
     fn accept(&mut self, from: Endpoint, mut message: Packet) -> Result<(), &'static str> {
         if disco::is_disco(&message) {
-            let pong = self.disco.answer(from.1, &message)?;
-            let port = &mut self.ports[from.0];
-            if let Some(pong) = pong.filter(|_| port.outgoing.len() < OUTGOING) {
-                port.outgoing.push((from.1, Packet::copy_from(&pong[..])));
-                port.accounts.push(None);
+            if let Some(Answer::Pong(pong)) = self.disco.answer(Some(from.1), &message)? {
+                self.send_disco(from.0, from.1, &pong);
             }
             return Ok(());
+        }
+        if stun::is_answer(&message) {
+            let (address, clients) = self.outer.learn(from.1, &message)?;
+            return clients
+                .into_iter()
+                .try_for_each(|client| self.call(client, address));
         }
         let mut source = None;
         let encrypted = self.config.wireguard_encryption;
