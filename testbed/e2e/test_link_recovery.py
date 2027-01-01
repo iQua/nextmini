@@ -61,14 +61,18 @@ def sockets(net):
 @pytest.mark.parametrize("protocol", ["tcp", "quic"])
 def test_a_pair_keeps_one_link_when_a_node_restarts_while_the_other_redials(protocol, backpressure):
     config = f"channel_backpressure = {str(backpressure).lower()}\n"
-    with Nextmini(protocol, extra_node_config=config) as net:
+    with Nextmini(protocol, extra_node_config=config, delay_ms=20) as net:
         def works():
             return all(net.hosts[i].ping(net.address(1 - i)) for i in (0, 1))
 
         assert works()
         count = sum(sockets(net))
-        for i in (0, 1, 0, 1, 0, 1):
-            # The same port, so the other node can reach the new process with its own dial.
+        for step in range(8):
+            # The other node redials one second after the stop, and the new process dials at about
+            # the same time. With its old port, both can succeed.
+            i = step % 2
+            net.nodes[i].stop(kill=True)
+            time.sleep(0.6 + step / 20)
             net.restart_node(i, port=old_port(net, i))
             until(works, f"both directions after a restart of node {i + 1}")
         until(lambda: sum(sockets(net)) == count, "one link")
