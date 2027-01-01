@@ -1,11 +1,10 @@
 mod buffer;
 
-use std::collections::hash_map::DefaultHasher;
+use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::{BTreeMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
@@ -318,8 +317,6 @@ fn init_tracing_subscriber() {
             .try_init();
     });
 }
-
-static PY_MESSAGE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[pyclass]
 struct PacketReceiver(Local<PythonReceiver>);
@@ -887,7 +884,7 @@ impl Dataplane {
         };
         let packet = unicast_packet(src_ip, sp, dst_ip, dp, &frozen.inner, limit)?;
         node.block_on(py, node.processor.process_packet(packet))?;
-        Ok(next_py_message_id())
+        Ok(new_message_id())
     }
 
     #[pyo3(signature = (label))]
@@ -1300,8 +1297,9 @@ impl Drop for Answer<'_> {
     }
 }
 
-fn next_py_message_id() -> u64 {
-    PY_MESSAGE_ID_SEQ.fetch_add(1, Ordering::Relaxed)
+/// Random like the numbers of transfers, so that the threads of a program need no common counter.
+fn new_message_id() -> u64 {
+    RandomState::new().hash_one(())
 }
 
 /// Generates a deterministic session ID from group_id and source_node_id.
