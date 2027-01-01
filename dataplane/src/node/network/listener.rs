@@ -24,7 +24,7 @@ use crate::node::transfer::{self, Opening};
 pub(super) const MAX_PENDING_HANDSHAKES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `accept` fails at once while the process has no free file descriptor.
-const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
+pub(super) const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 pub(super) fn startup_failed(protocol: &str, addr: &str, error: impl std::fmt::Display) {
     error!("Failed to start {protocol} listener on {addr}: {error}");

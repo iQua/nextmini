@@ -375,7 +375,10 @@ where
 pub enum SplitTcp {
     #[default]
     Off,
+    /// Those of programs that connect through the SOCKS5 proxy.
     Proxy,
+    /// Every connection of the node's own programs to another node.
+    All,
 }
 
 /// The node specification for a dataplane node.

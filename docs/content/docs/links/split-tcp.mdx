@@ -18,7 +18,7 @@ This is **split TCP**. Your program connects to a proxy on its own node. The dat
 
 ## Start the five nodes
 
-You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 10 minutes. Split TCP works with QUIC and WireGuard links. Take WireGuard, and switch the proxy on at node 1:
+You need [Docker and the code](/docs/install#before-you-start). When the images are built, the page takes 15 minutes. Split TCP works with QUIC and WireGuard links. Take WireGuard, and switch the proxy on at node 1. Nodes 2 and 4 get a setting that the page explains further down:
 
 ```bash
 cd ~/nextmini/examples
@@ -42,6 +42,13 @@ route = [4, 2, 1]
 node_id = 1
 split_tcp = "proxy"
 TOML
+cat > docker-compose.override.yml <<'YAML'
+services:
+  node2:
+    command: /var/nextmini/nextmini --node-id 2 --quic-congestion-control bbr controller:3000
+  node4:
+    command: /var/nextmini/nextmini --node-id 4 --quic-congestion-control bbr controller:3000
+YAML
 docker compose up --build --wait --wait-timeout 90
 ```
 
@@ -50,7 +57,7 @@ The images of the nodes have neither a web server nor `curl`. A small image brin
 ```bash
 docker build -t network-tools - <<'DOCKER'
 FROM alpine
-RUN apk add --no-cache iproute2-tc curl python3 && mkdir /files && truncate -s 50M /files/file
+RUN apk add --no-cache iproute2-tc curl python3 && mkdir /files && truncate -s 50M /files/file && truncate -s 10M /files/small
 DOCKER
 cat > at.sh <<'SH'
 node=$1; shift
@@ -66,10 +73,11 @@ The second script downloads the file of 50 MB three times directly and three tim
 
 ```bash
 cat > compare.sh <<'SH'
+file=${1:-file}
 for run in 1 2 3; do
   for proxy in "" "--socks5 127.0.0.1:8081"; do
     bash at.sh node1 curl -s -o /dev/null -w "%{size_download} bytes in %{time_total} s  $proxy\n" \
-      $proxy http://10.0.0.4:8000/file
+      $proxy http://10.0.0.4:8000/$file
   done
 done
 SH
@@ -77,15 +85,15 @@ bash compare.sh
 ```
 
 ```text
-52428800 bytes in 0.139307 s
-52428800 bytes in 0.116164 s  --socks5 127.0.0.1:8081
-52428800 bytes in 0.211215 s
-52428800 bytes in 0.089256 s  --socks5 127.0.0.1:8081
-52428800 bytes in 0.257160 s
-52428800 bytes in 0.103566 s  --socks5 127.0.0.1:8081
+52428800 bytes in 0.120389 s
+52428800 bytes in 0.080953 s  --socks5 127.0.0.1:8081
+52428800 bytes in 0.145897 s
+52428800 bytes in 0.093511 s  --socks5 127.0.0.1:8081
+52428800 bytes in 0.137215 s
+52428800 bytes in 0.091474 s  --socks5 127.0.0.1:8081
 ```
 
-On a perfect network, both take 0.1 to 0.3 seconds. Now make the way long. Everything that leaves node 2 waits for 20 milliseconds, so a round trip from node 1 to node 4 takes [40 milliseconds](/docs/network/link-rates#add-a-delay):
+On a perfect network, both take less than 0.2 seconds. Now make the way long. Everything that leaves node 2 waits for 20 milliseconds, so a round trip from node 1 to node 4 takes [40 milliseconds](/docs/network/link-rates#add-a-delay):
 
 ```bash
 bash at.sh node2 tc qdisc add dev eth0 root netem delay 20ms limit 100000
@@ -93,48 +101,157 @@ bash compare.sh
 ```
 
 ```text
-52428800 bytes in 1.044027 s
-52428800 bytes in 2.402836 s  --socks5 127.0.0.1:8081
-52428800 bytes in 1.199451 s
-52428800 bytes in 2.266513 s  --socks5 127.0.0.1:8081
-52428800 bytes in 1.131587 s
-52428800 bytes in 2.275604 s  --socks5 127.0.0.1:8081
+52428800 bytes in 0.984251 s
+52428800 bytes in 2.194726 s  --socks5 127.0.0.1:8081
+52428800 bytes in 1.031962 s
+52428800 bytes in 2.157404 s  --socks5 127.0.0.1:8081
+52428800 bytes in 0.999371 s
+52428800 bytes in 2.203210 s  --socks5 127.0.0.1:8081
 ```
 
 Split TCP is **slower**. Why? Each connection between two nodes has at most 512 KiB on its way at a time.
 
 **524,288 bytes every 20 milliseconds are 26 MB per second. 52 MB then need 2 seconds.**
 
-An ordinary TCP connection makes its window larger when the way is long. So without losses, there is nothing to gain from splitting. Now add the losses, one packet in a hundred:
+An ordinary TCP connection makes its window larger when the way is long. So without losses, there is nothing to gain from splitting.
+
+## Lose one packet in a hundred
+
+Now add the losses. Linux hands a whole bundle of packets to `netem` at once, and `netem` would drop all of it. So `tbf` first cuts the bundles into single packets, and `netem` then loses one in a hundred. The file is a smaller one of 10 MB, or you would wait for minutes:
 
 ```bash
-bash at.sh node2 tc qdisc change dev eth0 root netem delay 20ms loss 1% limit 100000
-bash compare.sh
+cat > losses.sh <<'SH'
+tc qdisc del dev eth0 root 2> /dev/null
+tc qdisc add dev eth0 root handle 1: tbf rate 10gbit burst 2000 limit 200m
+tc qdisc add dev eth0 parent 1:1 netem delay 20ms loss 1% limit 100000
+SH
+bash at.sh node2 sh -c "$(cat losses.sh)"
+bash compare.sh small
 ```
 
 ```text
-52428800 bytes in 20.895293 s
-52428800 bytes in 2.827157 s  --socks5 127.0.0.1:8081
-52428800 bytes in 28.128118 s
-52428800 bytes in 2.702349 s  --socks5 127.0.0.1:8081
-52428800 bytes in 15.215719 s
-52428800 bytes in 2.720378 s  --socks5 127.0.0.1:8081
+10485760 bytes in 23.116169 s
+10485760 bytes in 0.809664 s  --socks5 127.0.0.1:8081
+10485760 bytes in 33.920141 s
+10485760 bytes in 0.839631 s  --socks5 127.0.0.1:8081
+10485760 bytes in 28.467278 s
+10485760 bytes in 0.785017 s  --socks5 127.0.0.1:8081
 ```
 
-This is the case for which split TCP was made. The ordinary connection takes each loss as a sign to slow down, and needs a long time to get fast again. It took 15 to 28 seconds. The split one took 2.8, half a second longer than without losses.
+The ordinary connection takes each loss as a sign to slow down. With one packet in a hundred, it never gets fast, and needed 23 to 34 seconds. The split one needed 0.8, and 0.8 to 1.1 when we lost packets right from the start of the nodes. Node 2 loses just as many packets, but it sends them again itself, and doesn't slow down for each of them.
+
+## Who repairs, and how fast?
+
+Now to the setting of nodes 2 and 4. It chooses how a node finds its speed. [BBR](/docs/reference/node#transport-and-scheduling) measures how much arrives and how long it takes. CUBIC, the default, sends less after each loss, like the TCP of most programs. Start the nodes again without the setting:
+
+```bash
+docker ps -q --filter ancestor=network-tools | xargs docker stop
+rm docker-compose.override.yml
+docker compose up -d --force-recreate --wait --wait-timeout 90
+bash at.sh node4 timeout 900 python3 -m http.server 8000 --directory /files > server.log 2>&1 &
+sleep 3
+bash at.sh node2 sh -c "$(cat losses.sh)"
+bash compare.sh small
+```
+
+```text
+10485760 bytes in 28.199265 s
+10485760 bytes in 13.302130 s  --socks5 127.0.0.1:8081
+10485760 bytes in 25.607914 s
+10485760 bytes in 14.593423 s  --socks5 127.0.0.1:8081
+10485760 bytes in 29.346569 s
+10485760 bytes in 15.097346 s  --socks5 127.0.0.1:8081
+```
+
+With CUBIC, split TCP needed 13 to 15 seconds. That is half the time of the ordinary connection, and no more.
+
+**The loop is half as long, 20 milliseconds instead of 40. So CUBIC recovers twice as fast after each loss.**
+
+Splitting alone only makes the loop shorter. The large gain comes from BBR between the nodes, while the programs keep the TCP that they have.
+
+**This works in one direction.** A node uses its setting only for connections that others open to it. Here, node 1 opened the one to node 2, and node 2 the one to node 4. So what node 1 downloads travels with BBR. What it uploads travels with CUBIC.
+
+## Without a proxy
+
+Many programs can't use a proxy. Also, ask the web server who its visitors were:
+
+```bash
+grep GET server.log | cut -d ' ' -f 1 | sort | uniq -c
+```
+
+```text
+   3 10.0.0.1
+   3 10.0.0.4
+```
+
+All six downloads since the last start came from node 1. But for the three over the proxy, node 4 connected to the server, and the server saw its own machine.
+
+On Linux, a node can also split the connections of programs that know nothing of it. Change `"proxy"` to `"all"` at node 1, and add the same for node 4. The nodes must start again, so the delay and the losses are gone. The web server needs a new start too:
+
+```bash
+docker ps -q --filter ancestor=network-tools | xargs docker stop
+sed 's/"proxy"/"all"/' controller-config.toml > all.toml
+cat >> all.toml <<'TOML'
+
+[[nodes]]
+node_id = 4
+split_tcp = "all"
+TOML
+mv all.toml controller-config.toml
+docker compose up -d --force-recreate --wait --wait-timeout 90
+bash at.sh node4 timeout 900 python3 -m http.server 8000 --directory /files > server.log 2>&1 &
+sleep 3
+```
+
+Now the same download, and nobody tells `curl` about a proxy:
+
+```bash
+bash at.sh node1 curl -s -o /dev/null -w "%{size_download} bytes\n" http://10.0.0.4:8000/file
+grep GET server.log | cut -d ' ' -f 1 | sort | uniq -c
+```
+
+```text
+52428800 bytes
+   1 10.0.0.1
+```
+
+This time, the server saw node 1. Was the connection split at all? Ask Linux on node 1 for its connections. It remembers them for a minute:
+
+```bash
+docker compose exec node1 netstat -tn | grep 10.0.0.4
+```
+
+```text
+tcp        0      0 10.0.0.1:42243          10.0.0.4:42766          TIME_WAIT
+```
+
+The number behind 10.0.0.4 isn't 8000, the port of the web server, but the one of `curl`. So this isn't the connection of `curl`. It is the one of the node, which answered in place of the server. Without split TCP, there is no such line.
+
+How does this work? `curl` asks for a connection to `10.0.0.4`. Node 1 keeps this first packet and opens the split path. If the path works, the node turns the packet round: it swaps the addresses and gives it back to Linux, as if node 4 had called node 1. So Linux itself ends the connection inside node 1, and the node passes on the bytes. Node 4 does the same at the other end, so the server sees the address of node 1. A last node without `"all"` shows its own.
+
+**If there is no split path after a second, the tunnel carries the connection**, as without split TCP. The program only notices the wait. The node remembers it for a minute for this server, the address with its port. If UDP port 8081 of a neighbor is blocked, each new server behind it costs one second a minute.
+
+With `"all"`:
+
+- **Every TCP connection to another node is split**, near or far. Ping, UDP and connections to [Tailscale machines](/docs/tailscale/reach-nodes) stay in the tunnel.
+- **There is no proxy on this node.** A program that is set to `127.0.0.1:8081` can't connect any more.
+- **A lost network ends a connection sooner.** In the tunnel, it can wait for a minute and go on over another route. A split one is reset after about 30 seconds.
+- **The server can see one connection too many.** If its answer comes just after the second, the split connection ends at once, and the one in the tunnel stays.
+- A congestion control that the program chooses works only inside its own machine, and `traceroute` with TCP sees one hop.
+- It needs Linux, a TUN interface and one TUN queue.
 
 ## Would QUIC links help as well?
 
-Yes. A QUIC link [repairs losses by itself](/docs/links/quic), so the ordinary connection above it doesn't see them. We ran the same downloads with `protocol = "quic"`, with the delay and the losses: 1.6 seconds directly and 2.5 seconds with split TCP.
+As much as split TCP with CUBIC. A QUIC link [repairs losses by itself](/docs/links/quic), so the ordinary connection above it doesn't see them. But CUBIC, the default there too, slows the link down after each loss. With `protocol = "quic"` and without split TCP, the download of 10 MB with the same losses took 12 to 17 seconds.
 
-So split TCP helps where the links don't repair, or where you want to compare the two ideas. For the most speed over a lossy path, first try QUIC links.
+**If you try this, the delay must be there before the links connect.** QUIC remembers the shortest round trip of each connection, and CUBIC takes it as the measure for how fast to recover. Our links that had connected without the delay needed only about 2 seconds, and no real long way is like that.
 
 ## What you should know
 
 - **Relays can read these streams**, also with WireGuard links. They travel over QUIC connections beside the links, and each relay opens them.
-- **The server sees node 4 as the client**, not node 1. The last node makes the connection to the server, and only to its own address in Nextmini's network. Give the proxy an address such as `10.0.0.4`, not a name.
-- **Rates, queues and weights don't apply** to these streams.
-- **128 flows at once** fit between two neighbors. A further one waits up to 10 seconds for a place.
+- **The server sees node 4 as the client**, not node 1, unless node 4 has `"all"`. The last node makes the connection to the server, and only to its own address in Nextmini's network. Give the proxy an address such as `10.0.0.4`, not a name.
+- **Rates, queues and weights don't apply** to these streams. With `"all"`, this and the line about relays concern all TCP of this node. The controller warns if you have set rates or weights, or use WireGuard links.
+- **128 flows at once** fit between two neighbors. A further one waits up to 10 seconds for a place. With `"all"`, it takes the tunnel after one second.
 - **Any program on the node** can use the proxy, without a password.
 - A running flow keeps its path when routes change.
 
@@ -154,6 +271,6 @@ rm -r my-network
 
 ## What to remember
 
-- Split TCP repairs losses link by link, and the first node doesn't have to wait for the last.
-- It helps on long ways with losses. On a clean way, one long connection is as good or better.
-- Set `split_tcp = "proxy"` where the program runs, and give the program the proxy `127.0.0.1:8081`.
+- Split TCP repairs losses link by link. In our download with losses, that alone took half the time. With BBR at the nodes that send, it took a thirtieth.
+- On a clean way, one long connection is as good or better.
+- Set `split_tcp = "proxy"` where the program runs, and give the program the proxy `127.0.0.1:8081`. With `"all"`, Linux programs need no proxy.
