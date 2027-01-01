@@ -135,7 +135,7 @@ The order matters too. We tried to let the memory grow with the transfer and to 
 | Copies | 14.23 Gbit/s | 13.93 to 14.27 | 1.02 s |
 | Uses `splice` | 14.92 Gbit/s | 14.44 to 15.49 | **0.66 s** |
 
-*Medians of three runs, December 2026. Another copy loop with larger buffers was not tried.*
+*Medians of three runs, December 2026, packets of 1,400 bytes. Another copy loop with larger buffers was not tried.*
 
 The relay has a third less to do, and still the data is only 5% faster. Is that a disappointment? Look at who does the work:
 
@@ -148,7 +148,7 @@ The relay has a third less to do, and still the data is only 5% faster. Is that 
   CPU time of the three nodes for each gigabyte. `splice` can shorten only the blue part.
 </Figure>
 
-Nodes 1 and 4 have a TUN interface. They turn packets into a stream and back into packets. For a gigabyte, that takes 2.81 seconds or more, on average 1.4 for each end. The relay needs less than that even when it copies. The relay was never the [slowest part](/docs/performance/time-budget#the-slowest-thread-sets-the-speed), so a faster relay could hardly raise the speed.
+Nodes 1 and 4 have a TUN interface. They turn packets into a stream and back into packets. For a gigabyte, that takes 2.81 seconds or more, on average 1.4 for each end. The relay needs less than that even when it copies. So the relay was probably never the [slowest part](/docs/performance/time-budget#the-slowest-thread-sets-the-speed), and a faster relay could hardly raise the speed.
 
 **Make the slowest part faster, not the one that is easiest to improve.** What `splice` saves here is work, and the other programs on the machine can use it.
 
