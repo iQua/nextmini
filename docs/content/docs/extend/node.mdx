@@ -53,7 +53,7 @@ Why so strict, what does it cost, and when is a new task not worth it? [Every pi
 1. It connects to the controller and waits for the first answer, `StartUp`. Only then does the node know its links, its scheduler and its addresses. Another message first, and the node stops with an error.
 2. It starts the processors and the statistics with these settings.
 3. It opens the TUN interface and connects it to the processors.
-4. `Conductor::start` listens for the neighbors. All ports are open on `0.0.0.0`, except for the SOCKS5 proxy of split TCP on `127.0.0.1`. If the private and the public port are equal, it listens once, otherwise twice. With `max_server_port` or `transfer_port` at 0, that listener is missing.
+4. `Conductor::start` listens for the neighbors. All ports are open on `0.0.0.0`, except for split TCP: its SOCKS5 proxy on `127.0.0.1`, and its listener for `"all"` on the node's own address. If the private and the public port are equal, it listens once, otherwise twice. With `max_server_port` or `transfer_port` at 0, that listener is missing.
 5. The controller names the neighbors, and the node dials those that [joined before it](/docs/extend/controller#a-node-joins). With WireGuard, both ends do.
 
 With TCP and QUIC, each neighbor to dial gets a task in `network/neighbor.rs` that keeps the two connected. It asks the task in `links.rs` for the newest link, whichever side dialed it. While that link works, it only waits for its end. Then it [dials again](/docs/how-it-works/links#when-a-node-was-asleep).
@@ -199,11 +199,29 @@ With [split TCP](/docs/links/split-tcp), the node takes the TCP connection of th
 - **Waiting travels back.** Each hop has room for 512 KiB in each direction. When the program at the end stops reading, the streams fill one after the other, and the sender stops.
 - **Threads.** Each QUIC socket has its own. The first node runs a flow on the thread of its outgoing socket, all others on that of the incoming one.
 
+### Without a proxy
+
+With [`split_tcp = "all"`](/docs/links/split-tcp#without-a-proxy), the code in `local/turn.rs` decides about each frame from the TUN interface, before it is cut into packets. It belongs to the reader, which writes a turned frame back itself. One table holds two entries for each connection, one for each direction:
+
+| At | A packet from Linux | comes back as |
+| --- | --- | --- |
+| First node, from the program | `10.0.0.1:5000` to `10.0.0.4:80` | `10.0.0.4:5000` to `10.0.0.1:Q` |
+| First node, from the node | `10.0.0.1:Q` to `10.0.0.4:5000` | `10.0.0.4:80` to `10.0.0.1:5000` |
+| Last node, from the node | `10.0.0.4:X` to `10.0.0.1:5000` | `10.0.0.1:5000` to `10.0.0.4:80` |
+| Last node, from the server | `10.0.0.4:80` to `10.0.0.1:5000` | `10.0.0.1:5000` to `10.0.0.4:X` |
+
+`Q` is the port of the node's listener, `X` that of its connection to the server. Linux chooses both.
+
+- **The first packet waits.** The reader keeps the SYN and asks a task for a split path. Until the answer it drops the repeats. Then it turns the SYN, or sends it into the tunnel.
+- **The last node registers `X` with the reader before it connects.** Otherwise the reader would take this for a new connection of a program.
+- **An entry lives as long as the two sockets that it joins.** Both are on this node. So the reader removes it with a reset, or when both sides have confirmed the other's FIN. If nobody has answered yet, the end of the task removes it.
+- **If the previous node gives up its stream, the last one stops connecting at once.** The same connection can then arrive through the tunnel, and no entry may catch its packets.
+
 **How a flow ends:**
 
 - If one side closes, the other direction goes on. A reset ends the whole flow. Each node resets its TCP connection at once, but a QUIC stream first delivers what it has queued.
 - If the server has stopped reading, the flow keeps its place until the server reads or closes, or a node on the way is gone, even if the client has given up.
-- If the first or last node dies, the program there gets a reset. On macOS, a program that reads slowly can miss a reset, and a write after one side was closed can succeed once before the next fails with “broken pipe”.
+- If the first or last node dies, the program there gets a reset. With `"all"`, its TUN interface is gone as well, and the program can wait for an answer that never comes. On macOS, a program that reads slowly can miss a reset, and a write after one side was closed can succeed once before the next fails with “broken pipe”.
 - A dead neighbor is noticed after 30 seconds. Only the side that dialed sends signs of life, which can add 3 seconds.
 - When the controller names a neighbor again, the next flow dials a new connection, even at the same address.
 

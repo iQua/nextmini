@@ -83,7 +83,7 @@ transfer_port = 8082  # lossless transfers
 
 [[nodes]]
 node_id = 1
-split_tcp = "proxy"   # split TCP, on max_server_port (8081 by default)
+split_tcp = "proxy"   # or "all": split TCP, on max_server_port (8081 by default)
 ```
 
 - **Relays can read this data**, also when the links hide everything else. Encrypt it yourself if they must not.
@@ -171,3 +171,14 @@ The proxy answers with these codes:
 | `05` | The server has refused |
 
 The server sees the last node as its client. That is a connection on this one machine, so rules of a firewall on the TUN interface don't see it. A flow keeps its path when routes change.
+
+With [`split_tcp = "all"`](/docs/links/split-tcp#without-a-proxy), there is no proxy. The differences:
+
+| What | Value |
+| --- | --- |
+| Port | TCP at the node's own address in Nextmini's network. Linux chooses the number. It closes every connection that the node hasn't turned there itself. |
+| Time for the whole opening | 1 second, then the tunnel |
+| Time for the program's connection to arrive at the node | 1 second. If a firewall drops it, the next attempt takes the tunnel. |
+| After such a failure | 60 seconds in the tunnel for this server, address and port. Not after a refusal. |
+| Connections at once | 4,096 on a node, then the tunnel |
+| The server sees | the client's address and port. A firewall on the TUN interface sees the connection too. |

@@ -123,6 +123,65 @@ bash compare.sh
 
 This is the case for which split TCP was made. The ordinary connection takes each loss as a sign to slow down, and needs a long time to get fast again. It took 15 to 28 seconds. The split one took 2.8, half a second longer than without losses.
 
+## Without a proxy
+
+Many programs can't use a proxy. Also, ask the web server who its visitors were:
+
+```bash
+grep GET server.log | cut -d ' ' -f 1 | sort | uniq -c
+```
+
+```text
+   9 10.0.0.1
+   9 10.0.0.4
+```
+
+All 18 downloads came from node 1. But for the nine over the proxy, node 4 connected to the server, and the server saw its own machine.
+
+On Linux, a node can also split the connections of programs that know nothing of it. Change `"proxy"` to `"all"` at node 1, and add the same for node 4. The nodes must start again, so the delay and the losses are gone. The web server needs a new start too:
+
+```bash
+docker ps -q --filter ancestor=network-tools | xargs docker stop
+sed 's/"proxy"/"all"/' controller-config.toml > all.toml
+cat >> all.toml <<'TOML'
+
+[[nodes]]
+node_id = 4
+split_tcp = "all"
+TOML
+mv all.toml controller-config.toml
+docker compose up -d --force-recreate --wait --wait-timeout 90
+bash at.sh node4 timeout 900 python3 -m http.server 8000 --directory /files > server.log 2>&1 &
+sleep 3
+```
+
+Now the same download, and nobody tells `curl` about a proxy:
+
+```bash
+bash at.sh node1 curl -s -o /dev/null -w "%{size_download} bytes\n" http://10.0.0.4:8000/file
+grep GET server.log | cut -d ' ' -f 1 | sort | uniq -c
+```
+
+```text
+52428800 bytes
+   1 10.0.0.1
+```
+
+This time, the server saw node 1, although the connection was split.
+
+How does this work? `curl` asks for a connection to `10.0.0.4`. Node 1 keeps this first packet and opens the split path. If the path works, the node turns the packet round: it swaps the addresses and gives it back to Linux, as if node 4 had called node 1. So Linux itself ends the connection inside node 1, and the node passes on the bytes. Node 4 does the same at the other end, so the server sees the address of node 1. A last node without `"all"` shows its own.
+
+**If there is no split path after a second, the tunnel carries the connection**, as without split TCP. The program only notices the wait. The node remembers it for a minute for this server, the address with its port. If UDP port 8081 of a neighbor is blocked, each new server behind it costs one second a minute.
+
+With `"all"`:
+
+- **Every TCP connection to another node is split**, near or far. Ping, UDP and connections to [Tailscale machines](/docs/tailscale/reach-nodes) stay in the tunnel.
+- **There is no proxy on this node.** A program that is set to `127.0.0.1:8081` can't connect any more.
+- **A lost network ends a connection sooner.** In the tunnel, it can wait for a minute and go on over another route. A split one is reset after about 30 seconds.
+- **The server can see one connection too many.** If its answer comes just after the second, the split connection ends at once, and the one in the tunnel stays.
+- A congestion control that the program chooses works only inside its own machine, and `traceroute` with TCP sees one hop.
+- It needs Linux, a TUN interface and one TUN queue.
+
 ## Would QUIC links help as well?
 
 Yes. A QUIC link [repairs losses by itself](/docs/links/quic), so the ordinary connection above it doesn't see them. We ran the same downloads with `protocol = "quic"`, with the delay and the losses: 1.6 seconds directly and 2.5 seconds with split TCP.
@@ -132,9 +191,9 @@ So split TCP helps where the links don't repair, or where you want to compare th
 ## What you should know
 
 - **Relays can read these streams**, also with WireGuard links. They travel over QUIC connections beside the links, and each relay opens them.
-- **The server sees node 4 as the client**, not node 1. The last node makes the connection to the server, and only to its own address in Nextmini's network. Give the proxy an address such as `10.0.0.4`, not a name.
-- **Rates, queues and weights don't apply** to these streams.
-- **128 flows at once** fit between two neighbors. A further one waits up to 10 seconds for a place.
+- **The server sees node 4 as the client**, not node 1, unless node 4 has `"all"`. The last node makes the connection to the server, and only to its own address in Nextmini's network. Give the proxy an address such as `10.0.0.4`, not a name.
+- **Rates, queues and weights don't apply** to these streams. With `"all"`, this and the line about relays concern all TCP of this node. The controller warns of both.
+- **128 flows at once** fit between two neighbors. A further one waits up to 10 seconds for a place. With `"all"`, it takes the tunnel after one second.
 - **Any program on the node** can use the proxy, without a password.
 - A running flow keeps its path when routes change.
 
@@ -156,4 +215,4 @@ rm -r my-network
 
 - Split TCP repairs losses link by link, and the first node doesn't have to wait for the last.
 - It helps on long ways with losses. On a clean way, one long connection is as good or better.
-- Set `split_tcp = "proxy"` where the program runs, and give the program the proxy `127.0.0.1:8081`.
+- Set `split_tcp = "proxy"` where the program runs, and give the program the proxy `127.0.0.1:8081`. With `"all"`, Linux programs need no proxy.

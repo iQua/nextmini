@@ -23,9 +23,9 @@ A node opens `max_server_port` only if somebody needs it:
 | Links | The port is open | On |
 | --- | --- | --- |
 | TCP | if a node uses max mode, or a route in this file leads outside the topology. Routes that are only in the database don't count. | TCP, all addresses, on every node |
-| QUIC or WireGuard | if a node has `split_tcp = "proxy"` | UDP, all addresses, on every node. In addition TCP on `127.0.0.1` for SOCKS5, on the nodes with the proxy. |
+| QUIC or WireGuard | if a node has `split_tcp = "proxy"` or `"all"` | UDP, all addresses, on every node. In addition TCP on `127.0.0.1` for SOCKS5, on the nodes with `"proxy"`. |
 
-With TCP links, the port asks nobody who they are. With the others, it accepts only nodes of this network. The port must differ from `transfer_port` and from the [ports of the links](/docs/reference/node#network-interface-configuration), with every kind of link. A firewall between neighbors must let UDP through in both directions. A node can't start split TCP flows toward a neighbor whose NAT blocks the port.
+With TCP links, the port asks nobody who they are. With the others, it accepts only nodes of this network. The port must differ from `transfer_port` and from the [ports of the links](/docs/reference/node#network-interface-configuration), with every kind of link. A firewall between neighbors must let UDP through in both directions. A node can't start split TCP flows toward a neighbor whose NAT blocks the port. With `"all"`, the tunnel then carries them.
 
 ## Node invites
 
@@ -192,6 +192,7 @@ Each `[[nodes]]` changes one node.
 | `node_id` | required | The node |
 | `operating_mode` | `"normal"` | `"max"` gives each flow that starts here [a TCP connection of its own](/docs/links/max-mode). Only with TCP links. |
 | `split_tcp` | `"off"` | `"proxy"` offers programs on this node a [SOCKS5 proxy](/docs/links/split-tcp) at `127.0.0.1`, on `max_server_port`. Only with QUIC or WireGuard links. |
+| | | `"all"` splits [every TCP connection](/docs/links/split-tcp#without-a-proxy) that programs on this node open to another node, without a proxy. Also shows the servers on this node the address of the client. Needs Linux, a TUN interface and `num_tun_queues = 1`, or the node doesn't start. |
 
 Relays and receivers can keep the defaults. The proxy takes the address of a node such as `10.0.0.4` and a TCP port. It refuses names and IPv6 addresses, and every program on the machine can use it without a password.
 
