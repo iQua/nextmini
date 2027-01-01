@@ -535,7 +535,6 @@ With an [entry node](#reach-nextmini-nodes), a rule names a node by its address.
 In the `[tailnet]` section of the example there, replace the line `entry_user = "alice"`.
 
 ```toml
-entry = 1
 policy = "policy.json"
 ```
 
@@ -556,7 +555,7 @@ refuses `entry_user` beside `policy`, and it refuses `entry` without one of the 
 Alice's own machines now need the grant with `"autogroup:self"` from above to reach each other.
 
 - An address or a prefix in `src` or `dst` names nodes. `"100.96.0.0/17"` names all
-  nodes of this network. The controller refuses addresses that belong to no node.
+  nodes of this network. The controller refuses addresses outside this range.
 - `"*"` also includes all nodes. `"autogroup:member"` and `"autogroup:self"` do not.
 - Each grant needs a user on one side. Nodes always reach each other.
 - A user without a grant to or from a node does not see the entry. The others see
@@ -588,7 +587,7 @@ WARN nextmini::node::network::wireguard::filter: Dropped packet drops=1 reason="
 
 The entry writes at most two such lines per second, and `drops` counts all packets
 that it has dropped. What a node may not open towards a machine is refused by that machine
-itself, so the entry shows nothing.
+itself. The entry can then show a line without a port, from the machine to the node.
 
 ## Reach a machine by name
 

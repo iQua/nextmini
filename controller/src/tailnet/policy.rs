@@ -237,15 +237,11 @@ impl Policy {
                 })
                 .filter(|(protocol, ..)| matches!(protocol, 6 | 17))
                 .collect();
-            let services: Vec<_> = services.into_iter().collect();
-            match access.last_mut() {
-                Some(l) if l.last + 1 == first && l.services == services => l.last = last,
-                _ => access.push(NodeAccess {
-                    first,
-                    last,
-                    services,
-                }),
-            }
+            access.push(NodeAccess {
+                first,
+                last,
+                services: services.into_iter().collect(),
+            });
         }
         access
     }

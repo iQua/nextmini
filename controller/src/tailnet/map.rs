@@ -673,17 +673,20 @@ mod tests {
         let ClientList { clients, access } = registry.list.borrow().clone();
         let numbers: Vec<_> = clients.iter().map(|c| c.number).collect();
         assert_eq!(numbers, [32_769, 32_770, 32_772]);
-        let rules = |clients: &[usize], first, last, services: &[_]| Access {
-            clients: clients.to_vec(),
-            nodes: vec![NodeAccess {
-                first,
-                last,
-                services: services.to_vec(),
-            }],
+        let nodes = |first, last, services: &[_]| NodeAccess {
+            first,
+            last,
+            services: services.to_vec(),
         };
         let expected = [
-            rules(&[32_769, 32_772], 3, 3, &[(6, 443, 443)]),
-            rules(&[32_770], 1, 3, &[]),
+            Access {
+                clients: vec![32_769, 32_772],
+                nodes: vec![nodes(3, 3, &[(6, 443, 443)])],
+            },
+            Access {
+                clients: vec![32_770],
+                nodes: vec![nodes(1, 1, &[]), nodes(2, 3, &[])],
+            },
         ];
         assert_eq!(access.unwrap(), expected);
 

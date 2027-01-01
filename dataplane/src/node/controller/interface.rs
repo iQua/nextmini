@@ -882,6 +882,17 @@ impl ControllerInterfaceHandle {
             northbridge_receiver,
         )
     }
+
+    /// Carries out one message of the controller as a node with this tunnel does.
+    pub(crate) async fn receive(tunnel: Tunnel, message: ControllerToDataplane) {
+        let (controller, _messages) = Self::test_handle();
+        let reporter = ControllerReporterHandle::new(controller.clone(), 3600);
+        let config = controller.config.clone();
+        let flowstats = FlowStatsReporterHandle::new(controller.clone(), config);
+        let mut receiver = ControllerToDataplaneReceiver::new(controller, reporter, flowstats);
+        receiver.tunnel = Some(tunnel);
+        receiver.process_control_msg(message).await;
+    }
 }
 
 #[cfg(test)]
