@@ -1,7 +1,5 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -195,53 +193,37 @@ fn main() -> std::io::Result<()> {
         target_ip, target_port
     );
 
-    let bytes_sent = Arc::new(AtomicU64::new(0));
-    let stats_counter = Arc::clone(&bytes_sent);
-    thread::spawn(move || {
-        print_stats(stats_counter);
-    });
-
+    // wakes up each second even if nothing gets through, so that the rate shows it
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     let data = vec![0xAA; 65536]; // 64KB buffer
     let mut total_sent = 0u64;
+    let mut last_sent = 0u64;
+    let mut last_time = Instant::now();
 
     loop {
-        match stream.write_all(&data) {
-            Ok(()) => {
-                total_sent += data.len() as u64;
-                bytes_sent.store(total_sent, Ordering::Relaxed);
-            }
+        match stream.write(&data) {
+            Ok(n) => total_sent += n as u64,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => {
                 eprintln!("error sending data: {}.", e);
                 break;
             }
         }
+
+        // logs every second
+        let elapsed = last_time.elapsed().as_secs_f64();
+        if elapsed >= 1.0 {
+            println!(
+                "Send Throughput: {:.2} Gbps, Total sent: {:.2} GB.",
+                (total_sent - last_sent) as f64 * 8.0 / (elapsed * 1e9),
+                total_sent as f64 / 1e9
+            );
+            last_sent = total_sent;
+            last_time = Instant::now();
+        }
     }
 
     Ok(())
-}
-
-fn print_stats(bytes_sent: Arc<AtomicU64>) {
-    let mut last_bytes = 0u64;
-    let mut last_time = Instant::now();
-
-    loop {
-        // logs every second
-        thread::sleep(Duration::from_secs(1));
-
-        let current_bytes = bytes_sent.load(Ordering::Relaxed);
-        let current_time = Instant::now();
-
-        let elapsed = current_time.duration_since(last_time).as_secs_f64();
-        let bytes_diff = current_bytes - last_bytes;
-        let throughput_gbps = (bytes_diff as f64 * 8.0) / (elapsed * 1000.0 * 1000.0 * 1000.0);
-
-        println!(
-            "Send Throughput: {:.2} Gbps, Total sent: {:.2} GB.",
-            throughput_gbps,
-            current_bytes as f64 / (1000.0 * 1000.0 * 1000.0)
-        );
-
-        last_bytes = current_bytes;
-        last_time = current_time;
-    }
 }
