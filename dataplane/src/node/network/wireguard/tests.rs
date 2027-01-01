@@ -1010,6 +1010,7 @@ async fn a_client_is_reached_where_it_was_heard_last_and_over_the_relay_after_si
     assert_eq!(way(&entry), 0);
     entry.relay = true;
     assert_eq!(way(&entry), RELAY);
+    assert_eq!(entry.copy_way(CLIENT), Some(addr(0)));
 
     let over_relay = (RELAY, addr(0).1);
     let init = tick(&mut stock).pop().unwrap();
@@ -1018,7 +1019,7 @@ async fn a_client_is_reached_where_it_was_heard_last_and_over_the_relay_after_si
     let confirm = answer(&mut stock, reply);
     entry.receive(over_relay, None, confirm).unwrap();
     assert!(entry.peers[&CLIENT].confirmed);
-    assert_eq!(way(&entry), RELAY);
+    assert_eq!((way(&entry), entry.copy_way(CLIENT)), (RELAY, None));
 
     let mut send = |entry: &mut Peers, from| {
         let ip = plain(number(CLIENT), REMOTE);
@@ -1039,6 +1040,7 @@ async fn a_client_is_reached_where_it_was_heard_last_and_over_the_relay_after_si
     pass(SILENCE).await;
     tick(&mut entry);
     assert_eq!(way(&entry), RELAY);
+    assert_eq!(entry.copy_way(CLIENT), Some(addr(1)));
     entry.relay = false;
     assert_eq!(way(&entry), 1);
 
@@ -1047,7 +1049,7 @@ async fn a_client_is_reached_where_it_was_heard_last_and_over_the_relay_after_si
     tick(&mut entry);
     assert_eq!(way(&entry), 1);
     send(&mut entry, over_relay);
-    assert_eq!(way(&entry), RELAY);
+    assert_eq!((way(&entry), entry.copy_way(CLIENT)), (RELAY, None));
     entry.relay = false;
     assert_eq!(way(&entry), 1);
     entry.relay = true;

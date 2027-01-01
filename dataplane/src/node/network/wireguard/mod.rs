@@ -97,6 +97,8 @@ struct Peer {
     /// Both are empty if the latest message came over the relay.
     heard: bool,
     direct: Option<Instant>,
+    /// The latest valid message came over the relay.
+    relayed: bool,
     /// None if this client may reach every node and port, and always None for a node.
     rules: Option<filter::Rules>,
 }
@@ -193,12 +195,19 @@ impl Peers {
         peer.endpoint()
     }
 
+    /// Where messages for the relay go too. It may have lost this client, or its own network,
+    /// and nobody hears of that. Tailscale's clients do the same with an address that is too old.
+    fn copy_way(&self, id: NodeId) -> Option<Endpoint> {
+        let peer = self.peers.get(&id)?;
+        peer.endpoint().filter(|_| !peer.relayed)
+    }
+
     fn learn(&mut self, id: NodeId, endpoint: Option<Endpoint>) {
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
         };
         if endpoint.is_none() {
-            (peer.heard, peer.direct) = (false, None);
+            (peer.heard, peer.direct, peer.relayed) = (false, None, false);
         }
         if peer.learned == endpoint {
             return;
@@ -497,7 +506,8 @@ impl Peers {
                 }
                 peer.confirmed |= peer.unconfirmed_answers <= MAX_UNCONFIRMED;
                 peer.retry = None;
-                if from.0 == RELAY {
+                peer.relayed = from.0 == RELAY;
+                if peer.relayed {
                     (peer.heard, peer.direct) = (false, None);
                 } else if source.is_none() {
                     peer.heard = true;

@@ -118,7 +118,7 @@ When you remove a machine, the database tells the controller at once. But suppos
 
 While the database is away, the controller passes on new addresses and keys of a machine from its memory. To the machine, it answers with the HTTP status 503, so that it sends them again until they are stored. If a change can't be stored, the controller changes nothing more, and removes no [`--ephemeral` machine](/docs/tailscale/join#what-a-key-allows), until it has read the list again.
 
-**If you add `relays` later**, restart the entry too. Before that, machines that know it already don't look for it at the relay. And install a new version on the entry before the controller: an entry from before this use of the relay can't read the message about it, and loses the controller.
+**If you add `relays` later, or take it away**, restart the entry too. Before that, machines that know it already don't look for it at a new relay, and the entry stays with the old one. And install a new version on the entry before the controller: an entry from before this use of the relay can't read the message about it, and loses the controller.
 
 ## How many machines fit
 

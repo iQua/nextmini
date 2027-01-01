@@ -112,7 +112,7 @@ Look at the drawing again. From the laptop to node 1, a packet is locked with th
 
 ## Other kinds of links
 
-The nodes here have WireGuard links. An entry works with every [kind of link](/docs/links). The way from a machine to the entry is always the same: WireGuard, locked, to a UDP port of the entry. Only the number of this port differs, and your firewall must let it in:
+The nodes here have WireGuard links. An entry works with every [kind of link](/docs/links). The direct way from a machine to the entry is always the same: WireGuard, locked, to a UDP port of the entry. Only the number of this port differs. Without `relays`, your firewall must let it in:
 
 | Links between the nodes | UDP port of the entry for the machines |
 | --- | --- |

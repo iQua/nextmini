@@ -661,6 +661,11 @@ impl Owner {
             bytes.extend_from_slice(&message);
             message = Packet::from_bytes(bytes);
         }
+        if to.0 == RELAY
+            && let Some(known) = self.peers.copy_way(hop)
+        {
+            self.emit(hop, known, Packet::copy_from(&message), None)?;
+        }
         self.emit(hop, to, message, account)
     }
 

@@ -690,6 +690,7 @@ mod tests {
         assert_eq!(peer["Addresses"], json!(["100.96.0.2/32", "100.96.0.0/17"]));
         assert_eq!(peer["SelfNodeV4MasqAddrForThisPeer"], "100.96.128.1");
         assert!(maps.knows(key) && maps.find(key).is_none());
+        assert!(!maps.knows(NodeKey([8; 32])));
     }
 
     #[test]

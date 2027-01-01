@@ -2,6 +2,8 @@
 
 import time
 
+import pytest
+
 from testbed.lab import Lab, until
 from testbed.tailscale import block_udp
 
@@ -98,6 +100,24 @@ def test_a_client_that_lost_its_direct_way_in_silence_is_reached_over_the_relay(
         # The entry takes the relay after 15 s without a packet from the client.
         time.sleep(16)
         assert network.hosts[FAR].ping(client_ip(client))
+
+
+@pytest.mark.parametrize("lost", ["192.0.2.1", "0.0.0.0/0"], ids=["one client", "everybody"])
+def test_a_silent_client_is_still_reached_directly_when_the_relay_loses_its_network(lost):
+    with Lab() as lab:
+        network = Network(lab, "wireguard")
+        client = network.client(1)
+        until(lambda: client.host.ping(node_ip(FAR)), "first ping")
+        until(lambda: "via 192.0.2.101:" in route(client), "the direct way")
+        # Nobody hears that a connection ended.
+        relay = network.net.relay.host
+        for chain, side in (("INPUT", "-s"), ("OUTPUT", "-d")):
+            relay.run("iptables", "-I", chain, side, lost, "-j", "DROP")
+        # The client sends a last keepalive after 10 s. The entry trusts the direct way no longer
+        # 15 s after that.
+        time.sleep(30)
+        answers = [network.hosts[FAR].ping(client_ip(client)) for _ in range(20)]
+        assert all(answers), answers
 
 
 def test_rules_count_over_the_relay():

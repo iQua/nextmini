@@ -642,6 +642,54 @@ async fn a_client_reaches_the_entry_over_the_relay_and_the_rules_count_there_too
 }
 
 #[tokio::test]
+async fn until_a_client_answers_over_the_relay_its_known_address_gets_a_copy() {
+    let (mut entry, _relay, mut client) = relayed_client(vec![]).await;
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let known = tailnet_client(CLIENT, client.key(), udp.local_addr().ok());
+    ControllerInterfaceHandle::receive(entry.updates.clone(), clients(vec![known])).await;
+    entry.send(connect(1, CLIENT, 9)).await;
+    let relayed = client.read().await;
+    let mut copy = [0; 200];
+    let len = timeout(Duration::from_secs(5), udp.recv(&mut copy)).await;
+    let len = len.expect("no copy").unwrap();
+    assert_eq!((copy[0], &copy[..len]), (1, &relayed[..]));
+}
+
+#[tokio::test]
+async fn a_client_of_the_relay_gets_its_packets_directly_while_there_is_no_relay() {
+    for closed in [true, false] {
+        let (mut entry, _relay, mut client) = relayed_client(vec![]).await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let known = tailnet_client(CLIENT, client.key(), udp.local_addr().ok());
+        ControllerInterfaceHandle::receive(entry.updates.clone(), clients(vec![known])).await;
+        client.handshake().await;
+        client.send_ip(&connect(CLIENT, 1, 443)).await;
+        assert_eq!(entry.next().await, connect(CLIENT, 1, 443).bytes());
+        // Neither relay admits the entry from here on.
+        let other = TestRelay::new().await;
+        if closed {
+            drop(client);
+        } else {
+            let servers = vec![other.server.clone()];
+            let message = ControllerToDataplane::SetRelay { servers };
+            ControllerInterfaceHandle::receive(entry.updates.clone(), message).await;
+        }
+        let arrives = async {
+            let mut message = [0; 200];
+            loop {
+                entry.send(connect(1, CLIENT, 9)).await;
+                let wait = timeout(Duration::from_millis(50), udp.recv(&mut message));
+                if wait.await.is_ok() {
+                    break;
+                }
+            }
+        };
+        let arrived = timeout(Duration::from_secs(5), arrives).await;
+        assert!(arrived.is_ok(), "closed: {closed}");
+    }
+}
+
+#[tokio::test]
 async fn pings_are_answered_on_the_way_they_came() {
     let (entry, _relay, mut client) = relayed_client(vec![]).await;
     let secret = crypto_box::SecretKey::from([8; 32]);
