@@ -8,7 +8,8 @@ name="nextmini-${branch//[^a-zA-Z0-9_.-]/-}"
 # Keep tool installation in Docker's layer cache, independent of the checkout.
 image=$(docker build --quiet - <<'DOCKERFILE'
 FROM rust:1.100-trixie
-RUN apt-get update && apt-get install -y --no-install-recommends cmake python3-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends cmake iproute2 python3-dev \
+        wireguard-tools \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup component add clippy rustfmt
 RUN curl -fsSL "https://get.nexte.st/latest/$(uname -m)-unknown-linux-gnu.tar.gz" \
