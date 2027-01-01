@@ -81,6 +81,24 @@ def test_a_pair_keeps_one_link_when_a_node_restarts_while_the_other_redials(prot
         assert works()
 
 
+def test_a_node_and_the_controller_restart_together():
+    with Nextmini("tcp", 3) as net:
+        assert net.hosts[0].ping(net.address(2))
+        net.nodes[0].stop(kill=True)
+        net.controller.stop(kill=True)
+        # Node 1 must register before node 2. Then node 2 has to dial it at the address that it
+        # knows already.
+        late = ("OUTPUT", "-d", "192.0.2.254", "-j", "REJECT")
+        net.hosts[1].run("iptables", "-I", *late)
+        net.start_controller()
+        net.nodes[0] = net._node(0, old_port(net, 0))
+        plain = lambda: re.sub(r"\x1b\[[\d;]*m", "", net.controller.logs())
+        net.controller.wait_for(lambda: "Registered node node_id=1 " in plain(), "node 1")
+        net.hosts[1].run("iptables", "-D", *late)
+        for i, j in ((0, 2), (2, 0)):
+            until(lambda: net.hosts[i].ping(net.address(j)), f"ping from node {i + 1}", timeout=12)
+
+
 def test_every_pair_has_one_link_after_restarts():
     with Nextmini("tcp", 3, mesh=True) as net:
         def links():
