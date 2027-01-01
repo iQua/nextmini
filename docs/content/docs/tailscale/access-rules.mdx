@@ -1,0 +1,171 @@
+---
+title: "Who may reach whom"
+description: "Access rules between machines: let Bob see one web page of Alice, and nothing else."
+---
+
+Alice has a photo album on her desktop computer, as a web page on port 80. Bob should see it. But he should not get at anything else there, for example not at her login on port 22. Until now, Bob doesn't even see that the desktop exists. How does she open exactly one door?
+
+With a **policy**, a file with the connections that are allowed. Each of its rules is called a **grant** and has three parts: who may begin, where to, and on which port.
+
+<Figure
+  name="tailnet-grant"
+  width={762}
+  height={202}
+  alt="Bob's laptop reaches port 80 of Alice's desktop, because there is a grant for it. Port 22 has no grant, so Bob gets no answer."
+>
+  One grant opens one port in one direction. For everything else, you don't have to write anything.
+</Figure>
+
+## Before you begin
+
+This block builds [the same network again](/docs/tailscale/first-network): a laptop and a desktop of Alice, and a laptop of Bob.
+
+```bash
+cd ~/nextmini/examples
+cp -r private-network my-tailnet
+cd my-tailnet
+./start.sh
+```
+
+Two tiny servers on the desktop stand for the album and for the login. Each one says a single line to everybody who connects:
+
+```bash
+docker compose exec --detach desktop nc -lk -p 80 -e echo "Here are the photos."
+docker compose exec --detach desktop nc -lk -p 22 -e echo "Your password?"
+docker compose exec laptop nc desktop 80
+docker compose exec bobs-laptop nc -w 3 100.64.0.2 80 || echo "Bob gets nothing."
+```
+
+```text
+Here are the photos.
+Bob gets nothing.
+```
+
+## Open one port
+
+Write the policy and name it in the file of the controller. Then restart the controller:
+
+```bash
+cat > policy.json <<'JSON'
+{
+  "grants": [
+    {"src": ["bob"], "dst": ["alice"], "ip": ["tcp:80"]},
+    {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}
+  ]
+}
+JSON
+echo 'policy = "policy.json"' >> config.toml
+docker compose restart controller
+sleep 5
+```
+
+Now Bob tries both doors:
+
+```bash
+docker compose exec bobs-laptop nc -w 3 desktop 80
+docker compose exec bobs-laptop nc -w 3 desktop 22 || echo "No login for Bob."
+```
+
+```text
+Here are the photos.
+No login for Bob.
+```
+
+The first grant is for Bob. What is the second one for? **As soon as there is a policy, only what it allows is allowed.** The old rule, that machines of the same user reach each other, is gone. The second grant brings it back: each user may reach their own machines on all ports. Without it, Alice's laptop could not reach her desktop any more.
+
+## Only in one direction
+
+Bob may begin a connection to Alice, and her computer may answer. But she can't begin one to him:
+
+```bash
+docker compose exec desktop ping -c 1 -W 2 bobs-laptop
+docker compose exec bobs-laptop ping -c 1 -W 2 desktop
+```
+
+```text
+1 packets transmitted, 0 received, 100% packet loss, time 0ms
+```
+
+```text
+1 packets transmitted, 1 received, 0% packet loss, time 0ms
+```
+
+For the other direction, she would write another grant.
+
+The second `ping` is a surprise. Nobody has allowed it, only port 80. **One open port also lets `ping` through in the same direction.** So a `ping` that works doesn't tell you which ports are open. Try the port itself.
+
+There is a second surprise. Look what Bob sees now:
+
+```bash
+docker compose exec bobs-laptop tailscale status
+```
+
+```text
+100.64.0.3  bobs-laptop  bob    linux  -
+100.64.0.1  laptop       alice  linux  -
+100.64.0.2  desktop      alice  linux  -
+```
+
+A grant names users and no single machines. So port 80 of Alice's laptop is open to Bob too. And two machines see each other as soon as anything is allowed between them, in any direction: name, address, user and public key. The others stay invisible.
+
+## What you can write
+
+| Part | You can write | It means |
+| --- | --- | --- |
+| `src`, who begins | `"bob"` | this user, in exactly this spelling, with large and small letters |
+| | `"autogroup:member"` | all users |
+| | `"*"` | everybody, also [the nodes](/docs/tailscale/node-rules) of an experiment |
+| `dst`, where to | `"alice"`, `"*"` | as above |
+| | `"autogroup:self"` | the machines of the one who begins |
+| `ip`, which ports | `"tcp:443"`, `"udp:53"` | one port |
+| | `"tcp:80-90"` | from 80 to 90, both included. Ports go from 1 to 65535. |
+| | `"*"` | all ports of TCP and UDP, and `ping` |
+
+- Grants add up. There is no rule that forbids something.
+- With `"autogroup:self"`, `src` takes users or `"autogroup:member"`, but not `"*"`.
+- You can name a user before their first machine joins. Use the name that you give to `tailnet-key --user` or `tailnet-approve --user`.
+- To be named in a grant, a user must not have `:`, `/` or `*` in the name, and it must not be an IP address.
+- Groups, tags and single machines of users can't be named.
+
+## When you change the file
+
+The controller reads the file only when it starts. It checks all of it first. Make a mistake to see what it does:
+
+```bash
+sed -i.old 's/tcp:80/tcp:http/' policy.json
+docker compose restart controller
+sleep 3
+docker compose logs --tail 4 controller
+```
+
+```text
+controller-1  | Error: Invalid tailnet.policy policy.json
+controller-1  |
+controller-1  | Caused by:
+controller-1  |     invalid grants[0].ip[0]
+```
+
+It counts from zero: the mistake is in the first grant, in the first entry of `ip`. **The controller doesn't start with a wrong file**, and also not if the file is missing, a list is empty or a word is unknown. It would be worse if it ran with half of your rules. The machines keep the last rules and go on. Repair the file and start again:
+
+```bash
+mv policy.json.old policy.json
+docker compose restart controller
+```
+
+The apps get the new rules as soon as they are connected to the controller again, which takes seconds. **If you close a port, a TCP connection that is open already can continue.** That is so as long as anything else is allowed between the two machines. So test a change with a new connection.
+
+To go back to the beginning, where each user reaches their own machines, remove the line `policy` from `config.toml` and restart the controller.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -rf my-tailnet
+```
+
+## What to remember
+
+- Without a policy, each user reaches their own machines. With one, only its grants count, also between your own machines.
+- A grant has a direction and ports. It names users, not machines.
+- After a change, restart the controller and test with a new connection.

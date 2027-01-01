@@ -41,3 +41,6 @@ iperf-results.md
 
 # Memory report
 memory-report.txt
+
+# Copies of examples that readers make, some with secret keys
+/examples/my-*/

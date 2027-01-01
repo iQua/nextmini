@@ -153,7 +153,7 @@ The [end-to-end tests](/docs/extend/testbed) run each of these in namespace mode
 | Lossless transfers from the controller | Set [`flow_transport = "lossless_unicast"`](/docs/reference/lossless), with TCP or QUIC links, in max mode, or with WireGuard links and [`transfer_port`](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard). |
 | Lossless transfers over several trees | See the [lossless example](/docs/run/namespace-lossless), over TCP links. For other links, change `protocol` in `examples/ns-lossless/generate.py`, because each run writes the configuration files again. WireGuard links also need `transfer_port` below that line, and no `channel_backpressure` further down. |
 | Python programs | One [`nextmini_py`](/docs/reference/python-api) node per namespace, also for lossless transfers, over TCP or QUIC links, or WireGuard links with `transfer_port`. |
-| [Tailscale clients](/docs/tailscale/setup#use-other-links) | Set `entry` in the controller file. The client must run on the same machine. |
+| [Tailscale clients](/docs/tailscale/reach-nodes#other-kinds-of-links) | Set `entry` in the controller file. The client must run on the same machine. |
 | Restarting the controller | The nodes reconnect, and traffic continues. |
 
 QUIC links use the same [socket threads](/docs/extend/node#quic-threads-on-linux) as on a node without namespace mode.

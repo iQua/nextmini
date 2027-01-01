@@ -12,7 +12,7 @@ export const movedPages = new Map([
 	['design/walkthrough', 'extend/code-tour'],
 	['config', 'reference'],
 	['config/controller', 'reference/controller'],
-	['config/tailnet', 'tailscale/setup'],
+	['config/tailnet', 'tailscale'],
 	['config/dataplane', 'reference/node'],
 	['config/lossless', 'reference/lossless'],
 	['config/transport', 'reference/transport'],
@@ -45,6 +45,7 @@ export const movedPages = new Map([
 	['traffic/multicast-file', 'traffic/error-correction'],
 	['extend/architecture', 'extend/controller'],
 	['extend/multicast-groups', 'extend/controller'],
+	['tailscale/setup', 'tailscale'],
 ]);
 
 /**
@@ -157,4 +158,21 @@ export const movedHeadings = new Map([
 	['/docs/extend/controller#operational-notes', '/docs/extend/controller#groups'],
 	['/docs/extend/controller#transfer-routes', '/docs/extend/transfers'],
 	['/docs/extend/controller#validation-focus', '/docs/extend/test-multicast'],
+	['/docs/tailscale#what-does-not-work', '/docs/tailscale/what-you-get#what-doesnt-work'],
+	['/docs/tailscale#reach-nextmini-nodes', '/docs/tailscale/reach-nodes'],
+	['/docs/tailscale#use-other-links', '/docs/tailscale/reach-nodes#other-kinds-of-links'],
+	['/docs/tailscale#configure-the-controller', '/docs/tailscale/own-machines#from-anywhere'],
+	['/docs/tailscale#configure-a-private-relay', '/docs/tailscale/own-machines#from-anywhere'],
+	['/docs/tailscale#issue-a-key-and-join', '/docs/tailscale/join'],
+	['/docs/tailscale#join-with-a-login-link', '/docs/tailscale/join#a-link-in-place-of-a-key'],
+	['/docs/tailscale#let-machine-keys-expire', '/docs/tailscale/leave#keys-that-end'],
+	['/docs/tailscale#set-access-rules', '/docs/tailscale/access-rules'],
+	['/docs/tailscale#write-rules-for-nodes', '/docs/tailscale/node-rules'],
+	['/docs/tailscale#reach-a-machine-by-name', '/docs/tailscale/names'],
+	['/docs/tailscale#use-rex-between-machines', '/docs/tailscale/rex'],
+	['/docs/tailscale#list-and-remove-machines', '/docs/tailscale/leave'],
+	['/docs/tailscale#restarts-and-outages', '/docs/tailscale/restarts'],
+	['/docs/tailscale#listener-limits', '/docs/tailscale/restarts#how-many-machines-fit'],
+	['/docs/tailscale#check-connectivity', '/docs/tailscale/names#direct-or-over-the-relay'],
+	['/docs/tailscale#check-registration', '/docs/tailscale/leave#who-is-in-the-list'],
 ]);

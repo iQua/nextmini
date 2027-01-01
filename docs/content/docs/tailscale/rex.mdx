@@ -1,0 +1,140 @@
+---
+title: "A program between machines: Rex"
+description: "Use the terminals of one machine from another, without a password, and only for yourself."
+---
+
+A long computation runs in a terminal on Alice's desktop computer. She is on the train and wants to look at it from her laptop, and to type something if it has stopped. Can a program use the private network to know that it is really her?
+
+Yes. The app on the desktop knows for each connection which machine it comes from, and to which user this machine belongs. A program can ask the app. The program Rex does that. It keeps terminals open on one machine and shows them on another. In this network, it needs no password and no certificate.
+
+## Before you begin
+
+Rex isn't part of Nextmini. One more line in the `Dockerfile` installs it in all the machines. Then the block builds [the network of this chapter](/docs/tailscale/first-network), with a laptop and a desktop of Alice and a laptop of Bob:
+
+```bash
+cd ~/nextmini/examples
+cp -r private-network my-tailnet
+cd my-tailnet
+echo 'RUN curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh' >> Dockerfile
+./start.sh
+```
+
+## Who is calling?
+
+Ask the app on the desktop whose address `100.64.0.1` is:
+
+```bash
+docker compose exec desktop tailscale whois 100.64.0.1
+```
+
+```text
+Machine:
+  Name:          laptop.tailnet.internal
+  ID:            n1
+  Addresses:     [100.64.0.1/32 fd7a:115c:a1e0:ab12:4843:cd96:6240:1/128]
+User:
+  Name:     alice
+  ID:       1542618457563584
+```
+
+Nobody can pretend to have this address. WireGuard accepts a packet from `100.64.0.1` only if it is locked with the key of the laptop. So for a program, this answer is as good as a password.
+
+## Start Rex on the desktop
+
+Rex needs the address of the machine, so the app must be connected first. Then it listens on port 7297 of this address, and nowhere else in the network:
+
+```bash
+docker compose exec desktop rex server start --extra-listen tailnet://:7297
+docker compose exec desktop rex server status
+```
+
+The line to look for:
+
+```text
+listener: tailnet://:7297 at 100.64.0.2:7297, [fd7a:115c:a1e0:ab12:4843:cd96:6240:2]:7297 (tailscale, tailscale_owner)
+```
+
+`tailscale_owner` says who may come in: the machines of the user to whom this one belongs.
+
+## Use it from the laptop
+
+```bash
+docker compose exec laptop rex -S desktop:7297 whoami --json
+```
+
+The answer begins with who you are for the desktop:
+
+```text
+{
+  "principal": {
+    "kind": "tailscale",
+    "transport": "tailscale",
+    "display": "alice",
+    "remote_addr": "100.64.0.1:47734",
+    "user_id": "userid:1542618457563584",
+    "login_name": "alice",
+    "node": "laptop",
+```
+
+The address works in place of the name too: `rex -S 100.64.0.2:7297 whoami --json`. Now open a terminal on the desktop, from the laptop. Run a command in it, and read its screen:
+
+```bash
+docker compose exec laptop rex -S desktop:7297 new work
+docker compose exec laptop rex -S desktop:7297 run --wait --keep-open -- hostname
+docker compose exec laptop rex -S desktop:7297 capture
+```
+
+The last command prints what stands in the terminal now:
+
+```text
+desktop
+```
+
+The command ran on the desktop. If the laptop goes offline, the terminal stays there, and Alice finds it again later.
+
+**Who can join as Alice can run commands on her machines this way.** A join key for `alice` is now worth as much as her password. So give each person a user of their own, and keep the keys secret.
+
+## And Bob?
+
+Without a policy, Bob doesn't even see the desktop. Suppose that somebody has allowed everything to everybody:
+
+```bash
+cat > policy.json <<'JSON'
+{"grants": [{"src": ["*"], "dst": ["*"], "ip": ["*"]}]}
+JSON
+echo 'policy = "policy.json"' >> config.toml
+docker compose restart controller
+sleep 5
+docker compose exec bobs-laptop rex -S desktop:7297 whoami
+```
+
+```text
+Error: server refused the connection: bob is not this host's owner; pass --tailnet-allow-identified to admit every identified caller
+```
+
+Now the network lets Bob through, and Rex itself refuses him. There are two doors, one behind the other. If you write [a policy](/docs/tailscale/access-rules), the first door must open for Alice too: her machines need a grant for TCP port 7297 between them.
+
+## Not with `--tailscale`
+
+`rex server start --tailscale` looks like the shorter way. With it, Rex doesn't use the app, but joins the network as a machine of its own. Here, this ends after a few seconds:
+
+```text
+The control server at https://control.lab:8443 doesn't issue HTTPS certificates, which Rex needs to serve over the tailnet.
+```
+
+That is right, Nextmini issues none. But the attempt has used up a join key, and there is a new machine in the list. Look for its name with `controller tailnet-nodes`. If it is `rex`, remove it with `controller tailnet-nodes --remove rex`. Then make a new key for the app.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -rf my-tailnet
+```
+
+The next start of this chapter builds the machines without Rex again.
+
+## What to remember
+
+- A program can ask the app which user is calling. Nobody can forge the answer.
+- Rex lets in the machines of the same user, without a password. So a join key opens the terminals too.

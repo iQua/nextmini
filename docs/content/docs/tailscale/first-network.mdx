@@ -1,0 +1,182 @@
+---
+title: "Your first private network"
+description: "A control server, a relay and three machines on one computer, from an empty folder to the first ping."
+---
+
+What does it take until your laptop reaches your desktop over a private network that belongs only to you? Two servers must run, each needs a certificate, and each machine needs a key. On this page you do all of it by hand, once.
+
+Everything runs in containers on one computer, and none of them can reach the Internet. So you can try what you like. If you use Tailscale on this computer already, the app there doesn't notice any of this. Later, [the same steps](/docs/tailscale/own-machines) bring the network to real machines.
+
+There are two people. Alice has a laptop and a desktop computer, and Bob has a laptop.
+
+## Prepare an empty folder
+
+You need [Docker and the code](/docs/install#before-you-start), on Linux or macOS, and the program `openssl`, which nearly every system has. The first start builds the images, which takes a few minutes. All later steps take 10 minutes.
+
+```bash
+cd ~/nextmini/examples
+mkdir my-tailnet
+cd my-tailnet
+cp ../private-network/Dockerfile ../private-network/docker-compose.yml .
+```
+
+`docker-compose.yml` starts a database, the controller, the relay and one container for each machine. In each machine, an unchanged Tailscale runs and waits for somebody to tell it where it belongs. One of them, `office`, stays alone until a later page. The files that say so are yours to write.
+
+## Step 1: two certificates
+
+How does the laptop know that it talks to your control server and not to somebody who pretends to be it? As in a browser, by a certificate. Inside Docker's network, the two servers are called `control.lab` and `relay.lab`. Make one certificate for each:
+
+```bash
+for name in control.lab relay.lab; do
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=$name" \
+    -addext "subjectAltName=DNS:$name" -keyout $name.key -out $name.crt
+done
+ls
+```
+
+```text
+Dockerfile          control.lab.key     relay.lab.crt
+control.lab.crt     docker-compose.yml  relay.lab.key
+```
+
+The `.crt` files are public, the `.key` files are secret. Nobody else has signed these certificates, so no machine trusts them by itself. Therefore `docker-compose.yml` gives each machine the file `control.lab.crt` and tells it to trust it.
+
+## Step 2: the list of relays
+
+The machines learn from the controller which relays exist. You write this list. It also says how to recognize the relay: by the **pin**, a checksum of its certificate.
+
+```bash
+pin=$(openssl x509 -in relay.lab.crt -outform der | openssl dgst -sha256 | sed 's/.* //')
+cat > relays.json <<JSON
+{"Regions": {"999": {"RegionID": 999, "RegionCode": "lab", "RegionName": "Lab", "Nodes": [{
+  "Name": "999a", "RegionID": 999, "HostName": "relay.lab",
+  "DERPPort": 443, "STUNPort": 3478, "CertName": "sha256-raw:$pin"}]}}}
+JSON
+cat relays.json
+```
+
+The last line of the output contains 64 digits and letters in place of `$pin`. DERP is Tailscale's name for the protocol of its relays. [Names and relays](/docs/tailscale/names) shows what this server does.
+
+## Step 3: the controller
+
+Without a section `[tailnet]`, the controller looks only after experiments. With it, it opens a second port and becomes a control server.
+
+```bash
+cat > config.toml <<'TOML'
+db.host = "postgres"
+
+[tailnet]
+listen = "0.0.0.0:8443"
+server_url = "https://control.lab:8443"
+key_file = "tailnet.key"
+tls_cert = "control.lab.crt"
+tls_key = "control.lab.key"
+relays = "relays.json"
+TOML
+```
+
+`server_url` is the address that the machines use. The controller makes the file in `key_file` itself at its first start. It is the identity of your control server. [Chapter 10](/docs/reference/controller#tailscale-clients) lists all settings.
+
+Start everything:
+
+```bash
+docker compose up --build --detach --wait --wait-timeout 90
+docker compose logs controller | grep "Listening for Tailscale"
+```
+
+```text
+controller-1  | 2027-01-01T03:25:08.564006Z  INFO controller::tailnet::server: Listening for Tailscale clients address=0.0.0.0:8443
+```
+
+## Step 4: the laptop joins
+
+The machines run, but none of them belongs to the network yet. The laptop needs a **join key**. It is one line of text, and who has it can join once in the name of Alice.
+
+```bash
+(umask 077; docker compose exec -T controller controller tailnet-key --user alice > laptop.join)
+```
+
+Here, the first `controller` is the container, and the second one is the program in it. The line went into a file that only you can read. Bring it to the laptop, and let the laptop join:
+
+```bash
+docker compose cp laptop.join laptop:/tmp/laptop.join
+docker compose exec laptop tailscale up --login-server=https://control.lab:8443 --auth-key=file:/tmp/laptop.join
+```
+
+`tailscale up` says nothing if all is well. Ask for the address of the laptop:
+
+```bash
+docker compose exec laptop tailscale ip -4
+```
+
+```text
+100.64.0.1
+```
+
+## Step 5: the desktop joins
+
+A key works for one machine only. So the desktop gets its own, in the same way:
+
+```bash
+(umask 077; docker compose exec -T controller controller tailnet-key --user alice > desktop.join)
+docker compose cp desktop.join desktop:/tmp/desktop.join
+docker compose exec desktop tailscale up --login-server=https://control.lab:8443 --auth-key=file:/tmp/desktop.join
+```
+
+Look from the laptop who is there, and call the desktop by its name:
+
+```bash
+docker compose exec laptop tailscale status
+docker compose exec laptop ping -c 3 desktop
+```
+
+```text
+100.64.0.1  laptop   alice  linux  -
+100.64.0.2  desktop  alice  linux  -
+```
+
+```text
+PING desktop.tailnet.internal (100.64.0.2) 56(84) bytes of data.
+64 bytes from desktop.tailnet.internal (100.64.0.2): icmp_seq=1 ttl=64 time=1.37 ms
+```
+
+This is the private network. You entered no address of the desktop anywhere. Each machine told the controller where it can be found, and the controller told the other one.
+
+## Step 6: Bob joins
+
+Bob's laptop gets a key for the user `bob`:
+
+```bash
+(umask 077; docker compose exec -T controller controller tailnet-key --user bob > bobs-laptop.join)
+docker compose cp bobs-laptop.join bobs-laptop:/tmp/bobs-laptop.join
+docker compose exec bobs-laptop tailscale up --login-server=https://control.lab:8443 --auth-key=file:/tmp/bobs-laptop.join
+docker compose exec bobs-laptop tailscale status
+docker compose exec bobs-laptop ping -c 1 100.64.0.1
+```
+
+```text
+100.64.0.3  bobs-laptop  bob  linux  -
+ping: connect: Network unreachable
+```
+
+Bob is in the same tailnet, but he sees only himself. **From the start, machines of the same user reach each other on all ports, and machines of other users are invisible.** You need no rule for that. If Alice wants to share something with Bob, she [writes one](/docs/tailscale/access-rules).
+
+## The same with one command
+
+The next pages begin with exactly this network. So that you don't have to type it each time, the folder `examples/private-network` contains all files and the script `start.sh`, which does steps 1 to 6.
+
+## Clean up
+
+Remove the containers, the network and the database. Then remove your folder, because it contains secret keys.
+
+```bash
+docker compose down --volumes
+cd ..
+rm -rf my-tailnet
+```
+
+## What to remember
+
+- The controller becomes a control server through the section `[tailnet]`. It needs a certificate and a list of relays.
+- A machine joins with a key that you make for a user. Each key works once.
+- Machines of one user reach each other. Other users see nothing.

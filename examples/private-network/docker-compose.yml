@@ -1,0 +1,110 @@
+name: nextmini-private-network
+
+# No container can reach the Internet, and no other network can reach the containers.
+# So the database needs no password.
+networks:
+  default:
+    internal: true
+
+# A machine with an unchanged Tailscale client.
+x-machine: &machine
+  build: .
+  cap_add: [NET_ADMIN]
+  devices: [/dev/net/tun]
+  environment:
+    SSL_CERT_FILE: /control.lab.crt
+  volumes:
+    - ./control.lab.crt:/control.lab.crt:ro
+  command: tailscaled --no-logs-no-support
+
+# Nextmini's nodes start only with --profile nodes.
+x-node: &node
+  profiles: [nodes]
+  build:
+    context: ../..
+    dockerfile: dataplane/Dockerfile
+  cap_add: [NET_ADMIN]
+  devices: [/dev/net/tun]
+  depends_on: [controller]
+  healthcheck:
+    test: ["CMD", "test", "-e", "/sys/class/net/utun"]
+    interval: 1s
+    timeout: 2s
+    retries: 60
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_USER: pgusr
+      POSTGRES_DB: nextmini
+      TZ: UTC
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pgusr", "-d", "nextmini"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  controller:
+    build:
+      context: ../..
+      dockerfile: controller/Dockerfile
+    networks:
+      default:
+        aliases: [control.lab]
+    volumes:
+      - .:/lab
+    working_dir: /lab
+    environment:
+      PATH: /var/nextmini:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: controller
+
+  relay:
+    <<: *machine
+    networks:
+      default:
+        aliases: [relay.lab]
+    cap_add: []
+    devices: []
+    volumes:
+      - .:/lab
+    working_dir: /lab
+    environment:
+      SSL_CERT_FILE: /lab/control.lab.crt
+    command: >
+      derper -hostname relay.lab -certmode manual -certdir . -http-port -1 -c /tmp/derper.json
+      -verify-client-url https://control.lab:8443/verify -verify-client-url-fail-open=false
+
+  laptop:
+    <<: *machine
+    hostname: laptop
+  desktop:
+    <<: *machine
+    hostname: desktop
+  # start.sh leaves this one out.
+  office:
+    <<: *machine
+    hostname: office
+  bobs-laptop:
+    <<: *machine
+    hostname: bobs-laptop
+
+  node1:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 1 controller:3000
+  node2:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 2 controller:3000
+  node3:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 3 controller:3000
+  node4:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 4 controller:3000
+  node5:
+    <<: *node
+    command: /var/nextmini/nextmini --node-id 5 controller:3000

@@ -1,0 +1,9 @@
+db.host = "postgres"
+
+[tailnet]
+listen = "0.0.0.0:8443"
+server_url = "https://control.lab:8443"
+key_file = "tailnet.key"
+tls_cert = "control.lab.crt"
+tls_key = "control.lab.key"
+relays = "relays.json"

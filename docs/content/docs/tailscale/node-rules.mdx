@@ -1,0 +1,170 @@
+---
+title: "Rules for nodes"
+description: "Two people use one experiment: who may open which port of which node, and how to find a refused packet."
+---
+
+Alice runs a web server on node 4 of her experiment. Bob should be able to look at it from his laptop. Only Alice may log in there. And node 4 should send its log to Alice's laptop, on UDP port 514. With `entry_user`, all this isn't possible: it opens every port of every node to one person, and nothing to the others.
+
+You know both halves of the answer. [Rules](/docs/tailscale/access-rules) say who may reach whom, and [the entry](/docs/tailscale/reach-nodes) leads to the nodes. Now a rule can name a node, by its address.
+
+<Figure
+  name="tailnet-node-rules"
+  width={772}
+  height={330}
+  alt="Alice's and Bob's laptops reach port 80 of node 4 through the entry. Only Alice's reaches port 22. Node 4 sends to port 514 of Alice's laptop."
+>
+  Each way is allowed by a grant, in the direction of its arrow. Whatever has no arrow is refused.
+</Figure>
+
+## Before you begin
+
+This block builds [the network of this chapter](/docs/tailscale/first-network):
+
+```bash
+cd ~/nextmini/examples
+cp -r private-network my-tailnet
+cd my-tailnet
+./start.sh
+```
+
+Then come the five nodes, as on the page about the entry. Only the last line differs, `policy` in place of `entry_user`, and the rules are in a file of their own:
+
+```bash
+cat > policy.json <<'JSON'
+{
+  "grants": [
+    {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]},
+    {"src": ["alice", "bob"], "dst": ["100.96.0.4"], "ip": ["tcp:80"]},
+    {"src": ["alice"], "dst": ["100.96.0.4"], "ip": ["tcp:22"]},
+    {"src": ["100.96.0.4"], "dst": ["alice"], "ip": ["udp:514"]}
+  ]
+}
+JSON
+cat > config.toml <<'TOML'
+protocol = "wireguard"
+base_addr = "100.96.0.0"
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[routing]
+protocol = "shortest_path"
+
+[tailnet]
+listen = "0.0.0.0:8443"
+server_url = "https://control.lab:8443"
+key_file = "tailnet.key"
+tls_cert = "control.lab.crt"
+tls_key = "control.lab.key"
+relays = "relays.json"
+entry = 1
+policy = "policy.json"
+TOML
+docker compose restart controller
+docker compose --profile nodes up --build --detach --wait --wait-timeout 90
+sleep 3
+```
+
+**With a policy, its grants alone decide who may use the entry.** Therefore the controller refuses `entry_user` and `policy` together, and also `entry` without one of them. The first grant is the one that you know: each user reaches their own machines. Without it, Alice's laptop and desktop could not talk to each other any more.
+
+## Try each rule
+
+Two tiny servers on node 4 stand for the website and the login:
+
+```bash
+docker compose exec --detach node4 nc -lk -p 80 -e echo "The website of node 4."
+docker compose exec --detach node4 nc -lk -p 22 -e echo "Your password?"
+docker compose exec laptop nc -w 3 nextmini-4 80
+docker compose exec laptop nc -w 3 nextmini-4 22
+docker compose exec bobs-laptop nc -w 3 nextmini-4 80
+docker compose exec bobs-laptop nc -w 3 nextmini-4 22 || echo "No login for Bob."
+```
+
+```text
+The website of node 4.
+Your password?
+The website of node 4.
+No login for Bob.
+```
+
+Now the other direction. The laptop waits for five seconds on port 514, and node 4 sends a line:
+
+```bash
+docker compose exec -T laptop timeout 5 nc -u -l -p 514 > log.txt 2> /dev/null &
+sleep 1
+docker compose exec node4 sh -c 'echo "The disk is full." | nc -u -w 1 100.96.128.1 514'
+sleep 5
+cat log.txt
+```
+
+```text
+The disk is full.
+```
+
+`100.96.128.1` is Alice's laptop, as the nodes see it.
+
+And who sees what?
+
+```bash
+docker compose exec bobs-laptop tailscale status
+docker compose exec bobs-laptop nc -w 3 nextmini-5 80
+```
+
+```text
+100.64.0.3  bobs-laptop  bob  linux  -
+100.96.0.1  nextmini-1   bob         active; direct 192.168.97.13:8080, tx 988 rx 428
+nc: bad address 'nextmini-5'
+```
+
+Bob sees the entry, because he needs it, even if no grant names node 1. But he gets the names of only those nodes that his grants name. Somebody without any grant to or from a node doesn't see the entry at all.
+
+## What a rule for a node can say
+
+- An address, such as `"100.96.0.4"`, names one node. A range names several: `"100.96.0.0/17"` is all nodes of this network. The controller refuses addresses that can't belong to a node.
+- `"*"` includes all nodes. `"autogroup:member"` and `"autogroup:self"` don't, because a node has no user.
+- Each grant needs a user on at least one side. Between the nodes, a policy changes nothing: they always reach each other.
+- For an answer, nobody needs a grant. If a node may begin a connection to a laptop, the laptop may answer.
+
+## Find out why something doesn't work
+
+A refused connection gets no answer. It waits, and ends after some time. But the entry writes down what it has thrown away:
+
+```bash
+docker compose logs node1 | grep "not allowed"
+```
+
+```text
+WARN nextmini::node::network::wireguard::filter: Dropped packet drops=3 reason="not allowed by the access rules" source=100.96.128.3 destination=100.96.0.4 port=22
+```
+
+`100.96.128.3` is the third machine that joined, Bob's laptop, and it wanted to reach port 22 of node 4. If that should be allowed, you know now what the grant must say. The entry writes at most two such lines per second. `drops` counts all packets that it has dropped, also for other reasons.
+
+What a node may not begin towards a laptop is refused by the laptop itself, not by the entry. Then the entry can show a line without a port, from the laptop to the node. This is the laptop's refusal, on its way back.
+
+## When you change the rules
+
+**First of all, update the entry.** A node with a version from before these rules can't read them. If you set `policy` all the same, such an entry loses the controller, and the machines that it knows already **keep their access to all nodes** until it restarts. So install the new version on node 1, restart it, and only then write `policy` into the file of the controller.
+
+After each change of the file, restart the controller. The entry uses the new rules as soon as it has connected again, and the old ones until then. What happens to connections that are open?
+
+| You removed | TCP connections that are open | New ones |
+| --- | --- | --- |
+| one port of a node | go on | are refused |
+| the last grant between a user and a node | stop | are refused |
+
+UDP stops in both cases. Only an answer to a packet that a node was allowed to send still passes.
+
+## Clean up
+
+```bash
+docker compose --profile nodes down --volumes
+cd ..
+rm -rf my-tailnet
+```
+
+## What to remember
+
+- With `entry` and `policy`, a grant can name nodes by their addresses, in both directions.
+- The log of the entry says which packet was refused, with its port.
+- Restart an old entry with the new version before you write the first rule.

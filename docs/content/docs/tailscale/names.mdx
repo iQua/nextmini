@@ -1,0 +1,134 @@
+---
+title: "Names and relays"
+description: "Call a machine by its name, see whether packets go directly or over the relay, and what the relay can learn."
+---
+
+In [your first private network](/docs/tailscale/first-network), the laptop reached the desktop with `ping desktop`. Nobody had written this name down anywhere. And the packets found their way, although the laptop was never told one. Who does this, and what happens if there is no direct way?
+
+## Before you begin
+
+This block builds [the same network again](/docs/tailscale/first-network): a laptop and a desktop of Alice, and a laptop of Bob.
+
+```bash
+cd ~/nextmini/examples
+cp -r private-network my-tailnet
+cd my-tailnet
+./start.sh
+```
+
+## Where the names come from
+
+The controller gives each machine a list of those that it may see, with their names. The app on the laptop answers questions for these names itself. Look whom the laptop asks for names now:
+
+```bash
+docker compose exec laptop sh -c "grep nameserver /etc/resolv.conf"
+docker compose exec laptop nslookup desktop.tailnet.internal
+```
+
+```text
+nameserver 100.100.100.100
+nameserver fd7a:115c:a1e0::53
+Server:		100.100.100.100
+Address:	100.100.100.100:53
+
+Name:	desktop.tailnet.internal
+Address: 100.64.0.2
+```
+
+`100.100.100.100` is no other computer. It is the app on the laptop itself. All names end with `tailnet.internal`, and the short form without it works too. Every other name, such as the one of a website, goes on to the name server that the laptop used before.
+
+**When two are called the same.** Perhaps there is a computer called `desktop` in your home network too. Then the short name can mean either of them. `desktop.tailnet.internal` is always the one in your private network.
+
+If you don't want the app to touch the settings for names, join with `tailscale up --accept-dns=false`, or switch it off later with `tailscale set --accept-dns=false`. Then you have to use the addresses.
+
+## Change a name
+
+A machine takes its name from the operating system. Alice calls her laptop `notebook` from now on, and then Bob does the same:
+
+```bash
+docker compose exec laptop tailscale set --hostname=notebook
+docker compose exec bobs-laptop tailscale set --hostname=notebook
+sleep 2
+docker compose exec controller controller tailnet-nodes
+```
+
+```text
+NAME        IPv4        IPv6                                   USER   EPHEMERAL  JOINED                       HOME RELAY
+notebook    100.64.0.1  fd7a:115c:a1e0:ab12:4843:cd96:6240:1   alice  false      2027-01-01T03:44:49.001808Z  999
+desktop     100.64.0.2  fd7a:115c:a1e0:ab12:4843:cd96:6240:2   alice  false      2027-01-01T03:44:49.266365Z  999
+notebook-1  100.64.0.3  fd7a:115c:a1e0:ab12:4843:cd96:6240:3   bob    false      2027-01-01T03:44:49.556938Z  999
+```
+
+Each name exists once among all users, so Bob's laptop became `notebook-1`. The machine learns its new name, and so do the others. The old one leads nowhere any more. Afterwards, `tailscale up` wants to hear the new name too: add `--hostname=notebook` when you join again.
+
+## Direct or over the relay
+
+`tailscale ping` says which way the packets take:
+
+```bash
+docker compose exec laptop tailscale ping desktop
+```
+
+```text
+pong from desktop (100.64.0.2) via 192.168.97.6:50089 in 0s
+```
+
+Behind `via` stands an ordinary address with a port. So the two machines talk **directly**. How did they find each other? Each app asks the relay under which address it is seen, and sends the answer to the controller. The controller passes it on. Then both send to each other at the same time, and this opens the way through most routers.
+
+Some networks let no such packets through. Build one: forbid the laptop all UDP packets except the questions to the relay.
+
+```bash
+docker compose exec laptop iptables -I OUTPUT -o eth0 -p udp ! --dport 3478 -j DROP
+sleep 15
+docker compose exec laptop ping -c 3 desktop
+docker compose exec laptop tailscale ping -c 3 desktop
+```
+
+```text
+3 packets transmitted, 3 received, 0% packet loss, time 2026ms
+```
+
+```text
+pong from desktop (100.64.0.2) via DERP(lab) in 0s
+pong from desktop (100.64.0.2) via DERP(lab) in 0s
+pong from desktop (100.64.0.2) via DERP(lab) in 0s
+direct connection not established
+```
+
+The `ping` still works. `DERP(lab)` is your relay, with the name from `relays.json`. The app goes to it over TCP port 443, like a browser to a website, and nearly every network allows that. As soon as the direct way is open again, the app returns to it.
+
+```bash
+docker compose exec laptop iptables -D OUTPUT -o eth0 -p udp ! --dport 3478 -j DROP
+```
+
+**Without a relay, you have neither of both**: no way around a closed network, and nobody who tells a machine its outer address. Even in the same room, machines can then hang in the state `Starting`. So run a relay even if you expect direct ways only.
+
+## What the relay learns
+
+Packets come to the relay locked. It sees which two machines talk, when, and how much. It can't see what they say, and it can't pretend to be one of them.
+
+**How do the machines recognize the relay?** By its certificate. Nobody has signed the one of `relay.lab`, so `relays.json` has the pin, the checksum of the certificate: `"CertName": "sha256-raw:…"`. The app refuses a relay whose certificate has another checksum. If you make a new certificate, write the new pin into the file and restart the controller. A relay with a certificate that every browser accepts [needs no pin](/docs/tailscale/own-machines).
+
+**Who may use the relay?** Strangers could use it for their own traffic, and you would pay for it. So the relay asks the controller about each machine that connects: "do you know this one?" These two options in `docker-compose.yml` do it:
+
+```text
+-verify-client-url https://control.lab:8443/verify -verify-client-url-fail-open=false
+```
+
+The answer is yes or no and says nothing about the user. Every machine in your list may use the relay, also Bob's. Whether a packet may reach its destination is decided there, by the app that receives it. With the second option, the relay lets no new machine in while it can't reach the controller. Connections that are open already continue.
+
+Your machines use no other relays than those in your file. Nextmini never adds those of Tailscale.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -rf my-tailnet
+```
+
+## What to remember
+
+- Use `NAME.tailnet.internal` if a short name can mean two machines.
+- `tailscale ping` shows the way: an address is the direct one, `DERP` is the relay.
+- The relay sees who talks to whom and how much, but not what. It asks the controller whom it may serve.

@@ -59,7 +59,7 @@ Why so strict, what does it cost, and when is a new task not worth it? [Every pi
 With TCP and QUIC, each neighbor to dial gets a task in `network/neighbor.rs` that keeps the two connected. It asks the task in `links.rs` for the newest link, whichever side dialed it. While that link works, it only waits for its end. Then it [dials again](/docs/how-it-works/links#when-a-node-was-asleep).
 
 - **Two dials can cross.** After a restart, both neighbors can have such a task. Then the node with the higher number dials once more, and the other one closes its own link. So one link remains.
-- **Only `links.rs` hands TCP and QUIC links to the processors**, dialed and accepted ones. If two tasks did it, two processors could get two links in opposite orders, and each would end the link that the other one sends on. WireGuard links all come from the one task that owns them. At the [entry](/docs/tailscale/setup#reach-nextmini-nodes) of a TCP or QUIC network, that task serves only the Tailscale machines and adds no links.
+- **Only `links.rs` hands TCP and QUIC links to the processors**, dialed and accepted ones. If two tasks did it, two processors could get two links in opposite orders, and each would end the link that the other one sends on. WireGuard links all come from the one task that owns them. At the [entry](/docs/tailscale/reach-nodes) of a TCP or QUIC network, that task serves only the Tailscale machines and adds no links.
 
 If a listener ends, the whole node stops. `main` stops it on `Ctrl+C` or `SIGTERM`. In a Python program, the same `Conductor` runs without step 3.
 
@@ -128,7 +128,7 @@ The queue itself is in `scheduler/queue.rs`, and [your first change](/docs/exten
 Who gets a packet that ends here? `Processor::send_packet` asks in this order:
 
 1. **The TUN interface**, if the packet is for the address of the node. The program behind it gets the packet from the kernel.
-2. **A Tailscale machine**, if this node is the [entry](/docs/tailscale/setup#reach-nextmini-nodes) and the address belongs to one.
+2. **A Tailscale machine**, if this node is the [entry](/docs/tailscale/reach-nodes) and the address belongs to one.
 3. **A Python program**, if it has registered for the flow and has room in its queue.
 4. **A TCP flow of the controller** that is already running here.
 5. **The task that starts [TCP servers](#tcp-inside-a-node)**, if the packet is for their port. Otherwise, it is dropped.

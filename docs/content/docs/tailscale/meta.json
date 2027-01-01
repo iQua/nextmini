@@ -1,1 +1,15 @@
-{ "pages": ["setup"] }
+{
+  "pages": [
+    "what-you-get",
+    "first-network",
+    "join",
+    "leave",
+    "names",
+    "access-rules",
+    "reach-nodes",
+    "node-rules",
+    "rex",
+    "own-machines",
+    "restarts"
+  ]
+}

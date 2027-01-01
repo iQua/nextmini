@@ -1,10 +1,22 @@
 ---
 title: "6. Connect Tailscale apps"
-description: "Use the controller as the control server of standard Tailscale clients."
+description: "A private network for your own machines, with Nextmini's controller as the control server and the ordinary Tailscale app."
 ---
 
-Can the Tailscale app on your laptop use your own controller? Yes. The controller can act as the control server for standard Tailscale clients, beside its work for the experiment.
+Your laptop, your desktop computer at home and the nodes of an experiment should reach each other as if they stood in one room, and nobody else should get in. Can the ordinary Tailscale app do this without the company behind it?
 
-Afterwards your own machines can reach each other through a private network that you operate yourself.
+Yes. The controller can be the control server for these apps, beside its work for the experiment. Afterwards you can run a private network of your own, decide who may reach what in it, and look into an experiment from your laptop.
 
-1. [Connect Tailscale clients](/docs/tailscale/setup) lists what works and what doesn't, and leads from the first setting to access rules and names.
+1. [What a private network consists of](/docs/tailscale/what-you-get): an app, a control server and a relay, and what works with them.
+2. [Your first private network](/docs/tailscale/first-network): three machines in containers on one computer, every step by hand.
+3. [Let machines join](/docs/tailscale/join): keys, and links that you approve.
+4. [Let machines leave](/docs/tailscale/leave): the list, a lost laptop, and keys that end.
+5. [Names and relays](/docs/tailscale/names): who knows the names, and which way the packets take.
+6. [Who may reach whom](/docs/tailscale/access-rules): open one port for one person.
+7. [Reach the nodes of your experiment](/docs/tailscale/reach-nodes): the five nodes of this book, from the laptop.
+8. [Rules for nodes](/docs/tailscale/node-rules): two people use one experiment.
+9. [A program between machines: Rex](/docs/tailscale/rex): terminals of another machine, without a password.
+10. [On your own machines](/docs/tailscale/own-machines): without containers, with a name and a certificate.
+11. [When something restarts](/docs/tailscale/restarts): what your machines notice, and how many fit.
+
+If you are in a hurry, read pages 1 and 2, then page 10. Pages 3 to 9 and 11 each begin with the network of page 2, which one command builds again.
