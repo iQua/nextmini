@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="738" height="302" viewBox="0 0 738 302">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<text x="6.00" y="23.55" font-size="18.00" fill="#ececec" text-anchor="start" dominant-baseline="alphabetic">Before: two tasks change one queue</text>
+<rect x="66.00" y="40.00" width="170.00" height="60.00" rx="14.00" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="151.00" y="65.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">First task</text>
+<text x="151.00" y="85.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">puts packets in</text>
+<rect x="316.00" y="52.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="334.00" y="52.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="352.00" y="52.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="370.00" y="52.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="388.00" y="52.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="406.00" y="52.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="504.00" y="40.00" width="170.00" height="60.00" rx="14.00" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="589.00" y="65.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Second task</text>
+<text x="589.00" y="85.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">takes them out</text>
+<path d="M 8.00 70.00 L 55.00 70.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 63.00 70.00 L 44.00 77.60 L 44.00 62.40 Z" fill="#74aef2" stroke="none"/>
+<path d="M 239.00 70.00 L 305.00 70.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 313.00 70.00 L 294.00 77.60 L 294.00 62.40 Z" fill="#74aef2" stroke="none"/>
+<path d="M 427.00 70.00 L 493.00 70.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 501.00 70.00 L 482.00 77.60 L 482.00 62.40 Z" fill="#74aef2" stroke="none"/>
+<path d="M 677.00 70.00 L 724.00 70.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 732.00 70.00 L 713.00 77.60 L 713.00 62.40 Z" fill="#74aef2" stroke="none"/>
+<text x="370.00" y="119.60" font-size="16.00" fill="#f0a63a" text-anchor="middle" dominant-baseline="alphabetic">shared counters, a bell,</text>
+<text x="370.00" y="139.60" font-size="16.00" fill="#f0a63a" text-anchor="middle" dominant-baseline="alphabetic">a count of free places</text>
+<text x="6.00" y="189.55" font-size="18.00" fill="#ececec" text-anchor="start" dominant-baseline="alphabetic">Now: one task owns it</text>
+<rect x="66.00" y="204.00" width="608.00" height="92.00" rx="14.00" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="151.00" y="247.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">takes them in</text>
+<rect x="316.00" y="224.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="334.00" y="224.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="352.00" y="224.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="370.00" y="224.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="388.00" y="224.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<rect x="406.00" y="224.00" width="18.00" height="36.00" rx="0.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
+<text x="589.00" y="247.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">sends them</text>
+<path d="M 8.00 242.00 L 55.00 242.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 63.00 242.00 L 44.00 249.60 L 44.00 234.40 Z" fill="#74aef2" stroke="none"/>
+<path d="M 239.00 242.00 L 305.00 242.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 313.00 242.00 L 294.00 249.60 L 294.00 234.40 Z" fill="#74aef2" stroke="none"/>
+<path d="M 427.00 242.00 L 493.00 242.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 501.00 242.00 L 482.00 249.60 L 482.00 234.40 Z" fill="#74aef2" stroke="none"/>
+<path d="M 677.00 242.00 L 724.00 242.00" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 732.00 242.00 L 713.00 249.60 L 713.00 234.40 Z" fill="#74aef2" stroke="none"/>
+<text x="370.00" y="283.60" font-size="16.00" fill="#58b46b" text-anchor="middle" dominant-baseline="alphabetic">while a send waits, it goes on taking packets in</text>
+</g></svg>

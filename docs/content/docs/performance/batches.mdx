@@ -98,7 +98,7 @@ We measured only one part alone: a place for eight packets instead of a place fo
 
 ## 256 packets in one turn
 
-**The problem.** Behind the queue of a link, one task takes out packets and sends them. After each turn, it steps aside so that the other tasks of its thread can run. The thread then looks for new messages, timers and sockets, even if nothing has happened. With 32 packets in a turn, one gigabyte takes 22,000 such pauses.
+**The problem.** One task keeps the queue of a link, takes out packets and sends them. After each turn, it steps aside so that the other tasks of its thread can run. The thread then looks for new messages, timers and sockets, even if nothing has happened. With 32 packets in a turn, one gigabyte takes 22,000 such pauses.
 
 **The idea.** Longer turns, fewer pauses. With 256 packets in a turn, 2,800 are left.
 
