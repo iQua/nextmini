@@ -1,0 +1,87 @@
+---
+title: "What we measured"
+description: "Nextmini beside Tailscale on the same machine: the speed, the effort, the waiting, and what stands against us."
+---
+
+Two machines need an encrypted connection. You could take Tailscale, as many people do. Would Nextmini be faster or slower?
+
+On our desktop, it was faster. A QUIC link of Nextmini carried 17.11 Gbit/s with one TCP connection and 16.62 with eight. Tailscale carried 14.41 and 13.79. That makes 19 and 21% more for Nextmini. But with eight connections, TCP had to send 13,455 packets again, and only 544 with Tailscale.
+
+<Figure
+  name="perf-results"
+  width={792}
+  height={397}
+  alt="Four groups of bars for one and eight connections. Nextmini is faster, 17.11 and 16.62 against 14.41 and 13.79 Gbit/s. It uses less CPU time, 1.74 and 1.94 against 3.53 and 3.14 seconds for each gigabyte. Its typical ping is shorter, 0.80 and 0.91 against 1.88 and 14.13 milliseconds. But TCP sent more packets again, 175 and 13,455 against 0 and 544."
+>
+  One and eight TCP connections. Look at the two lowest pairs of bars together: Tailscale lets a ping wait, Nextmini lets TCP send again.
+</Figure>
+
+- **Speed.** The runs lay close together. With one connection, the slowest run of Nextmini had 17.10 Gbit/s and the fastest of Tailscale 14.44. With eight, it was 16.09 and 13.84.
+- **Effort.** For each gigabyte, the whole machine used 51% less CPU time with one connection and 38% less with eight. We count the whole machine, because both programs leave a part of the work to the operating system.
+- **Waiting.** A typical ping beside one connection took 0.80 ms, and 1.88 ms with Tailscale. Beside eight connections, it was 0.91 and 14.13 ms.
+
+## What stands against us
+
+Eight connections send in bursts, and our queue has [1,000 places](/docs/performance/queues). When it was full, it dropped packets: about 21,800 in a typical run, counted from the start of the node. At the TUN interfaces of Tailscale, it was 14, counted only during the measurement. The fair comparison is what TCP sent again, because this was counted in the same way for both.
+
+Each program pays for a burst in its own way. Ours drops packets, and the pings beside them stay short. Tailscale loses few, and the pings wait 14 ms. We haven't looked into Tailscale to see where they wait.
+
+What does that mean for you? The speeds above already contain the repeated packets, so a large download doesn't suffer. On a real network with a long way, a repeated packet arrives at least one round trip later, and we haven't measured what that costs. If you would rather wait than lose packets, make [`queue_capacity`](/docs/reference/node) larger. The page on queues shows [what this brought on two machines](/docs/performance/queues#why-not-for-quic).
+
+## What the threads bring
+
+Is QUIC faster by itself? No. We ran the same version once more with all work [on the workers](/docs/performance/threads#one-thread-for-each-quic-socket), without a thread for each socket:
+
+| | Connections | All on the workers | A thread for each socket |
+| --- | ---: | ---: | ---: |
+| Speed | 1 | 12.12 Gbit/s | **17.11 Gbit/s** |
+| | 8 | 13.49 Gbit/s | **16.62 Gbit/s** |
+| CPU time for each gigabyte, whole machine | 1 | 2.95 s | **1.74 s** |
+| | 8 | 3.61 s | **1.94 s** |
+| Typical ping | 1 | **0.59 ms** | 0.80 ms |
+| | 8 | 0.98 ms | 0.91 ms |
+| Slowest 1% of pings | 1 | 1.29 ms | 1.11 ms |
+| | 8 | 1.79 ms | 1.27 ms |
+
+The threads bring 41% with one connection and 23% with eight. Without them, Nextmini would have been slower than Tailscale in both cases. There is one exception to the gain: beside one connection, a typical ping was a little shorter on the workers.
+
+## How we measured
+
+| | |
+| --- | --- |
+| Machine | Desktop: Intel Core i7-13700K, no virtualization. The test used the 8 fast cores with two threads each, and 24 GB of memory |
+| System | Ubuntu with Linux 6.8, power-saving clock setting. Busy cores ran at 4.8 to 5.3 GHz |
+| Versions | Nextmini `f9597c26` of December 31, 2026, and Tailscale 1.104.7. For the workers, one line of Nextmini was changed |
+| Network | Two nodes with one link between them, over TUN interfaces. With Tailscale, two unmodified clients with a test controller (Headscale), which reached each other directly |
+| Packets | 1,280 bytes inside the tunnel, for both |
+| Load | `iperf3`, 3 seconds to warm up and 10 seconds measured |
+| Ping | Every 10 ms beside the load |
+| Runs | Three for each setting, and the versions took turns. The tables show medians. One run was disturbed by another program and repeated |
+
+## What these numbers don't say
+
+- **Nothing about a real network.** Everything ran on one machine, without a network card, without distance and without loss on the way.
+- **Nothing about small differences.** Three runs are fewer than the five that we [recommend to you](/docs/performance/measure#a-single-run). They are enough for 20%, not for 2%.
+- **Nothing about your machine.** On the laptop VM, an earlier version of Nextmini was slower than Tailscale: 5.86 against 8.74 Gbit/s with eight connections, [with more CPU time](/docs/performance/measure#read-the-result). We haven't repeated this comparison there with today's version.
+- **Nothing about our other links.** Only QUIC was compared here, not TCP and not WireGuard.
+- **Nothing about the reasons.** The two programs differ in the protocol, the cipher and the queues. We measured only the share of the threads.
+
+## The largest effects of this chapter
+
+Which ideas changed the most? The rows come from different machines and versions, so compare the two numbers of a row, but not the rows with each other.
+
+| Idea | Where | Without | With |
+| --- | --- | ---: | ---: |
+| [More data in flight on a long way](/docs/performance/queues#data-on-a-long-way) | Laptop VM, round trip of 80 ms | 0.37 and 0.37 Gbit/s | 2.42 and 2.41 Gbit/s |
+| [A thread for WireGuard](/docs/performance/threads#one-thread-for-wireguard) | Xeon server, one connection | 1.25 Gbit/s | 4.13 Gbit/s |
+| [Large packets at the TUN interface](/docs/performance/batches#large-packets-at-the-tun-interface) | Desktop, TCP link, four connections | 7.56 Gbit/s | 16.70 Gbit/s |
+| [A thread for each QUIC socket](/docs/performance/threads#one-thread-for-each-quic-socket) | Cloud VM, one connection | 1.66 Gbit/s | 4.35 Gbit/s |
+| [A longer queue for WireGuard](/docs/performance/queues#4000-places-for-wireguard) | Laptop VM, eight connections | 7.36 and 7.00 Gbit/s | 8.96 and 8.93 Gbit/s |
+
+None of them makes a computation faster. They send more before they wait, they ask the operating system less often, or they leave the work where it is.
+
+## What to remember
+
+- On our desktop, a QUIC link was about 20% faster than Tailscale and took less CPU time. Without our threads, it would have been slower.
+- The price is a queue that drops packets in bursts, which TCP has to send again.
+- This is one machine without a network. To know it for yours, measure it.
