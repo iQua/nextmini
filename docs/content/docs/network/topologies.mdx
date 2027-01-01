@@ -82,7 +82,7 @@ Two more things to know:
 
 ## The controller counts
 
-An experiment starts when every node of the topology has reported that it is ready. If your file describes five nodes and you start four, the controller waits for the fifth, and its flows never begin. When a run doesn't start, compare the two numbers first.
+An experiment starts when every node of the topology has reported that it is ready. If your file describes five nodes and you start four, the controller waits for the fifth, and its flows never begin. When a run doesn't start, compare the two numbers first. A node that the file has no room for doesn't count. With TCP and QUIC links it joins all the same, and the controller warns about it once, with its number. With WireGuard links the controller refuses it, and the node stops and prints the reason.
 
 Sometimes you want a node without any link, for example one that joins later through a change of yours. Say so with the total number:
 

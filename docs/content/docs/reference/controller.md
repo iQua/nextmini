@@ -15,7 +15,7 @@ Nodes learn these settings when they connect. After a change, [restart the nodes
 | --- | --- | --- |
 | `port` | `3000` | Port to which the nodes connect, on all addresses |
 | `require_invite` | `false` | Only nodes with the right [invite](/docs/run/invites) may join, over TLS 1.3. See [below](#node-invites). |
-| `max_server_port` | `8081` | Port of the nodes for [max mode](/docs/links/max-mode) and [split TCP](/docs/links/split-tcp). `0` turns both off. |
+| `max_server_port` | `8081` | Port of the nodes for [max mode](/docs/links/max-mode) and [split TCP](/docs/links/split-tcp). `0` turns both off, so it is an error with `split_tcp = "all"`. |
 | `transfer_port` | `0` (off) | UDP port of the nodes for [lossless transfers beside WireGuard links](/docs/links/wireguard#transfers-travel-beside-the-links). Ignored with other links, where transfers use the port of the links. |
 
 A node opens `max_server_port` only if somebody needs it:

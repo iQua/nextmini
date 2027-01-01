@@ -301,6 +301,15 @@ pub fn get_config(filename: &str) -> Result<Config> {
             format!("{:?}", node.split_tcp).to_lowercase()
         );
     }
+    let mut all = config.nodes.iter().filter(|n| n.split_tcp == SplitTcp::All);
+    if config.max_server_port == 0
+        && let Some(node) = all.next()
+    {
+        bail!(
+            "{filename}: nodes: node {} has split_tcp = \"all\", which needs a port. Set max_server_port to another number than 0, or remove the line.",
+            node.node_id
+        );
+    }
     for warning in split_warnings(&config) {
         warn!(filename, "{warning}");
     }
@@ -803,6 +812,21 @@ mod tests {
             let said =
                 format!("node 7 has split_tcp = \"{value}\", which needs protocol = \"quic\"");
             assert!(error.contains(&said), "{error}");
+        }
+    }
+
+    #[test]
+    fn refuses_to_split_every_connection_without_a_port() {
+        for protocol in ["quic", "wireguard"] {
+            let settings = |value| {
+                format!(
+                    "protocol = '{protocol}'\nmax_server_port = 0\n[topology]\nn_nodes = 7\n[[nodes]]\nnode_id = 7\nsplit_tcp = '{value}'"
+                )
+            };
+            let error = load("split-port", &settings("all")).unwrap_err();
+            let said = "node 7 has split_tcp = \"all\", which needs a port";
+            assert!(error.to_string().contains(said), "{error}");
+            load("split-port", &settings("off")).unwrap();
         }
     }
 

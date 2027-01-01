@@ -325,7 +325,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
 pub(crate) mod tests {
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, UdpSocket};
     use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer, version::TLS13};
     use tokio_rustls::{TlsAcceptor, server};
 
@@ -339,6 +339,8 @@ pub(crate) mod tests {
     pub(crate) struct TestRelay {
         listener: TcpListener,
         acceptor: TlsAcceptor,
+        /// STUN has the number of the TCP port. Nobody answers here by itself.
+        pub stun: UdpSocket,
         pub server: RelayServer,
     }
 
@@ -355,7 +357,14 @@ pub(crate) mod tests {
                 .with_no_client_auth()
                 .with_single_cert(vec![signer.der().clone()], key.into())
                 .unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (listener, stun) = loop {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                match UdpSocket::bind(listener.local_addr().unwrap()).await {
+                    Ok(stun) => break (listener, stun),
+                    // Somebody else has this number for UDP.
+                    Err(error) => assert_eq!(error.kind(), ErrorKind::AddrInUse),
+                }
+            };
             let server = RelayServer {
                 name: "relay.test".into(),
                 address: "127.0.0.1".into(),
@@ -365,6 +374,7 @@ pub(crate) mod tests {
             Self {
                 listener,
                 acceptor: TlsAcceptor::from(Arc::new(config)),
+                stun,
                 server,
             }
         }

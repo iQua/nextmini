@@ -1,13 +1,9 @@
 protocol = "tcp"
 
-# Three Netxmini dataplane nodes in the topology
+# The controller waits for this many nodes. Their numbers begin at 2, because 1 is the client.
+# They need no links: for each connection through the proxy, a node connects to the next one.
 [topology]
-type = "full_mesh"
-full_mesh_config = { n_nodes = 3 }
-
-[routing]
-protocol = "shortest_path"
-
+n_nodes = 3
 
 [[routes]]
 # node 1 represents the external client
@@ -22,12 +18,6 @@ route = [1, 2, 3, 4, 5]
 # [[nodes]]
 # node_id = 4
 # operating_mode = "max"
-
-# Uncomment the following lines to test a user-space TCP flow.
-# [[flows]]
-# src_node_id = 2
-# dst_node_id = 4
-# flow_spec = { flow_len = { Bytes = 10_000_000_000 }, flow_weight = 1 }
 
 # if you wish to test ping and iperf, you can uncomment the following lines
 # [[routes]]

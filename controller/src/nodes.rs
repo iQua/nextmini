@@ -141,6 +141,8 @@ impl Peer {
 struct Registry {
     active: BTreeMap<usize, Peer>,
     neighbors: HashSet<(usize, usize)>,
+    /// The nodes with a link in the topology.
+    linked: HashSet<usize>,
     /// The first address of the virtual and of the user-space network.
     bases: [Ipv4Addr; 2],
     net_mask: Ipv4Addr,
@@ -151,6 +153,8 @@ struct Registry {
     first_registration: Option<Instant>,
     registration_logged: bool,
     ready_logged: HashSet<usize>,
+    /// At most 1024 of the nodes that the topology has no room for.
+    extra_logged: HashSet<usize>,
     rates: Vec<LinkRate>,
     topology_ready: bool,
     clients: Option<Clients>,
@@ -158,15 +162,14 @@ struct Registry {
 
 impl Registry {
     fn new(config: &Config) -> Self {
-        let neighbors = config
-            .topology
-            .edges
-            .iter()
+        let edges = config.topology.edges.iter();
+        let neighbors: HashSet<_> = edges
             .map(|&(a, b)| (a.min(b) as usize, a.max(b) as usize))
             .collect();
         let wireguard = config.protocol == Protocol::WireGuard;
         Self {
             active: BTreeMap::new(),
+            linked: neighbors.iter().flat_map(|&(a, b)| [a, b]).collect(),
             neighbors,
             bases: [config.base_addr, config.user_space_base_addr],
             net_mask: config.net_mask,
@@ -176,6 +179,7 @@ impl Registry {
             first_registration: None,
             registration_logged: false,
             ready_logged: HashSet::new(),
+            extra_logged: HashSet::new(),
             rates: config.link_rates.clone(),
             topology_ready: false,
             clients: None,
@@ -288,10 +292,14 @@ impl Registry {
                     "node {id} sent no WireGuard key. Run the same Nextmini release everywhere"
                 ));
             }
-            let count = self.active.len() + pending.len();
-            if let Some(expected) = self.expected.filter(|expected| count >= *expected) {
+            let waiting = pending.keys().map(|&id| id as usize);
+            let others = self.active.keys().copied().chain(waiting);
+            let with_node = others.clone().chain([id as usize]);
+            if let Some(expected) = self.expected
+                && self.expected_among(with_node) == self.expected_among(others)
+            {
                 return Some(format!(
-                    "all {expected} nodes of the topology are connected"
+                    "node {id} has no place in the topology of {expected} nodes. Compare its node_id with [topology]"
                 ));
             }
         }
@@ -335,6 +343,15 @@ impl Registry {
             virtual_addr,
             user_space_addr,
         })
+    }
+
+    /// How many of the expected nodes are among these. The topology doesn't name its nodes without
+    /// a link, so others count only as far as it has room for them.
+    fn expected_among(&self, nodes: impl Iterator<Item = usize>) -> usize {
+        let room = self.expected.unwrap_or_default();
+        let (linked, others): (Vec<_>, Vec<_>) = nodes.partition(|id| self.linked.contains(id));
+        let others = others.len().min(room.saturating_sub(self.linked.len()));
+        linked.len() + others
     }
 
     fn register(&mut self, node: Node) -> Result<Session> {
@@ -407,11 +424,22 @@ impl Registry {
                 );
             }
         }
+        let connected = self.expected_among(self.active.keys().copied());
+        if let Some(expected) = self.expected
+            && !self.linked.contains(&id)
+            && connected < self.active.len()
+            && self.extra_logged.len() < 1024
+            && self.extra_logged.insert(id)
+        {
+            warn!(
+                "Node {id} has no place in the topology of {expected} nodes, so the start does not wait for it. Compare its node_id with [topology]."
+            );
+        }
         if !self.registration_logged
             && let Some(expected) = self.expected
         {
             let first = self.first_registration.get_or_insert_with(Instant::now);
-            if self.active.len() == expected {
+            if connected == expected {
                 // examples/namespace/monitor-memory.sh waits for this line and parses the seconds.
                 info!(
                     "All dataplane nodes have connected. It takes {:.2} seconds since the first node arrived.",
@@ -465,7 +493,7 @@ impl Registry {
         peer.ready = true;
         // The deployment guides grep for one line per node, even across reconnects.
         // Bound the log history by the expected node count, independent of live readiness.
-        if self.ready_logged.len() < self.expected.unwrap_or(1024)
+        if self.ready_logged.len() < self.expected.unwrap_or(1024) + self.extra_logged.len()
             && self.ready_logged.insert(key.id)
         {
             info!(
@@ -480,8 +508,8 @@ impl Registry {
             }
         }
         let initial = !self.topology_ready;
-        if initial && Some(self.active.values().filter(|peer| peer.ready).count()) != self.expected
-        {
+        let ready = self.active.iter().filter(|(_, peer)| peer.ready);
+        if initial && Some(self.expected_among(ready.map(|(&id, _)| id))) != self.expected {
             return Ok(());
         }
         // Rates apply to existing links. Repeat them after the last dial, and
@@ -660,10 +688,16 @@ mod tests {
         let mut second = nodes.register(keyed(2, 2)).unwrap();
         let pending = HashMap::new();
         assert!(nodes.conflict(&node(3), &pending).unwrap().contains("key"));
-        let full = HashMap::from([(9, None)]);
         assert_eq!(nodes.conflict(&keyed(3, 3), &pending), None);
-        let refusal = nodes.conflict(&keyed(3, 3), &full).unwrap();
-        assert!(refusal.contains("all 3 nodes"));
+        // Nobody takes the place of node 3, also while it isn't there.
+        let refusal = nodes.conflict(&keyed(4, 4), &pending).unwrap();
+        assert!(refusal.contains("node 4 has no place in the topology of 3 nodes"));
+        nodes.expected = Some(4);
+        assert_eq!(nodes.conflict(&keyed(4, 4), &pending), None);
+        let full = HashMap::from([(9, None)]);
+        assert!(nodes.conflict(&keyed(4, 4), &full).is_some());
+        assert_eq!(nodes.conflict(&keyed(3, 3), &full), None);
+        nodes.expected = Some(3);
 
         let third = nodes.register(keyed(3, 3)).unwrap();
         let links = |messages: &[ControllerToDataplane]| {
@@ -685,7 +719,7 @@ mod tests {
         assert_eq!(links(&[queued(&mut second)]), [(true, 3)]);
         assert_eq!(nodes.conflict(&keyed(4, 4), &pending), Some(refusal));
         nodes.leave(&first.key);
-        assert_eq!(nodes.conflict(&keyed(4, 4), &pending), None);
+        assert_eq!(nodes.conflict(&keyed(1, 1), &pending), None);
     }
 
     #[test]
@@ -695,7 +729,7 @@ mod tests {
             ..Config::default()
         };
         config.topology.edges = vec![(1, 2)];
-        config.topology.n_nodes = Some(2);
+        config.topology.n_nodes = Some(3);
         let (clients, tailnet) = channels(
             Network {
                 entry: 1,
@@ -903,6 +937,43 @@ mod tests {
         let log = std::io::read_to_string(reader).unwrap();
         assert_eq!(log.matches("No topology is configured").count(), 1, "{log}");
         assert!(log.contains("topology.n_nodes"), "{log}");
+    }
+
+    #[test]
+    fn a_node_beyond_the_topology_is_named_once_and_does_not_count_towards_the_start() {
+        // The second topology has room for one node without a link.
+        for (size, early, extra) in [(2, vec![1, 9], 9), (3, vec![1, 7, 9], 9)] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().unwrap())
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            let mut config = Config::default();
+            config.topology.edges = vec![(1, 2)];
+            config.topology.n_nodes = Some(size);
+            let mut registry = Registry::new(&config);
+            let mut join = |id| {
+                let session = registry.register(node(id)).unwrap();
+                registry.ready(&session.key).unwrap();
+                (session, registry.topology_ready)
+            };
+            let mut sessions: Vec<_> = early.into_iter().map(&mut join).collect();
+            assert!(sessions.iter().all(|(_, ready)| !ready), "{size}");
+            // A connection that comes back is the same node.
+            sessions.push(join(extra));
+            tracing::info!("Node 2 follows");
+            assert!(join(2).1, "{size}");
+            drop(guard);
+
+            let log = std::io::read_to_string(reader).unwrap();
+            let warning = format!("Node {extra} has no place in the topology of {size} nodes");
+            assert_eq!(log.matches("has no place").count(), 1, "{log}");
+            assert!(log.contains(&warning), "{log}");
+            assert!(log.contains("node 2 reports its local topology"), "{log}");
+            let connected = log.find("All dataplane nodes have connected").unwrap();
+            assert!(log.find("Node 2 follows").unwrap() < connected, "{log}");
+        }
     }
 
     #[tokio::test]

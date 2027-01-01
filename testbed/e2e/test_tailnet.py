@@ -785,6 +785,8 @@ def test_nextmini_lists_and_removes_machines_by_name():
         until(lambda: not a.peer(b), "offline removal", timeout=5)
         control.join_key(network.net.user).replace(b.key)
         b.start()
+        # For a moment, the client says "Running" with its old address.
+        until(lambda: b.sock.is_socket() and old_ip not in (b.status()["TailscaleIPs"] or [old_ip]), "new address")
         b.wait_ready()
         assert b.ip != old_ip
         wait_for_join([a], b)

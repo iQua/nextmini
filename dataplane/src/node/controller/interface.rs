@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use tokio::sync::mpsc;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 #[cfg(feature = "python-extension")]
 use tokio::sync::watch;
-use tokio::time::{Duration, Instant, timeout};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Duration, Instant, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, warn};
 
@@ -75,12 +76,10 @@ impl ControllerInterfaceHandle {
             config.metrics_collection_interval,
         );
 
-        let links = match secret {
-            Some(secret) => {
-                let sockets = owner::bind(&config)?;
-                if config.protocol == Protocol::WireGuard {
-                    quic::check_side_ports(&config)?;
-                }
+        let sockets = secret.as_ref().map(|_| owner::bind(&config)).transpose()?;
+        quic::check_side_ports(&config)?;
+        let links = match secret.zip(sockets) {
+            Some((secret, sockets)) => {
                 let (config, processors) = (config.clone(), processors.clone());
                 // macOS carried a quarter more on the node's workers than on one thread.
                 let home = if cfg!(target_os = "linux") {
@@ -167,6 +166,12 @@ struct ControllerToDataplaneReceiver {
     tunnel: Option<Tunnel>,
     /// One task for each neighbor that this node has to dial.
     links: HashMap<usize, AbortOnDropHandle<()>>,
+    /// Flows start once every node is ready, so the report and the start wait for these links.
+    /// A neighbor that has gone again must not hold them up for longer than the deadline.
+    first_links: FuturesUnordered<oneshot::Receiver<()>>,
+    first_links_deadline: Instant,
+    /// The controller's signal, until the links above are there.
+    start_signal: bool,
     routes_installed: bool,
     group_directory_installed: bool,
     local_topology_ready_sent: bool,
@@ -214,6 +219,9 @@ impl ControllerToDataplaneReceiver {
             neighbor_addrs: HashMap::new(),
             tunnel: None,
             links: HashMap::new(),
+            first_links: FuturesUnordered::new(),
+            first_links_deadline: Instant::now(),
+            start_signal: false,
             routes_installed: false,
             group_directory_installed: false,
             local_topology_ready_sent: false,
@@ -237,7 +245,35 @@ impl ControllerToDataplaneReceiver {
                     None => return,
                 },
                 Some(event) = self.local_event_receiver.recv() => self.handle_local_event(event).await,
+                () = all_or_late(&mut self.first_links, self.first_links_deadline),
+                    if !self.first_links.is_empty() => self.first_links_ended().await,
             }
+        }
+    }
+
+    /// The links are there or given up. From here on, the node can report and start.
+    async fn first_links_ended(&mut self) {
+        self.maybe_send_local_topology_ready().await;
+        if std::mem::take(&mut self.start_signal) {
+            self.topology_ready = true;
+            info!(
+                node_id = self.config.node_id,
+                group_directory_installed = self.group_directory_installed,
+                "Controller topology-ready arrived; evaluating lossless topology gate"
+            );
+
+            // Emit Python event so Python code can wait for topology ready
+            #[cfg(feature = "python-extension")]
+            if let Some(py_if) = self.python_handle() {
+                py_if.publish_event(PythonEvent::TopologyReady).await;
+            }
+        }
+        if self.topology_ready {
+            self.flush_pending_tcp_flows();
+            self.maybe_activate_lossless_topology().await;
+        }
+        if self.lossless_topology_ready {
+            self.flush_pending_lossless_flows().await;
         }
     }
 
@@ -267,8 +303,7 @@ impl ControllerToDataplaneReceiver {
                 let moved = known.is_some_and(|known| known != &remote_addr);
                 self.set_node_address(remote_node_id, remote_addr.clone())
                     .await;
-                self.ensure_connection(remote_node_id, remote_addr, moved)
-                    .await;
+                self.ensure_connection(remote_node_id, remote_addr, moved);
             }
 
             ControllerToDataplane::AddNodeAddress {
@@ -342,7 +377,7 @@ impl ControllerToDataplaneReceiver {
                 }
 
                 if !tcp_flows.is_empty() {
-                    if self.topology_ready {
+                    if self.topology_ready && self.first_links.is_empty() {
                         self.start_tcp_flows(tcp_flows);
                     } else {
                         info!(
@@ -355,7 +390,7 @@ impl ControllerToDataplaneReceiver {
                 }
 
                 if !lossless_flows.is_empty() {
-                    if self.lossless_topology_ready {
+                    if self.lossless_topology_ready && self.first_links.is_empty() {
                         info!(
                             "Adding {} lossless unicast flows to node {}.",
                             lossless_flows.len(),
@@ -382,21 +417,10 @@ impl ControllerToDataplaneReceiver {
                     self.config.node_id
                 );
 
-                self.topology_ready = true;
-                info!(
-                    node_id = self.config.node_id,
-                    group_directory_installed = self.group_directory_installed,
-                    "Controller topology-ready arrived; evaluating lossless topology gate"
-                );
-
-                // Emit Python event so Python code can wait for topology ready
-                #[cfg(feature = "python-extension")]
-                if let Some(py_if) = self.python_handle() {
-                    py_if.publish_event(PythonEvent::TopologyReady).await;
+                self.start_signal = true;
+                if self.first_links.is_empty() {
+                    self.first_links_ended().await;
                 }
-
-                self.flush_pending_tcp_flows();
-                self.maybe_activate_lossless_topology().await;
             }
 
             ControllerToDataplane::GroupCreated {
@@ -647,7 +671,7 @@ impl ControllerToDataplaneReceiver {
         }
     }
 
-    async fn ensure_connection(&mut self, id: usize, address: String, moved: bool) {
+    fn ensure_connection(&mut self, id: usize, address: String, moved: bool) {
         if self.links.contains_key(&id) {
             return;
         }
@@ -660,9 +684,10 @@ impl ControllerToDataplaneReceiver {
         };
         let (task, connected) = neighbor.keep(moved);
         self.links.insert(id, task);
-        // Flows start once every node is ready, so wait for the link. But a neighbor that has
-        // gone again must not hold up everything else that the controller sends.
-        let _ = timeout(FIRST_LINK_TIMEOUT, connected).await;
+        if self.first_links.is_empty() {
+            self.first_links_deadline = Instant::now() + FIRST_LINK_TIMEOUT;
+        }
+        self.first_links.push(connected);
     }
 
     /// Include the form byte in the probe size so the requested byte count stays unchanged.
@@ -713,7 +738,8 @@ impl ControllerToDataplaneReceiver {
             return;
         }
 
-        if !self.routes_installed || !self.group_directory_installed {
+        if !self.routes_installed || !self.group_directory_installed || !self.first_links.is_empty()
+        {
             return;
         }
 
@@ -758,7 +784,7 @@ impl ControllerToDataplaneReceiver {
     }
 
     async fn flush_pending_lossless_flows(&mut self) {
-        if !self.pending_lossless_flows.is_empty() {
+        if !self.pending_lossless_flows.is_empty() && self.first_links.is_empty() {
             let pending = std::mem::take(&mut self.pending_lossless_flows);
 
             info!(
@@ -844,6 +870,12 @@ impl ControllerToDataplaneReceiver {
     }
 }
 
+/// Ends with an empty list, after the last link or at the deadline.
+async fn all_or_late(links: &mut FuturesUnordered<oneshot::Receiver<()>>, deadline: Instant) {
+    let _ = timeout_at(deadline, async { while links.next().await.is_some() {} }).await;
+    links.clear();
+}
+
 fn controller_msg_name(msg: &ControllerToDataplane) -> &'static str {
     match msg {
         ControllerToDataplane::StartUp { .. } => "StartUp",
@@ -901,7 +933,7 @@ mod tests {
 
     use nextmini_messages::GroupDirectoryEntry;
     use tokio::net::TcpListener;
-    use tokio::time::sleep;
+    use tokio::time::{sleep, timeout};
 
     use super::*;
     use crate::node::network::interface::NetworkInterfaceHandle;
@@ -1207,6 +1239,7 @@ mod tests {
                 tunnel: None,
             })
             .await;
+        while receiver.first_links.next().await.is_some() {}
         receiver.process_control_msg(trees()).await;
         // The controller sends the same routes again after a reconnect.
         receiver.new_connection();
@@ -1349,6 +1382,74 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Like a node that comes back while the others run, which gets the signal to start at once.
+    #[tokio::test(start_paused = true)]
+    async fn neighbors_out_of_reach_share_one_wait_and_hold_up_only_the_start() {
+        use nextmini_messages::{FlowLen, FlowSpec};
+        let (mut controller, mut reports) = ControllerInterfaceHandle::test_handle();
+        controller.config.num_packet_processors = 1;
+        controller.processors = ProcessorHandle::new(controller.config.clone());
+        let mut workers = controller.processors.watch_workers();
+        let reporter = ControllerReporterHandle::new(controller.clone(), 3600);
+        let config = controller.config.clone();
+        let flowstats = FlowStatsReporterHandle::new(controller.clone(), config.clone());
+        let receiver = ControllerToDataplaneReceiver::new(controller, reporter, flowstats);
+        let (events, queue) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let _task = AbortOnDropHandle::new(tokio::spawn(receiver.run(queue)));
+        let report = tokio::spawn(async move { (reports.recv().await, start.elapsed()) });
+
+        let out_of_reach = |id| ControllerToDataplane::AddNode {
+            remote_node_id: id,
+            remote_addr: "127.0.0.1:1".into(),
+            tunnel: None,
+        };
+        let flow = Flow {
+            controller_id: Some(1),
+            src_node_id: config.node_id,
+            dst_node_id: 2,
+            route_id: None,
+            flow_spec: FlowSpec {
+                flow_len: FlowLen::Bytes(1024),
+                flow_rate: None,
+                flow_weight: None,
+                transport: FlowTransport::Tcp,
+            },
+        };
+        for message in [
+            out_of_reach(2),
+            out_of_reach(3),
+            out_of_reach(4),
+            ControllerToDataplane::InstallRoutes { routes: vec![] },
+            ControllerToDataplane::InstallGroupDirectory { groups: vec![] },
+            ControllerToDataplane::AddFlows { flows: vec![flow] },
+            ControllerToDataplane::TopologyReady,
+        ] {
+            let _ = events.send(connection::Event::Message(message));
+        }
+        let (mut routes, mut flow) = (None, None);
+        while flow.is_none() {
+            let message = timeout(10 * FIRST_LINK_TIMEOUT, workers.recv()).await;
+            match message.expect("no flow").unwrap() {
+                ProcessorMessage::UpdateRoutingTable(_) => routes = Some(start.elapsed()),
+                ProcessorMessage::ConnectUserSpaceSender { .. } => flow = Some(start.elapsed()),
+                _ => {}
+            }
+        }
+        let (report, reported) = report.await.unwrap();
+        assert!(
+            matches!(
+                report,
+                Some(DataplaneToController::NodeTopologyReady { .. })
+            ),
+            "{report:?}"
+        );
+        assert!(routes.unwrap() < Duration::from_secs(5), "{routes:?}");
+        let expected = FIRST_LINK_TIMEOUT..FIRST_LINK_TIMEOUT + Duration::from_secs(5);
+        assert!(expected.contains(&flow.unwrap()), "{flow:?}");
+        assert!(expected.contains(&reported), "{reported:?}");
     }
 
     #[cfg(feature = "python-extension")]
