@@ -60,7 +60,7 @@ Until the end of December 2026, our own code broke the rule in a few places. Eac
 
 ### The queue of a link
 
-**The problem.** Every link had two tasks. One put packets into the queue, the other took them out and sent them. This sounds reasonable: while a send waits for the network, somebody has to accept new packets. But now two tasks changed one queue, and they needed help:
+**The problem.** Every TCP or QUIC link had two tasks for sending. One put packets into the queue, the other took them out and sent them. This sounds reasonable: while a send waits for the network, somebody has to accept new packets. But now two tasks changed one queue, and they needed help:
 
 - an array with counters that two cores may change at the same time,
 - a bell, with which the first task wakes the second,
@@ -80,7 +80,7 @@ Until the end of December 2026, our own code broke the rule in a few places. Eac
 
 **How it works.** The difficult moment is a send that has to wait. If the task did nothing else, packets would pile up in its channel. There, nobody looks at weights or at the [reserve for small flows](/docs/performance/queues#a-reserve-for-small-flows). So the task waits for two things at once: the end of the send, and the next packet. It puts the packet into the queue and goes on waiting.
 
-**What it costs.** In the instant in which it hands packets to the operating system, the task can't do anything else. On the desktop, a relay with TCP links lost 214, 30 and 1 packets in front of its queue in three runs. Before, it was at most one. Neither weights nor the reserve decide there. The relay still carried more data than before.
+**What it costs.** In the instant in which it hands packets to the operating system, the task can't do anything else. On the desktop, a relay with TCP links lost 214, 30 and 1 packets in front of its queue in three runs (an earlier version). Before, it was at most one. Neither weights nor the reserve decide there. The relay still carried more data than before.
 
 *In the code:* `LinkScheduler::run` and `Intake::take_during` in `scheduler/link.rs`.
 
