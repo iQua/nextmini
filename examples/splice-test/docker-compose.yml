@@ -16,8 +16,6 @@ services:
       POSTGRES_USER: pgusr
       POSTGRES_PASSWORD: pgpwrd
       POSTGRES_DB: nextmini
-    ports:
-      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "pgusr", "-d", "nextmini"]
       interval: 5s
@@ -45,8 +43,6 @@ services:
       - ./controller-config.toml:/var/nextmini/config.toml
     depends_on:
       - postgres
-    ports:
-      - 3000:3000
     command: /bin/bash -c "sleep 5 && /var/nextmini/controller"
 
   external_client:
@@ -148,8 +144,6 @@ services:
         ipv4_address: 172.16.8.8
     stdin_open: true
     privileged: true
-    ports:
-      - "8080:8080"
     cap_add:
       - NET_ADMIN
     command: /bin/bash -c "sleep 10 && /var/nextmini/src"

@@ -77,8 +77,6 @@ def generate_external_server_service(last_node_id):
         ipv4_address: 172.16.8.{server_ip_last_octet}
     stdin_open: true
     privileged: true
-    ports:
-      - "8080:8080"
     cap_add:
       - NET_ADMIN
     command: /bin/bash -c "sleep {sleep_time} && /var/nextmini/src"

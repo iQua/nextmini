@@ -30,13 +30,15 @@ class ExampleSafety(unittest.TestCase):
                     self.assertFalse(key.read_bytes().startswith((b"-----BEGIN ", b"ssh-")))
                 self.assertFalse((directory / "authorized_keys").exists())
 
-    def test_postgres_is_private_to_the_compose_network_or_loopback(self):
+    def test_published_ports_are_on_loopback_except_for_nodes_on_other_machines(self):
+        # Whoever reaches the controller can join as a node.
+        allowed = {("public-network/controller-docker-compose.yml", "3000:3000")}
+        found = set()
         for path in EXAMPLES.rglob("*.yml"):
-            for line in path.read_text().splitlines():
-                port = line.partition("#")[0].strip().removeprefix("- ").strip("\"'")
-                if port.endswith(":5432"):
-                    with self.subTest(example=str(path.relative_to(ROOT))):
-                        self.assertTrue(port.startswith("127.0.0.1:"), port)
+            for port in re.findall(r"^\s*- [\"']?([\d.:]*\d+:\d+)[\"']?\s*(?:#.*)?$", path.read_text(), re.M):
+                if not port.startswith("127.0.0.1:"):
+                    found.add((str(path.relative_to(EXAMPLES)), port))
+        self.assertEqual(found, allowed)
 
     @unittest.skipUnless(has_compose(), "Docker Compose reads the files")
     def test_compose_files_are_valid(self):

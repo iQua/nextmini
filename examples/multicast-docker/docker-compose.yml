@@ -8,8 +8,6 @@ services:
       POSTGRES_USER: pgusr
       POSTGRES_PASSWORD: pgpwrd
       POSTGRES_DB: nextmini
-    ports:
-      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "pgusr", "-d", "nextmini"]
       interval: 5s
@@ -39,8 +37,6 @@ services:
       - ./controller-config.toml:/var/nextmini/config.toml
     working_dir: /var/nextmini
     command: /bin/bash -c "sleep 5 && /var/nextmini/controller"
-    ports:
-      - "3000:3000"
     networks:
       multicast:
         ipv4_address: 172.31.1.3

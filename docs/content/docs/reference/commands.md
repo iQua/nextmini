@@ -60,7 +60,7 @@ nextmini [OPTIONS] [CONTROLLER_ADDR] [-- PROGRAM...]
 | `uv run insert_flows.py` in `tools/insert-flow-test` | Inserts a random flow every 5 seconds. An example for your own script. |
 | `uv run sequential_flows.py` in `tools/insert-flow-test` | Inserts flows one after the other and waits for each end, at most 60 seconds |
 
-The last two expect the database on port 5432 of this machine with the usual user and password.
+The last two expect the database on port 5432 of this machine with the usual user and password. Most Docker examples keep it to themselves, and [two lines](/docs/traffic/pytorch#watch-another-example) open it.
 
 ## Scripts of the examples
 

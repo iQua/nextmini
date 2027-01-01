@@ -13,7 +13,7 @@ The nodes join the connections with [splice](/docs/links/splice), as in max mode
 
 ## What you need
 
-The [steps before you start](/docs/install#before-you-start). TCP port 8080 must be free too. The file is sparse and is not saved, so it takes no disk space. The images of the nodes are the same as in the [first example](/docs/first-run). When they are built, both runs on this page take 5 minutes.
+The [steps before you start](/docs/install#before-you-start). The file is sparse and is not saved, so it takes no disk space. The images of the nodes are the same as in the [first example](/docs/first-run). When they are built, both runs on this page take 5 minutes.
 
 ## Run it
 
