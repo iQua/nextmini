@@ -1,0 +1,206 @@
+---
+title: "Inside a node"
+description: "The tasks of a node, what each one owns, how a packet finds its path, and what max mode, split TCP and the TCP inside a node do."
+---
+
+Node 2 reads packets from three links, passes them on, counts them, answers the controller and learns a new route, all at the same time. Who does what? And if you want to add a counter or a table, where does it belong?
+
+This page takes the node apart. [Packets on their way](/docs/how-it-works/packet) tells the same story from the outside. All paths here begin in `dataplane/src/node/`.
+
+## One task owns it
+
+A node consists of many small programs that run side by side, the **tasks**. Each one waits for a message, does its work and waits again. The library Tokio runs them on the cores of the machine.
+
+<Figure
+  name="extend-tasks"
+  width={802}
+  height={474}
+  alt="The tasks of a node. Reader and writer of the TUN interface, several processors with their own routing tables, one task with a queue for each link, a reader for each link, the connector, the statistics task, and the task of the controller connection. Arrows are channels between them."
+>
+  Every box is a task with its own state. Every arrow is a channel: messages in one direction, and nothing else between the boxes.
+</Figure>
+
+| Task | In the code | What it owns |
+| --- | --- | --- |
+| Controller connection | `controller/connection.rs` | The WebSocket, and up to 16,384 messages that wait for the controller |
+| Controller messages | `controller/interface.rs` | What the controller has said so far: neighbors, routes, groups, flows |
+| Processor, one for each CPU | `processor.rs`, `route.rs` | Its own copy of the routing table, the flows that end here, and a queue of packets |
+| TUN reader and writer, one each for a queue | `local/` | The last TCP flows that it has reported |
+| Link queue, one for each TCP or QUIC link | `scheduler/link.rs` | The waiting packets, the rate and the weights |
+| Link reader, one for each TCP or QUIC link | `network/tcp.rs`, `network/quic.rs` | A half-finished packet |
+| WireGuard, one for the node | `network/wireguard/owner.rs` | The secret key, all sessions and all sockets |
+| Connector | `connector.rs` | A routing table, the flows in max mode, the openings of transfers |
+| TCP servers | `Servers` in `flow/mod.rs` | The flows of the controller that arrive here |
+| Statistics | `controller/flowstats.rs`, `controller/reporter.rs` | Starts, ends and byte counts that haven't been reported |
+
+**Tasks share nothing.** No lock protects a table that two of them use, because there is no such table. If a task needs something from another, it sends a message, and if it needs an answer, it puts the address for the answer into the message. That is why each processor has a routing table of its own: a new route is a message to all of them.
+
+What does this mean for your change?
+
+- **Give each new piece of state one owner.** Ask who changes it most often, and put it there. A counter of dropped packets belongs to the task that drops them.
+- **Others ask by message.** Add a variant to an enum such as `ProcessorMessage` or `SchedulerUpdate`, and a method to the handle that sends it.
+- **Don't wait in a circle.** If task A waits for room in the channel to B, and B for room in the channel to A, both stand still. So the channels for routes, rates and links have no limit, and a busy processor misses no update.
+- **`Arc` only for what never changes**, such as the configuration, a certificate or the TUN device. You will find no `Mutex`, no `RwLock` and no atomic number between the tasks of a node. Keep it so.
+
+Why so strict, what does it cost, and when is a new task not worth it? [Every piece of state has one owner](/docs/performance/one-owner) answers this with measurements, and with three places where our own code once broke the rule.
+
+## From start to end
+
+`Conductor::new` in `conductor.rs` puts a node together:
+
+1. It connects to the controller and waits for the first answer, `StartUp`. Only then does the node know its links, its scheduler and its addresses. Another message first, and the node stops with an error.
+2. It starts the processors and the statistics with these settings.
+3. It opens the TUN interface and connects it to the processors.
+4. `Conductor::start` listens for the neighbors. All ports are open on `0.0.0.0`, except for the SOCKS5 proxy of split TCP on `127.0.0.1`. If the private and the public port are equal, it listens once, otherwise twice. With `max_server_port` or `transfer_port` at 0, that listener is missing.
+5. The controller names the neighbors, and the node dials those that [joined before it](/docs/extend/controller#a-node-joins). With WireGuard, both ends do.
+
+If a listener ends, the whole node stops. `main` stops it on `Ctrl+C` or `SIGTERM`. In a Python program, the same `Conductor` runs without step 3.
+
+## When the controller is away
+
+The connection belongs to one task in `controller/connection.rs`, and nothing else depends on it. That is why a node goes on without its controller.
+
+- The node sends a ping every 10 seconds, or after 256 messages, and then waits for the answer. After 30 seconds without a sign of life, both sides close. The controller also gives up a write after 30 seconds.
+- Reports about flows are kept until a ping that was sent after them is answered. After a break, they are sent again in order. Metrics, results of probes and calls for groups are written once and never repeated, because a second call could do something twice.
+- A new connection gets the whole state again: neighbors, routes, groups, flows. The node compares. Equal routes change nothing, so running flows keep their paths. A neighbor at the same address keeps its link. A flow with a number that the node knows isn't started again.
+- If the new `StartUp` differs from the first, the node logs it and keeps its settings. Nobody has written the code to change them while packets are on their way.
+
+So if you add something that the controller sends, **ask what happens when it comes twice.** It will.
+
+## Processors
+
+Every processor is one task with one queue for packets and one without a limit for control messages. In `"sequential"` mode, a hash of addresses and ports picks the processor, so a flow always meets the same one and stays in order. In `"concurrent"` mode, all processors take packets from one common queue.
+
+Before it delivers a packet to a Python program or to a flow inside the node, a processor reads all waiting control messages. At other times, the packets that already wait can pass before a new message counts.
+
+A processor keeps the routing table, the handles of the links and the flows that end at this node, each as its own copy. Other tasks talk to them through `ProcessorHandle`.
+
+Two kinds of traffic never see a processor: packets that start here in [max mode](#max-mode) go to the connector, and [lossless transfers](/docs/extend/transfers) have their own streams.
+
+### Packets that travel together
+
+One read from the TUN interface can bring 40 packets of one flow. Passing each through the channels alone would cost more than the work on it. So they travel as a **run**, a `Run` in `run.rs`. [Chapter 8](/docs/performance/batches#packets-of-one-flow-travel-as-a-run) shows what this brings. If you touch the code, know the rules:
+
+- A run has packets of one flow on one path. It takes one place in a channel for each eight packets, rounded up: nine packets take two. A channel with 1,000 places can therefore hold 8,000 packets.
+- Runs exist only in `"sequential"` mode without `channel_backpressure`. Otherwise every packet travels alone.
+- If a run doesn't fit, its packets are queued one by one until the channel is full. The rest is dropped and counted. The log gets the total at most twice a second.
+- On a QUIC link, a full header begins a run, and records without one continue it. The reader looks only at the first packet to know the flow. So the last node checks the addresses of every packet before it writes them to the TUN interface, and drops the whole run if one is wrong.
+- The packets of a run can share one piece of memory. One packet that still waits keeps all of it alive. The QUIC reader therefore copies runs of fewer than seven packets, and a single packet is always stored alone.
+- A queue takes runs apart. Drop rules and weights always see single packets.
+
+## How a packet finds its path [#processor-route-resolution]
+
+`RoutingTable` in `route.rs` knows numbers, not names. A path has a [number](/docs/reference/wire-formats#path-numbers), two ends, and at each node the next hops.
+
+**At the source**, `choose_path` takes all paths between the two nodes and picks one by **rendezvous hashing**: it mixes the flow with the number of each path and takes the highest result. This needs no memory shared between nodes, it always gives the same answer, and when a path disappears, only its own flows move. The source remembers the choice. It writes the number, the ends and a label into the header. The label is a 64-bit hash of the flow.
+
+**At a relay**, `follow` looks up the number, compares both ends and takes one step off the hop counter. It never chooses, even if it would have taken another path. If the path branches for a single receiver, the label decides: label modulo number of next hops. If it has several receivers, each next hop gets a copy.
+
+**At the end**, the processor compares the addresses inside the packet with the ends of the path, then delivers. Packets that were created here for this node need no path.
+
+**For a group**, the address of the packet leads to the group, and source, group and tree lead to the path. Without a tree number, the source takes the lowest one.
+
+- A hop counter starts at 255. A relay passes on a packet only if at least two are left. Delivery works with one or none, also at a group member with further neighbors behind it.
+- A new table replaces the old one and clears the remembered choices. The same table again changes nothing.
+- If a route gets a new number while packets are on their way, nodes without the old number drop them. Open streams keep their next hops.
+- The controller can [fix the path](/docs/reference/database#flow_routes) of a flow. `PinRouteForFlow` writes it into the memory of the source, and relays follow the number as always.
+
+## The queue of a link [#packet-runs-and-queue-limits]
+
+One task for each TCP or QUIC link owns its queue, in `scheduler/link.rs`. In each turn it takes up to 256 packets and sends them, or 32 if the link has a rate. While the send waits for the network, the same task keeps reading its channel and filling the queue. So the drop rule and the weights also decide when the link stands still. Packets in flight don't count, unless `channel_backpressure` is on: then the task takes a packet only while fewer than `queue_capacity` are queued or in flight.
+
+The queue itself is in `scheduler/queue.rs`, and [your first change](/docs/extend/first-change) is in this file.
+
+- **`TailDrop`** drops the new packet when `queue_capacity` is reached. Then 256 further places remain for flows with fewer than eight packets in the queue. All flows share them. So a queue holds at most 1,256 packets, or 4,256 on a WireGuard link without a rate. With `"wrr"` or `channel_backpressure`, these places don't exist.
+- **`Red`** keeps an average of the length. Each arrival moves it 1/512 of the way to the present length. Below 70% of `queue_capacity`, nothing is dropped. From there, the chance rises in a straight line to 80% at an average of 90%. Above it, every new packet is dropped. The average moves only when packets arrive, so it stays as it was while nothing comes. With `"wrr"`, the length is that of the flow's own queue, and a flow below 70% never loses a packet early. Unlike the original method, drops aren't spread by counting.
+- **Behind the queue**, packets of TCP and QUIC links can wait in the socket or stream. A WireGuard link has only its queue. That is why [it is longer](/docs/performance/queues#4000-places-for-wireguard).
+- **With `channel_backpressure`**, every packet waits for its place in both channels. For copies to several neighbors, each neighbor also has `fanout_pending_capacity` places in front of its link. As long as they last, a slow neighbor doesn't stop the others.
+
+## Deliver on this machine [#local-delivery-and-max-mode]
+
+Who gets a packet that ends here? `Processor::send_packet` asks in this order:
+
+1. **The TUN interface**, if the packet is for the address of the node. The program behind it gets the packet from the kernel.
+2. **A Tailscale machine**, if this node is the [entry](/docs/tailscale/setup#reach-nextmini-nodes) and the address belongs to one.
+3. **A Python program**, if it has registered for the flow and has room in its queue.
+4. **A TCP flow of the controller** that is already running here.
+5. **The task that starts [TCP servers](#tcp-inside-a-node)**, if the packet is for their port. Otherwise, it is dropped.
+
+The TUN reader and writer also watch TCP connections for the [table `app_flows`](/docs/reference/database#app_flows):
+
+- The reader reports a flow at its first data, and again at most once a second. It remembers 32 flows. Two flows that fall on the same place only cause more reports. It reports the end of a flow (FIN or RST) at once. A packet without data starts no flow.
+- If the other side resets a connection, the writer reports the end of our direction too. If it only closes its side, our direction stays open.
+- The statistics task sends its reports once a second. If a program uses the same ports again before that, both connections are reported. The controller tells them apart by their start.
+- Pieces of a divided IPv4 packet share one flow for each pair of addresses. Nobody looks into them, and the kernel of the last node puts them together.
+- On Linux, the writer joins packets that fit together. If the kernel refuses such a write with `EINVAL`, the writer sends single packets from then on. It can't know what had arrived, so it doesn't repeat.
+
+## Threads on Linux [#quic-threads-on-linux]
+
+With TCP links, and on macOS always, all tasks run on the common threads of Tokio. With QUIC and WireGuard links on Linux, some get threads of their own. [Which thread does what](/docs/performance/threads) explains why and measures it. The code is in `home.rs`.
+
+- **QUIC:** one thread for each link that the node dials, and one for each port on which it listens. Dialing 64 neighbors takes 64 threads. The processors move to the newest link, each between two packets, and stay there when it breaks until another one comes. With `"concurrent"` and `enforce_tcp_order`, nothing moves.
+- **Order:** when a link is replaced, packets that were on the old one can arrive after those on the new one.
+- **TUN:** reader and writer move to a thread of their own when they handle 64 packets within 1 ms, and return when they handle fewer than 64 in 100 ms. Each finishes its work first.
+- **The controller, the connector and namespace mode** change nothing in this. Nodes in namespaces and in Python programs do the same as single ones.
+
+### WireGuard [#wireguard-thread-on-linux]
+
+One task owns all keys, sessions and sockets of a node, however many neighbors it has. On Linux, it has a thread of its own, together with the queues of the neighbors. In each turn it reads every socket that has something, sends up to five batches from the queues, and looks at its timers. So neither direction can hold up the other.
+
+Packets for a neighbor wait in its queue until the session is ready. Packets for a node behind a relay wait in another place, so they don't block others that leave through the same neighbor. A relay passes on a message only if it comes from the known address of a neighbor and belongs to a path. It can't open it. The last node opens it with the session of the source, and checks that the address inside belongs to that node.
+
+Without encryption, the same task sends the packets with their header and makes no sessions. The processors then check path and ends, as on other links.
+
+Transfers and split TCP beside WireGuard never use this thread. They have threads of their own.
+
+## TCP inside a node
+
+A flow of the controller with `flow_transport = "tcp"` needs a TCP sender and a TCP receiver, but no program and no kernel. Nextmini brings its own: the TCP of Google's system Fuchsia, called Netstack3. It is in the crate `tcp/`, which adds a clock, buffers and the reading of packets.
+
+- Each end of a flow is a task in `flow/`. It waits for packets, for room in the queue, or for the next deadline. A task of its own starts the receivers and owns their list. A node has at most 256 of them, and only a valid SYN gets a place.
+- The buffers grow as needed, up to 1 MiB for sending and 2 MiB for receiving.
+- The sender closes when it has queued all bytes or the time is over. It reports success only when the other side has confirmed everything and both have closed. The receiver logs how many bytes it read. A reset or a timeout ends the flow with an error.
+- A flow without any progress ends after at most 100 seconds.
+- If the node of the sender restarts, an unfinished flow begins again from the start.
+
+To take a newer version of this TCP, look at the changes in Fuchsia and at the two selections of lines in `tcp/update.py`. Run the script with the full commit number, read what it has fetched, and run it again with `--check`. Compare the supporting crates and their checksums with the same commit. Write the number into `tcp/README.md` and run all tests, also those in `tcp/tests/`, which play lost packets in virtual time.
+
+## Max mode
+
+With [max mode](/docs/links/max-mode), each flow has a TCP connection of its own from hop to hop. The connector, in `connector.rs`, does the work:
+
+- **At the source**, the connector gives each flow a task with a queue of `queue_capacity` packets and its own connection. A node that can't be reached delays only its own flows. A flow is one set of addresses and ports. Pings, and all pieces of divided packets, share one flow for each pair of addresses.
+- **At a relay**, a task joins two connections. On Linux, it uses `splice(2)`: the data goes from one socket over a pipe to the other and never leaves the kernel. Other systems copy it. Either way, nobody looks at packets, so the schedulers, drop rules, rates and counters of the relay see nothing. Nor does the scheduler of the source, and `Red` has no effect.
+- **Answers** come back on the same connection if the last node is in max mode too. Otherwise, they use the shared links.
+- **Packets from a shared link** stay on shared links, also at a relay in max mode. Only traffic that starts at a node is its concern.
+- **The end.** If TCP reports a broken connection, both ends forget it, and the next packet opens a new one. A relay closes both sides as soon as one breaks.
+
+The same port and the same joining serve the SOCKS5 proxy for a client and a server outside the network. The last node then connects to the real server and sends only the bytes of the program.
+
+All waiting times and limits are in [Settings and limits of the links](/docs/reference/transport#max-mode), and the first bytes of a connection in [Formats on the wire](/docs/reference/wire-formats#openings-of-streams).
+
+## Split TCP
+
+With [split TCP](/docs/links/split-tcp), the node takes the TCP connection of the program itself and sends only its bytes. The code is in `network/flow_stream.rs` and `network/socks5.rs`.
+
+- **The way.** The first node chooses the path and opens a QUIC stream to the next one. Each relay follows the number in the opening and opens another. The last node connects to its own address and answers. Only then does the proxy tell the program that it is connected. Answers run back on the same streams.
+- **Connections.** All flows to one neighbor share a QUIC connection beside the link. Only the side that dialed opens streams, 128 at once. QUIC announces free places in batches, so the other side allows 144 streams and 81 MiB in total. Otherwise the last flow could stand still while the other 127 wait.
+- **Waiting travels back.** Each hop has room for 512 KiB in each direction. When the program at the end stops reading, the streams fill one after the other, and the sender stops.
+- **Threads.** Each QUIC socket has its own. The first node runs a flow on the thread of its outgoing socket, all others on that of the incoming one.
+
+**How a flow ends:**
+
+- If one side closes, the other direction goes on. A reset ends the whole flow. Each node resets its TCP connection at once, but a QUIC stream first delivers what it has queued.
+- If the server has stopped reading, the flow keeps its place until the server reads or closes, or a node on the way is gone, even if the client has given up.
+- If the first or last node dies, the program there gets a reset. On macOS, a program that reads slowly can miss a reset, and a write after one side was closed can succeed once before the next fails with “broken pipe”.
+- A dead neighbor is noticed after 30 seconds. Only the side that dialed sends signs of life, which can add 3 seconds.
+- When the controller names a neighbor again, the next flow dials a new connection, even at the same address.
+
+**What is reported.** Source and port in the database are the address of the first node and the port of the client. Both ends report start and end, and each hop the bytes in each direction. For the answers, a node looks up the route back. If the two directions have different routes, or there are several, the stored route and the bytes for each link can be wrong for the answers. Without a route back, they are missing.
+
+## What to remember
+
+- Each task owns its state, and a message is the only way to change it from outside.
+- The source chooses the path. Relays follow its number.
+- Everything from the controller can come twice.
+- Max mode, split TCP and transfers leave the way of the packets, so processors, queues and rates don't see them.

@@ -53,7 +53,7 @@ docker compose exec node1 ping -c 2 -w 3 node5
 
 The name works, and that is the trap. `node5` is a name that Docker gave to the container, and it leads to `192.168.97.x` through `eth0`. None of your routes, rates and queues is on this way.
 
-**In an experiment, use the addresses that begin with `10.`** If a result looks too good, check this first.
+**In an experiment, use the addresses that begin with `10.0.`** If a result looks too good, check this first.
 
 ## The number makes the address
 
@@ -109,7 +109,7 @@ The number is the one thing that a node must bring along. The controller doesn't
 command: /var/nextmini/nextmini --node-id 4 controller:3000
 ```
 
-You can also write `node_id = 4` into the [file of the node](/docs/reference/node#node-identity). Several of the older examples do neither. There, a node subtracts the controller's address from its own in Docker's network. With the controller at `172.16.8.3`, the container `172.16.8.4` becomes node 1. This works only in such a network, so say the number yourself in your own.
+You can also write `node_id = 4` into the [file of the node](/docs/reference/node#node-identity). Several of the older examples do neither. There, a node subtracts a fixed address, `172.16.8.3`, from its own in Docker's network. The container `172.16.8.4` becomes node 1. This works only in such a network, so say the number yourself in your own.
 
 Each number can be there only once. A second node 3 is refused and stops:
 

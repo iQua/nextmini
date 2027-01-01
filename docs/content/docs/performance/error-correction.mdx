@@ -3,7 +3,7 @@ title: "Fast error correction"
 description: "Computing extra pieces is expensive. The fastest way is to compute nothing until something is missing."
 ---
 
-[Several trees and coded blocks](/docs/how-it-works/trees) shows how a transfer survives a broken relay: the source computes extra pieces, and any 32 different pieces are enough for a block. That sounds like a lot of computing for each byte. How can it be fast?
+[Several trees and coded blocks](/docs/how-it-works/trees) shows how a transfer survives a broken relay: the source computes extra pieces, and any 32 different pieces are nearly always enough for a block. That sounds like a lot of computing for each byte. How can it be fast?
 
 The answer has little to do with fast arithmetic. Almost all blocks are never computed at all.
 

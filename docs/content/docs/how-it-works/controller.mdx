@@ -24,7 +24,7 @@ A node starts with two facts: its number and the address of the controller. It c
 - the neighbors that are already there, with their addresses,
 - the routes that lead over this node, and the rates of its links.
 
-Node 2 finds no neighbor yet. When node 1 joins, it learns the address of node 2, and node 2 learns the address of node 1. Exactly one of them opens the link: the one that joined later. So there is never a second link between the same two nodes, and the order of the start doesn't matter.
+Node 2 finds no neighbor yet. When node 1 joins, it learns the address of node 2, and node 2 learns the address of node 1. With TCP and QUIC, exactly one of them opens the link: the one that joined later. So there is never a second link between the same two nodes, and the order of the start doesn't matter.
 
 ## All are ready
 
@@ -87,6 +87,6 @@ If node 2 stops, its links close, and packets of route 1 are lost. The controlle
 
 ## What to remember
 
-- The later of two neighbors opens the link, so nodes can start in any order.
+- With TCP and QUIC, the later of two neighbors opens the link. Nodes can start in any order.
 - Flows of the controller start when all nodes are ready.
 - Routes, flows and groups can change during the run. Traffic goes on while the controller is away.

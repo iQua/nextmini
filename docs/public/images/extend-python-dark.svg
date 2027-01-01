@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="792" height="312" viewBox="0 0 792 312">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="6.00" width="250.00" height="300.00" rx="14.00" fill="transparent" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="131.00" y="31.60" font-size="16.00" fill="#a9adb1" text-anchor="middle" dominant-baseline="alphabetic">your threads (Python)</text>
+<rect x="346.00" y="6.00" width="440.00" height="300.00" rx="14.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="566.00" y="31.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">the node (threads nextmini-py)</text>
+<rect x="30.00" y="54.00" width="202.00" height="44.00" rx="11.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="131.00" y="81.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">send_to_node</text>
+<rect x="436.00" y="54.00" width="260.00" height="44.00" rx="11.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="566.00" y="81.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">processor</text>
+<path d="M 232.00 76.00 L 428.00 76.00" fill="none" stroke="#74aef2" stroke-width="3.00"/><path d="M 436.00 76.00 L 419.50 82.20 L 419.50 69.80 Z" fill="#74aef2" stroke="none"/>
+<rect x="30.00" y="116.00" width="202.00" height="44.00" rx="11.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="131.00" y="143.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">recv</text>
+<rect x="436.00" y="116.00" width="260.00" height="44.00" rx="11.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="566.00" y="143.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">processor</text>
+<path d="M 436.00 138.00 L 240.00 138.00" fill="none" stroke="#74aef2" stroke-width="3.00"/><path d="M 232.00 138.00 L 248.50 131.80 L 248.50 144.20 Z" fill="#74aef2" stroke="none"/>
+<rect x="30.00" y="178.00" width="202.00" height="44.00" rx="11.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="131.00" y="205.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">create_group</text>
+<rect x="436.00" y="178.00" width="260.00" height="44.00" rx="11.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="566.00" y="205.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">controller connection</text>
+<path d="M 232.00 200.00 L 428.00 200.00" fill="none" stroke="#74aef2" stroke-width="3.00"/><path d="M 436.00 200.00 L 419.50 206.20 L 419.50 193.80 Z" fill="#74aef2" stroke="none"/>
+<rect x="30.00" y="240.00" width="202.00" height="44.00" rx="11.00" fill="#4a3213" stroke="#f0a63a" stroke-width="2.00"/>
+<text x="131.00" y="267.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">group_is_ready</text>
+<rect x="436.00" y="240.00" width="260.00" height="44.00" rx="11.00" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="566.00" y="267.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">controller messages</text>
+<path d="M 436.00 262.00 L 240.00 262.00" fill="none" stroke="#74aef2" stroke-width="3.00"/><path d="M 232.00 262.00 L 248.50 255.80 L 248.50 268.20 Z" fill="#74aef2" stroke="none"/>
+<text x="301.00" y="289.60" font-size="16.00" fill="#a9adb1" text-anchor="middle" dominant-baseline="alphabetic">channels</text>
+</g></svg>

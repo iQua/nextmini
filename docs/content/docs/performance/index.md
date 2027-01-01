@@ -18,7 +18,8 @@ Read the pages in order:
 7. [Many flows, many cores](/docs/performance/many-flows) divides the work and makes each decision only once.
 8. [Fast error correction](/docs/performance/error-correction) computes as little as possible.
 9. [What didn't help](/docs/performance/what-didnt-help) has the good ideas that we left out.
-10. [Measure your own machine](/docs/performance/measure) compares Nextmini with others where you work.
+10. [What we measured](/docs/performance/results) puts Nextmini beside Tailscale and lists the largest effects of the chapter.
+11. [Measure your own machine](/docs/performance/measure) compares Nextmini with others where you work.
 
 ## How to read the numbers
 

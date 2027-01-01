@@ -95,7 +95,7 @@ A request is a small question and its answer over TCP, while the eight connectio
 
 You can see the 200 ms in the last row. On the cloud VM, the large connections stayed at 4.00 Gbit/s. We didn't measure it with TCP and WireGuard links.
 
-**What it costs.** Nothing that we could measure. A program with very many small flows can fill the reserve too, but never more than its 256 places. The reserve exists only for the ordinary queue, not with backpressure or [weights](/docs/traffic/weighted-flows).
+**What it costs.** Nothing that we could measure. A program with very many small flows can fill the reserve too, but never more than its 256 places. The reserve exists only for the ordinary queue, not with `Red`, backpressure or [weights](/docs/traffic/weighted-flows).
 
 *In the code:* `SMALL_FLOW_PACKETS` in `scheduler/queue.rs`.
 
@@ -142,7 +142,7 @@ The sender may be only a certain amount ahead of what the receiver has confirmed
 | 80 ms | 32 MiB | 3.4 Gbit/s |
 | 160 ms | 32 MiB | 1.7 Gbit/s |
 
-If a transfer uses several trees, they share this amount. The receiver confirms what it has after each MiB, and at least once a second.
+If a transfer uses several trees, they share this amount. The receiver confirms what it has after each quarter of its share, which is 1 MiB with one tree, and at least once a second.
 
 **What it brought.** On the laptop VM, over one link, with a delay that Linux added. Both values of two runs, in Gbit/s:
 
@@ -169,7 +169,7 @@ Our calculation for 80 ms said 0.42 at most, and we measured 0.37. With 32 MiB, 
 
 *December 2026, an earlier version.*
 
-**What it costs.** Up to 32 MiB at the sender and again at the receiver, for each link. The opening is measured only once. If hundreds of links open at the same moment, it takes longer than the way does, and a short link then gets a limit that is too large. We haven't measured this case. On TCP links, the operating system decides, and it follows the round trip by itself.
+**What it costs.** Up to 32 MiB at the sender and again at the receiver, for each transfer on each link. The opening is measured only once. If hundreds of links open at the same moment, it takes longer than the way does, and a short link then gets a limit that is too large. We haven't measured this case. On TCP links, the operating system decides, and it follows the round trip by itself.
 
 *In the code:* `scale` in `transfer/link.rs`, `Opening::flight` and its use in `transfer/tree.rs`.
 

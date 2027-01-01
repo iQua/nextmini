@@ -1,82 +1,77 @@
 ---
-title: "Controller configuration"
-description: "Reference for controller settings, topology, routing, flows, and database fields."
+title: "Settings of the controller"
+description: "Every setting in the controller's config.toml: its default, its limits, and the lesson that uses it."
 ---
 
-The controller requires a readable `./config.toml` in its working directory. Examples often mount or copy `controller-config.toml` to that path.
+The controller reads `config.toml` in the folder where it starts. Many examples keep the file under another name, such as `controller-config.toml`, and mount it there. The file must exist, but every setting has a default.
 
-Invalid TOML, unknown keys, incorrect types and invalid presets stop startup before the controller connects to PostgreSQL. Check the file, line and field named in the diagnostic.
+A mistake stops the controller before it opens the database: invalid TOML, an unknown name, a wrong type or a value out of range. The message names the file, the line and the setting. **Settings without a section must stand at the top of the file, before the first `[section]`.**
+
+Nodes learn these settings when they connect. After a change, [restart the nodes too](#restarts-and-new-experiments).
 
 ## Server settings
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `port` | `u16` | `3000` | Port for the controller WebSocket server. |
-| `require_invite` | `bool` | `false` | Require TLS 1.3 and a valid invite on this port for every registration and reconnect. |
-| `max_server_port` | `u16` | `8081` | Port for max mode or [split TCP](#node-specifications). SOCKS5 uses the same port number over TCP. Set it to `0` to disable these listeners. |
-| `transfer_port` | `u16` | `0` | UDP port for [lossless transfers beside WireGuard links](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard). `0` turns them off. Other links carry transfers on their own port and ignore this setting. |
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `port` | `3000` | Port to which the nodes connect, on all addresses |
+| `require_invite` | `false` | Only nodes with the right [invite](/docs/run/invites) may join, over TLS 1.3. See [below](#node-invites). |
+| `max_server_port` | `8081` | Port of the nodes for [max mode](/docs/links/max-mode) and [split TCP](/docs/links/split-tcp). `0` turns both off. |
+| `transfer_port` | `0` (off) | UDP port of the nodes for [lossless transfers beside WireGuard links](/docs/links/wireguard#transfers-travel-beside-the-links). Ignored with other links, where transfers use the port of the links. |
 
-With TCP links, every node opens this port to any client if a node uses max mode or a configured route reaches outside the topology. Routes stored only in the database do not count.
+A node opens `max_server_port` only if somebody needs it:
 
-With QUIC or WireGuard links, the controller keeps `max_server_port` only if at least one node sets `split_tcp = "proxy"`. Every node then listens on UDP `0.0.0.0:<max_server_port>` for flow streams. Only nodes set to `proxy` also listen on TCP `127.0.0.1:<max_server_port>` for SOCKS5.
+| Links | The port is open | On |
+| --- | --- | --- |
+| TCP | if a node uses max mode, or a route in this file leads outside the topology. Routes that are only in the database don't count. | TCP, all addresses, on every node |
+| QUIC or WireGuard | if a node has `split_tcp = "proxy"` | UDP, all addresses, on every node. In addition TCP on `127.0.0.1` for SOCKS5, on the nodes with the proxy. |
 
-Choose a port distinct from the link ports of the nodes and from `transfer_port`. The flow listener accepts only clients with a node certificate from the same signer. Allow UDP in both directions only between trusted neighbors. A node cannot open flows toward a neighbor behind NAT that blocks this port.
-
-The optional [tailnet listener](/docs/tailscale/setup) runs on a separate port.
-It lets Tailscale clients join and reach one another directly or through
-your own relay. Leave out `[tailnet]` to keep it off.
-
-Set `entry` to the number of one node and `entry_user` to a user to let the
-machines of this user [reach all nodes](/docs/tailscale/setup#reach-nextmini-nodes).
-With `policy` in place of `entry_user`, [rules](/docs/tailscale/setup#write-rules-for-nodes)
-decide who reaches which node and port. Without `entry`, clients reach only each other.
-With QUIC links the entry also needs [`entry_port`](/docs/tailscale/setup#use-other-links). The tailnet page
-explains the other settings in `[tailnet]`.
+With TCP links, the port asks nobody who they are. With the others, it accepts only nodes of this network. The port must differ from `transfer_port` and from the [ports of the links](/docs/reference/node#network-interface-configuration), with every kind of link. A firewall between neighbors must let UDP through in both directions. A node can't start split TCP flows toward a neighbor whose NAT blocks the port.
 
 ## Node invites
 
-By default the controller uses plain WebSocket. Anyone who can reach the port can claim a free node number. Use this mode only on a trusted network.
+Without invites, the nodes talk to the controller over plain WebSocket. Anyone who can reach the port can take a free number. Do this only on a network that you trust. [Invites for nodes](/docs/run/invites) shows each step of the other way.
 
-1. Set `require_invite = true` at the top of the controller's `config.toml`, before any table.
-2. Run `controller invite` in that directory. It checks the configuration and creates `signer.pem` if needed, even with TCP links. It prints the full file path to standard error and one secret line to standard output. It needs no running controller or database.
-3. Give the same line to each node over a private channel. Put it in the node's [`invite` setting](/docs/reference/node#controller-connection). Start the controller and then the nodes. The port number stays the same.
+- `controller invite` prints the secret line on standard output and the path of the file `signer.pem` on standard error. It creates this file if it is missing, with every kind of link.
+- The first part of the line identifies the certificate of the controller, the second one proves membership. Put the line into [`invite`](/docs/reference/node#controller-connection) in the file of each node, over a private channel.
+- All nodes with an invite trust each other. The line isn't tied to a number, and it protects only the connection to the controller. For the links, see [link protection](/docs/reference/transport#quic-certificates).
+- The line comes from `signer.pem`. It never expires and survives `--reset-db`. You can't take it back from a single node.
 
-The first part of the line identifies the controller certificate. The second proves membership. All invited nodes trust each other. The invite does not reserve a number. It protects the controller connection only. See [link protection](/docs/reference/transport#quic-certificates).
-
-The controller derives the line from the signer. It never expires and survives restarts and `--reset-db`. There is no individual revocation. If the line leaks, stop the controller and nodes, replace `signer.pem` by running `controller invite` after removing the old file, distribute the new line to every node and restart everything. If you lose the signer, restore a private backup or follow the same steps. Restarting alone leaves nodes with the old line.
+**If the line leaks**, stop everything, delete `signer.pem`, run `controller invite` and give the new line to all nodes. The same helps if you have lost the file and have no private copy of it. A restart alone leaves the nodes with the old line.
 
 ## Network address configuration
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `base_addr` | `Ipv4Addr` | `10.0.0.0` | Base IPv4 address for the TUN network. |
-| `net_mask` | `Ipv4Addr` | `255.255.0.0` | Network mask. Node IDs must fit the subnet and cannot exceed 16,777,215. |
-| `user_space_base_addr` | `Ipv4Addr` | `192.168.0.0` | Base IPv4 address for user-space TCP flows. |
-| `external_base_addr` | `Ipv4Addr` | `172.16.8.3` | Base address for external network traffic. |
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `base_addr` | `10.0.0.0` | Node 1 gets this address plus 1, node 2 plus 2, and so on |
+| `net_mask` | `255.255.0.0` | Size of the network. All node numbers must fit into it, and none is larger than 16,777,215. |
+| `user_space_base_addr` | `192.168.0.0` | The same for the flows of the controller and for Python |
+| `external_base_addr` | `172.16.8.3` | The same for the real addresses in Docker. A node [computes its number](/docs/reference/node#node-identity) before it talks to the controller, with the value in its own file. So if you change it, change it in both. |
+
+[Addresses and names](/docs/network/addresses) explains the three kinds and changes them.
 
 ## Multicast configuration
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `multicast_pool_base` | `Ipv4Addr` | `239.255.0.0` | Base address for multicast group IP allocation. |
-| `multicast_pool_mask` | `Ipv4Addr` | `255.255.0.0` | Netmask for the multicast pool. Path numbers allow at most 32,767 groups. |
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `multicast_pool_base` | `239.255.0.0` | The first [group](/docs/traffic/multicast-groups) gets this address |
+| `multicast_pool_mask` | `255.255.0.0` | Size of the pool. A group needs one address, and there are at most 32,767 groups. |
 
 ## Protocol settings
 
-Set these fields at the top of the controller file, before any TOML table. The controller sends `protocol`, `wireguard_encryption` and `scheduler_type` to each node in its `StartUp` message.
+| Setting | Default | Values and meaning |
+| --- | --- | --- |
+| `protocol` | `"tcp"` | Kind of all links: `"tcp"`, `"quic"` or `"wireguard"`. See [Choose the links](/docs/links). |
+| `wireguard_encryption` | `true` | `false` makes the packets on WireGuard links [readable](/docs/links/wireguard#look-inside-for-an-experiment). **Then anyone on the way can also change and forge them.** Refused with other links. |
+| `flow_transport` | `"tcp"` | How the [flows](#flow-configuration) of the controller travel: `"tcp"` or [`"lossless_unicast"`](/docs/traffic/lossless-transfers) |
+| `scheduler_type` | `"fifo"` | [Order in the queues](/docs/network/queues#a-queue-for-each-flow): `"fifo"`, or `"wrr"` for a turn for each flow by weight |
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `protocol` | `Protocol` | `tcp` | Transport protocol: `tcp`, `wireguard`, or `quic`. |
-| `wireguard_encryption` | `bool` | `true` | Only for `protocol = "wireguard"`, refused with other links. With `false`, [WireGuard links carry readable packets](/docs/reference/transport#wireguard-links-without-encryption) for experiments. **Anyone on the way can then read, change and forge them.** |
-| `flow_transport` | `FlowTransport` | `tcp` | Transport for controller-managed flows: `tcp` or `lossless_unicast`. |
-| `scheduler_type` | `SchedulingDiscipline` | `fifo` | Scheduler discipline: `fifo` or `wrr` (weighted round-robin). |
+WireGuard links need a topology with at most 512 nodes, or `n_nodes`. [Settings of the links](/docs/reference/transport) has all further limits.
 
-With `protocol = "quic"`, and with WireGuard links if `transfer_port` or split TCP is on, the controller uses `signer.pem` beside `config.toml` to sign one certificate per registered node. With [invites](#node-invites), the same file identifies the controller for any link protocol. Keep it private (mode `0600`) and keep it across restarts. The controller checks it before connecting to PostgreSQL, including with `--reset-db`. An empty or damaged file, a mismatched key or access by other users stops startup.
+**`signer.pem`** is the private key with which the controller signs certificates. It stands beside `config.toml`. The controller needs it for QUIC links, for invites, and for transfers and split TCP beside WireGuard links.
 
-If the file is missing, the controller creates a new signer. Running nodes keep existing links and retry registration. Update any invites and restart every node.
-
-With Compose, mount the controller's working directory and put the configuration inside it. This keeps the signer across container recreation. Removing the volume with `docker compose down -v` also deletes the signer.
+- If it is missing, the controller makes a new one. Running nodes keep their links but can't register again. Renew the invites, if you use them, and restart every node.
+- It must be private (mode `0600`). If it is empty, damaged or readable by others, the controller doesn't start.
+- Keep it when you replace the container. In Compose, give the controller a volume as its working folder:
 
 ```yaml
 services:
@@ -91,104 +86,77 @@ volumes:
   state:
 ```
 
+`docker compose down -v` deletes this volume and the file with it.
+
 ## Topology configuration
 
-Choose a preset with `type` (legacy alias `topology`) and supply its matching configuration in the same `[topology]` table. A missing or mismatched preset block stops startup.
+The topology in `[topology]` says which nodes are linked. [Topologies](/docs/network/topologies) draws and runs them. Use a list of links, a ready-made shape, or both.
 
-The controller starts an experiment when all nodes in the topology have reported ready. Without a topology the expected number is unknown, so the nodes never receive the ready signal and configured flows never start. The controller logs a warning when the first node reports ready. Set `type`, `edges` or `n_nodes` to fix it.
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `edges` | `[]` | List of links, for example `[[1, 2], [2, 3]]`. Each link works in both directions. |
+| `type` | none | A ready-made shape, from the table below. `topology` is an older name for it. |
+| `n_nodes` | counted | Number of nodes that must be ready before the experiment starts. Set it if some nodes have no link. It can't be smaller than the nodes in `edges`, and with a shape it must be exact. |
 
-For a preset, the controller counts distinct nodes across generated and custom edges. A one-node full mesh counts as one node even though it has no links. If you also set `topology.n_nodes`, it must equal this count.
+| `type` | Needs | Nodes |
+| --- | --- | --- |
+| `"full_mesh"` | `full_mesh_config = { n_nodes = 4 }` | `n_nodes`, at least 1 |
+| `"ring"` | `ring_config = { n_nodes = 4 }` | `n_nodes`, at least 1 |
+| `"fat_tree"` | `fat_tree_config = { k = 4 }`, `k` even | 5 × k² ÷ 4 switches, here 20. It adds no servers. |
+| `"torus"` | `torus_config = { dim = 2, n = 4 }`, `dim` from 1 to 3 | n^dim, here 16 |
 
-### Full mesh
+A shape without its settings, or with those of another shape, stops the controller.
 
-```toml
-[topology]
-type = "full_mesh"
-full_mesh_config = { n_nodes = 4 }
-```
-
-### Ring
-
-```toml
-[topology]
-type = "ring"
-ring_config = { n_nodes = 4 }
-```
-
-### Fat tree
-
-```toml
-[topology]
-type = "fat_tree"
-fat_tree_config = { k = 4 }  # k must be even
-```
-
-Use a positive, even `k`. The preset creates links between `5k²/4` switches. For `k = 4`, the controller waits for 20 switches. It does not add servers.
-
-### Torus
-
-```toml
-[topology]
-type = "torus"
-torus_config = { dim = 2, n = 4 }  # 2D torus with 4 nodes per dimension = 16 nodes
-```
-
-Supports 1D, 2D, and 3D torus topologies. Total nodes = `n^dim`.
-
-### Custom edges
-
-```toml
-[topology]
-edges = [[1, 2], [2, 3], [3, 4], [4, 1]]
-n_nodes = 5  # Four linked nodes and one node without links
-```
-
-With custom edges alone, omit `n_nodes` to count distinct endpoints. Set a positive count to include unlinked nodes or to specify the size of a topology without edges. The count cannot be smaller than the number of distinct endpoints.
+**The experiment starts when all these nodes are ready.** Without a topology, the controller doesn't know the number. It warns in its log, and no flow ever starts.
 
 ## Routing configuration
 
-```toml
-[routing]
-protocol = "shortest_path"
-```
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `protocol` in `[routing]` | none | `"shortest_path"` gives each pair of nodes a shortest path in each direction. Without it, only the routes from `[[routes]]` exist. |
 
-The controller generates shortest paths between reachable pairs and skips disconnected pairs. If two paths have the same number of hops, the choice can differ each time the controller fills an empty database. Use explicit routes if an experiment depends on one of them. Omit `[routing]` to use only explicit `[[routes]]` entries.
+Pairs without a connection get no route. If several paths are equally short, the same topology always gives the same one, but nothing says which. Write a route yourself if it matters.
 
 ## Custom routes
 
-Routes can be defined as simple paths or DAGs:
+Each `[[routes]]` is one path. [Routes and several paths](/docs/network/routes) explains how a source chooses between them.
 
 ```toml
-# Simple path: 1 -> 2 -> 3 -> 4
 [[routes]]
-route = [1, 2, 3, 4]
+route = [1, 2, 3, 4]                       # one way
 
-# DAG with multiple paths
 [[routes]]
-route = [[1, 2], [2, 4], [1, 3], [3, 4]]
+route = [[1, 2], [2, 4], [1, 3], [3, 4]]   # links that branch and meet again
 ```
 
-A route needs exactly one node where it starts and one where it ends. The controller refuses other routes at startup. Add one route for each pair, or use a [multicast group](/docs/extend/node#processor-route-resolution) to reach several receivers.
+A route needs exactly one node where it starts and one where it ends. The controller refuses others. For several receivers, use one route for each or a [multicast group](/docs/traffic/multicast-groups).
 
 ## Link rate configuration
+
+Each `[[link_rates]]` slows down one direction of a link. [Slow links](/docs/network/link-rates) measures it.
+
+| Setting | Meaning and limits |
+| --- | --- |
+| `src_node_id`, `dst_node_id` | The link, and its direction |
+| `rate` | Bytes per second, more than 0 |
+| `bucket_size` | Bytes that may leave at once after a pause. A packet that is larger than this, plus 5 milliseconds of the rate, is dropped. |
 
 ```toml
 [[link_rates]]
 src_node_id = 1
 dst_node_id = 2
-rate = 100_000_000         # bytes per second
-bucket_size = 312_000_000  # token bucket size in bytes
+rate = 100_000_000         # 100 MB per second
+bucket_size = 312_000_000
 ```
 
-Each directed link has separate allowances for ordinary scheduled traffic and for [lossless transfer streams](/docs/extend/node#lossless-transfer-streams). Each can use the full configured rate, so together they can reach **twice the link rate**. In this example the two can carry 200,000,000 bytes per second in total if the network permits it. Each bucket can also allow a short burst of `bucket_size` bytes. A sender that finds too little in its bucket sleeps, often a few milliseconds longer than it needs to. The bucket therefore holds 5 milliseconds of the rate on top of `bucket_size`, for example 500,000 bytes at 100,000,000 bytes per second, so that a small `bucket_size` hardly lowers the rate.
+- All four are required.
+- A node that waits often sleeps a few milliseconds too long. So the bucket holds 5 milliseconds of the rate on top, here 500,000 bytes.
+- **Packets and lossless transfers have a bucket each.** Together they can use twice the rate, here 200 MB per second.
+- A rate has no effect on connections in max mode and on split TCP.
 
 ## Flow configuration
 
-Set `flow_transport` at the top of the controller file for all configured flows. The default `tcp` uses Netstack3. The separate `protocol` setting selects the link transport between nodes. The controller assigns IDs and routes. It rejects `controller_id`, `route_id` and `flow_spec.transport` in `[[flows]]`. Run separate experiments to compare `tcp` and `lossless_unicast`.
-
-With `flow_transport = "tcp"`, each receiving node accepts up to 256 simultaneous user-space TCP flows. The node logs a warning when it reaches the limit and ignores new connection requests until a slot opens. A sender can connect on a retry if a slot opens before it times out.
-
-With `flow_transport = "lossless_unicast"`, use TCP or QUIC links, or WireGuard links with `transfer_port`. Max mode requires TCP. With WireGuard links and no `transfer_port`, the controller refuses to start. The sender reports a finish only after receiver confirmation. A failed flow keeps `is_finished = false` and `finish_time` empty. The sequential flow test in `tools/insert-flow-test/sequential_flows.py` waits at most 60 seconds for each finish and stops before submitting the next flow if the first times out.
+Each `[[flows]]` is one flow that the controller starts when all nodes are ready. [Flows of the controller](/docs/traffic/flows) shows them at work.
 
 ```toml
 [[flows]]
@@ -199,68 +167,85 @@ flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_we
 
 ### FlowSpec fields
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `flow_len` | `FlowLen` | `{ Bytes = n }` or `{ Duration = seconds }` |
-| `flow_rate` | `Option<usize>` | Rate in bytes per second (required for Duration flows with lossless_unicast). A lossless flow may send up to 50 milliseconds of this rate at once, or one block where that is more. A block is at most 100 milliseconds of the rate. |
-| `flow_weight` | `Option<usize>` | Weight for weighted round-robin scheduling. Lossless transfer streams ignore weights. The controller warns once when it sees different weights. |
+| Field | Default | Meaning and limits |
+| --- | --- | --- |
+| `flow_len` | required | `{ Bytes = 10_000_000 }` or `{ Duration = 5.0 }`, in seconds |
+| `flow_rate` | none | Highest speed in bytes per second. Required for a lossless flow with a duration. |
+| `flow_weight` | 1 | Share of the flow with [`scheduler_type = "wrr"`](/docs/traffic/weighted-flows). Lossless flows ignore it, and the controller warns once if their weights differ. |
+
+`flow_transport` holds for all flows. To compare the two, run two experiments. The controller assigns numbers and routes, so `controller_id`, `route_id` and `transport` aren't allowed here. To fix the path of a flow, use the table [`flow_routes`](/docs/reference/database#flow_routes).
+
+| | `"tcp"` | `"lossless_unicast"` |
+| --- | --- | --- |
+| Links | All | TCP and QUIC. WireGuard needs `transfer_port`, or the controller doesn't start. |
+| At the same time | 256 flows for each receiving node. Further ones wait and try again, and the node warns. | With TCP links, no such limit. With QUIC and WireGuard, about 512 transfers over the same link. A further one waits for 10 seconds and then fails. |
+| Finished when | the receiver has confirmed all data | the receiver has confirmed all data |
+| After a failure | `is_finished` stays `f`, and `finish_time` is empty | The same |
+| `flow_rate` | | The flow may send 50 milliseconds of it at once, or one block if that is more. A block is at most 100 milliseconds of it. |
 
 ## Node specifications
 
-For [max mode](/docs/extend/node#max-mode), use `protocol = "tcp"` and select the source nodes that need a TCP connection per flow.
+Each `[[nodes]]` changes one node.
 
-```toml
-[[nodes]]
-node_id = 1
-operating_mode = "max"  # normal (default) | max
-```
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `node_id` | required | The node |
+| `operating_mode` | `"normal"` | `"max"` gives each flow that starts here [a TCP connection of its own](/docs/links/max-mode). Only with TCP links. |
+| `split_tcp` | `"off"` | `"proxy"` offers programs on this node a [SOCKS5 proxy](/docs/links/split-tcp) at `127.0.0.1`, on `max_server_port`. Only with QUIC or WireGuard links. |
 
-For [split TCP](/docs/extend/node#split-tcp), set `protocol` at the top of the file and enable the proxy on each node where an application will use it. Relays and destinations can keep the default.
+Relays and receivers can keep the defaults. The proxy takes the address of a node such as `10.0.0.4` and a TCP port. It refuses names and IPv6 addresses, and every program on the machine can use it without a password.
 
-```toml
-protocol = "quic"  # or "wireguard"
+## Tailscale clients
 
-[[nodes]]
-node_id = 1
-split_tcp = "proxy"  # off (default) | proxy
-```
+The section `[tailnet]` turns on a second listener, for [Tailscale clients](/docs/tailscale/setup). Without the section, it is off.
 
-Set the application's SOCKS5 proxy to `127.0.0.1:8081` if you kept the default port. Use `CONNECT` with the destination node's virtual IPv4 address and the server's TCP port. The proxy rejects hostnames and IPv6 addresses. Any local process can use it without authentication.
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `listen` | required | Address and port of this listener |
+| `server_url` | required | The address that clients use. It must be `https://`, except for localhost and private addresses. |
+| `key_file` | required | Secret key of the server. It is created if it is missing. |
+| `tls_cert`, `tls_key` | none | Certificate and key for HTTPS, both or neither |
+| `relays` | none | JSON file with your [own relays](/docs/tailscale/setup#configure-a-private-relay), at most 1 MiB |
+| `policy` | none | JSON file with [access rules](/docs/tailscale/setup#set-access-rules) |
+| `login` | `"off"` | `"operator"` lets people ask to join with [a link](/docs/tailscale/setup#join-with-a-login-link). Needs HTTPS. |
+| `node_key_days` | none | Days until [the key of a machine expires](/docs/tailscale/setup#let-machine-keys-expire), 1 to 3650 |
+| `entry` | none | The node through which machines [reach the nodes](/docs/tailscale/setup#reach-nextmini-nodes). It needs `entry_user` or `policy`, not both. |
+| `entry_user` | none | The user whose machines reach all nodes. With `policy`, [rules](/docs/tailscale/setup#write-rules-for-nodes) decide instead. |
+| `entry_port` | the port of the links | UDP port of the entry for clients. [Required with QUIC links](/docs/tailscale/setup#use-other-links), refused with WireGuard links. |
 
-The controller rejects max mode on non-TCP links and split TCP on TCP links. Upgrade the controller and all nodes together. The `StartUp` messages carry the node’s public keys, an optional invite proof and, for QUIC connections, certificates. Even a node without an invite sends the new message format.
+Without an entry, clients reach only each other.
 
 ## Database configuration
 
-The controller logs flow reports at `INFO` and failures to store a report at `ERROR`. It doesn't log successful metrics inserts.
+| Setting in `[db]` | Default | Meaning |
+| --- | --- | --- |
+| `host` | `"172.16.8.2"` | Machine of PostgreSQL. In the Docker examples, it is `"postgres"`. |
+| `port` | `5432` | A number, or a number in quotes |
+| `user` | `"pgusr"` | |
+| `password` | `"pgpwrd"` | |
+| `database` | `"nextmini"` | |
 
-You can override individual `[db]` fields. Omitted fields use the defaults shown below. The port accepts an unsigned 16-bit integer or a quoted decimal string.
+Set only what differs. The [tables](/docs/reference/database) have a page of their own. The controller opens 50 connections at its start and up to 100 later.
 
-```toml
-[db]
-user = "pgusr"
-password = "pgpwrd"
-host = "172.16.8.2"
-database = "nextmini"
-port = "5432"
-```
+The log shows each report about a flow at `INFO`, and a report that can't be stored at `ERROR`. It doesn't mention stored metrics.
 
 ### Restarts and new experiments
 
-Update the controller and all nodes together.
+**The controller keeps an experiment.** It takes the routes and flows from the file only if the tables `routes` and `flows` are both empty. Otherwise it continues with the stored ones, warns about this once, and uses only the links and the number of nodes from the file. [Why the old results are still there](/docs/run/results#why-the-old-results-are-still-there) shows it.
 
-The controller keeps the experiment by default. It loads configured routes, generated routes and flows only when **both** `routes` and `flows` are empty.
+| You want to | Do this |
+| --- | --- |
+| continue after a crash or a pause | Start the controller again with the same file and database. |
+| change the topology or another setting | Restart the controller and all nodes. |
+| start a new experiment | Stop all nodes. Use an empty database or run `controller --reset-db` once. Start the nodes again. |
+| install another version | Update the controller and all nodes together. |
 
-If either table contains a row, the controller keeps the stored routes, flow IDs, completion state and metrics. It warns once if it skips configured routes or flows. The links and expected node count still come from the current configuration.
+When a node comes back, it gets its neighbors, rates, routes, groups and unfinished flows again. A node that kept running doesn't start a flow twice. A node that was restarted begins its unfinished flows from the start. If the answer of the controller differs from the first one, a running node logs the difference, keeps its settings and tries again. But it can't notice every change, for example one in the list of links. So restart the nodes yourself.
 
-To resume the same experiment, restart the controller with the same settings and database. Nodes reconnect automatically. Each receives the connected peers it needs, link rates, routes, multicast state, unfinished flows involving it and the current readiness state. A running node skips flows it has already accepted. A restarted node starts its unfinished flows from the beginning.
+**Why stop the nodes before a reset?** The numbers of flows begin at 1 again. A node that kept running would take a new flow for an old one and skip it. It could also send results of the old experiment.
 
-Restart the nodes after changing the topology or other controller settings. Some changes, such as the edge list, are absent from the startup reply. A node that detects a different reply logs the difference and keeps retrying with its original settings.
+`--reset-db` deletes all tables of the controller, also the Tailscale machines and keys, even if `[tailnet]` is off. The file with the server key stays. Use it only on a database that you can lose, and never in a service that restarts by itself. The variable [`CONTROLLER_RESET_DB`](/docs/reference/environment) does the same.
 
-Stop all nodes before using a new database or `--reset-db`, then start them again. Flow IDs can repeat across experiments. A running node could skip a new flow with an old ID or send queued metrics from the previous experiment. Even within one experiment, a network cut can lose about 30 seconds of metrics. A full node queue can drop additional messages.
+When the nodes lose the controller, they can lose about 30 seconds of metrics, and more if their [queue for reports](/docs/reference/node#controller-connection) is full.
 
-To change the initial routes or replay flows, use a new database or run `controller --reset-db` once. This drops and recreates the controller tables and loads the new experiment. Use it only on a disposable database. Do not enable reset in an automatically restarting service. See [environment variables](/docs/reference/environment) for the equivalent startup setting.
-
-A reset also deletes all tailnet registrations and join keys, even when the
-tailnet listener is disabled. The server key file stays on disk.
-
-On startup, the controller upgrades existing `INTEGER` columns for `metrics.bytes` and `flows.flow_rate` to `BIGINT`. Allow time and disk space for PostgreSQL to rewrite large tables.
+At its start, the controller changes the columns `metrics.bytes` and `flows.flow_rate` of an old database from `INTEGER` to `BIGINT`. With large tables, this takes time and disk space.

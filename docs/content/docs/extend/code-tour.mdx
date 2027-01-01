@@ -1,0 +1,150 @@
+---
+title: "Find your way in the code"
+description: "Follow one packet and one setting through the source, and learn the few names that lead you everywhere else."
+---
+
+You run `ping 10.0.0.4` on node 1, and node 2 passes the packet on. Which lines of code did it meet? If you can answer this, you know where almost every change begins.
+
+You need the source from the [installation](/docs/install). All commands start in its folder. They use [ripgrep](https://github.com/BurntSushi/ripgrep), a fast search for code.
+
+## Five crates
+
+Rust calls a package a **crate**. Nextmini has five:
+
+| Crate | What it is | What you would change there |
+| --- | --- | --- |
+| `dataplane/` | The node. Its package has the name `nextmini`. | How packets wait, which way they take, how links work |
+| `controller/` | The controller | Settings, routes, what the database holds |
+| `messages/` | What the two say to each other | A new message, or a field in one |
+| `python-api/` | The module `nextmini_py` | What a Python program can call |
+| `tcp/` | The TCP inside a node, taken from Fuchsia | Almost never |
+
+Most ideas are about the node, so the tour stays there.
+
+## Follow a packet
+
+The [five nodes](/docs/own-experiment) have TCP links. A packet of your `ping` goes from node 1 over node 2 to node 4. On its way it meets six files, all in `dataplane/src/node/`:
+
+<Figure
+  name="extend-packet"
+  width={812}
+  height={540}
+  alt="A packet on its way through the files. On node 1: local/reader_tso.rs reads it, processor.rs picks a processor, route.rs chooses the path, scheduler/queue.rs lets it wait, and network/tcp.rs writes it. On node 2: network/tcp.rs reads it, processor.rs and route.rs follow the path, then the queue and the link again. On node 4: network/tcp.rs, processor.rs and local/writer_tso.rs."
+>
+  Each box is a file. Node 2 uses the same ones as node 1, but never touches its own TUN interface.
+</Figure>
+
+1. **Read.** `local/reader_tso.rs` reads the packet from the TUN interface. On macOS, it is `local/reader.rs`.
+2. **Pick a processor.** `ProcessorHandle::process_run` in `processor.rs` decides which processor gets it. All packets of a flow go to the same one.
+3. **Choose the path.** The processor asks its routing table in `route.rs`. At the source, `choose_path` picks a path and writes a [header](/docs/reference/wire-formats#the-header). At a relay, `follow` looks up the path that the header names.
+4. **Wait.** `SchedulerHandle::send_run` in `scheduler/sched.rs` passes the packet to the task of the link. Its loop is in `scheduler/link.rs`, and the queue itself in `scheduler/queue.rs`.
+5. **Cross the link.** `network/tcp.rs` writes the packet and reads it at the other end. Beside it are `quic.rs` and the folder `wireguard/`. What all links share is in `framing.rs`.
+6. **Deliver.** At node 4, the processor sees that the path ends here. `local/writer_tso.rs` writes the packet to the TUN interface, on macOS `local/writer.rs`.
+
+Look at these places now. This finds most of them:
+
+```bash
+rg --sort path -n 'fn (process_run|choose_path|follow|send_run|write_run)\b' dataplane/src/node
+```
+
+```text
+dataplane/src/node/local/interface.rs:143:    pub fn write_run(&mut self, run: Run) {
+dataplane/src/node/local/socket.rs:119:    fn follow<A: Actor>(mut self, mut actor: A, device: A::Device) {
+dataplane/src/node/processor.rs:366:    pub async fn process_run(&mut self, run: Run) {
+dataplane/src/node/processor.rs:557:    fn process_run(&mut self, run: Run) {
+dataplane/src/node/processor.rs:1085:    async fn process_run(&mut self, mut run: Run) {
+dataplane/src/node/route.rs:309:    pub(crate) fn choose_path(
+dataplane/src/node/route.rs:366:    pub(crate) fn follow(
+dataplane/src/node/scheduler/sched.rs:142:    pub fn send_run(&mut self, run: Run) {
+dataplane/src/node/transfer/wire.rs:63:    pub fn follow(self, table: &RoutingTable) -> io::Result<HopBuffer> {
+```
+
+The line numbers in your copy may differ. Two hits have nothing to do with our packet: `local/socket.rs` moves tasks between threads, and `transfer/wire.rs` opens lossless transfers.
+
+**What is a run?** Several packets of one flow that [travel together](/docs/performance/batches#packets-of-one-flow-travel-as-a-run). When you see `process_run` beside `process_packet`, both do the same, once for many packets and once for one.
+
+**Why three times `process_run`?** The first two belong to the sender: they choose a processor and put the run into its channel. The third one is the processor itself, which takes the run out. This pair is everywhere in the code. The part that others hold is called a **handle**, such as `ProcessorHandle` or `SchedulerHandle`. It has no state of the task, only the sending end of a channel. Behind it, one task owns the state and receives the messages.
+
+## Follow a setting
+
+Now the other direction: how does a word in a file reach the code? There are two ways, one for each file.
+
+**A setting of a node** is short. `queue_capacity` stands in the [file of the node](/docs/reference/node):
+
+```bash
+rg --sort path -n 'pub queue_capacity|fn queue_capacity|queue_capacity\(\)' dataplane/src/node
+```
+
+```text
+dataplane/src/node/config.rs:381:    pub queue_capacity: Option<usize>,
+dataplane/src/node/config.rs:549:    pub fn queue_capacity(&self) -> usize {
+dataplane/src/node/config.rs:1270:            assert_eq!(config.queue_capacity(), capacity);
+dataplane/src/node/network/tcp_max.rs:140:        mpsc::channel(self.config.queue_capacity().max(1))
+dataplane/src/node/scheduler/queue.rs:48:        let capacity = match config.queue_capacity() {
+```
+
+`LocalConfig` in `config.rs` holds all settings of a node. One field is enough for three things: the name in the file, the option `--queue-capacity`, and the default. The default here depends on the links, so a small function chooses it. Then the setting is used in two places: when a queue is made, and in max mode.
+
+**A setting of the controller** travels further, because the nodes have to hear of it. `scheduler_type` says whether the queues take turns between flows:
+
+```bash
+rg --sort path -n 'scheduler_type' controller/src messages/src dataplane/src | rg -v 'Wrr|Fifo'
+```
+
+```text
+controller/src/config.rs:193:    pub scheduler_type: SchedulingDiscipline,
+controller/src/main.rs:386:        scheduler_type: config.scheduler_type,
+controller/src/utils.rs:37:    pub scheduler_type: SchedulingDiscipline,
+controller/src/utils.rs:56:        scheduler_type,
+controller/src/utils.rs:81:        scheduler_type,
+messages/src/lib.rs:539:        scheduler_type: SchedulingDiscipline,
+dataplane/src/node/config.rs:375:    pub scheduler_type: SchedulingDiscipline,
+dataplane/src/node/config.rs:859:                        scheduler_type,
+dataplane/src/node/config.rs:925:                        self.scheduler_type = scheduler_type;
+dataplane/src/node/config.rs:1340:            "scheduler_type = 'wrr'",
+dataplane/src/node/controller/connection.rs:178:        StartUp { scheduler_type, .. } if *scheduler_type != config.scheduler_type => {
+dataplane/src/node/controller/connection.rs:179:            "scheduler_type"
+```
+
+Read the list from top to bottom, and you have the whole journey:
+
+<Figure
+  name="extend-setting"
+  width={812}
+  height={272}
+  alt="Two ways of a setting. queue_capacity goes from the node's file into LocalConfig in the node. scheduler_type goes from the controller's file into Config in the controller, then in the message StartUp to the node, and there into the same LocalConfig. Both end in scheduler/queue.rs."
+>
+  Both settings end in the same structure and in the same queue. Only the lower one crosses the network.
+</Figure>
+
+The controller reads its file into `Config`. When a node connects, `build_startup_response` puts the setting into the message `StartUp`. The node takes it out in `LocalConfig::update`. Line 1340 is a test: it checks that a node refuses `scheduler_type` in its own file. The last two lines compare the setting when a node [connects again](/docs/extend/node#when-the-controller-is-away).
+
+If you add a setting of the controller, these are the places to touch. The compiler helps: once the field is in `StartUp`, it points to most of the others.
+
+## Where is the rest?
+
+| You look for | Start in |
+| --- | --- |
+| start and end of a node | `Conductor` in `dataplane/src/node/conductor.rs` |
+| the connection to the controller | `connection.rs` and `interface.rs` in `dataplane/src/node/controller/` |
+| the first bytes of a link | `hello.rs` and `listener.rs` in `dataplane/src/node/network/` |
+| a new kind of link | `dataplane/src/node/network/interface.rs`, where the three kinds meet |
+| max mode, and everything that isn't a packet on a link | `dataplane/src/node/connector.rs` |
+| lossless transfers | `dataplane/src/node/transfer/`, explained in [Inside a lossless transfer](/docs/extend/transfers) |
+| flows of the controller | `dataplane/src/node/flow/` |
+| many nodes on one machine | `dataplane/src/node/namespace/` |
+| a node that joins | `handle_connection` in `controller/src/main.rs`, then `controller/src/nodes.rs` |
+| shortest paths | `build_routes_from_topology` in `controller/src/utils.rs` |
+| shapes of networks | `controller/src/topology/`, one file for each |
+| tables | `controller/src/db/schema.rs` |
+| Tailscale | `controller/src/tailnet/` |
+| everything that a node can hear or say | `ControllerToDataplane` and `DataplaneToController` in `messages/src/lib.rs` |
+
+A last trick: **read the tests.** They stand at the end of each file, or beside it in `tests.rs`. Their names are sentences, such as `a_stalled_link_keeps_the_reserve_for_small_flows`, and they show each part at work without the rest of the network.
+
+## What to remember
+
+- A packet goes through `local/`, `processor.rs`, `route.rs`, `scheduler/` and `network/`.
+- A handle only sends messages. The task behind it owns the state.
+- A setting of a node ends in `LocalConfig`. One of the controller reaches it in the message `StartUp`.
+- Search by name, and read the tests first.

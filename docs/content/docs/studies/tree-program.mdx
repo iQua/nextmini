@@ -137,7 +137,7 @@ On one machine, all links are about equally fast, so chance decides which tree w
 
 The program found the middle tree of the drawing, with 801 Mbit/s. We ran it twice and got the same tree both times.
 
-These measurements respect the `link_rates`, because they are ordinary flows and wait in the same queues as other traffic. The [probes of chapter 5](/docs/run/measure-a-link) don't.
+These measurements respect the `link_rates`, because lossless flows have a bucket for each limited link. The [probes of chapter 5](/docs/run/measure-a-link) don't. Ordinary packets have [another bucket](/docs/network/link-rates#two-buckets-on-one-link), so the flows don't notice what other traffic takes. Measure while nothing else runs.
 
 4. Put the file back as it was.
 

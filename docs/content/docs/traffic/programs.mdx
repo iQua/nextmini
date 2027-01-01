@@ -5,7 +5,7 @@ description: "Every program can send over Nextmini, without a change. How to bri
 
 You have a program: a web server, a database, a video player, something that you wrote. You want to see how it behaves in a network with a slow link and a long way. Do you have to rewrite it for Nextmini?
 
-No. A node gives its machine a network interface called `utun`. To a program, this looks like any other network card. If the program sends to an address that begins with `10.`, the operating system hands the packets to the node. [The way of a packet](/docs/how-it-works/packet) shows what happens then.
+No. A node gives its machine a network interface called `utun`. To a program, this looks like any other network card. If the program sends to an address that begins with `10.0.`, the operating system hands the packets to the node. [The way of a packet](/docs/how-it-works/packet) shows what happens then.
 
 So there are only two questions. How does the program get to the node, and which address does it use?
 
