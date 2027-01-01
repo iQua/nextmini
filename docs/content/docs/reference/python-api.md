@@ -54,14 +54,14 @@ In [namespace mode](/docs/run/own-program#python), `nextmini --config-path nodes
 
 ## All calls
 
-These are the methods of `Dataplane`. In all of them, `timeout_ms=None` means to wait without an end, and `0` only looks. Every call raises `RuntimeError` in a process that was forked after the node started.
+These are the methods of `Dataplane`. In all of them, `timeout_ms=None` means to wait without an end. With `0`, a call only looks. **`lossless_wait` and `lossless_wait_async` are different: when their time is over, they cancel the transfer.** So never ask them with `0` whether a transfer is done. Every call raises `RuntimeError` in a process that was forked after the node started.
 
 | Packets | Returns |
 | --- | --- |
 | `Dataplane(config_path)` | The running node |
 | `node_id` | Its number (an attribute, not a call) |
 | `get_network_info()` | A `dict` of strings: `node_id`, `private_network_addr`, `public_network_addr`, `private_network_port`, `public_network_port`, `private_network_interface`, `controller_addr` and `user_space_address` |
-| `wait_for_topology_ready(timeout_ms=None)` | `True` when all nodes are ready, `False` after the time. Call it before you send. |
+| `wait_for_topology_ready(timeout_ms=None)` | `True` when all nodes are ready, `False` after the time. Call it once, before you send. After a `True`, a second call waits for a new signal. |
 | `send_to_node(dst_node_id, frozen, src_port=None, dst_port=None)` | A number that nothing uses today |
 | `register_receiver_from_node(src_node_id, src_port=None, dst_port=None)` | A `PacketReceiver` |
 | `register_receiver_for_group(src_node_id, group_ip, src_port=None, dst_port=None)` | A `PacketReceiver` |
@@ -83,7 +83,7 @@ These are the methods of `Dataplane`. In all of them, `timeout_ms=None` means to
 | `receive_data(group_id, source_node_id)` | A session number |
 | `receive_data_async(group_id, source_node_id)` | The same, to `await` |
 | `receive_data_to_file(group_id, source_node_id, output_path)` | A session number |
-| `lossless_wait(session_id, timeout_ms=None)` | `True` if the transfer succeeded |
+| `lossless_wait(session_id, timeout_ms=None)` | `True` if the transfer succeeded. When the time is over, it cancels the transfer and returns `False`. |
 | `lossless_wait_async(session_id, timeout_ms=None)` | The same, to `await` |
 | `lossless_receivers(session_id)` | The receivers that have confirmed, in ascending order |
 | `get_data_buffer(session_id, consume=True)` | The data as a `PacketView`. An unknown number raises `KeyError`. |

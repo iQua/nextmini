@@ -52,7 +52,7 @@ Why so strict, what does it cost, and when is a new task not worth it? [Every pi
 2. It starts the processors and the statistics with these settings.
 3. It opens the TUN interface and connects it to the processors.
 4. `Conductor::start` listens for the neighbors. All ports are open on `0.0.0.0`, except for the SOCKS5 proxy of split TCP on `127.0.0.1`. If the private and the public port are equal, it listens once, otherwise twice. With `max_server_port` or `transfer_port` at 0, that listener is missing.
-5. The controller names the neighbors, and the node dials those that [joined before it](/docs/extend/controller#a-node-joins).
+5. The controller names the neighbors, and the node dials those that [joined before it](/docs/extend/controller#a-node-joins). With WireGuard, both ends do.
 
 If a listener ends, the whole node stops. `main` stops it on `Ctrl+C` or `SIGTERM`. In a Python program, the same `Conductor` runs without step 3.
 
@@ -71,7 +71,9 @@ So if you add something that the controller sends, **ask what happens when it co
 
 Every processor is one task with one queue for packets and one without a limit for control messages. In `"sequential"` mode, a hash of addresses and ports picks the processor, so a flow always meets the same one and stays in order. In `"concurrent"` mode, all processors take packets from one common queue.
 
-Before it takes the next packet, a processor reads all waiting control messages. It keeps the routing table, the handles of the links and the flows that end at this node, each as its own copy. Other tasks talk to them through `ProcessorHandle`.
+Before it delivers a packet to a Python program or to a flow inside the node, a processor reads all waiting control messages. At other times, the packets that already wait can pass before a new message counts.
+
+A processor keeps the routing table, the handles of the links and the flows that end at this node, each as its own copy. Other tasks talk to them through `ProcessorHandle`.
 
 Two kinds of traffic never see a processor: packets that start here in [max mode](#max-mode) go to the connector, and [lossless transfers](/docs/extend/transfers) have their own streams.
 

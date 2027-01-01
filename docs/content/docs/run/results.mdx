@@ -158,7 +158,7 @@ docker compose logs controller | grep "already holds"
 ```
 
 ```text
-The database already holds an experiment. Configured routes and flows were not applied. Use --reset-db to start a new one.
+The database already holds an experiment. Configured routes and flows were not applied. Use --reset-db or a new database to apply them.
 ```
 
 The controller has found your experiment and continues it. The nodes connect again by themselves, the finished flow stays finished, and all results are kept. That is what you want after a crash or a short break.

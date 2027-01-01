@@ -92,7 +92,7 @@ docker compose exec postgres psql -U pgusr -d nextmini -c \
 
 Node 1 made the packets, so it can name each connection with its ports. Node 2 has one line for everything from node 1 to node 4, and the ports are zero. It knows the two ends, the path, and the size and time of each packet. It also sees a random label for each flow, so that flows can stand in different queues. It can't tell what they are.
 
-This has a price. **A relay that can't see flows can't count them one by one.** In your results, use the numbers of the source.
+This has a price. **A relay doesn't know the ports, so it can't report the flows one by one.** In your results, use the numbers of the source.
 
 ## Lose one packet in a hundred
 

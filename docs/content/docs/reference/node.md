@@ -18,7 +18,7 @@ nextmini --node-id 4 192.168.1.10:3000
 
 | Setting | Default | Meaning and limits |
 | --- | --- | --- |
-| `controller_addr` | required | Host, `host:port` or a `ws://` address. `nextmini ADDRESS` wins over `--controller-addr`, and both win over the file. |
+| `controller_addr` | required | `host:port` or a `ws://` address. Always write the port. Without it, the node tries port 80, not 3000. `nextmini ADDRESS` wins over `--controller-addr`, and both win over the file. |
 | `invite` | none | The secret line from [`controller invite`](/docs/run/invites). File only, because others can see the options of a program. |
 | `controller_connect_timeout_ms` | `5000` | Longest time for one attempt to connect, in milliseconds. File only. |
 
@@ -57,7 +57,7 @@ Remove `restart_on_disconnect` from old files. It is no longer needed.
 
 | Setting | Default | Meaning and limits |
 | --- | --- | --- |
-| `private_network_name` | `""` | Nodes with the same name here reach each other over their private addresses. All others use the public ones. |
+| `private_network_name` | `""` | Nodes with the same name here reach each other over their private addresses. All others use the public ones. Without a name, a node uses the public addresses. |
 | `private_network_interface` | `"eth0"` | Interface in the private network |
 | `private_network_addr` | that of the interface | Its IPv4 address |
 | `private_network_port` | `"8080"` | Port for the links there, in quotes |

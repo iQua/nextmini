@@ -56,7 +56,7 @@ Transfers need TCP or QUIC links, or WireGuard links with [`transfer_port`](/doc
 | Whole transfer | 1 TiB and 4,294,967,295 blocks |
 | Symbol with FEC | 65,535 bytes |
 | Block with FEC | At least as many bytes as `fec_default_symbols_per_block` |
-| Streams at once between two nodes | 512 |
+| Streams at once from a node to a neighbor, with QUIC and beside WireGuard | 512 |
 | Transfers that wait for their receiver | 1,024 |
 
 - **Plain transfers on one tree use blocks of at least 256 KiB**, whatever you set. With a rate, a block is at most 100 milliseconds of it and not larger than the bucket. A hop with a [link rate](/docs/reference/controller#link-rate-configuration) can divide the sending of a block.
@@ -72,11 +72,12 @@ A node doesn't start with `fec_enabled` or `peer_report_timeout_ms`.
 | --- | --- |
 | `fec_enabled = true` | Write `session_mode = "fec"` in its place. If the file has `session_mode = "cloudcast"`, keep that. |
 | `fec_enabled = false` | Remove it. If the file has `session_mode = "fec"`, write `"plain"`, because that is what it really did. |
+| `session_mode = "fec"` without `fec_enabled` | It sent plain blocks before, and now it sends coded symbols. Write `"plain"` if you want what you had. |
 | `peer_report_timeout_ms` | Remove it. It had no effect. |
 
 ## Session protocol
 
-[Chapter 2](/docs/how-it-works/lossless) tells this as a story. In short:
+[Chapter 1](/docs/how-it-works/lossless) tells this as a story. In short:
 
 1. Each receiver registers a file or a buffer and answers `Ready` on its streams. The source names the receivers that take part. A receiver that comes too late waits for the next transfer with the same group and source.
 2. If all are ready, the data starts at once. After `ready_grace_ms`, it starts without the missing ones, or the transfer fails if nobody is ready. Plain blocks travel in order on one tree.
