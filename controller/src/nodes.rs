@@ -258,6 +258,7 @@ impl Registry {
         };
         let entry = self.active.get(&link.entry).filter(|peer| peer.ready);
         let current = entry.and_then(|peer| entry_node(&peer.node, link.port));
+        let current = current.filter(|node| node.endpoint.is_some() || !link.relay.is_empty());
         link.node.send_if_modified(|last| {
             let away = |last: &EntryNode| EntryNode {
                 online: false,
@@ -389,9 +390,17 @@ impl Registry {
             connected = self.active.len(),
             "Registered node"
         );
-        if self.clients.as_ref().is_some_and(|link| link.entry == id) {
+        if let Some(link) = self.clients.as_ref().filter(|link| link.entry == id) {
+            let peer = &self.active[&id];
+            let servers = link.relay.clone();
+            let direct = entry_node(&peer.node, None).is_some_and(|node| node.endpoint.is_some());
+            let reachable = direct || !servers.is_empty();
+            if !servers.is_empty() {
+                // If the queue is closed, so is it for the list of clients.
+                peer.send(encode(&ControllerToDataplane::SetRelay { servers })?);
+            }
             self.send_clients()?;
-            if entry_node(&self.active[&id].node, None).is_none() {
+            if !reachable {
                 warn!(
                     node_id = id,
                     "Tailscale clients cannot dial the entry node. Set its public_network_addr to an IP address"
@@ -498,11 +507,11 @@ impl Registry {
     }
 }
 
-/// The entry as clients dial it. They need a numeric address.
+/// The entry as clients dial it. They need a numeric address, or the relay.
 fn entry_node(node: &Node, port: Option<u16>) -> Option<EntryNode> {
     let public = node.public_network_addr.parse::<SocketAddr>();
-    let mut endpoint = public.or_else(|_| node.private_network_addr.parse()).ok()?;
-    endpoint.set_port(port.unwrap_or(endpoint.port()));
+    let endpoint = public.or_else(|_| node.private_network_addr.parse()).ok();
+    let endpoint = endpoint.map(|address| (address.ip(), port.unwrap_or(address.port())).into());
     Some(EntryNode {
         key: node.node_key?,
         endpoint,
@@ -556,7 +565,7 @@ async fn save_address(pool: &PgPool, mut join: Join) -> (Join, Result<()>) {
 
 #[cfg(test)]
 mod tests {
-    use nextmini_messages::TailnetClient;
+    use nextmini_messages::{RelayServer, TailnetClient};
 
     use super::*;
     use crate::tailnet::entry::{Network, channels};
@@ -687,14 +696,17 @@ mod tests {
         };
         config.topology.edges = vec![(1, 2)];
         config.topology.n_nodes = Some(2);
-        let (clients, tailnet) = channels(Network {
-            entry: 1,
-            user: None,
-            base_addr: config.base_addr,
-            net_mask: config.net_mask,
-            port: None,
-            others: vec![2],
-        });
+        let (clients, tailnet) = channels(
+            Network {
+                entry: 1,
+                user: None,
+                base_addr: config.base_addr,
+                net_mask: config.net_mask,
+                port: None,
+                others: vec![2],
+            },
+            vec![],
+        );
         let mut nodes = Registry::new(&config);
         nodes.clients = Some(clients);
         let client = |number| TailnetClient {
@@ -733,8 +745,8 @@ mod tests {
         let seen = tailnet.node.borrow().clone().unwrap();
         assert_eq!(seen.key, keyed(1, 1).node_key.unwrap());
         assert_eq!(
-            (seen.endpoint.to_string(), seen.online),
-            ("192.0.2.1:2".into(), true)
+            (seen.endpoint, seen.online),
+            ("192.0.2.1:2".parse().ok(), true)
         );
         tailnet.clients.send_replace(list(6));
         nodes.send_clients().unwrap();
@@ -756,11 +768,38 @@ mod tests {
         nodes.ready(&session.key).unwrap();
         nodes.publish_entry();
         let endpoint = tailnet.node.borrow().clone().unwrap().endpoint;
-        assert_eq!(endpoint.to_string(), "192.0.2.1:1");
+        assert_eq!(endpoint, "192.0.2.1:1".parse().ok());
         nodes.clients.as_mut().unwrap().port = Some(9);
         nodes.publish_entry();
         let endpoint = tailnet.node.borrow().clone().unwrap().endpoint;
-        assert_eq!(endpoint.to_string(), "192.0.2.1:9");
+        assert_eq!(endpoint, "192.0.2.1:9".parse().ok());
+        nodes.leave(&session.key);
+
+        // Nobody can dial this one. With a relay, it is of use all the same.
+        let relay = vec![RelayServer {
+            name: "relay.example".into(),
+            address: "192.0.2.9".into(),
+            port: 443,
+            pin: Some([7; 32]),
+        }];
+        for (relay, key) in [(vec![], 4), (relay, 5)] {
+            nodes.clients.as_mut().unwrap().relay = relay.clone();
+            let mut hidden = keyed(1, key);
+            hidden.public_network_addr = ":1".into();
+            hidden.private_network_addr = ":1".into();
+            let mut entry = nodes.register(hidden).unwrap();
+            nodes.ready(&entry.key).unwrap();
+            nodes.publish_entry();
+            let seen = tailnet.node.borrow().clone().unwrap();
+            assert_eq!(seen.online, !relay.is_empty());
+            if !relay.is_empty() {
+                assert!(seen.endpoint.is_none());
+                let message = ControllerToDataplane::SetRelay { servers: relay };
+                assert_eq!(queued(&mut entry), message);
+            }
+            assert_eq!(queued(&mut entry), sent(6));
+            nodes.leave(&entry.key);
+        }
     }
 
     #[test]

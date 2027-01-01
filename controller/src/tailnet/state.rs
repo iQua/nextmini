@@ -464,10 +464,8 @@ async fn run(
         };
         let job = match command {
             Command::Verify(key, machine, reply) => {
-                let _ = reply.send(
-                    maps.find(key)
-                        .is_some_and(|node| machine.is_none_or(|owner| node.machine_key == owner)),
-                );
+                let owns = |owner| maps.find(key).is_some_and(|node| node.machine_key == owner);
+                let _ = reply.send(machine.map_or_else(|| maps.knows(key), owns));
                 continue;
             }
             Command::Changes(key, since, reply) => {
@@ -723,14 +721,17 @@ mod tests {
     ) -> anyhow::Result<()> {
         store::create_tables(&pool).await?;
         // Room for the numbers 9 to 14.
-        let (registry, entry) = channels(Network {
-            entry: 1,
-            user: Some("alice".into()),
-            base_addr: [100, 96, 0, 0].into(),
-            net_mask: [255, 255, 255, 240].into(),
-            port: None,
-            others: vec![],
-        });
+        let (registry, entry) = channels(
+            Network {
+                entry: 1,
+                user: Some("alice".into()),
+                base_addr: [100, 96, 0, 0].into(),
+                net_mask: [255, 255, 255, 240].into(),
+                port: None,
+                others: vec![],
+            },
+            vec![],
+        );
         assert!(!store::has_user(&pool, "alice").await?);
         let mut options = KeyOptions::new("alice");
         options.reusable = true;

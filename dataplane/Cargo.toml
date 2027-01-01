@@ -17,6 +17,7 @@ byteorder = "1.5.1"
 bytes.workspace = true
 clap.workspace = true
 clap-serde-derive = "1.0.0"
+crypto_box = { version = "0.9.1", default-features = false, features = ["alloc", "salsa20"] }
 flume = "0.12.0"
 futures-util.workspace = true
 gotatun-noise.workspace = true
@@ -48,6 +49,7 @@ tracing-subscriber.workspace = true
 tun-rs = { version = "2.8.21", features = ["async"] }
 url = "2.5.9"
 webpki.workspace = true
+webpki-roots = "1.0.12"
 x25519-dalek = { workspace = true, features = ["getrandom"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

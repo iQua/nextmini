@@ -339,6 +339,17 @@ mod tests {
         let map = config.relays()?;
         assert!(map.omit_default_regions);
         assert_eq!(map.regions[&999].nodes.len(), 2);
+        let server = |name: &str, pin| nextmini_messages::RelayServer {
+            name: name.into(),
+            address: name.into(),
+            port: 443,
+            pin,
+        };
+        let servers = vec![
+            server("relay.example", None),
+            server("192.0.2.1", Some([0xab; 32])),
+        ];
+        assert_eq!(map.home(), Some((999, servers)));
         let region = &valid["Regions"]["999"];
         let duplicate = format!(r#"{{"Regions":{{"999":{region},"999":{region}}}}}"#);
         let oversized = valid.to_string().replace("999", "65536");

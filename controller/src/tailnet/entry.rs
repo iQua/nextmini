@@ -3,7 +3,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use nextmini_messages::{Access, TailnetClient, first_client};
+use nextmini_messages::{Access, RelayServer, TailnetClient, first_client};
 use tokio::sync::watch;
 
 use super::keys::NodeKey;
@@ -62,7 +62,8 @@ impl Network {
 #[derive(Clone, PartialEq)]
 pub struct EntryNode {
     pub key: NodeKey,
-    pub endpoint: SocketAddr,
+    /// None if nobody can dial it. Clients then need the relay.
+    pub endpoint: Option<SocketAddr>,
     pub online: bool,
 }
 
@@ -77,6 +78,7 @@ pub struct ClientList {
 pub struct Clients {
     pub entry: usize,
     pub port: Option<u16>,
+    pub relay: Vec<RelayServer>,
     pub node: watch::Sender<Option<EntryNode>>,
     pub list: watch::Receiver<ClientList>,
 }
@@ -88,13 +90,14 @@ pub struct Entry {
     pub clients: watch::Sender<ClientList>,
 }
 
-pub fn channels(network: Network) -> (Clients, Entry) {
+pub fn channels(network: Network, relay: Vec<RelayServer>) -> (Clients, Entry) {
     let (node, node_updates) = watch::channel(None);
     let (clients, list) = watch::channel(ClientList::default());
     (
         Clients {
             entry: network.entry,
             port: network.port,
+            relay,
             node,
             list,
         },

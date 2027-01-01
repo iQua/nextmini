@@ -285,6 +285,11 @@ impl ControllerToDataplaneReceiver {
                 None => error!("Ignored Tailscale clients, because this node is not the entry"),
             },
 
+            ControllerToDataplane::SetRelay { servers } => match &self.tunnel {
+                Some(tunnel) => tunnel.update(Update::Relay(servers)).await,
+                None => error!("Ignored a Tailscale relay, because this node is not the entry"),
+            },
+
             ControllerToDataplane::SetLinkRate { node_id, spec } => {
                 info!(
                     "The link rate from node {} to node {} is now set to {} bytes/second, with a bucket size of {} bytes.",
@@ -852,6 +857,7 @@ fn controller_msg_name(msg: &ControllerToDataplane) -> &'static str {
         ControllerToDataplane::AddNode { .. } => "AddNode",
         ControllerToDataplane::AddNodeAddress { .. } => "AddNodeAddress",
         ControllerToDataplane::SetClients { .. } => "SetClients",
+        ControllerToDataplane::SetRelay { .. } => "SetRelay",
         ControllerToDataplane::SetLinkRate { .. } => "SetLinkRate",
         ControllerToDataplane::InstallRoutes { .. } => "InstallRoutes",
         ControllerToDataplane::AddFlows { .. } => "AddFlows",

@@ -19,6 +19,7 @@ use hyper::service::service_fn;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use nextmini_messages::RelayServer;
 use sqlx::PgPool;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -168,6 +169,14 @@ impl Server {
             key_days,
             login_url: config.login_url(),
         })
+    }
+
+    /// The relay of the entry node.
+    pub fn relay(&self) -> Vec<RelayServer> {
+        self.relays
+            .home()
+            .map(|(_, servers)| servers)
+            .unwrap_or_default()
     }
 
     pub async fn start(mut self, pool: PgPool, entry: Option<Entry>) -> Result<()> {
