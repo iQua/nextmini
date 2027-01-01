@@ -105,7 +105,7 @@ pub(crate) fn dial_with(
                 let limits = limits(window, count, 0)?;
                 let client = quic::client(Some(home.clone()), limits, identity.as_deref())?;
                 let start = Instant::now();
-                let mut conn = quic::dial(&client, addr, peer).await?;
+                let mut conn = quic::dial(client, addr, peer).await?;
                 let round_trip = start.elapsed();
                 debug!(peer, %address, ?round_trip, "Connected to a flow peer");
                 conn.keep_alive(true)?;
@@ -724,8 +724,10 @@ mod tests {
         let mut server = quic::test_server(&test_identity(&signer, 7), None, limits(4096, 0, 2)?);
         let addr = server.local_addr()?.to_string();
         let id = Some(Arc::new(test_identity(&signer, 1)));
+        let before = quic::open_files();
         let mut wrong = dial(addr.clone(), 8, id.clone());
         assert!(timeout(WAIT, wrong.changed()).await?.is_err());
+        quic::closes_files_down_to(before).await;
         let mut right = dial(addr, 7, id);
         timeout(WAIT, right.changed()).await??;
         assert_eq!(

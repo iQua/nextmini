@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 #[cfg(feature = "python-extension")]
 use tokio::sync::watch;
-use tokio::time::{Duration, Instant};
+use tokio::time::{Duration, Instant, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, warn};
 
@@ -19,7 +19,7 @@ use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::UserSpaceFlows;
 use crate::node::header::{CONTROL, Header, PROBE};
 use crate::node::home::Home;
-use crate::node::network::interface::NetworkInterfaceHandle;
+use crate::node::network::neighbor::Neighbor;
 use crate::node::network::quic;
 use crate::node::network::tcp_max::TcpMaxClient;
 use crate::node::network::wireguard::owner::{self, Tunnel, Update};
@@ -32,6 +32,7 @@ use crate::node::python::interface::{PythonEvent, PythonInterfaceHandle};
 mod connection;
 
 const LOSSLESS_GROUP_ROUTE_QUIET_PERIOD: Duration = Duration::from_millis(500);
+const FIRST_LINK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct ControllerInterfaceHandle {
@@ -164,7 +165,8 @@ struct ControllerToDataplaneReceiver {
     /// The task with the WireGuard links, and on the entry with the Tailscale clients. Other
     /// links are dialed from here.
     tunnel: Option<Tunnel>,
-    connected: HashSet<usize>,
+    /// One task for each neighbor that this node has to dial.
+    links: HashMap<usize, AbortOnDropHandle<()>>,
     routes_installed: bool,
     group_directory_installed: bool,
     local_topology_ready_sent: bool,
@@ -211,7 +213,7 @@ impl ControllerToDataplaneReceiver {
             replayed_groups: HashSet::new(),
             neighbor_addrs: HashMap::new(),
             tunnel: None,
-            connected: HashSet::new(),
+            links: HashMap::new(),
             routes_installed: false,
             group_directory_installed: false,
             local_topology_ready_sent: false,
@@ -243,11 +245,6 @@ impl ControllerToDataplaneReceiver {
         self.routes_installed = false;
         self.group_directory_installed = false;
         self.local_topology_ready_sent = false;
-        // Once ready, the peer may have dialed us. An address learned *during* this
-        // registration does not prove a link exists, even if it precedes AddNode.
-        if self.topology_ready {
-            self.connected.extend(self.neighbor_addrs.keys());
-        }
         self.replayed_groups = self.group_routes.keys().copied().collect();
     }
 
@@ -266,9 +263,12 @@ impl ControllerToDataplaneReceiver {
                     }
                     return;
                 }
+                let known = self.neighbor_addrs.get(&remote_node_id);
+                let moved = known.is_some_and(|known| known != &remote_addr);
                 self.set_node_address(remote_node_id, remote_addr.clone())
                     .await;
-                self.ensure_connection(remote_node_id, remote_addr).await;
+                self.ensure_connection(remote_node_id, remote_addr, moved)
+                    .await;
             }
 
             ControllerToDataplane::AddNodeAddress {
@@ -611,7 +611,7 @@ impl ControllerToDataplaneReceiver {
     async fn set_node_address(&mut self, remote_node_id: usize, remote_addr: String) {
         if let Some(previous) = self.neighbor_addrs.get(&remote_node_id) {
             if previous != &remote_addr {
-                self.connected.remove(&remote_node_id);
+                self.links.remove(&remote_node_id);
             } else if !self.config.uses_quic() {
                 return;
             }
@@ -642,29 +642,22 @@ impl ControllerToDataplaneReceiver {
         }
     }
 
-    async fn ensure_connection(&mut self, remote_node_id: usize, remote_addr: String) {
-        if !self.connected.insert(remote_node_id) {
+    async fn ensure_connection(&mut self, id: usize, address: String, moved: bool) {
+        if self.links.contains_key(&id) {
             return;
         }
-
-        let link = NetworkInterfaceHandle::connect(
-            self.config.clone(),
-            remote_node_id,
-            remote_addr.clone(),
-            self.processors.clone(),
-            self.reporter.clone(),
-        )
-        .await;
-
-        match link {
-            Ok(scheduler) => {
-                let _ = self.processors.add_node(remote_node_id, scheduler);
-            }
-            Err(error) => {
-                self.connected.remove(&remote_node_id);
-                error!(remote_node_id, %remote_addr, %error, "QUIC link failed to start");
-            }
-        }
+        let neighbor = Neighbor {
+            config: self.config.clone(),
+            id,
+            address,
+            processors: self.processors.clone(),
+            reporter: self.reporter.clone(),
+        };
+        let (task, connected) = neighbor.keep(moved);
+        self.links.insert(id, task);
+        // Flows start once every node is ready, so wait for the link. But a neighbor that has
+        // gone again must not hold up everything else that the controller sends.
+        let _ = timeout(FIRST_LINK_TIMEOUT, connected).await;
     }
 
     /// Include the form byte in the probe size so the requested byte count stays unchanged.
@@ -902,9 +895,10 @@ mod tests {
 
     use nextmini_messages::GroupDirectoryEntry;
     use tokio::net::TcpListener;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::sleep;
 
     use super::*;
+    use crate::node::network::interface::NetworkInterfaceHandle;
     use crate::node::packet::Packet;
     use crate::node::scheduler::sched::SchedulerHandle;
 

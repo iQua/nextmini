@@ -182,7 +182,8 @@ impl IncomingLinks {
         .await;
         let scheduler = SchedulerHandle::new(self.config.clone(), interface);
         self.processors
-            .add_node(remote_node_id, scheduler)
+            .add_link(remote_node_id, scheduler)
+            .await
             .map_err(|_| io::Error::other(format!("failed to add node {remote_node_id}")))?;
         info!(remote_node_id, "Accepted incoming link");
         Ok(None)

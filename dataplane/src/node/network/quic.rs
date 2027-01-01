@@ -1,4 +1,4 @@
-use std::io::Error;
+use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -126,9 +126,13 @@ pub(super) async fn accept(server: &mut Server) -> Option<(Connection, usize)> {
     None
 }
 
-pub(super) async fn dial(client: &Client, addr: SocketAddr, peer: usize) -> Result<Connection> {
+/// Takes the client, because s2n-quic ends its socket only if the client goes before its last
+/// connection. Nothing would wake the socket's task after a failed handshake.
+pub(super) async fn dial(client: Client, addr: SocketAddr, peer: usize) -> Result<Connection> {
     let request = client::Connect::new(addr).with_server_name(format!("node-{peer}"));
-    let conn = client.connect(request).await.map_err(Error::other)?;
+    let attempt = client.connect(request);
+    drop(client);
+    let conn = attempt.await.map_err(Error::other)?;
     if peer_id(&conn) != Some(peer) {
         return Err(Error::other("expected a single matching QUIC node name"));
     }
@@ -274,8 +278,12 @@ pub struct QuicClient {
 fn link_client_limits() -> Result<Limits> {
     // The shared listener advertises a larger transfer window. Bound ordinary
     // unacknowledged data to the default stream window at the sender instead.
+    // Dialing again is cheap, so notice soon that a peer was asleep or out of reach. The
+    // listener follows the shorter timeout, for this connection only.
     Limits::default()
         .with_max_send_buffer_size(3_750_000)
+        .and_then(|limits| limits.with_max_keep_alive_period(Duration::from_secs(3)))
+        .and_then(|limits| limits.with_max_idle_timeout(Duration::from_secs(10)))
         .map_err(Error::other)
 }
 
@@ -294,21 +302,12 @@ impl QuicClient {
         remote_addr: &str,
         socket: Option<Home>,
     ) -> Result<BidirectionalStream> {
-        let addr = remote_addr.parse().map_err(Error::other)?;
+        let addr = remote_addr
+            .parse()
+            .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
         let client = client(socket, link_client_limits()?, self.config.quic.as_deref())
             .map_err(Error::other)?;
-        let mut attempt = 1;
-        let connection = loop {
-            match dial(&client, addr, remote_node_id).await {
-                Ok(conn) => break conn,
-                Err(error) if attempt < 10 => {
-                    info!(remote_node_id, %addr, %error, attempt, "QUIC dial failed, retrying in 1 second");
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let connection = dial(client, addr, remote_node_id).await?;
         let stream = open_link(connection, self.config.node_id).await?;
         info!("Connected to node {} with QUIC.", remote_node_id);
         Ok(stream)
@@ -398,6 +397,24 @@ pub(crate) fn test_server(id: &QuicIdentity, socket: Option<Home>, limits: Limit
     .unwrap()
 }
 
+/// The open files of this process. Each thread with a socket has files of its own, too. Nextest
+/// runs every test in its own process, so no other test opens files meanwhile.
+#[cfg(test)]
+pub(super) fn open_files() -> usize {
+    std::fs::read_dir("/dev/fd").unwrap().count()
+}
+
+#[cfg(test)]
+pub(super) async fn closes_files_down_to(before: usize) {
+    for _ in 0..300 {
+        if open_files() <= before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{before} files were open before, and now {}", open_files());
+}
+
 #[cfg(test)]
 mod tests {
     use futures_util::stream;
@@ -435,10 +452,40 @@ mod tests {
             let client = client(None, Limits::default(), Some(&test_identity(&signer, id)))?;
             let pending = other
                 .runtime
-                .spawn(async move { dial(&client, addr, 7).await });
+                .spawn(async move { dial(client, addr, 7).await });
             let conn = timeout(WAIT, server.accept()).await?.unwrap();
             assert_eq!(peer_id(&conn), Some(id));
             pending.await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_closes_its_socket_and_ends_its_thread() -> StartResult<()> {
+        let signer = test_signer();
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let server = test_server(&test_identity(&signer, 7), None, Limits::default());
+        let limits = Limits::default().with_max_handshake_duration(Duration::from_millis(200))?;
+        for (addr, peer) in [(silent.local_addr()?, 7), (server.local_addr()?, 8)] {
+            for own_thread in [false, true] {
+                let before = open_files();
+                for _ in 0..5 {
+                    let home = own_thread.then(Home::flow).transpose()?;
+                    let runtime = home
+                        .as_ref()
+                        .map_or_else(Home::workers, Home::clone)
+                        .runtime;
+                    let id = test_identity(&signer, 1);
+                    let attempt = runtime.spawn(async move {
+                        let client = client(home.clone(), limits, Some(&id)).unwrap();
+                        let failed = dial(client, addr, peer).await.is_err();
+                        drop(home); // Until here it keeps the thread alive.
+                        failed
+                    });
+                    assert!(timeout(WAIT, attempt).await??);
+                }
+                closes_files_down_to(before).await;
+            }
         }
         Ok(())
     }
@@ -471,11 +518,11 @@ mod tests {
             .with_tls(clock.build()?)?
             .start()?;
         let check = async |server: &mut Server| -> StartResult<()> {
-            let _connection = dial(&good, addr, 7).await?;
+            let _connection = dial(good.clone(), addr, 7).await?;
             assert_eq!(timeout(WAIT, accept(server)).await?.unwrap().1, 8);
             Ok(())
         };
-        assert!(dial(&good, addr, 8).await.is_err());
+        assert!(dial(good.clone(), addr, 8).await.is_err());
         check(&mut server).await?;
 
         let anonymous = Client::builder()
@@ -512,7 +559,7 @@ mod tests {
             let has_certificate = bad.is_some();
             let bad_client = if let Some(id) = bad {
                 let wrong = test_server(&id, None, Limits::default());
-                assert!(dial(&good, wrong.local_addr()?, 7).await.is_err());
+                assert!(dial(good.clone(), wrong.local_addr()?, 7).await.is_err());
                 check(&mut server).await?;
                 client(None, Limits::default(), Some(&id))?
             } else {
