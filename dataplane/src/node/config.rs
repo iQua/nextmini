@@ -872,7 +872,7 @@ impl LocalConfig {
                                 "the controller asks for max mode with {protocol:?} links. Max mode needs protocol = \"tcp\"."
                             ));
                         }
-                        if node_spec.split_tcp == SplitTcp::Proxy
+                        if node_spec.split_tcp != SplitTcp::Off
                             && !matches!(protocol, Protocol::Quic | Protocol::WireGuard)
                         {
                             return Err(format!(

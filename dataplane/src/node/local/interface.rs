@@ -8,6 +8,7 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 use crate::node::FlowIdExt;
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::local::turn::Turner;
 use crate::node::network::framing::Drops;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
@@ -64,6 +65,7 @@ impl LocalInterfaceHandle {
         config: LocalConfig,
         processor: ProcessorHandle,
         flowstats_reporter: FlowStatsReporterHandle,
+        #[cfg_attr(not(target_os = "linux"), allow(unused))] mut turner: Option<Turner>,
     ) -> Self {
         let (shutdown_sender, _) = broadcast::channel(config.channel_capacity);
 
@@ -89,6 +91,7 @@ impl LocalInterfaceHandle {
                 &shutdown_sender,
                 processor,
                 flowstats_reporter,
+                turner,
             )
             .expect("Failed to attach TUN queues to the QUIC node");
             return Self {
@@ -114,6 +117,8 @@ impl LocalInterfaceHandle {
                 shutdown_sender.subscribe(),
                 processor.clone(),
                 flowstats_reporter.clone(),
+                #[cfg(target_os = "linux")]
+                turner.take(),
             );
 
             tokio::spawn(async move {

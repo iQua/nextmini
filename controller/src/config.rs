@@ -270,7 +270,7 @@ pub fn get_config(filename: &str) -> Result<Config> {
     let split_node = config
         .nodes
         .iter()
-        .find(|node| node.split_tcp == SplitTcp::Proxy);
+        .find(|node| node.split_tcp != SplitTcp::Off);
     if let Some(node) = split_node
         && !matches!(config.protocol, Protocol::Quic | Protocol::WireGuard)
     {
@@ -780,18 +780,19 @@ mod tests {
     }
 
     #[test]
-    fn split_tcp_keeps_the_quic_port_only_if_a_node_requests_the_proxy() {
+    fn split_tcp_keeps_the_quic_port_only_if_a_node_requests_it() {
         const QUIC: &str = "protocol = 'quic'\nmax_server_port = 8181\n[[nodes]]\nnode_id = 1\n";
         for (settings, port) in [
             ("", 0),
             ("split_tcp = 'off'", 0),
             ("[[nodes]]\nnode_id = 2\nsplit_tcp = 'proxy'", 8181),
+            ("[[nodes]]\nnode_id = 2\nsplit_tcp = 'all'", 8181),
         ] {
             let config = load("split-port", &format!("{QUIC}{settings}")).unwrap();
             assert_eq!(config.nodes[0].split_tcp, SplitTcp::Off);
             assert_eq!(config.max_server_port, port, "{settings}");
         }
-        for value in ["all", "Proxy", "unknown"] {
+        for value in ["All", "Proxy", "unknown"] {
             let settings = format!("{QUIC}split_tcp = '{value}'");
             assert!(load("split-port", &settings).is_err(), "accepted {value}");
         }

@@ -6,10 +6,11 @@ use tokio::io::{Interest, unix::AsyncFd};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Duration, Instant};
 use tracing::error;
-use tun_rs::{DeviceImpl, IDEAL_BATCH_SIZE, SyncDevice, VIRTIO_NET_HDR_LEN, VirtioNetHdr};
+use tun_rs::{IDEAL_BATCH_SIZE, SyncDevice};
 
 use super::interface::{LocalInterfaceMessage, ShutdownMessage};
 use super::reader_tso::ReadBatch;
+use super::turn::Turner;
 use super::writer::{next_batch, packets};
 use super::writer_tso::GroBatch;
 use crate::node::NodeId;
@@ -57,6 +58,7 @@ pub(super) fn start(
     shutdown: &broadcast::Sender<ShutdownMessage>,
     processor: ProcessorHandle,
     reporter: FlowStatsReporterHandle,
+    mut turner: Option<Turner>,
 ) -> io::Result<Vec<mpsc::Sender<LocalInterfaceMessage>>> {
     let homes = processor.homes().unwrap();
     let tun = Home::start("tun", homes.subscribe())?;
@@ -74,7 +76,7 @@ pub(super) fn start(
         // The borrowed fd duplicates the existing queue with CLOEXEC. Calling
         // SyncDevice::try_clone instead would attach a new queue to the interface.
         let input = device.as_fd().try_clone_to_owned()?;
-        let reader = ReadBatch::new(&device, processor.clone(), reporter.clone());
+        let reader = ReadBatch::new(&device, processor.clone(), reporter.clone(), turner.take());
         let writer = Writer {
             node: config.node_id,
             reporter: reporter.clone(),
@@ -182,26 +184,20 @@ impl Actor for ReadBatch {
     const DIRECTION: &'static str = "read";
 
     async fn take(&mut self, device: &AsyncFd<OwnedFd>) -> io::Result<usize> {
-        let n = device
-            .async_io(Self::INTEREST, |fd| {
-                nix::unistd::read(fd, &mut self.raw).map_err(io::Error::from)
-            })
-            .await?;
-        let frame = &mut self.raw[..n];
-        let (header, data) = frame
-            .split_at_mut_checked(VIRTIO_NET_HDR_LEN)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Short TUN frame"))?;
-        DeviceImpl::handle_virtio_read(
-            VirtioNetHdr::decode(header)?,
-            data,
-            &mut self.buffers,
-            &mut self.sizes,
-            0,
-        )
+        let raw = &mut self.raw;
+        let read = device.async_io(Self::INTEREST, |fd| {
+            nix::unistd::read(fd, &mut *raw).map_err(io::Error::from)
+        });
+        tokio::select! {
+            biased;
+            // A busy interface must not delay the connections that wait.
+            held = Turner::answer(&mut self.turner) => self.release(device.get_ref(), held),
+            n = read => self.read(device.get_ref(), n?),
+        }
     }
 
     async fn finish(&mut self, _: &AsyncFd<OwnedFd>, count: usize) -> usize {
-        self.forward(count).await;
+        self.forward().await;
         count
     }
 }

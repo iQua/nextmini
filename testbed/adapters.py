@@ -109,7 +109,8 @@ class Nextmini(Direct):
 
     The protocol "max" stands for TCP with every node in max mode, and "wireguard-clear" for
     WireGuard links without encryption.
-    With split TCP, only node 1 offers a SOCKS5 proxy.
+    With split TCP, only node 1 offers a SOCKS5 proxy. With split="all", every node splits the
+    connections of its own programs, and there is no proxy.
     """
 
     def __init__(
@@ -157,6 +158,10 @@ class Nextmini(Direct):
             with self.hosts[0].bind("127.0.0.1") as proxy:
                 self.max_port = proxy.getsockname()[1]
             modes = '[[nodes]]\nnode_id = 1\nsplit_tcp = "proxy"\n'
+            if self.split == "all":
+                modes = "".join(
+                    f'[[nodes]]\nnode_id = {i}\nsplit_tcp = "all"\n' for i in ids
+                )
         admission = "require_invite = true\n" if self.require_invite else ""
         (self.lab.path / "config.toml").write_text(f"""{admission}port = {self.port}
 max_server_port = {self.max_port}
@@ -217,7 +222,7 @@ tun_interface_name = "nm0"
                 lambda: host.run("ss", "-Hlnu", "sport", "=", f":{self.max_port}"),
                 "QUIC flow listener",
             )
-            if i == 0:
+            if i == 0 and self.split != "all":
                 child.wait_for(
                     lambda: f"127.0.0.1:{self.max_port}" in host.run("ss", "-Hlnt"),
                     "SOCKS5 listener",
