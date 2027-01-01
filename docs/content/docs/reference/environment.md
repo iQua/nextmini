@@ -33,7 +33,7 @@ Don't use `RUST_LOG=trace` with an [invite](/docs/run/invites), because the log 
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `DATABASE_URL` | none | PostgreSQL for the [tests of the controller](/docs/extend/build-and-test#include-the-database). `utils/linux-dev.sh` passes it on. `utils/start-database.sh` reads it from the file `.env` to choose port and password. The controller itself uses [`[db]`](/docs/reference/controller#database-configuration). |
+| `DATABASE_URL` | none | PostgreSQL for the [tests of the controller](/docs/extend/build-and-test#include-postgresql-tests). `utils/linux-dev.sh` passes it on. `utils/start-database.sh` reads it from the file `.env` to choose port and password. The controller itself uses [`[db]`](/docs/reference/controller#database-configuration). |
 | `PYO3_PYTHON` | the active one | The Python 3.13 with which the module is built |
 | `TESTBED_NAME` | `nextmini-testbed-` and a number for the folder | Name of the image, the volume and the containers of the [testbed](/docs/extend/testbed) |
 | `TESTBED_OUTPUT` | `testbed/artifacts` | Folder for the results of `./testbed/run bench` |

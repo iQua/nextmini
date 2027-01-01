@@ -1,0 +1,285 @@
+---
+title: "Your first change"
+description: "Give the queues a new drop rule: five lines of Rust, a unit test, a test with two real nodes, and all checks before a pull request."
+---
+
+Node 1 is a sensor. It sends 200 readings, each with a number, over a link that can carry 48 of them per second. The queue fills, and node 1 [drops the newest ones](/docs/network/queues). So the screen on node 2 shows reading 0, 1, 2 and so on, while the newest was lost long ago. For a sensor, the other way round would be better: **throw away the oldest reading, because nobody needs it any more.**
+
+No setting does this. You write it now: a new value `"HeadDrop"` for [`scheduler_drop_strategy`](/docs/reference/node#transport-and-scheduling). On the way you see everything that a change needs.
+
+<Figure
+  name="extend-head-drop"
+  width={792}
+  height={328}
+  alt="A queue with three places holds readings 1, 2 and 3. Reading 4 arrives. With TailDrop, reading 4 is thrown away and 1, 2, 3 remain. With HeadDrop, reading 1 is thrown away and 2, 3, 4 remain."
+>
+  The queue is full, and reading 4 arrives. The two rules lose one packet each, but not the same one.
+</Figure>
+
+You need the tools from [Build and test](/docs/extend/build-and-test#prepare-the-toolchain), and Docker for the real network. Most of the time goes into compiling: on a laptop with 18 cores, the first unit test took a minute and a half to compile, and the first real network five minutes.
+
+## Find the place
+
+Make a branch first, so that you can go back:
+
+```bash
+git switch -c head-drop
+```
+
+Where is it decided which packet is lost? You know the word from the settings, so search for it:
+
+```bash
+rg --sort path -n 'scheduler_drop_strategy' dataplane/src/node --glob '!*test*'
+```
+
+```text
+dataplane/src/node/config.rs:386:    pub scheduler_drop_strategy: DropStrategy,
+dataplane/src/node/scheduler/link.rs:256:            scheduler_drop_strategy: DropStrategy::Red,
+dataplane/src/node/scheduler/queue.rs:55:            red: matches!(config.scheduler_drop_strategy, DropStrategy::Red)
+dataplane/src/node/scheduler/queue.rs:285:            scheduler_drop_strategy: DropStrategy::Red,
+dataplane/src/node/scheduler/queue.rs:306:            scheduler_drop_strategy: DropStrategy::Red,
+```
+
+The first line is the [setting](/docs/extend/code-tour#follow-a-setting). Line 55 of `queue.rs` makes a queue with the rule that was set. The other three are in tests. So two files matter: `drop.rs` has the list of rules, and `queue.rs` the queue.
+
+Read `Queue::push` in `dataplane/src/node/scheduler/queue.rs` now. It gets a packet, decides whether there is room, and returns `false` if the packet was lost. Its caller counts these for the log. `pop` takes out the oldest packet, and `add` puts one in without asking.
+
+## Write it
+
+**1. A name for the rule.** In `dataplane/src/node/scheduler/drop.rs`, add the last two lines to the list:
+
+```rust
+pub enum DropStrategy {
+    #[default]
+    TailDrop,
+    Red,
+    /// The oldest packet makes room for the new one.
+    HeadDrop,
+}
+```
+
+This is enough for the file of the node and for the option `--scheduler-drop-strategy head-drop`. Both are made from the list. The text behind `///` appears in `nextmini --help`.
+
+**2. The queue remembers it.** In `queue.rs`, give `Queue` a field, below `red`:
+
+```rust
+    pub(super) red: Option<Red>,
+    drop_oldest: bool,
+```
+
+And set it in `Queue::new`, also below `red`:
+
+```rust
+            red: matches!(config.scheduler_drop_strategy, DropStrategy::Red)
+                .then(|| Self::red(capacity)),
+            drop_oldest: matches!(config.scheduler_drop_strategy, DropStrategy::HeadDrop)
+                && !matches!(config.scheduler_type, SchedulingDiscipline::Wrr),
+```
+
+Why the second line? With `"wrr"`, each flow has a queue of its own. Which one should lose its oldest packet? This is a question of its own, and we leave it for [later](#go-on-from-here).
+
+**3. The rule.** At the start of `push`, and with a comment that fits again:
+
+```rust
+    /// Applies the drop rule, and returns false if a packet was lost.
+    pub(super) fn push(&mut self, packet: Packet) -> bool {
+        if self.drop_oldest && self.len >= self.capacity {
+            self.pop();
+            self.add(packet);
+            return false;
+        }
+```
+
+If the queue is full, the oldest packet goes and the new one comes in. One packet was lost, so the answer is `false`, and the counter stays right.
+
+Notice what you did **not** need: no lock, and no message to another task. One task [owns this queue](/docs/extend/node#one-task-owns-it), and `push` runs in it. If you ever want to look at the queue from another task, send a message.
+
+Does it compile?
+
+```bash
+cargo check --locked -p nextmini
+```
+
+Cargo finds no mistake, but it warns about four parts of the code that are never used: `TransferActor`, `into_bytes`, `Sweep` and `sweep`. Only the Python module uses them. They are not your mistake.
+
+## Test it alone
+
+A unit test asks the queue directly, without a network. What should come out? Three places, five packets: the first two are lost, and 3, 4, 5 remain. Write this down as a test, in the same file in the block `mod tests`, before `default_queue_takes_the_bursts_of_several_senders`:
+
+```rust
+    #[test]
+    fn head_drop_keeps_the_newest_packets() {
+        let config = LocalConfig {
+            queue_capacity: Some(3),
+            scheduler_drop_strategy: DropStrategy::HeadDrop,
+            ..Default::default()
+        };
+        let mut queue = Queue::new(&config);
+        let lost = (1..=5).filter(|&flow| !queue.push(packet(flow))).count();
+        assert_eq!(lost, 2);
+        let kept: Vec<_> = std::iter::from_fn(|| queue.pop())
+            .map(|packet| packet.flow_id)
+            .collect();
+        assert_eq!(kept, [3, 4, 5]);
+    }
+```
+
+The name of a test says what should be true. `packet(flow)` is a helper of these tests that makes a small packet, and here the flow serves as its number. Run only this one:
+
+```bash
+cargo nextest run --locked -p nextmini head_drop
+```
+
+```text
+    Starting 2 tests across 3 binaries (1000 tests skipped)
+        PASS [   0.012s] (1/2) nextmini::bin/nextmini node::scheduler::queue::tests::head_drop_keeps_the_newest_packets
+        PASS [   0.012s] (2/2) nextmini node::scheduler::queue::tests::head_drop_keeps_the_newest_packets
+     Summary [   0.013s] 2 tests run: 2 passed, 1000 skipped
+```
+
+It runs twice, because the node is built as a program and as a library. Would the test notice a mistake? Try it: change `self.pop();` into a comment and run it again. It must fail. Then change it back.
+
+```text
+    assertion `left == right` failed
+      left: [1, 2, 3, 4, 5]
+     right: [3, 4, 5]
+```
+
+Without `pop`, the queue grows beyond its three places.
+
+## Show it in a real network
+
+The queue works. But does the setting arrive there? Does the packet that is lost in the real node also have the right number? This needs two nodes, a slow link and a program on each side. The [testbed](/docs/extend/testbed) has all of it, except for one thing: its class `Nextmini` has no way to add a [link rate](/docs/reference/controller#link-rate-configuration) to the file of the controller. Teach it, with three lines in `testbed/adapters.py`. A new argument of `__init__`, behind `transfer_port`:
+
+```python
+        transfer_port=TRANSFER_PORT, extra_controller_config="",
+```
+
+The object keeps it, below `self.extra_node_config`:
+
+```python
+        self.extra_controller_config = extra_controller_config
+```
+
+And it goes to the end of the controller's file:
+
+```python
+{self.db.config}{modes}{self.extra_controller_config}""")
+```
+
+Now the test. Save it as `testbed/e2e/test_queue.py`:
+
+```python
+import socket
+
+import pytest
+
+from testbed.adapters import Nextmini
+
+SLOW_LINK = """
+[[link_rates]]
+src_node_id = 1
+dst_node_id = 2
+rate = 50_000
+bucket_size = 1_000
+"""
+
+
+def arrivals(strategy):
+    """Sends 200 numbered readings at once, and returns the numbers that arrive."""
+    node = f'queue_capacity = 10\nscheduler_drop_strategy = "{strategy}"\n'
+    with (
+        Nextmini("tcp", extra_node_config=node, extra_controller_config=SLOW_LINK) as net,
+        net.hosts[0].bind(net.address(0), socket.SOCK_DGRAM) as sensor,
+        net.hosts[1].bind(net.address(1), socket.SOCK_DGRAM) as screen,
+    ):
+        for number in range(200):
+            sensor.sendto(number.to_bytes(2) + bytes(998), screen.getsockname())
+        screen.settimeout(2)
+        numbers = []
+        with pytest.raises(TimeoutError):
+            while True:
+                numbers.append(int.from_bytes(screen.recv(2048)[:2]))
+        print(strategy, numbers)
+        return numbers
+
+
+def test_head_drop_delivers_the_newest_reading():
+    assert 199 not in arrivals("TailDrop")
+    assert arrivals("HeadDrop")[-10:] == list(range(190, 200))
+```
+
+**Calculate first.** A reading has 1,028 bytes with its headers, so 50,000 bytes per second carry 48 of them. The sensor sends all 200 within a few milliseconds. In this time, the link carries hardly one. So the queue with its 10 places is full almost from the start. With `TailDrop`, the last reading finds no place. With `HeadDrop`, the last ten must arrive: 190 to 199.
+
+```bash
+./testbed/run e2e -k test_queue -v -s
+```
+
+```text
+testbed/e2e/test_queue.py::test_head_drop_delivers_the_newest_reading TailDrop [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53]
+HeadDrop [56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199]
+PASSED
+```
+
+Reading 199 arrives with the new rule, and is lost with the old one. But why do 20 readings arrive each time, and why in two groups of ten? Packets come to the queue [in runs](/docs/performance/batches#packets-of-one-flow-travel-as-a-run). With `TailDrop`, readings 0 to 43 came at once. The queue kept the first ten and lost the rest. The link then took all ten out to send them one by one, so there was room for the next ten: 44 to 53. With `HeadDrop`, readings 0 to 65 came at once, and the last ten of them stayed.
+
+How many come at once differs from one try to the next: in another one, the second group began at 128. So the test asks only for what must always be true. Ask the same of your own tests, or they will fail some day for no reason.
+
+The test compares both rules. So it also shows that the old one still works, and that the difference comes from your change and not from the network.
+
+## All checks
+
+Does everything else still work? These are the checks that run for every pull request:
+
+```bash
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --locked --workspace
+cargo deny --locked check advisories licenses sources
+```
+
+```text
+     Summary [  18.508s] 1329 tests run: 1329 passed, 6 skipped
+```
+
+```text
+advisories ok, licenses ok, sources ok
+```
+
+`fmt` and `clippy` print nothing or just `Finished` if all is well. If `fmt` shows a difference, run `cargo fmt --all` and it repairs the text.
+
+CI doesn't run the tests with real networks. So run them all once yourself before the pull request:
+
+```bash
+./testbed/run e2e
+```
+
+@@E2EALL@@
+
+## Before you ask others
+
+- **Describe it.** A new value belongs into [Allowed values](/docs/reference/values) and [Settings of a node](/docs/reference/node#transport-and-scheduling), and the reason for it into a lesson.
+- **Look at your change as a whole** with `git diff`. Is anything in it that isn't needed?
+- **Commit** with one sentence that says what has changed, such as “Added a drop rule that keeps the newest packets.”
+
+If you only wanted to practice, this removes everything:
+
+```bash
+git restore dataplane testbed
+rm testbed/e2e/test_queue.py
+git switch -
+git branch -D head-drop
+```
+
+## Go on from here
+
+- What should `HeadDrop` do with `"wrr"`? Perhaps the flow with the longest queue loses its oldest packet. Begin with the unit test.
+- With `channel_backpressure = true`, nothing changes. Why? Read `Intake::take` in `scheduler/link.rs`.
+- Is it good for TCP? [Fill a queue](/docs/network/queues#fill-a-queue) has a flow with which you can measure it.
+
+## What to remember
+
+- Search for the word from the settings, and you are at the right place.
+- The task that owns the state is the right place for the rule.
+- Write down what you expect before you run a test, and let it fail once.
+- A unit test shows that the rule is right, and the testbed that it reaches the packets.

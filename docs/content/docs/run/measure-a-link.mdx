@@ -141,7 +141,7 @@ rm -r ~/nextmini-probe
 
 ## What a probe looks like on the wire
 
-You need this only if you change the code. The insert fires `pg_notify('probe_requested', ...)`, and the controller sends the message `ProbeLink` to the sender. Each record has a four-byte length and a payload of 1,360 bytes. The first record of the probe carries a [28-byte header](/docs/extend/node#link-records) of kind `0x88B6` with path zero, and the others set the high bit of the length to use that header again. The receiver reads form 1, a one-byte flag (1 for the last record, otherwise 0), an eight-byte probe ID and an eight-byte sender node ID. The rest is padding.
+You need this only if you change the code. The insert fires `pg_notify('probe_requested', ...)`, and the controller sends the message `ProbeLink` to the sender. Each record has a four-byte length and a payload of 1,360 bytes. The first record of the probe carries a [28-byte header](/docs/reference/wire-formats#link-records) of kind `0x88B6` with path zero, and the others set the high bit of the length to use that header again. The receiver reads form 1, a one-byte flag (1 for the last record, otherwise 0), an eight-byte probe ID and an eight-byte sender node ID. The rest is padding.
 
 ## Limitations
 

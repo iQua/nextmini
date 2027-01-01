@@ -1,103 +1,114 @@
 ---
-title: "Testing multicast"
-description: "Run the Docker harness for multicast delivery and learn what it does not cover."
+title: "Test multicast"
+description: "Check groups and trees after a change: first the unit tests, then real nodes, then 1 GB in Docker, with every switch of the example."
 ---
 
-This guide validates end-to-end multicast behavior through `nextmini_py` using the dockerized harness in `examples/multicast-docker`.
+You have changed how a node copies packets to its next hops. Do both receivers still get every byte? And does a relay that is also a receiver still pass everything on?
 
-## Scope
+Go from fast to slow. Each step finds other mistakes, and most are found in the first one.
 
-This run verifies:
+## Step 1: unit tests
 
-- Group creation and membership (`create_group`, `group_is_ready`, `join_group`). The harness does not call `leave_group`.
-- Route installation and readiness checks (`wait_for_topology_ready`, `wait_for_group_routes`).
-- Payload delivery from source to multiple receivers.
+They know small trees and check the exact next hops. No network is needed.
 
-## Prerequisites
+```bash
+cargo nextest run --locked -p nextmini -p controller -E 'test(group) or test(multicast) or test(tree)'
+```
 
-- Docker and Docker Compose.
-- `maturin` available inside the containers (handled by the harness scripts).
-- From repo root: `examples/multicast-docker/` exists and contains `docker-compose.yml`.
+```text
+     Summary [   6.107s] 130 tests run: 130 passed, 1119 skipped
+```
 
-## Harness inputs (what is currently wired)
+The tables of a node are tested in `dataplane/src/node/route.rs`, and the trees of the controller in `controller/src/utils.rs` and `controller/tests/`.
 
-The current harness uses these arguments and environment values:
+## Step 2: real nodes
 
-From your shell, Compose passes on only `GROUP_LABEL`, `RECEIVER_IDS`, `SOURCE_NODE_ID`, `SKIP_BUILD` and `RUST_LOG`. To change any other environment value below, edit `docker-compose.yml`.
+The [testbed](/docs/extend/testbed) sends files along trees between real nodes, with one tree and with two, and kills a relay in between:
 
-- `GROUP_LABEL` (environment) → forwarded as `--group-label`.
-- `RECEIVER_IDS` (environment) → forwarded as `--receiver-ids`.
-- `SOURCE_NODE_ID` (environment) → forwarded as `--source-node-id`.
-- `GROUP_TIMEOUT` (environment) → default wait timeout used for group creation, topology readiness, and receiver coordination. The Compose file sets 300 seconds for the source.
-- `RECEIVE_TIMEOUT_MS` (environment) → forwarded as `--receive-timeout-ms`. The Compose file sets 300,000 for the receivers.
-- `ARTIFACT_DIR` (environment) → forwarded as `--artifact-dir` (defaults to `/artifacts`).
-- `CLEAN_SHARED_DIRS` (environment, default `1`) → controls whether source clears `artifacts/` before each run.
-- `SKIP_BUILD` / `NEXTMINI_PY_WHEEL` (environment) → choose between compiling in-container and using a provided wheel. The wheel path in the Compose file is for x86_64.
-- `--chunk-size` (CLI) controls transfer chunk size.
-- `--tensor-path` (CLI), or implicit `--generate-tensor` on source (the default path is `tensor-auto-1g.pt` in the artifact directory).
-- `--sink-path` (CLI) overrides per-receiver payload output file.
-- `--fec` (CLI, also accepts `FEC` env: `off` / `on`) is a runtime hint only; dataplane behavior is controlled by controller/runtime config.
-- `--payload-count`, `--expected-bytes` (CLI) are optional reporting hints for logs and throughput calculations; receiver registration no longer depends on them.
+```bash
+./testbed/run e2e -k 'plain_transfer or coded_transfer or python_transfer' -v
+```
 
-## Run the harness
+@@E2E@@
 
-From the repository root:
+## Step 3: 1 GB in Docker
+
+[Error correction over several trees](/docs/traffic/error-correction) sends 1 GB from node 1 to nodes 4 and 5. Follow that page. Its containers compile the Python module from your folder, so they test your change. It shows that:
+
+- a group can be created, and nodes can join it,
+- the routes of two trees arrive,
+- both receivers get the same bytes.
+
+**A second run needs a new name.** The name of a group must be new in the database. So remove the containers first, or set `GROUP_LABEL`:
 
 ```bash
 cd examples/multicast-docker
+docker compose down --volumes
 docker compose up --build
 ```
 
-To keep the artifacts of an earlier run, add `CLEAN_SHARED_DIRS: "0"` to the environment of the `source` service in `docker-compose.yml` first.
-
-## Validate behavior
-
-1. Tail logs while services run:
+### What the log should show
 
 ```bash
 docker compose logs -f controller source router_2 router_3 receiver_a receiver_b
 ```
 
-2. Confirm the source logs show:
+1. The source gets the number and the address of its group, then the routes, and waits for the receivers.
+2. Each receiver joins, gets its routes and writes `receiver-ready-<number>.json` into `artifacts/`. The source waits for these files.
+3. The source sends, and each receiver writes `receiver-<number>.bin`.
 
-- group creation acknowledged (`group_is_ready` returned group ID/IP),
-- multicast routes installed,
-- payload/session send started.
-
-3. Confirm each receiver logs:
-
-- wrote `receiver-ready-<node_id>.json` under `artifacts/`, which the source waits for,
-- joined membership,
-- routes installed locally,
-- payload/session receive completion.
-
-4. Inspect produced artifacts:
+If it stops at one of these points, ask the database what the controller knows:
 
 ```bash
-ls -lah artifacts/
-cat artifacts/group-info.json
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT * FROM groups;"
+docker compose exec postgres psql -U pgusr -d nextmini -c "SELECT * FROM group_members ORDER BY group_id, node_id;"
 ```
 
-Expected outputs include receiver payload files (`receiver-*.bin`) and group metadata.
+### Change the run
 
-## Repeat a run
+Your shell can set four variables, for example `GROUP_LABEL=second docker compose up`:
 
-The group label is already taken in the database of the previous run. Remove the containers first so the next run starts with an empty database, or set a new `GROUP_LABEL`.
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GROUP_LABEL` | `demo-multicast` | Name of the group |
+| `RECEIVER_IDS` | `4,5` | The receivers that the source waits for |
+| `SOURCE_NODE_ID` | `1` | The node that the receivers expect as the source |
+| `SKIP_BUILD` | `0` | `1` takes a finished wheel in place of compiling |
+
+`RUST_LOG` works too. All others stand in `docker-compose.yml`, where you can change them:
+
+| Variable | In the file | Meaning |
+| --- | --- | --- |
+| `GROUP_TIMEOUT` | 300 | How long the source waits for the group, the nodes and the receivers, in seconds |
+| `RECEIVE_TIMEOUT_MS` | 300000 | How long a receiver waits |
+| `ARTIFACT_DIR` | `/artifacts` | Folder for the results |
+| `CLEAN_SHARED_DIRS` | not set, which means `1` | `0` keeps the results of the last run. Add it to the `source` service. |
+| `NEXTMINI_PY_WHEEL` | a wheel for x86_64 | The wheel for `SKIP_BUILD=1` |
+
+The program `scripts/multicast_node.py` also has options that you can add to the `command` lines:
+
+| Option | Meaning |
+| --- | --- |
+| `--tensor-path` | Sends this file in place of a new tensor in `tensor-auto-1g.pt` |
+| `--generate-tensor` | Makes the tensor. Without `--tensor-path`, it does so anyway. |
+| `--chunk-size` | Block size in bytes, 8,500 at first |
+| `--sink-path` | File for what a receiver gets |
+| `--fec` | Only for the log. The [node file](/docs/reference/lossless) of the source decides whether the transfer is coded. |
+| `--payload-count`, `--expected-bytes` | Only for the log and the speed in it |
+
+## What no step covers
+
+**A member that leaves.** The example never calls `leave_group`. Stopping a container isn't the same: the node stays a member in the database, and if you stop `receiver_b` before the transfer starts, the source waits for it until the time is over. Write a [Python program](/docs/reference/python-api#multicast-control) that calls `leave_group(group_id)` if your change concerns this.
+
+## Clean up
 
 ```bash
 docker compose down --volumes
-docker compose up --build
+rm -f artifacts/*.pt artifacts/*.bin artifacts/*.json
 ```
 
-## What the harness does not cover
+## What to remember
 
-The harness does not test a member that leaves. The source waits for all five nodes in the topology and for every receiver in `RECEIVER_IDS`, so it times out if you stop `receiver_b` before the transfer starts. A stopped container also stays a member in the database, because only `leave_group` removes one. Call `leave_group(group_id)` from your own [Python program](/docs/reference/python-api#multicast-control) to test that case.
-
-## Optional DB sanity checks
-
-```bash
-docker compose exec postgres psql -U pgusr -d nextmini -c "select * from groups;"
-docker compose exec postgres psql -U pgusr -d nextmini -c "select * from group_members order by group_id, node_id;"
-```
-
-These queries show the stored groups and members.
+- Unit tests check the tree, the testbed the nodes, and the example the whole way.
+- Each run needs a new database or a new name for the group.
+- A stopped node is still a member.
