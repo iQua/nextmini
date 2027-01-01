@@ -26,6 +26,7 @@ pub(crate) mod neighbor;
 mod own_io;
 pub mod quic;
 pub(crate) mod socks5;
+pub(crate) mod stun;
 pub mod tcp;
 pub mod tcp_max;
 

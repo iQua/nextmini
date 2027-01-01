@@ -32,7 +32,7 @@ class Relay:
         host.connect(lan, f"{self.ip}/24")
         local_dns(host)
         self.port = host.port()
-        self.stun = host.port(socket.SOCK_DGRAM)
+        self.stun = 3478  # Nextmini's entry asks only there.
         self.host, self.endpoint = host, endpoint
         self.start()
         pem = (lab.path / f"{self.ip}.crt").read_text()

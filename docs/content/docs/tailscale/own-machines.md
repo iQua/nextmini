@@ -183,7 +183,7 @@ Only these ports must be open for everybody:
 | TCP 80 | the relay, if it gets its certificate from Let's Encrypt |
 | UDP 51820 | the entry, if you have added nodes. If this port stays closed, the machines use the relay. |
 
-If node 1 is the entry, write the public IPv4 address of the server as `public_network_addr` into `node1.toml`, and restart node 1. The machines use this address. If node 1 runs elsewhere, behind a router and without an open port, it needs no such line: it meets the machines at the relay.
+If node 1 is the entry, write the public IPv4 address of the server as `public_network_addr` into `node1.toml`, and restart node 1. The machines use this address. If node 1 runs elsewhere, behind a router and without an open port, it needs no such line: it meets the machines at the relay, and [often finds a direct way from there](/docs/tailscale/reach-nodes#what-you-should-know).
 
 **The certificate of the control server.** You need a certificate for its name that the machines trust, with the whole chain, and the secret key for it, both as PEM files. Let only the account of the controller read the key: `chmod 600`. Then change the section `[tailnet]`:
 
@@ -242,7 +242,7 @@ In this folder, compute the pin. Then add `"CertName": "sha256-raw:HEX"` to the 
 openssl x509 -in relay.example.com.crt -outform der | sha256sum
 ```
 
-The controller reads `relays.json` when it starts, and stops if something in it is wrong. The file can have up to 1 MiB and several regions, with numbers from 1 to 65535. Each relay carries the number of its region, and its `Name` exists only once. `IPv4`, `IPv6`, `CertName` and `STUNOnly` are possible too. `"STUNPort": -1` switches STUN off for a relay. All other names are refused.
+The controller reads `relays.json` when it starts, and stops if something in it is wrong. The file can have up to 1 MiB and several regions, with numbers from 1 to 65535. Each relay carries the number of its region, and its `Name` exists only once. `IPv4`, `IPv6`, `CertName` and `STUNOnly` are possible too. `"STUNPort": -1` switches STUN off for a relay. Nextmini's entry ignores this number and always asks on UDP port 3478. All other names are refused.
 
 **With [nodes](#add-nodes), use one region.** The entry connects only to the one with the lowest number. A machine at home in another region can't be reached by a node until it sends something itself. The entry also checks the certificate of the relay. Without a pin, it accepts only one from a public authority, such as Let's Encrypt.
 
