@@ -60,6 +60,14 @@ A packet can disappear in two places, and the kind of link decides only about th
 
 On one machine, the network below loses practically nothing. All loss that you see there comes from the second place.
 
+## When a node was asleep
+
+A laptop sleeps, or the Internet is gone for a minute. A link may break, but it comes back by itself. With TCP and QUIC, the node that opened the link opens it again. If an attempt fails, it tries again after one second. If the link breaks again and again within ten seconds, it waits longer each time, up to one minute. WireGuard links have no connection that could break.
+
+With QUIC this usually takes a few seconds. If the laptop itself opened the link, it can take about 10 seconds after waking up: its clock stood still, and it first has to notice that nobody answers.
+
+A TCP or WireGuard link can take longer after an outage. TCP waits longer and longer between its attempts, up to two minutes. If only one of the two nodes has given up the link, the other one notices this within about a minute. WireGuard tries every 30 seconds once an outage has lasted [more than 90 seconds](/docs/reference/transport#wireguard-links).
+
 ## Traffic that needs its own connections
 
 Some traffic doesn't use the link between two neighbors but a connection beside it:
@@ -73,4 +81,5 @@ With WireGuard links, lossless transfers run over QUIC beside them. **Relays can
 
 - Two neighbors have one link, and all their packets share it.
 - QUIC protects each link, and relays can read. WireGuard protects the whole way, and relays can't.
+- A broken link is opened again by itself.
 - TCP and QUIC repair what the network below loses. No link repairs what a full queue drops.

@@ -102,8 +102,8 @@ split_tcp = "proxy"   # split TCP, on max_server_port (8081 by default)
 
 | What | Value |
 | --- | --- |
-| Attempts to open a link | 10. For split TCP one, and the next flow tries again. |
-| A dead neighbor is noticed | after 30 seconds of silence |
+| Attempts to open a link | [Until it works](/docs/how-it-works/links#when-a-node-was-asleep), one second after each failure. For split TCP one, and the next flow tries again. |
+| A dead neighbor is noticed | on links after 10 seconds of silence, with split TCP and transfers after 30 |
 | Datagrams in one system call on Linux | 44, at most 65,507 bytes together |
 | Waiting data before that call | 128 KiB |
 

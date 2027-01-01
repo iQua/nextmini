@@ -73,6 +73,7 @@ The tools behind it:
 | Files | What they check |
 | --- | --- |
 | `test_nextmini.py` | Ping, UDP, single and parallel TCP with checksums over each kind of link. A node is killed and replaced. The controller restarts: all nodes must be back within 15 seconds. A mesh of ten nodes must keep its sockets meanwhile. One node loses its controller for 40 seconds: pings go on, and a flow inserted in this time starts afterwards. |
+| `test_link_recovery.py` | A node is stopped or cut off for 15 seconds: the QUIC links must end and work again within 8 seconds. A TCP link that was reset comes back. After nodes and the controller have restarted, at the same time or while the neighbor dials, each pair has exactly one link. |
 | `test_restart_load.py` | The controller restarts while checksummed transfers run. Flows that were running, that ended and that were added in between must all have the right times in the database. |
 | `test_max_mode.py` | Many short connections leave no open files. A node that can't be reached doesn't stop the others. A download goes on after its relay restarts. |
 | `test_split_tcp.py` | Downloads and uploads over one and two hops, half-closed and reset connections, a reader that stands still, nodes that die, and a controller that is away |

@@ -368,7 +368,37 @@ fn allowed_silence(sent: Direction, received: Direction) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use tokio::time::timeout;
+
     use super::*;
+
+    // The kernel of a receiver that stands still answers the probes, so its sender waits on.
+    #[tokio::test]
+    async fn a_receiver_that_does_not_read_outlasts_the_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut receiver, _) = listener.accept().await.unwrap();
+        keep_alive(&sender);
+        let second = Duration::from_secs(1);
+        let fast = TcpKeepalive::new()
+            .with_time(second)
+            .with_interval(second)
+            .with_retries(2);
+        SockRef::from(&sender).set_tcp_keepalive(&fast).unwrap();
+        let mut sent = 0;
+        while let Ok(n) = timeout(second, sender.write(&[7; 65536])).await {
+            sent += n.unwrap();
+        }
+        tokio::time::sleep(6 * second).await;
+        let send = async { sender.write_all(b"again").await };
+        let mut bytes = vec![0; sent + 5];
+        let (sent, received) = tokio::join!(send, receiver.read_exact(&mut bytes));
+        sent.unwrap();
+        received.unwrap();
+        assert!(bytes.ends_with(b"again"));
+    }
 
     #[tokio::test]
     async fn tcp_opening_carries_the_path_and_twelve_address_and_port_bytes() {

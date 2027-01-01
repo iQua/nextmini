@@ -135,7 +135,7 @@ The side that dials always uses CUBIC. [How a QUIC link sends](/docs/reference/t
 
 ## When a link doesn't come up
 
-QUIC needs **UDP** on the port of the node, 8080 by default. Firewalls often open only TCP. A node tries up to ten times and writes the address and the error into its log, so look there first with `docker compose logs node1`.
+QUIC needs **UDP** on the port of the node, 8080 by default. Firewalls often open only TCP. A node tries until it works, each time one second after the last attempt failed. If nobody answers, an attempt takes 10 seconds. It writes the address and the error into its log, at first at once and then once a minute, so look there first with `docker compose logs node1`.
 
 ## Clean up
 

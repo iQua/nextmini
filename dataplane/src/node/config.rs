@@ -100,7 +100,7 @@ impl TryFrom<String> for Invite {
 #[derive(Parser)]
 #[command(author, version, about)]
 pub struct Args {
-    /// The address of the controller to connect to (e.g., 128.100.100.128).
+    /// The address of the controller to connect to (e.g., 128.100.100.128:3000).
     #[arg(value_name = "CONTROLLER_ADDR")]
     pub controller_addr_override: Option<String>,
 

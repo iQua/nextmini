@@ -7,6 +7,7 @@ pub(crate) mod header;
 mod home;
 #[cfg(feature = "python-extension")]
 pub mod integration_test;
+mod links;
 pub mod local;
 #[cfg(target_os = "linux")]
 pub mod namespace;
