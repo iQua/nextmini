@@ -63,14 +63,34 @@ impl PythonReceiver {
         Self { line, last }
     }
 
+    /// A packet that is already there, unless an earlier call waits for it. A receiver that reads
+    /// one packet after the other then needs no place in the line, which costs an allocation.
+    #[allow(dead_code)]
+    pub fn try_recv(&self) -> Option<PythonDelivery> {
+        let mut turn = self.last.recv().ok()?;
+        while let Turn::After(before) = &mut turn {
+            match before.try_recv() {
+                Ok(left) => turn = left,
+                Err(_) => break,
+            }
+        }
+        let packet = match &mut turn {
+            Turn::Now(packets) => packets.try_recv().ok(),
+            Turn::After(_) => None,
+        };
+        let _ = self.line.send(turn);
+        packet
+    }
+
     /// The next packet, or `None` when no processor can deliver any more. The place in the line
     /// counts from this call, not from the first poll. Dropping the future leaves the packet for
     /// the next call.
     #[allow(dead_code)]
     pub fn recv(&self) -> impl Future<Output = Option<PythonDelivery>> + use<> {
         let (next, after) = oneshot::channel();
-        // The channel always holds the end of the line, except between these two statements.
-        // Nothing waits there, so a second thread stops only as long as at any lock of a channel.
+        // The channel always holds the end of the line, except between these two statements and
+        // in `try_recv`. Nothing waits there, so a second thread stops only for a moment, as at
+        // any lock of a channel.
         let turn = self.last.recv().ok();
         let _ = self.line.send(Turn::After(after));
         let mut place = Place(turn, Some(next));
@@ -336,6 +356,12 @@ mod tests {
             readers.spawn(async move {
                 let mut seen = Vec::new();
                 loop {
+                    if reader >= 2
+                        && let Some(payload) = receiver.try_recv()
+                    {
+                        seen.push(payload.src_port);
+                        continue;
+                    }
                     // Half of the readers give up as soon as they have to wait.
                     let limit = tokio::time::Duration::from_secs(reader % 2 * 1_000);
                     match tokio::time::timeout(limit, receiver.recv()).await {
@@ -426,6 +452,25 @@ mod tests {
         }
         let (second, first) = tokio::join!(second, first);
         assert_eq!([first, second].map(|p| p.unwrap().src_port), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_need_not_wait_never_overtakes_one_that_does() {
+        let (sender, packets) = mpsc::channel(4);
+        let receiver = PythonReceiver::new(packets);
+        assert!(receiver.try_recv().is_none());
+        let first = receiver.recv();
+        for port in [1, 2] {
+            let ip = Ipv4Addr::LOCALHOST;
+            let packet = Packet::build_ipv4_tcp_packet(ip, port, ip, 5000, b"x");
+            assert!(deliver(&sender, true, packet).await.is_ok());
+        }
+        assert!(receiver.try_recv().is_none());
+        assert_eq!(first.await.unwrap().src_port, 1);
+        assert_eq!(receiver.try_recv().unwrap().src_port, 2);
+        assert!(receiver.try_recv().is_none());
+        drop(sender);
+        assert!(receiver.recv().await.is_none());
     }
 
     #[tokio::test]

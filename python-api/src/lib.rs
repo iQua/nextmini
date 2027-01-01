@@ -338,6 +338,9 @@ impl PacketReceiver {
     #[pyo3(signature = (timeout_ms=None))]
     fn recv(&self, timeout_ms: Option<u64>, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let packets = self.0.get()?;
+        if let Some(delivery) = py.detach(|| packets.try_recv()) {
+            return delivery_to_pyobject(py, delivery).map(Some);
+        }
         // The receiver can outlive its node, so it waits on the runtime of the process.
         let delivery = block_on(py, get_runtime(), async {
             match timeout_ms {
