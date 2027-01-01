@@ -617,11 +617,12 @@ async fn relayed_client(others: Vec<TailnetClient>) -> (Node, TestRelay, Relayed
     ControllerInterfaceHandle::receive(entry.updates.clone(), clients(list)).await;
     let relay = TestRelay::new().await;
     let servers = vec![relay.server.clone()];
-    entry.updates.update(Update::Relay(servers.clone())).await;
+    let message = ControllerToDataplane::SetRelay { servers };
+    ControllerInterfaceHandle::receive(entry.updates.clone(), message.clone()).await;
     let (key, stream) = relay.accept().await;
     assert_eq!(key, entry.key);
     // The same servers again leave the connection alone.
-    entry.updates.update(Update::Relay(servers)).await;
+    ControllerInterfaceHandle::receive(entry.updates.clone(), message).await;
     (entry, relay, Relayed { peers, stream })
 }
 

@@ -570,7 +570,7 @@ async fn run(
 
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests {
-    use super::super::entry::{Network, channels};
+    use super::super::entry::{EntryNode, Network, channels};
     use super::super::keys::NodeKey;
     use super::super::store::KeyOptions;
     use super::*;
@@ -763,6 +763,17 @@ mod tests {
         assert!(matches!(join(8).await, Answer::Full));
         // The machines that have a number are not affected.
         assert!(matches!(join(7).await, Answer::Registered(_)));
+
+        // The relay asks for the entry too. It is no machine of any user.
+        let key = NodeKey([99; 32]);
+        assert!(!actor.known(key, None).await);
+        registry.node.send_replace(Some(EntryNode {
+            key,
+            endpoint: None,
+            online: true,
+        }));
+        assert!(actor.known(key, None).await);
+        assert!(!actor.known(key, Some(MachineKey([99; 32]))).await);
         Ok(())
     }
 
