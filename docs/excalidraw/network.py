@@ -122,7 +122,7 @@ def rate_bucket():
     slots(p, 90, 212, 6, 5)
     p.text(192, 184, "Queue", 16, PURPLE[1])
     p.arrow((299, 229), (375, 229), color=INK)
-    p.box(380, 210, 80, 38, "Writer", (PAPER, GREEN[1]))
+    p.box(380, 210, 80, 38, "Link task", (PAPER, GREEN[1]))
     p.arrow((464, 229), (640, 229), color=BLUE[1], width=4)
     p.text(552, 200, "link to node 2")
     p.circle(676, 229, 30, "2", GREEN, 20)

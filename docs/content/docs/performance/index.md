@@ -10,14 +10,15 @@ Afterwards you can say where the time of a packet goes, which part of a node set
 Read the pages in order:
 
 1. [Where the time goes](/docs/performance/time-budget) gives a packet one microsecond and looks at how it is spent.
-2. [Which thread does what](/docs/performance/threads) follows a packet over the cores of a machine.
-3. [Many packets at a time](/docs/performance/batches) shows how one system call moves forty packets.
-4. [Copy less](/docs/performance/copy-less) leaves out copies, and finds one that is worth its time.
-5. [Queues of the right length](/docs/performance/queues) computes how long a packet waits, and how much data a long link needs on the way.
-6. [Many flows, many cores](/docs/performance/many-flows) divides the work and makes each decision only once.
-7. [Fast error correction](/docs/performance/error-correction) computes as little as possible.
-8. [What didn't help](/docs/performance/what-didnt-help) has the good ideas that we left out.
-9. [Measure your own machine](/docs/performance/measure) compares Nextmini with others where you work.
+2. [Every piece of state has one owner](/docs/performance/one-owner) shows how tasks work together without waiting for each other's locks.
+3. [Which thread does what](/docs/performance/threads) follows a packet over the cores of a machine.
+4. [Many packets at a time](/docs/performance/batches) shows how one system call moves forty packets.
+5. [Copy less](/docs/performance/copy-less) leaves out copies, and finds one that is worth its time.
+6. [Queues of the right length](/docs/performance/queues) computes how long a packet waits, and how much data a long link needs on the way.
+7. [Many flows, many cores](/docs/performance/many-flows) divides the work and makes each decision only once.
+8. [Fast error correction](/docs/performance/error-correction) computes as little as possible.
+9. [What didn't help](/docs/performance/what-didnt-help) has the good ideas that we left out.
+10. [Measure your own machine](/docs/performance/measure) compares Nextmini with others where you work.
 
 ## How to read the numbers
 

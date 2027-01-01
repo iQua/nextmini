@@ -85,7 +85,7 @@ How much of the microsecond goes into choosing routes and keeping queues? We let
 | The packet goes into the queue of the link and out again | 0.24 µs |
 | Length and header are put in front of the packet | 0.16 µs |
 
-*Ten rounds, December 2026, an earlier version.*
+*Ten rounds, December 2026, an earlier version. Two tasks still [shared the queue](/docs/performance/one-owner#the-queue-of-a-link) in it.*
 
 - **The decision is the cheapest part.** The choice of the path, which makes Nextmini what it is, takes 4% of the time. Here, packets came 37 at a time, and those of one connection share one decision.
 - **Queues and memory cost more than thinking.** Another 0.12 µs came on top when the packet went from one thread to another, even without waking it.
@@ -95,4 +95,4 @@ How much of the microsecond goes into choosing routes and keeping queues? We let
 
 - At 10 Gbit/s, a packet of 1,280 bytes has one microsecond.
 - Costs for each call and each hand-over shrink when packets travel together. Costs for each byte don't.
-- The busiest thread sets the speed. The next page shows which threads there are.
+- The busiest thread sets the speed. The next two pages show [who does the work](/docs/performance/one-owner) and [on which thread](/docs/performance/threads).

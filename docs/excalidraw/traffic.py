@@ -18,23 +18,22 @@ def program_places():
     for x, title in columns:
         p.text(x, 0, title, 18, INK, "left")
     # 1: the program is in the container of the node
-    p.box(0, 38, 230, 210, "", GREEN)
-    p.text(12, 48, "container of node 4", 16, GREEN[1], "left")
-    p.box(45, 82, 140, 40, "program", ORANGE)
+    p.box(0, 38, 230, 258, "", GREEN)
+    p.text(12, 46, "container of node 4", 16, GREEN[1], "left")
+    p.box(45, 74, 140, 40, "program", ORANGE)
     # 2: a second container on top of the network of the node
-    p.box(276, 38, 230, 90, "", ORANGE, dashed=True)
+    p.box(276, 38, 230, 88, "", ORANGE, dashed=True)
     p.text(288, 46, "its own container", 16, ORANGE[1], "left")
     p.box(321, 74, 140, 40, "program", ORANGE)
-    p.box(276, 136, 230, 112, "", GREEN)
+    p.box(276, 138, 230, 158, "", GREEN)
     # 3: the program is somewhere else
-    p.box(597, 38, 140, 40, "program", ORANGE)
-    p.box(552, 136, 230, 112, "", GREEN)
+    p.box(597, 74, 140, 40, "program", ORANGE)
+    p.box(552, 138, 230, 158, "", GREEN)
     for x, inner in ((0, "utun, 10.0.0.4"), (276, "utun, 10.0.0.4"), (552, "proxy, port 8081")):
-        top = 140 if x == 0 else 148
-        p.box(x + 35, top, 160, 38, inner, PURPLE if x == 552 else PLAIN)
-        p.box(x + 65, 200, 100, 36, "node", (PAPER, GREEN[1]))
-        p.arrow((x + 115, top + 40), (x + 115, 198), color=BLUE[1], width=3)
-        p.arrow((x + 115, {0: 124, 276: 116, 552: 80}[x]), (x + 115, top - 2), color=BLUE[1], width=3)
+        p.box(x + 35, 160, 160, 38, inner, PURPLE if x == 552 else PLAIN)
+        p.box(x + 65, 246, 100, 36, "node", (PAPER, GREEN[1]))
+        for top, end in ((116, 158), (200, 244)):
+            p.arrow((x + 115, top), (x + 115, end), color=BLUE[1], width=3)
     return p
 
 

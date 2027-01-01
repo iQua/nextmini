@@ -63,15 +63,15 @@ Node 2 has the packet now. It could look at the address `10.0.0.4` and think abo
 
 So the whole path is decided at one place, the source. If you give two nodes several routes, you never have to ask what a relay in the middle might prefer.
 
-The same parts are inside every node. Packets can also come from other doors than the TUN interface: from flows that the controller started, or from a Python program. From the processor on, they are all treated alike.
+The same parts are inside every node. Packets can also come from other doors than the TUN interface: from flows that the controller started, or from a Python program. From the processor on, they are all treated alike. On the other side, each neighbor has a **link task**. It keeps the queue for this neighbor and sends the packets. If the controller has a new route, every processor gets a message of its own and enters it into its own table. Chapter 8 explains why [every table and every queue has one owner](/docs/performance/one-owner).
 
 <Figure
   name="packet-path"
   width={1000}
   height={446}
-  alt="Links, the TUN interface, user-space flows and the Python API feed the processors. Each processor has a routing table and passes packets to the scheduler of the next node, which has a reader, a queue and a writer."
+  alt="Links, the TUN interface, user-space flows and the Python API feed the processors. Each processor has a routing table and gets new routes from the controller as messages. It passes packets to the link task of the next node, which keeps a queue and sends over the link."
 >
-  One node from the inside: four doors on the left, processors in the middle, and on the right one queue for each neighbor.
+  One node from the inside: four doors on the left, processors in the middle, and on the right one link task with its queue for each neighbor.
 </Figure>
 
 ## Out of the node

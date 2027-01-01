@@ -7,7 +7,7 @@ Your machine has 18 cores, and node 1 sends data to node 4 as fast as it can. Ho
 
 ## Tasks and workers
 
-A node consists of many **tasks**. One task reads from the TUN interface, each processor is one, and each link has one that reads and one that writes. A task that has nothing to do waits and costs nothing.
+A node consists of many [**tasks**](/docs/performance/one-owner). One task reads from the TUN interface, each processor is one, and each link has one that reads and one that keeps the queue and sends. A task that has nothing to do waits and costs nothing.
 
 A **thread** is what the operating system runs on a core. Nextmini uses the Rust library Tokio, which starts one thread for each core, the **workers**. A task that has something to do runs on any worker that is free. This is convenient: hundreds of tasks share a few threads, and no core rests while there is work.
 
@@ -33,14 +33,14 @@ In an early version, a QUIC link did this all the time. For each gigabyte, the c
 
 <Figure
   name="perf-quic-threads"
-  width={804}
+  width={810}
   height={294}
-  alt="Before, the TUN reader, the processor, the queue, the writer, the QUIC library and the UDP socket each ran on another core. Now only the TUN reader has a thread of its own, and all others share the thread quic."
+  alt="On the workers, the TUN reader, the processor, the link task, the QUIC library and the UDP socket can each run on another core. Now only the TUN reader has a thread of its own, and all others share the thread quic."
 >
-  Node 1 sends a packet. Count the arrows that lead from one core to another: at worst five before, now one.
+  Node 1 sends a packet. Count the arrows that lead from one core to another: at worst four on the workers, now one. The link task keeps the queue and sends.
 </Figure>
 
-**How it works.** When a node dials a neighbor over QUIC, it starts a thread with the name `quic`. The thread runs the QUIC library for this socket, the task that reads the link, the task that writes it and the queue between processor and link. Links that the node did not dial but accepted all came in through one socket, so they share one thread.
+**How it works.** When a node dials a neighbor over QUIC, it starts a thread with the name `quic`. The thread runs the QUIC library for this socket, the task that reads the link, and the task that keeps its queue and sends. Links that the node did not dial but accepted all came in through one socket, so they share one thread.
 
 Which end dials? The one that joined the controller later. If the five nodes start in the order of their numbers, node 2 has three links and these threads:
 
