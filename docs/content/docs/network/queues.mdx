@@ -161,12 +161,14 @@ bash measure.sh
 ```
 
 ```text
-rtt min/avg/max/mdev = 0.218/2.039/3.991/1.270 ms
-[  4]   0.00-10.00  sec  95.6 MBytes  80.2 Mbits/sec    1            sender
-[  4]   0.00-10.01  sec  91.9 MBytes  77.0 Mbits/sec                  receiver
+rtt min/avg/max/mdev = 0.122/2.917/6.068/1.599 ms
+[  4]   0.00-10.00  sec  95.0 MBytes  79.7 Mbits/sec   54            sender
+[  4]   0.00-10.00  sec  91.9 MBytes  77.0 Mbits/sec                  receiver
 ```
 
-That is the answer to the question at the beginning. The download has its full rate, and the small packet waits 2 milliseconds instead of 121. The queue of the download is as long as before, but it is the download's own problem.
+That is the answer to the question at the beginning. The download has its full rate, and the small packet waits 3 milliseconds instead of 121. The queue of the download is as long as before, but it is the download's own problem.
+
+It also overflows as before, so TCP sends about 50 packets again. This happens once or twice in ten seconds, and chance has a part in it: in two of our nine runs, TCP lost a single packet very early, slowed down and never filled the queue.
 
 The rest of the waiting comes from the packets that the node has already taken out of the queue. It takes up to 32 at a time on a link with a rate.
 
@@ -180,7 +182,7 @@ Flows can also have weights, so that one gets twice as much as another. [Weighte
 | `fifo`, 100 places | 10 ms | 41 |
 | `fifo`, 10 places | 0.6 ms | 2,552 |
 | `red`, 1,000 places | 62 ms | 52 |
-| `wrr`, 1,000 places | 2 ms | 1 |
+| `wrr`, 1,000 places | 3 ms | 54 |
 
 - Take **`fifo` with the normal length** if you study TCP itself, or if you only want to move data. Most routers work like this.
 - Take **`wrr`** if small and large flows share a link and each should get its part.
