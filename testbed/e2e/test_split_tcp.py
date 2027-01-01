@@ -500,13 +500,15 @@ def test_after_a_late_answer_the_same_connection_works_in_the_tunnel(everywhere,
         client.settimeout(5)
         rule = ("OUTPUT", "-p", "udp", "--sport", str(everywhere.max_port))
         if "server" in late:
-            # Only the first SYN gets lost, the one of the last node. Its next one would follow after 1 s.
+            # The last node never gets through. Only the program's own packets have this mark.
+            client.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10)
             rule = ("INPUT", "-i", "nm0", "-p", "tcp", "--syn", "--dport", str(port),
-                    "-m", "limit", "--limit", "1/hour", "--limit-burst", "1")
+                    "-m", "tos", "!", "--tos", "0x10")
         with dropping(last, *rule):
             started = time.monotonic()
             client.connect((everywhere.address(-1), port))
             took = time.monotonic() - started
+            # TCP sends a SYN again after a second, in case one overtakes the end of the stream.
             assert 0.9 < took < 2.5, f"connected after {took:.2f} s"
             assert not is_split(everywhere.hosts[0], client)
             server, peer = accept_from(listener, client)
