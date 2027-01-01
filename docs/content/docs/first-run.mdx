@@ -55,7 +55,9 @@ Now do the same by hand, so that the network stays and you can look around.
    docker compose exec node1 ping -I utun -c 3 -w 15 10.0.0.3
    ```
 
-5. Start an `iperf3` server on node 1. It runs in the background and ends after one transfer.
+   `-I utun` sends through this interface. `-c 3` waits for three answers, and `-w 15` ends the command after 15 seconds even if they don't come.
+
+5. `iperf3` measures how fast data gets from one machine to another. Start its server on node 1. It runs in the background and ends after one transfer.
 
    ```bash
    docker compose exec -d node1 iperf3 -s -1

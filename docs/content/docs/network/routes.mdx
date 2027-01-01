@@ -178,6 +178,8 @@ There is a second way to use several paths. A single route can branch and come t
 route = [[1, 2], [2, 4], [1, 3], [3, 4]]
 ```
 
+This is only the way there. The answers need a route back, as always. Here we used `[4, 2, 1]`.
+
 With 20 connections, this gave the same picture: 11 flows went over node 2 and 10 over node 3. What is the difference? With two routes, the source chooses. With a route that branches, each node with several next steps chooses, again by the flow. In a network with many branches, that is shorter to write than every single path.
 
 A branching route can't have a circle, and it has exactly one beginning and one end. If you try to reach nodes 4 and 5 with one route, the controller refuses to start:

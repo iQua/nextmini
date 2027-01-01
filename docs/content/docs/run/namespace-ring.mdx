@@ -11,7 +11,7 @@ The nodes form a ring over TCP links: node 1 is linked with node 2, node 2 with 
 
 ## What you need
 
-- The [steps before you start](/docs/install#before-you-start), on a Linux machine where you can use `sudo`. The controller listens on port `3000` of the host, so use a trusted network.
+- The [steps before you start](/docs/install#before-you-start), on a Linux machine where you can use `sudo`. The controller listens on port `3000`, and only programs on the same machine can reach it.
 - `ip`, `iptables`, `tmux`, `nc` and `free`. On Debian and Ubuntu: `sudo apt-get install -y iproute2 iptables tmux netcat-openbsd procps`.
 - [Rust](https://rustup.rs) 1.100 or newer, a C compiler and the OpenSSL headers, because this example builds on the machine itself. On Debian and Ubuntu: `sudo apt-get install -y build-essential pkg-config libssl-dev`.
 

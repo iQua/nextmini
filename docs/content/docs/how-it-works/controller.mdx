@@ -44,6 +44,8 @@ The routes are rows in the database, and the controller notices when they change
 UPDATE routes SET edges = '[[1, 3], [3, 4]]' WHERE route_id = 1;
 ```
 
+In your file, a route is the list of its nodes, `[1, 3, 4]`. In the database, the same route is the list of its links, `[[1, 3], [3, 4]]`. [Change routes while the network runs](/docs/network/routes#change-routes-while-the-network-runs) has the commands to try this yourself.
+
 PostgreSQL tells the controller, the controller computes each node's part again, and the nodes replace their tables. Then we sent three pings from node 1 to node 4 and looked at the byte counts:
 
 | From | To | Bytes |
@@ -63,7 +65,7 @@ Three changes work like this at any time:
 | add a row to `flows` | the source starts the flow |
 | add or remove a member of a [group](/docs/traffic/multicast-groups) | the nodes on its trees get new steps |
 
-The links and their rates are different. The controller reads them from your file when it starts, so they need a new start of the network.
+The links and their rates are different. The controller reads them from your file when it starts, so they need a new start of the network, with an [empty database](/docs/reference/controller#restarts-and-new-experiments).
 
 During a change, some nodes have the new routes a little earlier than others. A packet that meets a node without its path is dropped. If it belongs to a TCP connection, TCP sends it again.
 

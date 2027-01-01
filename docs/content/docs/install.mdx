@@ -1,6 +1,6 @@
 ---
 title: "Install"
-description: "What you need for the first pages, for namespace mode and for Python."
+description: "What you need for the first pages, for nodes without containers and for Python."
 ---
 
 You don't install Nextmini itself. You get its source code, and Docker or Rust builds the two programs. What you need depends on where your nodes will run.
@@ -17,7 +17,7 @@ Begin with Docker. You can come back for the rest.
 
 Every example page assumes these four steps. You need them only once.
 
-1. **Choose a machine.** Have 30 GB of free disk space. We ran all examples on Debian 13 with 4 arm64 cores and 9 GB of memory. [A first run](/docs/first-run) and [Your own experiment](/docs/own-experiment) were also run on a Mac. For the other examples, use Linux. On a Mac that means a Linux virtual machine.
+1. **Choose a machine.** Have 30 GB of free disk space. We ran all examples on Debian 13 with 4 arm64 cores and 9 GB of memory. [A first run](/docs/first-run), [Your own experiment](/docs/own-experiment), the pages that copy its five nodes into a folder, and [chapter 6](/docs/tailscale) were also run on a Mac. For the other examples, use Linux. On a Mac that means a Linux virtual machine.
 
    On Linux, look at what you have:
 
@@ -31,6 +31,8 @@ Every example page assumes these four steps. You need them only once.
 
    The last command prints `/dev/net/tun`, the device that gives each node its network interface. If it is missing, run `sudo modprobe tun`.
 
+   On a Mac, Docker runs its containers in a virtual machine. So look into the settings of the Docker app instead: how much memory and how much disk space may this machine use? Step 2 shows what it has.
+
 2. **Install the programs.** Every example needs `git` and Docker with Compose v2: [Docker Engine](https://docs.docker.com/engine/install/) on Linux, or an app such as Docker Desktop or OrbStack on a Mac. A page says so if it also needs [`uv`](https://docs.astral.sh/uv/getting-started/installation/), [Rust](https://rustup.rs) or another program.
 
    ```bash
@@ -41,11 +43,13 @@ Every example page assumes these four steps. You need them only once.
 
    The last command prints `Hello from Docker!`. If it reports `permission denied`, add yourself to the `docker` group with `sudo usermod -aG docker "$USER"`, log out and log in again. Members of this group have the rights of root. The scripts of the examples call `docker` without `sudo`.
 
-   On Ubuntu, use Docker's own packages from the link. With the package `docker.io`, the first build of an example can end with `already exists`. The image is there by then, so run the command again.
+   On Ubuntu, use Docker's own packages, as the page [Docker Engine](https://docs.docker.com/engine/install/) describes. With the package `docker.io`, the first build of an example can end with `already exists`. The image is there by then, so run the command again.
 
-   On a Mac, check that Docker's virtual machine has the device for the network interfaces. This prints `/dev/net/tun`:
+   On a Mac, check Docker's virtual machine. The last of these commands prints `/dev/net/tun`, the device that gives each node its network interface:
 
    ```bash
+   docker info --format '{{.NCPU}} cores, {{.MemTotal}} bytes of memory'
+   docker run --rm alpine df -h /
    docker run --rm --device /dev/net/tun alpine ls /dev/net/tun
    ```
 
@@ -60,14 +64,25 @@ Every example page assumes these four steps. You need them only once.
 
    Write down the commit that the last command prints. To repeat a result later, run `git checkout COMMIT` with it before you build.
 
-4. **Check that nothing else uses the ports.** The next two pages open no ports, so you can skip this step for now. Most other examples need TCP ports 3000 and 5432, so only one can run at a time.
+4. **Run one example at a time.** Many use the same names and addresses for their containers. This prints nothing if no container is running:
 
    ```bash
    docker ps --format "{{.Names}} {{.Ports}}"
-   ss -ltn | grep -E ":(3000|5432|8080) " || echo "The ports are free."
    ```
 
-   The first command prints nothing if no container is running. If an example is still there, use the cleanup on its page. `sudo ss -ltnp` names the programs that listen.
+   If an example is still there, use the cleanup on its page.
+
+   Most examples open no port on your machine. Only these do: the [training of a neural network](/docs/traffic/pytorch) needs TCP port 5432, and nodes [on several machines](/docs/run/several-machines) or [without containers](/docs/run/namespace-mode) need 3000 and 5432. Before you run one of them, check that nothing else uses these ports. On Linux:
+
+   ```bash
+   ss -ltn | grep -E ":(3000|5432) " || echo "The ports are free."
+   ```
+
+   `sudo ss -ltnp` names the programs that listen. On a Mac:
+
+   ```bash
+   lsof -nP -iTCP:3000 -iTCP:5432 -sTCP:LISTEN || echo "The ports are free."
+   ```
 
 Now go on with [a first run](/docs/first-run).
 

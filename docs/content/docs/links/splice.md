@@ -11,7 +11,7 @@ The route is `[1, 2, 3, 4, 5]`. 1 is the client, 2 to 4 are the nodes and 5 is t
 
 ## What you need
 
-The [steps before you start](/docs/install#before-you-start). TCP port 8080 must be free too. The images of the nodes are the same as in the [first example](/docs/first-run). When they are built, both runs on this page take 4 minutes.
+The [steps before you start](/docs/install#before-you-start). The images of the nodes are the same as in the [first example](/docs/first-run). When they are built, both runs on this page take 4 minutes.
 
 ## Run it
 

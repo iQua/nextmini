@@ -12,7 +12,7 @@ On this page, there are three machines. One runs the controller with its databas
 ## What you need
 
 - Three Linux machines that reach each other over IPv4. The controller and the nodes listen on IPv4 only. Do the [steps before you start](/docs/install#before-you-start) on each one, with the same commit.
-- Free ports: TCP 3000 on the controller machine for the two nodes, and TCP 8080 on each node for the other node. Open them in your firewall for these machines only. PostgreSQL listens on the controller machine's loopback interface.
+- Free ports: TCP 3000 on the controller machine for the two nodes, and TCP 8080 on each node for the other node. Open them in your firewall for these machines only: whoever reaches port 3000 can join as a node, until you [invite your nodes](/docs/run/invites). PostgreSQL listens on the controller machine's loopback interface.
 - Use test machines and a trusted network, because the TCP links between the nodes aren't encrypted.
 
 The first build took 3 to 4 minutes on each machine. The steps after it take a few minutes in all.

@@ -29,8 +29,6 @@ services:
       - ./controller-config.toml:/var/nextmini/config.toml
     working_dir: /var/nextmini
     command: /bin/bash -c "sleep 3 && /var/nextmini/controller"
-    ports:
-      - "3000:3000"
 
   node1:
     build:

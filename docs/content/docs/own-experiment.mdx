@@ -58,7 +58,7 @@ docker compose exec node1 ping -c 3 -w 5 10.0.0.2
 5 packets transmitted, 0 received, 100% packet loss, time 4075ms
 ```
 
-No. The log of node 1 says why:
+No. And why five packets, not three? `-c 3` waits for three answers. None came, so `ping` went on until `-w 5` ended it after five seconds. The log of node 1 says what happened:
 
 ```bash
 docker compose logs node1 | grep "Dropped packet"

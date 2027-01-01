@@ -121,11 +121,20 @@ What does this mean for a larger model? With 7 billion parameters of 2 bytes, ea
 
 To train again, repeat steps 4 to 6 while the containers are running. The downloads stay in the containers until you clean up. The number of epochs, the batch size and the learning rate are in `lenet5.py`, which is copied into the image. After a change, clean up and begin with step 1.
 
-The monitor reads the controller's database on port 5432 of this machine, so it works with every example that publishes this port. For another address, set `NEXTMINI_DB_HOST` and `NEXTMINI_DB_PORT` before you start it.
-
 Slow one link of the ring with [`[[link_rates]]`](/docs/network/link-rates) in `controller-config.toml`, and see what happens to the time of an epoch. All four nodes wait for the slowest link in every step.
 
 To let your own program talk to Nextmini directly, see [A Python program as a node](/docs/traffic/python-node).
+
+## Watch another example
+
+The monitor is a program on your machine, so it must reach the database from outside Docker. This example opens port 5432 for it, and only for programs on the same machine. Most others keep their database to themselves. To watch one of them, add these lines to the service `postgres` in its `docker-compose.yml`, and start it again:
+
+```yaml
+    ports:
+      - "127.0.0.1:5432:5432"
+```
+
+If the file also has the line `internal: true`, as that of the five nodes does, remove it. Docker opens no ports for such a network. If another PostgreSQL uses this port already, write `"127.0.0.1:5433:5432"` and run `export NEXTMINI_DB_PORT=5433` before you start the monitor.
 
 ## Clean up
 
