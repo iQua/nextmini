@@ -28,6 +28,7 @@ A node consists of many small programs that run side by side, the **tasks**. Eac
 | TUN reader and writer, one each for a queue | `local/` | The last TCP flows that it has reported |
 | Neighbor, one for each that this node was told to dial | `network/neighbor.rs` | The connection that it dialed, and when it dials again |
 | Links, one for the node | `links.rs` | Which TCP or QUIC link to each neighbor is the newest |
+| Home, one for a node with QUIC links on Linux | `home.rs` | Which QUIC socket is the newest. Processors and TUN tasks run on [its thread](/docs/performance/threads#one-thread-for-each-quic-socket). |
 | Link queue, one for each TCP or QUIC link | `scheduler/link.rs` | The waiting packets, the rate and the weights |
 | Link reader, one for each TCP or QUIC link | `network/tcp.rs`, `network/quic.rs` | A half-finished packet |
 | WireGuard, one for the node | `network/wireguard/owner.rs` | The secret key, all sessions and all sockets |
@@ -42,7 +43,7 @@ What does this mean for your change?
 - **Give each new piece of state one owner.** Ask who changes it most often, and put it there. A counter of dropped packets belongs to the task that drops them.
 - **Others ask by message.** Add a variant to an enum such as `ProcessorMessage` or `SchedulerUpdate`, and a method to the handle that sends it.
 - **Don't wait in a circle.** If task A waits for room in the channel to B, and B for room in the channel to A, both stand still. So the channels for routes, rates and links have no limit, and a busy processor misses no update.
-- **`Arc` only for what never changes**, such as the configuration, a certificate or the TUN device. You will find no `Mutex`, no `RwLock` and no atomic number between the tasks of a node. Keep it so.
+- **`Arc` only for what never changes**, such as the configuration, a certificate or the TUN device. You will find no `Mutex`, no `RwLock` and no atomic number between the tasks of a node, and [Clippy](/docs/extend/build-and-test#run-the-checks) refuses them.
 
 Why so strict, what does it cost, and when is a new task not worth it? [Every piece of state has one owner](/docs/performance/one-owner) answers this with measurements, and with three places where our own code once broke the rule.
 

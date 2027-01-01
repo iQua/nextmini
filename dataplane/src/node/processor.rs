@@ -4,9 +4,11 @@
 //! With backpressure enabled a full egress queue can stall a whole lane,
 //! including transit traffic, and two peers can end up waiting on each other.
 
+use std::future::poll_fn;
 use std::io;
 
 use ahash::AHashMap;
+use futures_util::FutureExt;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 use tracing::{debug, error, warn};
@@ -785,6 +787,23 @@ fn map_flume_try_send_outcome<T>(result: Result<(), flume::TrySendError<T>>) -> 
     }
 }
 
+/// The next item of a channel that several tasks receive from, or `None` without a sender.
+///
+/// A `recv_async` of flume 0.12 that was woken, but came too late, registers again without a
+/// second look. An item that arrives in between leaves it asleep. So each poll starts a new
+/// one, which looks and registers in one step. The old one goes only after that. If the item
+/// that woke it were still there, it would wake another task for it.
+async fn recv_shared<T>(receiver: &flume::Receiver<T>) -> Option<T> {
+    let mut waiting = None;
+    let item = poll_fn(|cx| {
+        let mut next = receiver.recv_async();
+        let item = next.poll_unpin(cx);
+        drop(waiting.replace(next));
+        item
+    });
+    item.await.ok()
+}
+
 pub enum PacketReceiver {
     Sequential(mpsc::Receiver<ProcessorPacket>),
     Concurrent(flume::Receiver<ProcessorPacket>),
@@ -794,7 +813,7 @@ impl PacketReceiver {
     pub async fn recv(&mut self) -> Option<ProcessorPacket> {
         match self {
             PacketReceiver::Sequential(receiver) => receiver.recv().await,
-            PacketReceiver::Concurrent(receiver) => receiver.recv_async().await.ok(),
+            PacketReceiver::Concurrent(receiver) => recv_shared(receiver).await,
         }
     }
 
@@ -1587,7 +1606,9 @@ mod tests {
         assert!(futures_util::poll!(&mut running).is_pending());
         assert_eq!(tx.capacity(), 1, "the lane must own the second packet");
         let next = Home::start("quic", homes.subscribe()).unwrap();
+        let mut moved = homes.subscribe();
         next.established(&homes);
+        moved.changed().await.unwrap();
         assert!(futures_util::poll!(&mut running).is_pending());
         assert_eq!(recv_scheduler_sequence(&mut link).await, 0);
         assert!(timeout(Duration::from_secs(1), running).await.unwrap());
@@ -2276,6 +2297,53 @@ mod tests {
             assert!(second.try_recv().is_ok());
         }
         assert!(unknown.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_packet_never_waits_beside_a_sleeping_processor() {
+        for round in 0..5_000 {
+            let (packets, receiver) = flume::unbounded();
+            let mut workers = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let packets = packets.clone();
+                let mut receiver = PacketReceiver::Concurrent(receiver.clone());
+                // One packet goes around. Each worker takes it four times and is then busy.
+                workers.spawn(async move {
+                    for _ in 0..4 {
+                        let packet = receiver.recv().await.unwrap();
+                        packets.send(packet).unwrap();
+                    }
+                });
+            }
+            packets.send(ProcessorPacket::ProcessRun(None)).unwrap();
+            let all = timeout(Duration::from_secs(10), workers.join_all()).await;
+            assert!(
+                all.is_ok(),
+                "the packet of round {round} waits although a worker is free"
+            );
+        }
+    }
+
+    #[test]
+    fn a_packet_wakes_only_one_of_the_waiting_processors() {
+        struct Call(std::sync::mpsc::Sender<u8>, u8);
+        impl std::task::Wake for Call {
+            fn wake(self: std::sync::Arc<Self>) {
+                let _ = self.0.send(self.1);
+            }
+        }
+        let (packets, receiver) = flume::unbounded();
+        let (woken, wakes) = std::sync::mpsc::channel();
+        let [first, second] = [1, 2].map(|id| std::sync::Arc::new(Call(woken.clone(), id)).into());
+        let mut calls = [(); 2].map(|_| Box::pin(recv_shared(&receiver)));
+        let mut poll = |call: usize, waker| {
+            let mut cx = std::task::Context::from_waker(waker);
+            calls[call].as_mut().poll(&mut cx).is_ready()
+        };
+        assert!(!poll(0, &first) && !poll(1, &second));
+        packets.send(()).unwrap();
+        assert!(poll(0, &first));
+        assert_eq!(wakes.try_iter().collect::<Vec<_>>(), [1]);
     }
 
     #[cfg(feature = "python-extension")]

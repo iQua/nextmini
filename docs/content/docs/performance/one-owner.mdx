@@ -167,7 +167,7 @@ Sharing hasn't vanished from the program. It has moved to a few places, most of 
 - A channel uses locks and shared counters inside. That is one small piece of a library and not a part of every table.
 - Packets in one buffer share a counter. It says how many of them are left, so that the last one can give the memory back.
 - The QUIC library keeps each connection behind a lock. This had consequences for [the place of our tasks](/docs/performance/threads#one-place-for-all-tasks-of-a-quic-stream).
-- Python calls the node from threads of its own. Where the two meet, in the Python module, there are still locks.
+- Python calls the node from threads of its own. They meet in channels too, and share the lock of the Python interpreter.
 
 ## What to remember
 

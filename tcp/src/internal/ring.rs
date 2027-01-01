@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use netstack3_base::{FragmentedPayload, Payload};
 
@@ -8,7 +8,7 @@ use super::state::BufferProvider;
 
 // Netstack3 drops the receive buffer on FIN, possibly in the same segment
 // as the last write. Transfer the unread tail once, without locking on reads.
-pub(super) type Tail = Arc<OnceLock<Ring>>;
+pub(super) type Tail = Receiver<Ring>;
 
 #[derive(Debug, Default)]
 pub(super) struct Ring {
@@ -16,7 +16,7 @@ pub(super) struct Ring {
     head: usize,
     pub len: usize,
     capacity: usize,
-    tail: Option<Tail>,
+    tail: Option<Sender<Ring>>,
     outstanding: bool,
 }
 
@@ -25,7 +25,7 @@ impl Drop for Ring {
         if let Some(tail) = self.tail.take()
             && self.len > 0
         {
-            let _ = tail.set(std::mem::take(self));
+            let _ = tail.send(std::mem::take(self));
         }
     }
 }
@@ -112,7 +112,7 @@ impl SendBuffer for Ring {
     }
 }
 
-impl IntoBuffers<Ring, Ring> for Tail {
+impl IntoBuffers<Ring, Ring> for Sender<Ring> {
     fn into_buffers(self, sizes: BufferSizes) -> (Ring, Ring) {
         let mut receive = Ring::default();
         receive.capacity = sizes.receive;
@@ -124,11 +124,11 @@ impl IntoBuffers<Ring, Ring> for Tail {
 }
 
 impl BufferProvider<Ring, Ring> for Tail {
-    type ActiveOpen = Tail;
+    type ActiveOpen = Sender<Ring>;
     type PassiveOpen = Tail;
     fn new_passive_open_buffers(sizes: BufferSizes) -> (Ring, Ring, Tail) {
-        let tail = Tail::default();
-        let (r, s) = tail.clone().into_buffers(sizes);
+        let (buffers, tail) = channel();
+        let (r, s) = buffers.into_buffers(sizes);
         (r, s, tail)
     }
 }

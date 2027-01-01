@@ -62,7 +62,7 @@ These are the methods of `Dataplane`. In all of them, `timeout_ms=None` means to
 | `node_id` | Its number (an attribute, not a call) |
 | `get_network_info()` | A `dict` of strings: `node_id`, `private_network_addr`, `public_network_addr`, `private_network_port`, `public_network_port`, `private_network_interface`, `controller_addr` and `user_space_address` |
 | `wait_for_topology_ready(timeout_ms=None)` | `True` when all nodes are ready, `False` after the time. Call it once, before you send. After a `True`, a second call waits for a new signal. |
-| `send_to_node(dst_node_id, frozen, src_port=None, dst_port=None)` | A number that nothing uses today |
+| `send_to_node(dst_node_id, frozen, src_port=None, dst_port=None)` | A random number, a new one for each call. Nothing uses it today. |
 | `register_receiver_from_node(src_node_id, src_port=None, dst_port=None)` | A `PacketReceiver` |
 | `register_receiver_for_group(src_node_id, group_ip, src_port=None, dst_port=None)` | A `PacketReceiver` |
 
@@ -131,7 +131,7 @@ On [WireGuard links](/docs/reference/transport#wireguard-links), `send_to_node` 
 
 A `PayloadDelivery` has `payload` (bytes), `frozen_payload` (a `PacketView`), `flow_id`, `src_ip`, `dst_ip`, `src_port` and `dst_port`. The fields `message_id`, `total_len` and `fragment_count` are always `None` today.
 
-`recv(timeout_ms=None)` waits for a packet and returns `None` on timeout. Use `recv_async()` to await a packet. Both raise `RuntimeError` once the node has stopped, or after a later call has registered the same flow again. Blocking calls release the Python GIL so other threads can run.
+`recv(timeout_ms=None)` waits for a packet and returns `None` on timeout. Use `recv_async()` to await a packet. Calls that wait at the same time get the packets in the order of the calls. Both raise `RuntimeError` once the node has stopped, or after a later call has registered the same flow again. Blocking calls release the Python GIL so other threads can run.
 
 ## Multicast control
 

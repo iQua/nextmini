@@ -211,7 +211,7 @@ async fn a_server_outlives_the_link_thread_that_hosted_its_lane() {
         let (_, to_client) = client.sender().await;
         let lane = ProcessorHandle::new(cfg);
         let homes = lane.homes().unwrap();
-        let workers = homes.borrow().clone().unwrap();
+        let workers = homes.subscribe().borrow().clone().unwrap();
         let link = Home::start("quic", homes.subscribe()).unwrap();
         let stopped = link.runtime.spawn(std::future::pending::<()>());
         let (unknown, input) = mpsc::channel(8);

@@ -1,6 +1,6 @@
 use std::io::{self, ErrorKind};
 use std::net::SocketAddrV4;
-use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 use netstack3_base::{
@@ -79,7 +79,7 @@ pub enum State {
 /// retransmitted FIN while it is in TIME-WAIT.
 pub struct Endpoint {
     wire: Wire,
-    tcp: Tcp<Time, Ring, Ring, Tail>,
+    tcp: Tcp<Time, Ring, Ring, Sender<Ring>>,
     options: SocketOptions,
     id: ResourceTokenValue,
     counters: Counters,
@@ -105,10 +105,9 @@ impl Endpoint {
         let seq = SeqNum::new(rand::random());
         let stamp = Timestamp::new(rand::random());
         let fallback = Mss::DEFAULT_IPV4;
-        let tail = Tail::default();
+        let (buffers, tail) = channel();
         let (tcp, pending) = if active {
             let now = Time(Duration::ZERO);
-            let buffers = tail.clone();
             let (connection, syn) = Closed::<Initial>::connect(
                 seq, stamp, now, buffers, SIZES, mss, fallback, &options,
             );
@@ -249,9 +248,7 @@ impl Endpoint {
         let n = if let Some(buf) = self.tcp.buffers_mut().into_receive_buffer() {
             buf.read(consume)
         } else {
-            Arc::get_mut(&mut self.tail)
-                .and_then(|t| t.take())
-                .map_or(0, |mut buf| buf.read(consume))
+            self.tail.try_recv().map_or(0, |mut buf| buf.read(consume))
         };
         if n != 0 {
             self.expires = now + TIMEOUT;

@@ -51,7 +51,7 @@ impl Drop for Conductor {
     fn drop(&mut self) {
         // Readers hold processor handles, so dropping our own handle cannot signal shutdown.
         if let Some(homes) = self.processors.homes() {
-            homes.send_replace(None);
+            homes.end();
         }
     }
 }

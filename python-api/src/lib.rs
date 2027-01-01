@@ -1,12 +1,11 @@
 mod buffer;
 
-use std::collections::VecDeque;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::{DefaultHasher, RandomState};
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,7 +16,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
 use pyo3_async_runtimes::tokio::get_runtime;
 use tokio::runtime::Runtime;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep_until};
 use tracing_subscriber::EnvFilter;
 
 use nextmini::node::conductor::Conductor;
@@ -28,6 +28,7 @@ use nextmini::node::packet::Packet;
 use nextmini::node::processor::ProcessorHandle;
 use nextmini::node::python::interface::{
     PayloadDelivery as RustPayloadDelivery, PythonDelivery, PythonEvent, PythonInterfaceHandle,
+    PythonReceiver,
 };
 use nextmini::node::python::transfer::{self, Receipt, Transfer};
 use nextmini::node::{NodeId, NodeIdExt};
@@ -317,14 +318,12 @@ fn init_tracing_subscriber() {
     });
 }
 
-static PY_MESSAGE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
-
 #[pyclass]
-struct PacketReceiver(Local<Arc<Mutex<mpsc::Receiver<PythonDelivery>>>>);
+struct PacketReceiver(Local<PythonReceiver>);
 
 impl PacketReceiver {
-    fn new(receiver: mpsc::Receiver<PythonDelivery>) -> Self {
-        Self(Local::new(Arc::new(Mutex::new(receiver))))
+    fn new(packets: mpsc::Receiver<PythonDelivery>) -> Self {
+        Self(Local::new(PythonReceiver::new(packets)))
     }
 
     fn closed() -> PyErr {
@@ -338,15 +337,17 @@ impl PacketReceiver {
 impl PacketReceiver {
     #[pyo3(signature = (timeout_ms=None))]
     fn recv(&self, timeout_ms: Option<u64>, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let inner = self.0.get()?;
+        let packets = self.0.get()?;
+        if let Some(delivery) = py.detach(|| packets.try_recv()) {
+            return delivery_to_pyobject(py, delivery).map(Some);
+        }
         // The receiver can outlive its node, so it waits on the runtime of the process.
         let delivery = block_on(py, get_runtime(), async {
-            let receive = async { inner.lock().await.recv().await };
             match timeout_ms {
-                Some(ms) => tokio::time::timeout(Duration::from_millis(ms), receive)
+                Some(ms) => tokio::time::timeout(Duration::from_millis(ms), packets.recv())
                     .await
                     .ok(),
-                None => Some(receive.await),
+                None => Some(packets.recv().await),
             }
         })?;
         delivery
@@ -355,9 +356,10 @@ impl PacketReceiver {
     }
 
     fn recv_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.0.get()?.clone();
+        // The order counts from here. The runtime may start the tasks in another one.
+        let packet = self.0.get()?.recv();
         future_into_py(py, async move {
-            let delivery = inner.lock().await.recv().await.ok_or_else(Self::closed)?;
+            let delivery = packet.await.ok_or_else(Self::closed)?;
             Python::attach(|py| delivery_to_pyobject(py, delivery))
         })
     }
@@ -808,9 +810,11 @@ impl Dataplane {
             controller.attach_python_interface(py_if.clone()).await;
 
             tokio::spawn(async move { conductor.run().await });
-            PyResult::Ok((cfg, py_if, processor, controller, SessionRegistry::new()))
+            let event_stash = EventStash::new(py_if.clone());
+            let sessions = SessionRegistry::new();
+            PyResult::Ok((cfg, py_if, processor, controller, sessions, event_stash))
         })??;
-        let (cfg, py_if, processor, controller, session_registry) = parts;
+        let (cfg, py_if, processor, controller, session_registry, event_stash) = parts;
         Ok(Self(Local::new(Node {
             alive: watch::channel(()).0,
             runtime,
@@ -819,7 +823,7 @@ impl Dataplane {
             processor,
             controller,
             session_registry,
-            event_stash: EventStash::default(),
+            event_stash,
         })))
     }
 
@@ -884,7 +888,7 @@ impl Dataplane {
         };
         let packet = unicast_packet(src_ip, sp, dst_ip, dp, &frozen.inner, limit)?;
         node.block_on(py, node.processor.process_packet(packet))?;
-        Ok(next_py_message_id())
+        Ok(new_message_id())
     }
 
     #[pyo3(signature = (label))]
@@ -995,8 +999,8 @@ impl Dataplane {
         let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
         let local_node = node.cfg.node_id;
-        let refused = |call: &GroupCall| *call == GroupCall::Join(group_id);
-        let matched = node.wait_for_event_matching(py, timeout, refused, |event| {
+        let refused = move |call: &GroupCall| *call == GroupCall::Join(group_id);
+        let matched = node.wait_for_event_matching(py, timeout, refused, move |event| {
             matches!(
                 event,
                 PythonEvent::LocalMemberJoined {
@@ -1020,8 +1024,8 @@ impl Dataplane {
     ) -> PyResult<bool> {
         let node = self.0.get()?;
         let timeout = timeout_ms.map(Duration::from_millis);
-        let refused = |call: &GroupCall| *call == GroupCall::SetRoutes(group_id);
-        let matched = node.wait_for_event_matching(py, timeout, refused, |event| {
+        let refused = move |call: &GroupCall| *call == GroupCall::SetRoutes(group_id);
+        let matched = node.wait_for_event_matching(py, timeout, refused, move |event| {
             matches!(
                 event,
                 PythonEvent::GroupRoutesInstalled {
@@ -1124,7 +1128,7 @@ impl Node {
         message: DataplaneToController,
     ) -> PyResult<()> {
         self.block_on(py, async {
-            self.event_stash.forget_refusals(&self.py_if, &call).await;
+            self.event_stash.forget_refusals(call).await;
             self.controller.send(message).await;
         })
     }
@@ -1134,69 +1138,138 @@ impl Node {
         &self,
         py: Python<'_>,
         timeout: Option<Duration>,
-        refused: impl Fn(&GroupCall) -> bool + Send,
-        matcher: impl Fn(&PythonEvent) -> bool + Send,
+        refused: impl Fn(&GroupCall) -> bool + Send + 'static,
+        matcher: impl Fn(&PythonEvent) -> bool + Send + 'static,
     ) -> PyResult<Option<PythonEvent>> {
-        self.block_on(py, async {
-            let wait = self.event_stash.next_answer(&self.py_if, refused, matcher);
-            match timeout {
-                Some(duration) => tokio::time::timeout(duration, wait)
-                    .await
-                    .unwrap_or(Ok(None)),
-                None => wait.await,
-            }
-        })?
-        .map_err(PyRuntimeError::new_err)
+        self.block_on(py, self.event_stash.next_answer(timeout, refused, matcher))?
+            .map_err(PyRuntimeError::new_err)
     }
 }
 
-#[derive(Default)]
-struct EventStash {
-    pending: std::sync::Mutex<VecDeque<PythonEvent>>,
-    changed: Notify,
+/// An event and its place in the order of arrival.
+type Numbered = (u64, PythonEvent);
+
+enum Ask {
+    Next(Wait),
+    Forget(GroupCall, oneshot::Sender<()>),
+    Return(Numbered),
 }
 
+struct Wait {
+    matches: Box<dyn Fn(&PythonEvent) -> bool + Send>,
+    deadline: Option<Instant>,
+    answer: oneshot::Sender<Numbered>,
+}
+
+/// What the task behind an `EventStash` owns. No event in it matches an open wait.
+#[derive(Default)]
+struct Stash {
+    arrived: u64,
+    events: BTreeMap<u64, PythonEvent>,
+    waits: Vec<Wait>,
+}
+
+impl Stash {
+    fn add(&mut self, event: PythonEvent) {
+        self.arrived += 1;
+        self.offer((self.arrived, event));
+    }
+
+    /// Gives the event to the wait that has asked first, or keeps it.
+    fn offer(&mut self, mut event: Numbered) {
+        while let Some(i) = self.waits.iter().position(|w| (w.matches)(&event.1)) {
+            match self.waits.remove(i).answer.send(event) {
+                Ok(()) => return,
+                // This wait was interrupted.
+                Err(back) => event = back,
+            }
+        }
+        self.events.insert(event.0, event.1);
+    }
+
+    fn wait(&mut self, wait: Wait) {
+        let found = self.events.iter().find(|(_, e)| (wait.matches)(e));
+        let found = found.map(|(&number, _)| number);
+        self.waits.push(wait);
+        if let Some(event) = found.and_then(|number| self.events.remove_entry(&number)) {
+            self.offer(event);
+        }
+    }
+
+    fn end_waits(&mut self) {
+        let now = Instant::now();
+        self.waits
+            .retain(|w| !w.answer.is_closed() && w.deadline.is_none_or(|end| end > now));
+    }
+}
+
+/// The events that no call has taken yet. One task owns them, together with the calls that wait.
+struct EventStash(mpsc::UnboundedSender<Ask>);
+
 impl EventStash {
+    fn new(source: PythonInterfaceHandle) -> Self {
+        let (asks, mut questions) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut stash = Stash::default();
+            loop {
+                let end = stash.waits.iter().filter_map(|w| w.deadline).min();
+                let ask = tokio::select! {
+                    ask = questions.recv() => match ask {
+                        Some(ask) => Some(ask),
+                        None => return,
+                    },
+                    Some(event) = source.next_event() => {
+                        stash.add(event);
+                        None
+                    }
+                    _ = sleep_until(end.unwrap_or_else(Instant::now)), if end.is_some() => None,
+                };
+                // An event counts if it came before the question, or before the time was over.
+                while let Some(event) = source.try_next_event() {
+                    stash.add(event);
+                }
+                match ask {
+                    Some(Ask::Next(wait)) => stash.wait(wait),
+                    Some(Ask::Forget(refused, done)) => {
+                        stash.events.retain(|_, event| {
+                            !matches!(event, PythonEvent::GroupRefused { call, .. } if *call == refused)
+                        });
+                        let _ = done.send(());
+                    }
+                    Some(Ask::Return(event)) => stash.offer(event),
+                    None => {}
+                }
+                stash.end_waits();
+            }
+        });
+        Self(asks)
+    }
+
+    /// `None` after the time or when the node has stopped. The task ends the wait and not the
+    /// caller, so that even a wait without any time finds an event that is already there.
     async fn next_matching(
         &self,
-        py_if: &PythonInterfaceHandle,
-        mut matcher: impl FnMut(&PythonEvent) -> bool,
+        timeout: Option<Duration>,
+        matches: impl Fn(&PythonEvent) -> bool + Send + 'static,
     ) -> Option<PythonEvent> {
-        loop {
-            // With the GIL released, another waiter may receive our event. Register
-            // before looking in the stash to also cover that race during the lookup.
-            let changed = self.changed.notified();
-            {
-                let mut pending = self.pending.lock().expect("event stash poisoned");
-                if let Some(index) = pending.iter().position(&mut matcher) {
-                    return pending.remove(index);
-                }
-            }
-
-            let event = tokio::select! {
-                _ = changed => continue,
-                event = py_if.next_event() => event?,
-            };
-            if matcher(&event) {
-                return Some(event);
-            }
-            // An await after dequeue would let cancellation discard another waiter's event.
-            self.pending
-                .lock()
-                .expect("event stash poisoned")
-                .push_back(event);
-            self.changed.notify_waiters();
-        }
+        let (answer, result) = oneshot::channel();
+        let _ = self.0.send(Ask::Next(Wait {
+            matches: Box::new(matches),
+            deadline: timeout.and_then(|time| Instant::now().checked_add(time)),
+            answer,
+        }));
+        let mut answer = Answer(result, &self.0);
+        (&mut answer.0).await.ok().map(|(_, event)| event)
     }
 
     /// The matching event, or the text of a refusal if that comes first.
     async fn next_answer(
         &self,
-        py_if: &PythonInterfaceHandle,
-        refused: impl Fn(&GroupCall) -> bool,
-        matcher: impl Fn(&PythonEvent) -> bool,
+        timeout: Option<Duration>,
+        refused: impl Fn(&GroupCall) -> bool + Send + 'static,
+        matcher: impl Fn(&PythonEvent) -> bool + Send + 'static,
     ) -> Result<Option<PythonEvent>, String> {
-        let event = self.next_matching(py_if, move |event| match event {
+        let event = self.next_matching(timeout, move |event| match event {
             PythonEvent::GroupRefused { call, .. } => refused(call),
             event => matcher(event),
         });
@@ -1209,26 +1282,28 @@ impl EventStash {
     }
 
     /// A refusal of an earlier call must not fail the wait for a new one that may succeed.
-    async fn forget_refusals(&self, py_if: &PythonInterfaceHandle, refused: &GroupCall) {
-        loop {
-            // Without the budget of the task, only an empty queue ends this loop.
-            let event = tokio::select! {
-                biased;
-                Some(event) = tokio::task::unconstrained(py_if.next_event()) => event,
-                _ = std::future::ready(()) => break,
-            };
-            let mut pending = self.pending.lock().expect("event stash poisoned");
-            pending.push_back(event);
-        }
-        self.pending.lock().expect("event stash poisoned").retain(
-            |event| !matches!(event, PythonEvent::GroupRefused { call, .. } if call == refused),
-        );
-        self.changed.notify_waiters();
+    async fn forget_refusals(&self, call: GroupCall) {
+        let (done, forgotten) = oneshot::channel();
+        let _ = self.0.send(Ask::Forget(call, done));
+        let _ = forgotten.await;
     }
 }
 
-fn next_py_message_id() -> u64 {
-    PY_MESSAGE_ID_SEQ.fetch_add(1, Ordering::Relaxed)
+/// Ctrl-C can end a wait that already has its event. It then goes back to its place.
+struct Answer<'a>(oneshot::Receiver<Numbered>, &'a mpsc::UnboundedSender<Ask>);
+
+impl Drop for Answer<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+        if let Ok(event) = self.0.try_recv() {
+            let _ = self.1.send(Ask::Return(event));
+        }
+    }
+}
+
+/// Random like the numbers of transfers, so that the threads of a program need no common counter.
+fn new_message_id() -> u64 {
+    RandomState::new().hash_one(())
 }
 
 /// Generates a deterministic session ID from group_id and source_node_id.
@@ -1377,7 +1452,7 @@ mod tests {
     async fn timed_out_python_waiters_preserve_every_unmatched_event() {
         const EVENTS: usize = 2_048;
         let events = PythonInterfaceHandle::default();
-        let stash = Arc::new(EventStash::default());
+        let stash = EventStash::new(events.clone());
         for node_id in 0..EVENTS {
             events
                 .publish_event(PythonEvent::LocalMemberJoined {
@@ -1389,41 +1464,139 @@ mod tests {
 
         let mut waiters = tokio::task::JoinSet::new();
         for _ in 0..4 {
-            let events = events.clone();
-            let stash = stash.clone();
+            let stash = EventStash(stash.0.clone());
             waiters.spawn(async move {
+                let ready = |e: &PythonEvent| matches!(e, PythonEvent::TopologyReady);
                 for _ in 0..32 {
-                    let wait =
-                        stash.next_matching(&events, |e| matches!(e, PythonEvent::TopologyReady));
-                    assert!(tokio::time::timeout(Duration::ZERO, wait).await.is_err());
+                    assert!(
+                        stash
+                            .next_matching(Some(Duration::ZERO), ready)
+                            .await
+                            .is_none()
+                    );
+                    let cancelled = stash.next_matching(None, ready);
+                    assert!(
+                        tokio::time::timeout(Duration::ZERO, cancelled)
+                            .await
+                            .is_err()
+                    );
                 }
             });
         }
         waiters.join_all().await;
 
-        // Drain both the stash and the channel up to a marker sent after cancellation.
+        // Drain everything up to a marker sent after cancellation.
         events.publish_event(PythonEvent::TopologyReady).await;
         let mut seen = Vec::new();
         while let Some(PythonEvent::LocalMemberJoined { node_id, .. }) =
-            stash.next_matching(&events, |_| true).await
+            stash.next_matching(None, |_| true).await
         {
             seen.push(node_id);
         }
         assert_eq!(seen.len(), EVENTS, "a cancelled waiter lost an event");
-        seen.sort_unstable();
         assert!(seen.into_iter().eq(0..EVENTS));
+    }
+
+    fn joined(node_id: usize) -> PythonEvent {
+        PythonEvent::LocalMemberJoined {
+            group_id: 1,
+            node_id,
+        }
+    }
+
+    async fn is_empty(stash: &EventStash) -> bool {
+        let any = stash.next_matching(Some(Duration::ZERO), |_| true);
+        any.await.is_none()
+    }
+
+    #[tokio::test]
+    async fn an_event_that_reached_an_interrupted_wait_is_the_first_for_the_next_one() {
+        let events = PythonInterfaceHandle::default();
+        let stash = EventStash::new(events.clone());
+        let member = |event: &PythonEvent| matches!(event, PythonEvent::LocalMemberJoined { .. });
+        for interrupted_before in [true, false] {
+            let mut wait = Box::pin(stash.next_matching(None, member));
+            std::future::poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            if interrupted_before {
+                drop(wait);
+                events.publish_event(joined(1)).await;
+                events.publish_event(joined(2)).await;
+            } else {
+                events.publish_event(joined(1)).await;
+                events.publish_event(joined(2)).await;
+                // The answer shows that the task has handed over the event of the first wait.
+                let other = |event: &PythonEvent| matches!(event, PythonEvent::TopologyReady);
+                let other = stash.next_matching(Some(Duration::ZERO), other);
+                assert!(other.await.is_none());
+                drop(wait);
+            }
+            for expected in [1, 2] {
+                let event = stash.next_matching(Some(Duration::ZERO), member).await;
+                assert!(
+                    matches!(event, Some(PythonEvent::LocalMemberJoined { node_id, .. }) if node_id == expected),
+                    "{event:?} instead of {expected}"
+                );
+            }
+            assert!(is_empty(&stash).await);
+        }
+    }
+
+    #[test]
+    fn a_python_wait_without_time_ends_only_after_a_look_at_the_events() {
+        let runtime = || {
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            builder.enable_all().build().unwrap()
+        };
+        let (node, caller) = (runtime(), runtime());
+        let events = PythonInterfaceHandle::default();
+        let stash = node.block_on(async { EventStash::new(events.clone()) });
+        caller.block_on(events.publish_event(PythonEvent::TopologyReady));
+        for found in [true, false] {
+            let mut wait = Box::pin(stash.next_matching(Some(Duration::ZERO), |_| true));
+            // The node has had no time to look.
+            let limit = Duration::from_millis(20);
+            let early = caller.block_on(async { tokio::time::timeout(limit, &mut wait).await });
+            assert!(early.is_err());
+            assert_eq!(node.block_on(wait).is_some(), found);
+        }
+    }
+
+    #[test]
+    fn a_stopped_node_ends_every_python_wait() {
+        let node = Runtime::new().unwrap();
+        let stash = node.block_on(async { EventStash::new(PythonInterfaceHandle::default()) });
+        let caller = Runtime::new().unwrap();
+        let wait = || stash.next_matching(None, |_| true);
+        let waits = async {
+            tokio::join!(biased; wait(), wait(), async {
+                // Both have asked, and the task has seen it.
+                assert!(stash.next_matching(Some(Duration::ZERO), |_| true).await.is_none());
+                node.shutdown_background();
+            })
+        };
+        let limit = Duration::from_secs(5);
+        let (one, two, ()) = caller
+            .block_on(async { tokio::time::timeout(limit, waits).await })
+            .expect("a wait outlived its node");
+        assert!(one.is_none() && two.is_none());
+        assert!(caller.block_on(wait()).is_none());
+        caller.block_on(stash.forget_refusals(GroupCall::Join(1)));
     }
 
     #[tokio::test]
     async fn concurrent_python_waits_receive_each_others_stashed_events() {
         let events = PythonInterfaceHandle::default();
-        let stash = EventStash::default();
+        let stash = EventStash::new(events.clone());
         let waits = async {
             // Poll both waiters first, then deliver their events in reverse order.
             tokio::join!(
                 biased;
-                stash.next_matching(&events, |event| matches!(event, PythonEvent::LocalMemberJoined { group_id: 1, .. })),
-                stash.next_matching(&events, |event| matches!(event, PythonEvent::TopologyReady)),
+                stash.next_matching(None, |event| matches!(event, PythonEvent::LocalMemberJoined { group_id: 1, .. })),
+                stash.next_matching(None, |event| matches!(event, PythonEvent::TopologyReady)),
                 async {
                     events.publish_event(PythonEvent::TopologyReady).await;
                     events.publish_event(PythonEvent::LocalMemberJoined { group_id: 1, node_id: 2 }).await;
@@ -1441,13 +1614,13 @@ mod tests {
             })
         ));
         assert!(matches!(ready, Some(PythonEvent::TopologyReady)));
-        assert!(stash.pending.lock().unwrap().is_empty());
+        assert!(is_empty(&stash).await);
     }
 
     #[tokio::test]
     async fn a_refusal_reaches_the_wait_for_its_own_call_unless_the_call_was_repeated() {
         let events = PythonInterfaceHandle::default();
-        let stash = EventStash::default();
+        let stash = EventStash::new(events.clone());
         let limit = Duration::from_secs(5);
         let refuse = async |call| {
             let reason = "no".into();
@@ -1457,7 +1630,7 @@ mod tests {
         };
         let create = || {
             let answer = stash.next_answer(
-                &events,
+                None,
                 |call| matches!(call, GroupCall::Create(_)),
                 |event| matches!(event, PythonEvent::GroupCreated { .. }),
             );
@@ -1469,7 +1642,7 @@ mod tests {
         };
         let wait = |call: GroupCall| {
             let joined = |e: &PythonEvent| matches!(e, PythonEvent::LocalMemberJoined { .. });
-            let answer = stash.next_answer(&events, move |refused| *refused == call, joined);
+            let answer = stash.next_answer(None, move |refused| *refused == call, joined);
             async {
                 tokio::time::timeout(limit, answer)
                     .await
@@ -1504,14 +1677,14 @@ mod tests {
         // A new join after a refused one that no wait has seen.
         refuse(GroupCall::Join(5)).await;
         refuse(GroupCall::Join(6)).await;
-        stash.forget_refusals(&events, &GroupCall::Join(5)).await;
+        stash.forget_refusals(GroupCall::Join(5)).await;
         let (group_id, node_id) = (5, 1);
         events
             .publish_event(PythonEvent::LocalMemberJoined { group_id, node_id })
             .await;
         assert!(wait(GroupCall::Join(5)).await.unwrap().is_some());
         assert!(wait(GroupCall::Join(6)).await.is_err());
-        assert!(stash.pending.lock().unwrap().is_empty());
+        assert!(is_empty(&stash).await);
     }
 
     #[test]

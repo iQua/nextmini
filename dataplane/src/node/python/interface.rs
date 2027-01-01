@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 
 use bytes::Bytes;
 use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::oneshot;
 use tracing::{error, warn};
 
 use nextmini_messages::{GroupCall, GroupDirectoryEntry, GroupId, GroupRoutingTableEntry};
@@ -34,6 +35,88 @@ pub struct PayloadDelivery {
     pub message_id: Option<u64>,
     pub total_len: Option<u32>,
     pub fragment_count: Option<u16>,
+}
+
+type Packets = mpsc::Receiver<PythonDelivery>;
+
+/// The packets of one flow for any number of calls at the same time. Nobody shares the end of
+/// the channel: it goes from call to call, in the order of the calls.
+/// A channel that all calls read would be simpler, but its lock also stops the processors.
+#[derive(Clone, Debug)]
+pub struct PythonReceiver {
+    line: flume::Sender<Turn>,
+    last: flume::Receiver<Turn>,
+}
+
+/// What a call leaves to the next one: the packets, or the call that it was waiting for itself.
+#[derive(Debug)]
+enum Turn {
+    Now(Packets),
+    After(oneshot::Receiver<Turn>),
+}
+
+impl PythonReceiver {
+    #[allow(dead_code)]
+    pub fn new(packets: Packets) -> Self {
+        let (line, last) = flume::bounded(1);
+        let _ = line.send(Turn::Now(packets));
+        Self { line, last }
+    }
+
+    /// A packet that is already there, unless an earlier call waits for it. A receiver that reads
+    /// one packet after the other then needs no place in the line, which costs an allocation.
+    #[allow(dead_code)]
+    pub fn try_recv(&self) -> Option<PythonDelivery> {
+        let mut turn = self.last.recv().ok()?;
+        while let Turn::After(before) = &mut turn {
+            match before.try_recv() {
+                Ok(left) => turn = left,
+                Err(_) => break,
+            }
+        }
+        let packet = match &mut turn {
+            Turn::Now(packets) => packets.try_recv().ok(),
+            Turn::After(_) => None,
+        };
+        let _ = self.line.send(turn);
+        packet
+    }
+
+    /// The next packet, or `None` when no processor can deliver any more. The place in the line
+    /// counts from this call, not from the first poll. Dropping the future leaves the packet for
+    /// the next call.
+    #[allow(dead_code)]
+    pub fn recv(&self) -> impl Future<Output = Option<PythonDelivery>> + use<> {
+        let (next, after) = oneshot::channel();
+        // The channel always holds the end of the line, except between these two statements and
+        // in `try_recv`. Nothing waits there, so a second thread stops only for a moment, as at
+        // any lock of a channel.
+        let turn = self.last.recv().ok();
+        let _ = self.line.send(Turn::After(after));
+        let mut place = Place(turn, Some(next));
+        async move {
+            loop {
+                match place.0.as_mut()? {
+                    Turn::Now(packets) => return packets.recv().await,
+                    Turn::After(before) => {
+                        let turn = before.await.ok();
+                        place.0 = turn;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The place of one call in the line. The next call gets it when this one ends or is cancelled.
+struct Place(Option<Turn>, Option<oneshot::Sender<Turn>>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let (Some(turn), Some(next)) = (self.0.take(), self.1.take()) {
+            let _ = next.send(turn);
+        }
+    }
 }
 
 /// Delivers the payload of a packet. Returns the packet if the receiver is full or gone.
@@ -103,6 +186,12 @@ impl PythonInterfaceHandle {
     #[allow(dead_code)]
     pub async fn next_event(&self) -> Option<PythonEvent> {
         self.events.recv_async().await.ok()
+    }
+
+    /// An event that is already there.
+    #[allow(dead_code)]
+    pub fn try_next_event(&self) -> Option<PythonEvent> {
+        self.events.try_recv().ok()
     }
 }
 
@@ -254,5 +343,149 @@ mod tests {
             .await
             .expect("should receive second payload");
         assert_eq!(payload2.bytes.as_ref(), &[5, 6, 7, 8]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_and_cancelled_receives_lose_no_packet() {
+        const PACKETS: u16 = 5_000;
+        let (sender, packets) = mpsc::channel(4);
+        let receiver = PythonReceiver::new(packets);
+        let mut readers = tokio::task::JoinSet::new();
+        for reader in 0..4 {
+            let receiver = receiver.clone();
+            readers.spawn(async move {
+                let mut seen = Vec::new();
+                loop {
+                    if reader >= 2
+                        && let Some(payload) = receiver.try_recv()
+                    {
+                        seen.push(payload.src_port);
+                        continue;
+                    }
+                    // Half of the readers give up as soon as they have to wait.
+                    let limit = tokio::time::Duration::from_secs(reader % 2 * 1_000);
+                    match tokio::time::timeout(limit, receiver.recv()).await {
+                        Ok(Some(payload)) => seen.push(payload.src_port),
+                        Ok(None) => return seen,
+                        Err(_) => tokio::task::yield_now().await,
+                    }
+                }
+            });
+        }
+        let all = async {
+            for port in 0..PACKETS {
+                let ip = Ipv4Addr::LOCALHOST;
+                let packet = Packet::build_ipv4_tcp_packet(ip, port, ip, 5000, b"x");
+                assert!(deliver(&sender, true, packet).await.is_ok());
+            }
+            drop(sender);
+            readers.join_all().await.concat()
+        };
+        let limit = tokio::time::Duration::from_secs(20);
+        let all = tokio::time::timeout(limit, all).await;
+        let mut seen = all.expect("every reader sleeps although a packet waits");
+        seen.sort_unstable();
+        assert!(seen.into_iter().eq(0..PACKETS));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_waiting_receive_gets_its_turn() {
+        for round in 0..2_000 {
+            let receiver = PythonReceiver::new(mpsc::channel(1).1);
+            let mut readers = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let receiver = receiver.clone();
+                readers.spawn(async move {
+                    for _ in 0..4 {
+                        assert!(receiver.recv().await.is_none());
+                    }
+                });
+            }
+            let limit = tokio::time::Duration::from_secs(20);
+            let all = tokio::time::timeout(limit, readers.join_all()).await;
+            assert!(
+                all.is_ok(),
+                "a call sleeps in round {round} although it is its turn"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn waiting_calls_get_the_packets_in_the_order_of_the_calls() {
+        const MOMENT: tokio::time::Duration = tokio::time::Duration::from_millis(1);
+        let (sender, packets) = mpsc::channel(16);
+        let receiver = PythonReceiver::new(packets);
+        let mut calls = Vec::new();
+        for _ in 0..10 {
+            let receiver = receiver.clone();
+            calls.push(tokio::spawn(async move {
+                receiver.recv().await.unwrap().src_port
+            }));
+            tokio::time::sleep(MOMENT).await;
+        }
+        // One call gives up while it has the turn, one while it waits for it.
+        for cancelled in [5, 0] {
+            calls.remove(cancelled).abort();
+        }
+        for port in 0..8 {
+            let ip = Ipv4Addr::LOCALHOST;
+            let packet = Packet::build_ipv4_tcp_packet(ip, port, ip, 5000, b"x");
+            assert!(deliver(&sender, true, packet).await.is_ok());
+            tokio::time::sleep(MOMENT).await;
+        }
+        let mut got = Vec::new();
+        for call in calls {
+            got.push(call.await.unwrap());
+        }
+        assert_eq!(got, (0..8).collect::<Vec<u16>>());
+    }
+
+    #[tokio::test]
+    async fn a_call_keeps_its_place_even_if_a_later_one_runs_first() {
+        let (sender, packets) = mpsc::channel(4);
+        let receiver = PythonReceiver::new(packets);
+        let (first, second) = (receiver.recv(), receiver.recv());
+        for port in [1, 2] {
+            let ip = Ipv4Addr::LOCALHOST;
+            let packet = Packet::build_ipv4_tcp_packet(ip, port, ip, 5000, b"x");
+            assert!(deliver(&sender, true, packet).await.is_ok());
+        }
+        let (second, first) = tokio::join!(second, first);
+        assert_eq!([first, second].map(|p| p.unwrap().src_port), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_need_not_wait_never_overtakes_one_that_does() {
+        let (sender, packets) = mpsc::channel(4);
+        let receiver = PythonReceiver::new(packets);
+        assert!(receiver.try_recv().is_none());
+        let first = receiver.recv();
+        for port in [1, 2] {
+            let ip = Ipv4Addr::LOCALHOST;
+            let packet = Packet::build_ipv4_tcp_packet(ip, port, ip, 5000, b"x");
+            assert!(deliver(&sender, true, packet).await.is_ok());
+        }
+        assert!(receiver.try_recv().is_none());
+        assert_eq!(first.await.unwrap().src_port, 1);
+        assert_eq!(receiver.try_recv().unwrap().src_port, 2);
+        assert!(receiver.try_recv().is_none());
+        drop(sender);
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_processors_notice_when_the_last_receiver_goes() {
+        let (sender, packets) = mpsc::channel(4);
+        let receiver = PythonReceiver::new(packets);
+        let other = receiver.clone();
+        let mut waiting = Box::pin(other.recv());
+        let limit = tokio::time::Duration::ZERO;
+        assert!(tokio::time::timeout(limit, &mut waiting).await.is_err());
+        drop(receiver);
+        assert!(!sender.is_closed());
+        drop(waiting);
+        assert!(!sender.is_closed());
+        drop(other);
+        assert!(sender.is_closed());
     }
 }

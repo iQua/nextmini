@@ -1,7 +1,5 @@
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,19 +35,15 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
     let mut buffer = [0u8; 655350];
     let mut first_packet_received = false;
 
-    let bytes_received = Arc::new(AtomicU64::new(0));
-    // spawns a thread to print the stats
-    let stats_counter = Arc::clone(&bytes_received);
-    thread::spawn(move || {
-        print_stats(stats_counter);
-    });
+    let mut total_received = 0u64;
+    let mut last_received = 0u64;
+    let mut last_time = Instant::now();
 
     // main loop to receive data packets
     loop {
         match stream.read(&mut buffer) {
             Ok(n) if n > 0 => {
-                // updates counters
-                bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                total_received += n as u64;
 
                 if !first_packet_received {
                     println!("First packet has been received. Starting throughput measurement...");
@@ -61,43 +55,28 @@ fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
                 break;
             }
             Ok(_) => {}
-            Err(e) => {
+            // nothing arrived for a second, which the rate below shows
+            Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut
-                {
-                    // timeout occurred, checks if we should continue
-                    continue;
-                }
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => {
                 eprintln!("Error reading from client: {}.", e);
                 break;
             }
         }
+
+        // logs every second
+        let elapsed = last_time.elapsed().as_secs_f64();
+        if elapsed >= 1.0 {
+            println!(
+                "Throughput: {:.2} Gbps, Total received: {:.2} GB.",
+                (total_received - last_received) as f64 * 8.0 / (elapsed * 1e9),
+                total_received as f64 / 1e9
+            );
+            last_received = total_received;
+            last_time = Instant::now();
+        }
     }
 
     Ok(())
-}
-fn print_stats(bytes_received: Arc<AtomicU64>) {
-    let mut last_bytes = 0u64;
-    let mut last_time = Instant::now();
-
-    loop {
-        // log every second
-        thread::sleep(Duration::from_secs(1));
-
-        let current_bytes = bytes_received.load(Ordering::Relaxed);
-        let current_time = Instant::now();
-
-        let elapsed = current_time.duration_since(last_time).as_secs_f64();
-        let bytes_diff = current_bytes - last_bytes;
-        let throughput_gbps = (bytes_diff as f64 * 8.0) / (elapsed * 1000.0 * 1000.0 * 1000.0);
-
-        println!(
-            "Throughput: {:.2} Gbps, Total received: {:.2} GB.",
-            throughput_gbps,
-            current_bytes as f64 / (1000.0 * 1000.0 * 1000.0)
-        );
-
-        last_bytes = current_bytes;
-        last_time = current_time;
-    }
 }
