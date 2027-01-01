@@ -168,7 +168,7 @@ The delay is on everything that leaves node 2, also to node 5 and to the control
 
 `limit` is the number of packets that `netem` can hold. Without it, the number is 1,000. At several gigabits per second, more than that are on their way within 20 milliseconds, and `netem` drops the rest. Your link would then lose packets, and you didn't ask for that.
 
-If Linux answers `Specified qdisc kind is unknown`, the kernel of your Docker has no `netem`. Then use a Linux machine.
+In this command, `qdisc` is Linux's word for the queue of an interface and its rule for sending. `netem` is one such rule. If Linux answers `Specified qdisc kind is unknown`, the kernel of your Docker doesn't have it. Then use a Linux machine.
 
 To take the delay away, stop the network, or delete it:
 

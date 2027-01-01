@@ -68,7 +68,14 @@ type = "torus"
 torus_config = { dim = 3, n = 4 }
 ```
 
-Two things to know:
+**The shape alone moves nothing.** Packets also need routes. The quickest way is to let the controller compute them, with these lines below the shape:
+
+```toml
+[routing]
+protocol = "shortest_path"
+```
+
+Two more things to know:
 
 - The fat tree has only the switches, 20 of them for `k = 4`. If your experiment needs servers below them, add them with a list of your own.
 - The torus above has 4 × 4 × 4 = 64 nodes. Calculate before you start: the network is ready only when all of them are there.
@@ -192,7 +199,7 @@ Two paths between opposite nodes are equally short, and the controller picks one
 
 ## Repeat it or change it
 
-Before each change, clean up as below, so that the controller reads the new file. Then write another shape from this page into `controller-config.toml`, and start again with step 2 of the full mesh. The folder has four node containers. For more nodes, copy the block of `node4` in `docker-compose.yml` and give each copy the next name and the next address.
+Before each change, clean up as below, so that the controller reads the new file. Then replace the section `[topology]` in `controller-config.toml` with another shape from this page. Keep `[routing]` below it, and start again with step 2 of the full mesh. The folder has four node containers. For more nodes, copy the block of `node4` in `docker-compose.yml` and give each copy the next name and the next address.
 
 ## Clean up
 

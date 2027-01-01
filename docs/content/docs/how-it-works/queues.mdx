@@ -95,7 +95,7 @@ So backpressure can't make a link faster. It decides who waits. It helps if the 
 | --- | --- |
 | a network like the Internet, where TCP finds its speed | leave everything as it is |
 | no loss inside the nodes, for programs that can wait | turn on `channel_backpressure` |
-| short waiting times | make the queue shorter with `queue_capacity`, or let [`Red`](/docs/reference/node) drop a few packets early |
+| short waiting times | make the queue shorter with `queue_capacity`, or let the node [drop a few packets early](/docs/network/queues#drop-earlier), before the queue is full |
 | fair shares for the flows on a link | use [weights](/docs/traffic/weighted-flows) |
 | to send a file or a model without any loss | use a [lossless transfer](/docs/how-it-works/lossless), which has its own streams |
 
