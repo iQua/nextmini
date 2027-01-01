@@ -790,12 +790,18 @@ fn map_flume_try_send_outcome<T>(result: Result<(), flume::TrySendError<T>>) -> 
 /// The next item of a channel that several tasks receive from, or `None` without a sender.
 ///
 /// A `recv_async` of flume 0.12 that was woken, but came too late, registers again without a
-/// second look. An item that arrives in between leaves it asleep. So each poll after the first
-/// starts a new one, which looks and registers in one step.
-pub(crate) async fn recv_shared<T>(receiver: &flume::Receiver<T>) -> Option<T> {
-    let mut next = None;
-    let item = poll_fn(|cx| next.insert(receiver.recv_async()).poll_unpin(cx)).await;
-    item.ok()
+/// second look. An item that arrives in between leaves it asleep. So each poll starts a new
+/// one, which looks and registers in one step. The old one goes only after that. If the item
+/// that woke it were still there, it would wake another task for it.
+async fn recv_shared<T>(receiver: &flume::Receiver<T>) -> Option<T> {
+    let mut waiting = None;
+    let item = poll_fn(|cx| {
+        let mut next = receiver.recv_async();
+        let item = next.poll_unpin(cx);
+        drop(waiting.replace(next));
+        item
+    });
+    item.await.ok()
 }
 
 pub enum PacketReceiver {
@@ -2314,6 +2320,28 @@ mod tests {
                 "the packet of round {round} waits although a worker is free"
             );
         }
+    }
+
+    #[test]
+    fn a_packet_wakes_only_one_of_the_waiting_processors() {
+        struct Call(std::sync::mpsc::Sender<u8>, u8);
+        impl std::task::Wake for Call {
+            fn wake(self: std::sync::Arc<Self>) {
+                let _ = self.0.send(self.1);
+            }
+        }
+        let (packets, receiver) = flume::unbounded();
+        let (woken, wakes) = std::sync::mpsc::channel();
+        let [first, second] = [1, 2].map(|id| std::sync::Arc::new(Call(woken.clone(), id)).into());
+        let mut calls = [(); 2].map(|_| Box::pin(recv_shared(&receiver)));
+        let mut poll = |call: usize, waker| {
+            let mut cx = std::task::Context::from_waker(waker);
+            calls[call].as_mut().poll(&mut cx).is_ready()
+        };
+        assert!(!poll(0, &first) && !poll(1, &second));
+        packets.send(()).unwrap();
+        assert!(poll(0, &first));
+        assert_eq!(wakes.try_iter().collect::<Vec<_>>(), [1]);
     }
 
     #[cfg(feature = "python-extension")]
