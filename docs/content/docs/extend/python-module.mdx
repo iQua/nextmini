@@ -32,13 +32,13 @@ When the last reference is gone, a thread of its own stops the node, so the prog
 
 **If your program is too slow**, the channel fills. With `channel_backpressure`, the processor then waits. Without it, your program doesn't get the packet. The processor offers it to a [TCP flow](/docs/extend/node#local-delivery-and-max-mode) instead, and if none wants it, it is lost.
 
-`recv` waits outside the lock of the Python interpreter (the GIL), so other threads run on. Every 50 ms it looks for `Ctrl+C`. `recv_async` waits for the same channel and gives you something to `await`.
+`recv` waits outside the lock of the Python interpreter (the GIL), so other threads run on. Every 50 ms it looks for `Ctrl+C`. `recv_async` waits for the same channel and gives you something to `await`. Several threads may wait for one receiver. The end of its channel then goes from call to call, and only the call that has it can take a packet. A call that is cancelled passes the end on, and the packet stays for the next.
 
 ## Calls that the controller answers
 
 `create_group` sends a message to the controller and returns at once. The answer comes as an event, perhaps in the middle of others. What if you wait for the routes of group 1, but the event of group 2 comes first?
 
-Each wait looks for its own event in a list of those that came earlier, the **stash**. If it isn't there, it takes the next event from the channel. If that one belongs to somebody else, it goes into the stash, and other waiting threads are woken to look. So no event is lost, in whatever order you wait.
+One task, `EventStash`, keeps the events that nobody has taken yet, the **stash**, and a list of the calls that wait. A wait tells it what it is looking for and how long it has time. The task looks into the stash first. If nothing fits, it gives the wait the first event that does, or ends it when the time is over. Every other event goes into the stash. So no event is lost, in whatever order you wait. That also holds for `Ctrl+C`: if an event was on its way to a wait that has ended, it goes back to its place.
 
 - `group_is_ready`, `wait_for_local_membership`, `wait_for_group_routes` and `wait_for_topology_ready` all use `wait_for_event_matching`. It raises an error if the controller has refused the call.
 - Before a repeated call for the same group, old refusals are thrown away. They belong to an earlier call.
@@ -52,9 +52,9 @@ Transfers run in the node, in [streams of their own](/docs/extend/transfers). Th
 
 A file that you send is mapped into memory and never copied into Python. A `PacketView` is read-only: `slice` and `memoryview` show the same memory, and only `read` copies. `PacketBuilder.freeze` moves its memory into the view and is empty afterwards.
 
-## The one exception to the rule
+## Many threads, one owner
 
-Tasks of a node share nothing. But a Python object can be used by several threads of your program at the same time, and nobody can forbid that. So the objects of the module have locks inside: the receiver, so that two threads take packets in turn, and the stash of events. **Keep them in the module.** The node behind it needs none.
+Tasks of a node [share nothing](/docs/extend/node#one-task-owns-it). But a Python object can be used by several threads of your program at the same time, and nobody can forbid that. So `Dataplane` and `PacketReceiver` keep nothing that changes. They only hold ends of channels: to the packets of one flow, to the events, to the transfers. The threads meet in the channel, and behind it one task owns the rest.
 
 ## Forks and the end of the program
 
