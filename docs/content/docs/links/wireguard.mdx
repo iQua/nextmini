@@ -153,6 +153,8 @@ transfer_port = 8082
 
 **Your relays can read these transfers.** QUIC locks them only from neighbor to neighbor. If a relay must not see the data, encrypt it before you send it. [Transfers beside WireGuard](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard) has the ports and the rules.
 
+A transfer has a connection and a thread of its own, so it doesn't stand in the queue of the other packets. But both need the same computer, and while a transfer runs, ordinary traffic can be a little slower.
+
 ## Clean up
 
 ```bash
