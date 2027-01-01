@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="785" height="238" viewBox="0 0 785 238">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="39.00" width="120.00" height="66.00" rx="14.00" fill="#fffffe" stroke="#5f6367" stroke-width="2.00"/>
+<text x="66.00" y="67.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Alice's</text>
+<text x="66.00" y="87.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">laptop</text>
+<path d="M 134.00 72.00 L 278.00 72.00" fill="none" stroke="#3b6fb6" stroke-width="6.00"/><path d="M 286.00 72.00 L 262.00 82.40 L 262.00 61.60 Z" fill="#3b6fb6" stroke="none"/>
+<path d="M 366.00 72.00 L 488.00 72.00" fill="none" stroke="#4b9a5a" stroke-width="6.00"/><path d="M 496.00 72.00 L 472.00 82.40 L 472.00 61.60 Z" fill="#4b9a5a" stroke="none"/>
+<path d="M 576.00 72.00 L 698.00 72.00" fill="none" stroke="#4b9a5a" stroke-width="6.00"/><path d="M 706.00 72.00 L 682.00 82.40 L 682.00 61.60 Z" fill="#4b9a5a" stroke="none"/>
+<ellipse cx="326.00" cy="72.00" rx="33.00" ry="33.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="326.00" y="79.70" font-size="22.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">1</text>
+<ellipse cx="536.00" cy="72.00" rx="33.00" ry="33.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="536.00" y="79.70" font-size="22.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">2</text>
+<ellipse cx="746.00" cy="72.00" rx="33.00" ry="33.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="746.00" y="79.70" font-size="22.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">4</text>
+<text x="326.00" y="21.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">the entry</text>
+<text x="536.00" y="21.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">passes on</text>
+<text x="6.00" y="151.60" font-size="16.00" fill="#5f6367" text-anchor="start" dominant-baseline="alphabetic">What is around the packet on its way:</text>
+<rect x="66.00" y="170.00" width="228.00" height="62.00" rx="14.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="180.00" y="196.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">locked for node 1</text>
+<text x="180.00" y="216.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">by the app</text>
+<rect x="298.00" y="170.00" width="56.00" height="62.00" rx="14.00" fill="#ffe8cc" stroke="#d9880f" stroke-width="2.00"/>
+<text x="326.00" y="206.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">open</text>
+<rect x="358.00" y="170.00" width="388.00" height="62.00" rx="14.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="552.00" y="196.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">locked for node 4</text>
+<text x="552.00" y="216.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">by Nextmini</text>
+<path d="M 326.00 110.00 L 326.00 166.00" fill="none" stroke="#5f6367" stroke-width="2.00" stroke-dasharray="7 6"/>
+<path d="M 746.00 110.00 L 746.00 166.00" fill="none" stroke="#5f6367" stroke-width="2.00" stroke-dasharray="7 6"/>
+</g></svg>

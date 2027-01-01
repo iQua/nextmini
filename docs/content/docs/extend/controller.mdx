@@ -30,7 +30,7 @@ You insert a row into the table `routes`, and a moment later four nodes send the
 | One for each node | `handle_connection` in `main.rs` | The WebSocket of this node, for as long as it lives |
 | Registry | `nodes.rs` | The list of connected nodes, and a queue of 1,024 messages for each |
 | Database | `db_sync.rs`, `db/notifications.rs` | The connection that listens for changes |
-| Tailscale | `tailnet/` | The [second listener](/docs/tailscale/setup) and its machines |
+| Tailscale | `tailnet/` | The [second listener](/docs/tailscale) and its machines |
 
 As in a node, they share no state. Two things are handed around: the configuration, which never changes, and a pool of connections to PostgreSQL, which has its own order inside. **What must last is in the database.** The registry only knows who is there now.
 

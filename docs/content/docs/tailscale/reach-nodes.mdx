@@ -1,0 +1,159 @@
+---
+title: "Reach the nodes of your experiment"
+description: "One node lets the machines of your private network into an experiment, and each node gets a name."
+---
+
+An experiment with five nodes runs in a laboratory. You sit at home with your laptop and want to look at node 4. Nextmini's nodes have addresses that exist only inside the experiment. Does Tailscale have to run on every node?
+
+No. One node is enough. It becomes the **entry**: for your laptop, it looks like one more machine in the private network, and everything for the other nodes goes through it. On the laptop, you change nothing at all.
+
+<Figure
+  name="tailnet-entry"
+  width={785}
+  height={238}
+  alt="Alice's laptop has an encrypted connection to node 1, the entry. Node 1 opens the packet and locks it again for node 4. The packet passes node 2 locked."
+>
+  A packet from the laptop to node 4 is locked twice, one time after the other. Only in node 1 it is open for a moment.
+</Figure>
+
+## Start the network with five nodes
+
+This block builds [the network of this chapter](/docs/tailscale/first-network) again:
+
+```bash
+cd ~/nextmini/examples
+cp -r private-network my-tailnet
+cd my-tailnet
+./start.sh
+```
+
+Until now, its controller had no experiment. Give it the five nodes of this book. The file has the same section `[tailnet]` as before, with two more lines at its end:
+
+```bash
+cat > config.toml <<'TOML'
+protocol = "wireguard"
+base_addr = "100.96.0.0"
+db.host = "postgres"
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[routing]
+protocol = "shortest_path"
+
+[tailnet]
+listen = "0.0.0.0:8443"
+server_url = "https://control.lab:8443"
+key_file = "tailnet.key"
+tls_cert = "control.lab.crt"
+tls_key = "control.lab.key"
+relays = "relays.json"
+entry = 1
+entry_user = "alice"
+TOML
+docker compose restart controller
+docker compose --profile nodes up --build --detach --wait --wait-timeout 90
+sleep 3
+```
+
+`entry = 1` makes node 1 the entry. `entry_user` says whose machines may use it: those of Alice, on all ports of all nodes. If nobody has a key for this user yet, for example after `--reset-db`, the controller warns at the start, and you can make one while it runs. The container of node 1 needs nothing new. Alice's machines stay in the list and get a new neighbor:
+
+```bash
+docker compose exec laptop tailscale status
+docker compose exec laptop ping -c 3 nextmini-4
+```
+
+```text
+100.64.0.1  laptop      alice  linux  -
+100.96.0.1  nextmini-1  alice         -
+100.64.0.2  desktop     alice  linux  -
+```
+
+```text
+PING nextmini-4.tailnet.internal (100.96.0.4) 56(84) bytes of data.
+64 bytes from nextmini-4.tailnet.internal (100.96.0.4): icmp_seq=1 ttl=64 time=2.32 ms
+64 bytes from nextmini-4.tailnet.internal (100.96.0.4): icmp_seq=2 ttl=64 time=0.456 ms
+64 bytes from nextmini-4.tailnet.internal (100.96.0.4): icmp_seq=3 ttl=64 time=0.489 ms
+```
+
+You see only the entry in the list, but every node that has a link gets a name: `nextmini-1` to `nextmini-5`. So don't give such a name to a machine of Alice. Bob sees neither the entry nor the nodes:
+
+```bash
+docker compose exec bobs-laptop tailscale status
+```
+
+```text
+100.64.0.3  bobs-laptop  bob  linux  -
+```
+
+## The way back
+
+A program on node 4 wants to answer, or to send something to the laptop by itself. Which address does the laptop have there? Not `100.64.0.1`, because this address belongs to the private network and not to the experiment. The nodes know it as `100.96.128.1`:
+
+```bash
+docker compose exec node4 ping -c 2 100.96.128.1
+```
+
+```text
+2 packets transmitted, 2 received, 0% packet loss, time 1042ms
+```
+
+**The addresses are divided in the middle.** In this network, they all begin with `100.96`. Nodes have the lower half: number 1 to 32767, from `100.96.0.1` on. Machines have the upper half, from `100.96.128.1` on, in the order in which they came. There is room for 32766 machines of all users at once. When all numbers are taken, `tailscale up` ends with an error, until you [remove a machine](/docs/tailscale/leave).
+
+Why `100.96` and not the `10.0` of the other chapters? Because the Tailscale app shows an address of a node, and prints it with `tailscale ip`, only if it lies between `100.64.0.0` and `100.127.255.255`. The machines themselves begin at `100.64.0.1`, so the controller refuses everything below `100.96.0.0` in this range. The usual `base_addr` `10.0.0.0` works too, but those places stay empty. And the laptop then sends everything from `10.0.0.0` to `10.0.127.255` to the entry. If your network at home or in the office uses such addresses, you don't reach it any more. This also happens if you only add `entry` to an experiment that runs already.
+
+## Who can read what
+
+Look at the drawing again. From the laptop to node 1, a packet is locked with the keys of Tailscale. Node 1 opens it. Then it locks it with the keys of Nextmini for node 4, and node 2 passes it on without being able to read it.
+
+**So the entry can read everything between your machines and the nodes.** Let it run on a computer that you trust as much as the destination itself. What it can't read is the traffic between your machines, because that doesn't go over it. Alice's machines also can't reach each other through the entry, nor anything else in the network where the entry stands.
+
+## Other kinds of links
+
+The nodes here have WireGuard links. An entry works with every [kind of link](/docs/links). The way from a machine to the entry is always the same: WireGuard, locked, to a UDP port of the entry. Only the number of this port differs, and your firewall must let it in:
+
+| Links between the nodes | UDP port of the entry for the machines |
+| --- | --- |
+| WireGuard, also without encryption | the same as for the links. `entry_port` is refused. |
+| TCP | the same number as for the links, but for UDP. With `entry_port` in `[tailnet]` you choose another one. |
+| QUIC | the one in `entry_port`. You have to set it. |
+
+With QUIC, `entry_port` must differ from the port of the links of node 1, `private_network_port` and `public_network_port`, and from `max_server_port` if a node uses [split TCP](/docs/links/split-tcp). Otherwise, the entry or the controller stops at the start and names both settings. Without `entry`, the controller refuses `entry_port`.
+
+**Behind the entry, your packets are only as safe as the links.** What [a listener can do](/docs/links/compare) on them, they can now do with the packets of your laptop too:
+
+| Links | A node in the middle | Somebody in the network between two nodes |
+| --- | --- | --- |
+| WireGuard | can't read them | can't read them |
+| QUIC | can read them | can't read them |
+| TCP | can read them | can read them. Who reaches the port of a node can even take the place of another node. Then they read the packets of your machines, and send packets in the name of nodes and machines. |
+| WireGuard with `wireguard_encryption = false` | can read them | can read them. Who forges the address of a node can send such packets. |
+
+Use the last two only in a network that you trust.
+
+## What you should know
+
+- **The entry needs no open port if the controller has `relays`**, as here. It connects to the relay by itself, like a machine. If it is behind a router, or a network lets no UDP through, the packets go over the relay. The app keeps looking for a direct way and changes to it without breaking your connections. `tailscale ping --until-direct=false 100.96.0.1` shows the way: `via DERP(lab)` is the relay, an address is the direct way.
+- **The relay sees which machine talks to the entry, when, and how much, but not what.** [Rules for nodes](/docs/tailscale/node-rules) count on this way too.
+- **Without `relays`**, the entry needs an IPv4 address and a UDP port that the machines reach directly. Then a machine behind a router with address translation (NAT) must send first, before a node can reach it. And `tailscale ping` gets an answer only with `--icmp`.
+- **The links between the nodes don't use the relay.** If the entry is behind a router and its neighbors are not, take WireGuard links.
+- **A node in max mode** is possible, but not as the entry: the controller refuses `operating_mode = "max"` there. The other nodes then open a TCP connection for each connection of a machine, without a limit on their number, and close it [after some silence](/docs/reference/transport#max-mode).
+- **The proxy of [split TCP](/docs/links/split-tcp)** on a node reaches the nodes, but not your machines.
+- **In [namespace mode](/docs/run/namespace-mode)**, the address of the entry exists only on that computer. Machines elsewhere reach it over the relay. For this, the entry must get out: set `auto_enable_ip_forward = true` and `auto_add_nat = true`, and with Docker on the same computer also `auto_add_forward_rules = true`.
+- We tested this with Tailscale 1.104.7 on Linux only.
+
+[On real machines](/docs/tailscale/own-machines#add-nodes), the steps are the same. If several people need the nodes, or if you want to open only some ports, [write rules](/docs/tailscale/node-rules) in place of `entry_user`.
+
+## Clean up
+
+```bash
+docker compose --profile nodes down --volumes
+cd ..
+rm -rf my-tailnet
+```
+
+## What to remember
+
+- `entry` and `entry_user` in the file of the controller are enough. The machines and the nodes stay as they are.
+- The nodes are called `nextmini-1`, `nextmini-2` and so on. For them, your first machine is `100.96.128.1`.
+- The entry reads everything that goes through it.

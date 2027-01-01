@@ -1,0 +1,156 @@
+---
+title: "When something restarts"
+description: "What your machines notice when the controller, the database, the relay or the entry is away, and how many machines fit."
+---
+
+The computer with your control server installs an update and starts again. Does the video call between your laptop and your desktop end? And what if it doesn't come back for a whole day?
+
+On the first page of this chapter, you saw that no data goes over the control server. So you can guess the answer. Here you try it.
+
+## Before you begin
+
+This block builds [the network of this chapter](/docs/tailscale/first-network): a laptop and a desktop of Alice, and a laptop of Bob.
+
+```bash
+cd ~/nextmini/examples
+cp -r private-network my-tailnet
+cd my-tailnet
+./start.sh
+```
+
+## Without the controller
+
+Take the controller away and call the desktop:
+
+```bash
+docker compose stop controller
+docker compose exec laptop ping -c 3 desktop
+```
+
+```text
+3 packets transmitted, 3 received, 0% packet loss, time 2052ms
+```
+
+Nothing has happened. The two know each other's keys and addresses already, and need nobody for the rest. But now the desktop restarts too:
+
+```bash
+docker compose restart desktop
+sleep 5
+docker compose exec desktop tailscale status
+```
+
+```text
+# Health check:
+#     - You are logged out. The last login error was: fetch control key: Get "https://control.lab:8443/key?v=148": …
+
+unexpected state: NoState
+```
+
+The app on the desktop has forgotten whom it may trust, and must ask the controller. **A machine that restarts while the controller is away has to wait for it.** The app could save its list on the disk, but only if the control server allows that with `cache-network-maps`. Nextmini doesn't, on purpose: with an old list, a machine would still trust one that you have removed in the meantime.
+
+```bash
+docker compose start controller
+```
+
+Wait five seconds, then ask again:
+
+```bash
+docker compose exec desktop tailscale status
+```
+
+```text
+100.64.0.2  desktop  alice  linux  -
+100.64.0.1  laptop   alice  linux  -
+```
+
+The desktop came back by itself, without a new key and with its old address.
+
+## Without the database
+
+The controller has the list of machines in its memory too. So it goes on without the database, and even a machine that restarts comes back:
+
+```bash
+docker compose stop postgres
+docker compose restart desktop
+```
+
+Wait five seconds:
+
+```bash
+docker compose exec desktop tailscale status
+docker compose exec controller controller tailnet-key --user alice
+```
+
+```text
+100.64.0.2  desktop  alice  linux  -
+100.64.0.1  laptop   alice  linux  -
+Error: Cannot connect to the configured PostgreSQL database
+```
+
+Everything that changes the list has to wait: new keys, new machines, other names, logging out. Start the database again:
+
+```bash
+docker compose start postgres
+```
+
+## What is away, and who notices
+
+| Away | What goes on | What has to wait |
+| --- | --- | --- |
+| The controller | All connections between machines that run. Connections to the relay that are open. | New machines, machines that restart, new connections to the relay, new rules. The controller also passes on no new addresses. |
+| The database | The same, and machines that restart, if their key has not [ended](/docs/tailscale/leave#keys-that-end) and their name is the same | New machines and keys, other names, logging out |
+| The relay | Direct connections | Connections that need the relay, and new direct ways through a router |
+| The [entry](/docs/tailscale/reach-nodes) | Everything between your machines | The way to all nodes |
+
+And after the restart?
+
+- **The controller** knows the last addresses, keys and relays of all machines from the database. The first machine that comes back gets the whole list, even if the others aren't there yet. A machine counts as online only while it is connected. Machines can lose the way to the nodes for a few seconds, until the entry is connected again.
+- **A machine** is found again at once if it sends something. If it only waits, it can take about six seconds until a node reaches it.
+- **The entry without the controller** goes on with its last list. Whoever you remove in this time keeps the way to the nodes until the entry is connected again. Otherwise, a removed machine loses it within seconds.
+- **The relay** is found again within a few seconds, by the machines and by the entry. If it was the only way, the connections wait for it and then go on.
+- **A login that waits for your approval** survives the restart of both services. If the answer is lost, the machine asks again and finds itself approved.
+
+**One case needs a new key.** With version 1.104.7, a new machine saves its identity when it gets its first list. If it restarts before that, or if the answer to its first key is lost, it can't come back: the key is used up. Give it a new one. The old entry stays in the list, so remove it.
+
+## Changes that come late
+
+When you remove a machine, the database tells the controller at once. But suppose that the connection between the two is dead, and neither has noticed. The controller asks after 60 seconds of silence whether the database is still there, and waits up to 10 seconds for an answer. Then it connects again and reads the list anew. **So in the worst case, a removal takes 70 seconds longer, and the time to connect again.**
+
+While the database is away, the controller passes on new addresses and keys of a machine from its memory. To the machine, it answers with the HTTP status 503, so that it sends them again until they are stored. If a change can't be stored, the controller changes nothing more, and removes no [`--ephemeral` machine](/docs/tailscale/join#what-a-key-allows), until it has read the list again.
+
+**If you add `relays` later**, restart the entry too. Before that, machines that know it already don't look for it at the relay. And install a new version on the entry before the controller: an entry from before this use of the relay can't read the message about it, and loses the controller.
+
+## How many machines fit
+
+**At most 600 machines can be online at once.** This is the number of connections that the controller holds for them. Each machine has one. If it opens another, the controller closes the older one.
+
+Up to 200 of the 600 can belong to machines that aren't registered yet, also those that wait for your approval. If there are more of them, the controller makes room: it closes the oldest one from the network that has the most, which is one IPv4 address or one IPv6 `/64`. So one network that tries thousands of times can't shut out the others. If all 600 belong to registered machines, a new one is turned away. A machine that comes back counts as registered from its first valid request.
+
+| Limit | Value |
+| --- | --- |
+| Connections at once | 600, of these at most 200 without registration |
+| Time until the encrypted connection stands | 10 seconds |
+| Headers and body of a request | 8 KiB and 64 KiB |
+| Requests at once on one connection | 16 |
+| Question to a silent connection whether it is alive | every 30 seconds |
+| Extra wait after a failed join, or a request with an unknown key | 1 second |
+
+A machine that isn't in the list any more gets the HTTP status 404 when it asks for the others. If the controller is overloaded, it answers 503. When a machine wants to join, this answer comes without `Retry-After`, because `tailscale up` gives up if it sees that header. So it tries again.
+
+## When you begin anew
+
+`controller --reset-db` deletes the experiment and also all machines, join keys and waiting logins. Every machine must join again. The file in `key_file` stays, so the machines recognize the control server. [Chapter 10](/docs/reference/controller#restarts-and-new-experiments) says what else to do before you use it.
+
+## Clean up
+
+```bash
+docker compose down --volumes
+cd ..
+rm -rf my-tailnet
+```
+
+## What to remember
+
+- Machines that run need neither the controller nor the database. A machine that restarts needs the controller.
+- After a restart, everybody comes back with the same address and without a new key.
+- 600 machines can be online at once.

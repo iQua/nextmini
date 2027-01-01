@@ -197,7 +197,7 @@ Relays and receivers can keep the defaults. The proxy takes the address of a nod
 
 ## Tailscale clients
 
-The section `[tailnet]` turns on a second listener, for [Tailscale clients](/docs/tailscale/setup). Without the section, it is off.
+The section `[tailnet]` turns on a second listener, for [Tailscale clients](/docs/tailscale). Without the section, it is off.
 
 | Setting | Default | Meaning and limits |
 | --- | --- | --- |
@@ -205,13 +205,13 @@ The section `[tailnet]` turns on a second listener, for [Tailscale clients](/doc
 | `server_url` | required | The address that clients use. It must be `https://`, except for localhost and private addresses. |
 | `key_file` | required | Secret key of the server. It is created if it is missing. |
 | `tls_cert`, `tls_key` | none | Certificate and key for HTTPS, both or neither |
-| `relays` | none | JSON file with your [own relays](/docs/tailscale/setup#configure-a-private-relay), at most 1 MiB |
-| `policy` | none | JSON file with [access rules](/docs/tailscale/setup#set-access-rules) |
-| `login` | `"off"` | `"operator"` lets people ask to join with [a link](/docs/tailscale/setup#join-with-a-login-link). Needs HTTPS. |
-| `node_key_days` | none | Days until [the key of a machine expires](/docs/tailscale/setup#let-machine-keys-expire), 1 to 3650 |
-| `entry` | none | The node through which machines [reach the nodes](/docs/tailscale/setup#reach-nextmini-nodes). It needs `entry_user` or `policy`, not both. |
-| `entry_user` | none | The user whose machines reach all nodes. With `policy`, [rules](/docs/tailscale/setup#write-rules-for-nodes) decide instead. |
-| `entry_port` | the port of the links | UDP port of the entry for clients. [Required with QUIC links](/docs/tailscale/setup#use-other-links), refused with WireGuard links. |
+| `relays` | none | JSON file with your [own relays](/docs/tailscale/own-machines#from-anywhere), at most 1 MiB. The entry uses the region with the lowest number. |
+| `policy` | none | JSON file with [access rules](/docs/tailscale/access-rules) |
+| `login` | `"off"` | `"operator"` lets people ask to join with [a link](/docs/tailscale/join#a-link-in-place-of-a-key). Needs HTTPS. |
+| `node_key_days` | none | Days until [the key of a machine expires](/docs/tailscale/leave#keys-that-end), 1 to 3650 |
+| `entry` | none | The node through which machines [reach the nodes](/docs/tailscale/reach-nodes). It needs `entry_user` or `policy`, not both. |
+| `entry_user` | none | The user whose machines reach all nodes. With `policy`, [rules](/docs/tailscale/node-rules) decide instead. |
+| `entry_port` | the port of the links | UDP port of the entry for clients. [Required with QUIC links](/docs/tailscale/reach-nodes#other-kinds-of-links), refused with WireGuard links. |
 
 Without an entry, clients reach only each other.
 
