@@ -3,7 +3,7 @@ title: "Rules for nodes"
 description: "Two people use one experiment: who may open which port of which node, and how to find a refused packet."
 ---
 
-Alice runs a web server on node 4 of her experiment. Bob should be able to look at it from his laptop. Only Alice may log in there. And node 4 should send its log to Alice's laptop, on UDP port 514. With `entry_user`, all this isn't possible: it opens every port of every node to one person, and nothing to the others.
+Alice runs a web server on node 4 of her experiment. Bob should be able to look at it from his laptop. Only Alice may log in there. And node 4 should send its log to Alice's laptop, on UDP port 514. With `entry_user`, all this isn't possible: it opens every port between all nodes and the machines of one person, in both directions, and nothing to the others.
 
 You know both halves of the answer. [Rules](/docs/tailscale/access-rules) say who may reach whom, and [the entry](/docs/tailscale/reach-nodes) leads to the nodes. Now a rule can name a node, by its address.
 
@@ -27,7 +27,7 @@ cd my-tailnet
 ./start.sh
 ```
 
-Then come the five nodes, as on the page about the entry. Only the last line differs, `policy` in place of `entry_user`, and the rules are in a file of their own:
+Then come the five nodes, as on the page about the entry. Only the last line differs, `policy` in place of `entry_user`, and the rules are in a file of their own. If you have an entry already, [update it first](#when-you-change-the-rules).
 
 ```bash
 cat > policy.json <<'JSON'
@@ -140,7 +140,7 @@ WARN nextmini::node::network::wireguard::filter: Dropped packet drops=3 reason="
 
 `100.96.128.3` is the third machine that joined, Bob's laptop, and it wanted to reach port 22 of node 4. If that should be allowed, you know now what the grant must say. The entry writes at most two such lines per second. `drops` counts all packets that it has dropped, also for other reasons.
 
-What a node may not begin towards a laptop is refused by the laptop itself, not by the entry. Then the entry can show a line without a port, from the laptop to the node. This is the laptop's refusal, on its way back.
+What a node may not begin towards a laptop is refused in one of two places. If no grant names the node and the user together, the entry does it. Otherwise, the laptop does it itself. Then the entry can show a line without a port, from the laptop to the node. This is the laptop's refusal, on its way back.
 
 ## When you change the rules
 
