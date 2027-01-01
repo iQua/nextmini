@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="772" height="330" viewBox="0 0 772 330">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="36.00" width="170.00" height="106.00" rx="14.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="91.00" y="94.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Alice's laptop</text>
+<rect x="6.00" y="228.00" width="170.00" height="66.00" rx="14.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="91.00" y="266.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Bob's laptop</text>
+<rect x="306.00" y="6.00" width="110.00" height="318.00" rx="14.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="361.00" y="159.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Node 1</text>
+<text x="361.00" y="179.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">the entry</text>
+<rect x="566.00" y="6.00" width="200.00" height="318.00" rx="14.00" fill="#14301d" stroke="#58b46b" stroke-width="2.00"/>
+<text x="582.00" y="33.55" font-size="18.00" fill="#58b46b" text-anchor="start" dominant-baseline="alphabetic">Node 4</text>
+<rect x="586.00" y="56.00" width="160.00" height="46.00" rx="11.50" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="666.00" y="84.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">sends its log</text>
+<rect x="586.00" y="134.00" width="160.00" height="46.00" rx="11.50" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="666.00" y="162.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">TCP 22, login</text>
+<rect x="586.00" y="228.00" width="160.00" height="46.00" rx="11.50" fill="#191d1a" stroke="#58b46b" stroke-width="2.00"/>
+<text x="666.00" y="256.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">TCP 80, website</text>
+<path d="M 580.00 79.00 L 427.98 69.02" fill="none" stroke="#a88ff2" stroke-width="4.00"/><path d="M 420.00 68.50 L 439.46 62.16 L 438.46 77.33 Z" fill="#a88ff2" stroke="none"/>
+<path d="M 302.00 68.50 L 189.97 58.70" fill="none" stroke="#a88ff2" stroke-width="4.00"/><path d="M 182.00 58.00 L 201.59 52.09 L 200.27 67.23 Z" fill="#a88ff2" stroke="none"/>
+<path d="M 182.00 96.00 L 302.00 125.00" fill="none" stroke="#74aef2" stroke-width="4.00"/>
+<path d="M 420.00 125.00 L 572.13 152.57" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 580.00 154.00 L 559.95 158.09 L 562.66 143.13 Z" fill="#74aef2" stroke="none"/>
+<path d="M 182.00 128.00 L 302.00 185.00" fill="none" stroke="#74aef2" stroke-width="4.00"/>
+<path d="M 420.00 185.00 L 572.46 239.32" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 580.00 242.00 L 559.55 242.78 L 564.65 228.46 Z" fill="#74aef2" stroke="none"/>
+<path d="M 182.00 261.00 L 302.00 260.50" fill="none" stroke="#f0a63a" stroke-width="4.00"/>
+<path d="M 420.00 260.50 L 572.00 260.02" fill="none" stroke="#f0a63a" stroke-width="4.00"/><path d="M 580.00 260.00 L 561.02 267.66 L 560.98 252.46 Z" fill="#f0a63a" stroke="none"/>
+<text x="242.00" y="47.60" font-size="16.00" fill="#a88ff2" text-anchor="middle" dominant-baseline="alphabetic">UDP 514</text>
+</g></svg>

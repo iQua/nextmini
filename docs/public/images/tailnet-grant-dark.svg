@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="762" height="202" viewBox="0 0 762 202">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="68.00" width="150.00" height="66.00" rx="14.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="81.00" y="96.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">Bob's</text>
+<text x="81.00" y="116.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">laptop</text>
+<rect x="506.00" y="6.00" width="250.00" height="190.00" rx="14.00" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="522.00" y="31.60" font-size="16.00" fill="#a9adb1" text-anchor="start" dominant-baseline="alphabetic">Alice's desktop</text>
+<rect x="526.00" y="48.00" width="210.00" height="50.00" rx="12.50" fill="#1c3556" stroke="#74aef2" stroke-width="2.00"/>
+<text x="631.00" y="78.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">port 80, photos</text>
+<rect x="526.00" y="124.00" width="210.00" height="50.00" rx="12.50" fill="#191d1a" stroke="#a9adb1" stroke-width="2.00"/>
+<text x="631.00" y="154.60" font-size="16.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">port 22, login</text>
+<path d="M 162.00 92.00 L 512.01 73.42" fill="none" stroke="#74aef2" stroke-width="4.00"/><path d="M 520.00 73.00 L 501.43 81.60 L 500.62 66.42 Z" fill="#74aef2" stroke="none"/>
+<text x="331.00" y="65.60" font-size="16.00" fill="#74aef2" text-anchor="middle" dominant-baseline="alphabetic">granted</text>
+<path d="M 162.00 110.00 L 426.00 142.00" fill="none" stroke="#f0a63a" stroke-width="3.00" stroke-dasharray="7 6"/>
+<path d="M 431.00 135.00 L 449.00 153.00" fill="none" stroke="#f0a63a" stroke-width="4.00"/>
+<path d="M 431.00 153.00 L 449.00 135.00" fill="none" stroke="#f0a63a" stroke-width="4.00"/>
+<text x="306.00" y="161.60" font-size="16.00" fill="#f0a63a" text-anchor="middle" dominant-baseline="alphabetic">no grant, no answer</text>
+</g></svg>
