@@ -7,8 +7,9 @@
 //! node returns the result of its TCP connect before the proxy replies.
 //!
 //! The node that dialed a link dials again when it ends, see `neighbor`. A link that a
-//! newer one replaces stops sending but receives until the node that dialed it closes it. Max mode requires TCP. Each of its flows
-//! has a connection of its own, which closes with the flow.
+//! newer one replaces stops sending but receives until the node that dialed it closes
+//! it. Max mode requires TCP. Each of its flows has a connection of its own, which
+//! closes with the flow.
 use std::{io, net::UdpSocket};
 
 use tracing::warn;
