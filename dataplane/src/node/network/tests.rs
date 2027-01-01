@@ -1036,11 +1036,13 @@ async fn a_dead_home_keeps_routing_until_redial_and_threads_end_with_the_node() 
     assert!(!stopped.is_finished());
     let (new, last) = timeout(WAIT, dial()).await.unwrap().unwrap();
     assert_ne!(new, old);
-    assert_eq!(homes.borrow().as_ref().unwrap().runtime.id(), new);
+    let mut home = homes.subscribe();
+    let moved = home.wait_for(|home| home.as_ref().unwrap().runtime.id() == new);
+    timeout(WAIT, moved).await.unwrap().unwrap();
     assert_stopped(stopped).await;
     a.delivers_to(&b).await;
     assert!(!other.has_changed().unwrap());
-    homes.send_replace(None);
+    homes.end();
     assert_stopped(last).await;
 }
 

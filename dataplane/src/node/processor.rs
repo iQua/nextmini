@@ -1606,7 +1606,9 @@ mod tests {
         assert!(futures_util::poll!(&mut running).is_pending());
         assert_eq!(tx.capacity(), 1, "the lane must own the second packet");
         let next = Home::start("quic", homes.subscribe()).unwrap();
+        let mut moved = homes.subscribe();
         next.established(&homes);
+        moved.changed().await.unwrap();
         assert!(futures_util::poll!(&mut running).is_pending());
         assert_eq!(recv_scheduler_sequence(&mut link).await, 0);
         assert!(timeout(Duration::from_secs(1), running).await.unwrap());

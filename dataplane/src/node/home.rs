@@ -9,7 +9,12 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::config::{Feature, LocalConfig};
 
-pub(super) type Homes = watch::Sender<Option<Home>>;
+/// The links propose their sockets here, and the lanes hear which one is the home now.
+#[derive(Clone, Debug)]
+pub(super) struct Homes {
+    proposals: mpsc::UnboundedSender<Option<Home>>,
+    changes: Changes,
+}
 pub(super) type Changes = watch::Receiver<Option<Home>>;
 
 #[derive(Clone, Debug)]
@@ -37,7 +42,40 @@ pub(super) fn channel(config: &LocalConfig) -> Option<Homes> {
     (cfg!(target_os = "linux")
         && config.protocol == Protocol::Quic
         && !(config.feature == Feature::Concurrent && config.enforce_tcp_order))
-        .then(|| watch::channel(Some(Home::workers())).0)
+        .then(Homes::start)
+}
+
+impl Homes {
+    fn start() -> Self {
+        let (proposals, mut received) = mpsc::unbounded_channel::<Option<Home>>();
+        let home = Home::workers();
+        let mut current = home.runtime.id();
+        let (publish, changes) = watch::channel(Some(home));
+        // This task alone decides. It ends with the node, so a late handshake cannot restart it.
+        tokio::spawn(async move {
+            while let Some(Some(home)) = received.recv().await {
+                // Accepted links share a socket.
+                if home.runtime.id() != current {
+                    current = home.runtime.id();
+                    publish.send_replace(Some(home));
+                }
+            }
+            publish.send_replace(None);
+        });
+        Self { proposals, changes }
+    }
+
+    /// Hears of every change from now on.
+    pub(super) fn subscribe(&self) -> Changes {
+        let mut changes = self.changes.clone();
+        changes.mark_unchanged();
+        changes
+    }
+
+    /// Ends all threads that follow the home.
+    pub(super) fn end(&self) {
+        let _ = self.proposals.send(None);
+    }
 }
 
 impl Home {
@@ -102,15 +140,7 @@ impl Home {
     }
 
     pub(super) fn established(&self, homes: &Homes) {
-        // A late handshake cannot restart a stopped node. Accepted links share a socket.
-        homes.send_if_modified(|current| {
-            let Some(old) = current else { return false };
-            if old.runtime.id() == self.runtime.id() {
-                return false;
-            }
-            *old = self.clone();
-            true
-        });
+        let _ = homes.proposals.send(Some(self.clone()));
     }
 
     pub(super) fn spawn(self, task: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
@@ -168,6 +198,54 @@ mod tests {
         node.shutdown_timeout(std::time::Duration::from_secs(5));
         std::net::UdpSocket::bind(addr).unwrap();
         drop(home);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_starts_again_after_the_end_however_many_links_come_up() {
+        let limit = std::time::Duration::from_secs(20);
+        for _ in 0..20 {
+            let homes = Homes::start();
+            let mut changes = homes.subscribe();
+            let mut links = tokio::task::JoinSet::new();
+            for link in 0..12 {
+                let homes = homes.clone();
+                let socket = Home::start("quic", homes.subscribe()).unwrap();
+                links.spawn(async move {
+                    socket.established(&homes);
+                    if link == 5 {
+                        homes.end();
+                    }
+                    socket.established(&homes);
+                });
+            }
+            let watched = async {
+                let _ = changes.wait_for(Option::is_none).await.unwrap();
+                links.join_all().await;
+                // The owner is gone, so nobody can publish any more.
+                assert!(changes.changed().await.is_err());
+                assert!(changes.borrow().is_none());
+                let late = Home::start("quic", homes.subscribe()).unwrap();
+                let task = late.runtime.spawn(std::future::pending::<()>());
+                late.established(&homes);
+                assert!(task.await.unwrap_err().is_cancelled());
+            };
+            tokio::time::timeout(limit, watched).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_another_socket_moves_the_lanes() {
+        let homes = Homes::start();
+        let mut changes = homes.subscribe();
+        let sockets = [(); 2].map(|_| Home::start("quic", homes.subscribe()).unwrap());
+        for (socket, moves) in [(0, true), (0, false), (1, true), (0, true)] {
+            sockets[socket].established(&homes);
+            // The owner handles this on the only thread while the test yields.
+            tokio::task::yield_now().await;
+            assert_eq!(changes.has_changed().unwrap(), moves);
+            let home = changes.borrow_and_update().clone().unwrap();
+            assert_eq!(home.runtime.id(), sockets[socket].runtime.id());
+        }
     }
 
     #[tokio::test]
