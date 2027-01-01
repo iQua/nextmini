@@ -416,6 +416,14 @@ async fn invalid_syns_do_not_claim_capacity_and_servers_are_bounded() {
     assert!(servers.add_server(&syn(4001)).is_none());
     assert!(servers.add_server(&syn(10000)).is_some());
     assert_eq!(servers.senders.len(), MAX_SERVERS);
+
+    // The end of one flow makes room for another.
+    let first = servers.add_server(&syn(10000)).unwrap();
+    first.send(syn(10000)).await.unwrap();
+    timeout(Duration::from_secs(101), first.closed())
+        .await
+        .unwrap();
+    assert!(servers.add_server(&syn(4001)).is_some());
 }
 
 #[tokio::test(start_paused = true)]

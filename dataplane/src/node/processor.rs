@@ -1138,9 +1138,7 @@ impl Processor {
         let served = id.dst_port() == config.user_space_server_port
             && id.dst_ip() == config.user_space_address;
         let known = self.user_space_senders.get(&id);
-        known
-            .filter(|sender| !sender.is_closed())
-            .or(self.server.as_ref().filter(|_| served))
+        known.or(self.server.as_ref().filter(|_| served))
     }
 
     /// Takes the registrations and other updates that wait while packets keep this worker busy.

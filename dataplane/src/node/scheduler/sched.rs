@@ -185,10 +185,11 @@ impl SchedulerHandle {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::cell::Cell;
     use std::net::Ipv4Addr;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use nextmini_messages::{RouteForwardingMode, RoutingTableEntry};
+    use nextmini_messages::{RouteForwardingMode, RoutingTableEntry, TokenBucketSpec};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
@@ -220,6 +221,60 @@ pub(super) mod tests {
         )
         .await;
         (interface, peer.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_full_link_keeps_its_limit_and_takes_a_changed_rate_before_it_is_empty() {
+        const PLACES: usize = 64;
+        const PACKETS: usize = 224;
+        let config = LocalConfig {
+            channel_backpressure: true,
+            channel_capacity: 1,
+            queue_capacity: Some(PLACES),
+            num_packet_processors: 1,
+            ..LocalConfig::default()
+        };
+        let processors = ProcessorHandle::new(config.clone());
+        let (interface, mut peer) = connected_interface(&processors).await;
+        let mut scheduler = SchedulerHandle::new(config, interface);
+        processors.add_node(2, scheduler.clone()).unwrap();
+        // A round of 32 packets takes half a second.
+        let rate = |rate| TokenBucketSpec {
+            rate,
+            bucket_size: 1000,
+        };
+        processors.limit_rate(2, rate(64_000)).await;
+        processors.sync_workers().await;
+
+        let (sent, received) = (Cell::new(0), Cell::new(0));
+        let most_waiting = Cell::new(0);
+        let send = async {
+            for _ in 0..PACKETS {
+                let mut packet = Packet::from_vec(vec![7; 1000]);
+                packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+                scheduler.send(packet).await;
+                sent.set(sent.get() + 1);
+                most_waiting.set(most_waiting.get().max(sent.get() - received.get()));
+            }
+        };
+        let receive = async {
+            let mut records = framing::RecordReader::default();
+            let mut changed = Instant::now();
+            while received.get() < PACKETS {
+                framing::read_record(&mut peer, &mut records).await.unwrap();
+                received.set(received.get() + 1);
+                if received.get() == 5 {
+                    // One packet waits in the channel. The others count while they are being sent.
+                    assert!((PLACES..PLACES + 16).contains(&most_waiting.get()));
+                    processors.limit_rate(2, rate(100_000_000)).await;
+                    changed = Instant::now();
+                }
+            }
+            changed.elapsed()
+        };
+        let ((), rest) = tokio::join!(send, receive);
+        // With the old rate the rest takes more than three seconds.
+        assert!(rest < Duration::from_millis(1500), "{rest:?}");
     }
 
     async fn connected_scheduler(processors: &ProcessorHandle) -> (SchedulerHandle, TcpStream) {
