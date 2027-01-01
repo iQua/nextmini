@@ -196,9 +196,7 @@ pub(crate) fn start(
     }
     let local = vec![config.local_address, config.user_space_address];
     let mtu = usize::from(config.mtu()).min(MAX_MTU);
-    let bases = [config.virtual_base_addr, config.user_space_base_addr];
-    let networks = bases.map(|base| (base, config.local_netmask)).to_vec();
-    let disco = Disco::new(secret.to_bytes(), networks);
+    let disco = Disco::new(secret.to_bytes(), &config);
     let mut peers = Peers::new(secret, local, mtu, 100);
     if config.protocol != Protocol::WireGuard {
         // For the queue of the clients.

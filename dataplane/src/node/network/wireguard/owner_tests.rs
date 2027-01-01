@@ -649,17 +649,23 @@ struct DiscoClient {
 }
 
 impl DiscoClient {
-    async fn new(entry: &Node, client: &Relayed) -> Self {
-        let secret = crypto_box::SecretKey::from([8; 32]);
-        let own = secret.public_key();
-        let mut known = tailnet_client(CLIENT, client.key(), None);
-        known.disco_key = Some(format!("discokey:{}", hex::encode(own.as_bytes())));
-        ControllerInterfaceHandle::receive(entry.updates.clone(), clients(vec![known])).await;
-        Self {
-            own,
-            shared: crypto_box::SalsaBox::new(&entry.key.into(), &secret),
-            entry: entry.key,
-        }
+    /// These machines, and no others, are the entry's clients now.
+    async fn known<const N: usize>(entry: &Node, node_keys: [[u8; 32]; N]) -> [Self; N] {
+        let mut list = vec![];
+        let machines = std::array::from_fn(|i| {
+            let secret = crypto_box::SecretKey::from([8 + i as u8; 32]);
+            let own = secret.public_key();
+            let mut client = tailnet_client(CLIENT + i, node_keys[i], None);
+            client.disco_key = Some(format!("discokey:{}", hex::encode(own.as_bytes())));
+            list.push(client);
+            Self {
+                own,
+                shared: crypto_box::SalsaBox::new(&entry.key.into(), &secret),
+                entry: entry.key,
+            }
+        });
+        ControllerInterfaceHandle::receive(entry.updates.clone(), clients(list)).await;
+        machines
     }
 
     fn seal(&self, plain: &[u8]) -> Vec<u8> {
@@ -731,7 +737,7 @@ async fn a_client_of_the_relay_gets_its_packets_directly_while_there_is_no_relay
 #[tokio::test]
 async fn pings_are_answered_on_the_way_they_came() {
     let (entry, _relay, mut client) = relayed_client(vec![]).await;
-    let disco = DiscoClient::new(&entry, &client).await;
+    let [disco] = DiscoClient::known(&entry, [client.key()]).await;
     let ping = |number| disco.seal(&[&[1, 0][..], &[number; 12]].concat());
     let pong = |number| [&[2, 0][..], &[number; 12]].concat();
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -744,7 +750,7 @@ async fn pings_are_answered_on_the_way_they_came() {
 #[tokio::test]
 async fn a_client_that_calls_hears_the_outer_address_of_the_socket_for_clients() {
     let (entry, relay, mut client) = relayed_client(vec![]).await;
-    let disco = DiscoClient::new(&entry, &client).await;
+    let [disco, second] = DiscoClient::known(&entry, [client.key(), [4; 32]]).await;
     let stun = tokio::net::UdpSocket::bind(("127.0.0.1", relay.server.port));
     let stun = stun.await.unwrap();
     client.send(&disco.seal(&[3, 0])).await;
@@ -758,6 +764,12 @@ async fn a_client_that_calls_hears_the_outer_address_of_the_socket_for_clients()
     let call = disco.open(&client.read().await);
     assert_eq!(call[..2], [3, 0]);
     assert_eq!(call[12..], [255, 255, 203, 0, 113, 5, 0x1b, 0x58]);
+
+    // The entry knows its address now, and has no question for the next client.
+    client.send(&second.seal(&[3, 0])).await;
+    let (_, message) = derp::tests::read(&mut client.stream).await;
+    let (to, message) = message.split_at(32);
+    assert_eq!((to, second.open(message)), (&[4; 32][..], call));
 }
 
 #[tokio::test]

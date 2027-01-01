@@ -8,6 +8,8 @@ use crypto_box::{PublicKey, SalsaBox, SecretKey, aead::Aead};
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use tokio::time::{Duration, Instant};
 
+use crate::node::config::LocalConfig;
+
 const MAGIC: [u8; 6] = *b"TS\xf0\x9f\x92\xac";
 const NONCE: usize = 24;
 const PING: u8 = 1;
@@ -60,19 +62,20 @@ pub(crate) struct Disco {
     /// expensive part, so a stranger's message costs only a lookup.
     clients: AHashMap<[u8; 32], Client>,
     /// Base and mask of this Nextmini network's addresses, which are never pinged.
-    networks: Vec<(Ipv4Addr, Ipv4Addr)>,
+    networks: [(Ipv4Addr, Ipv4Addr); 2],
     /// Nor are the addresses of this machine.
     own: Option<(Instant, Vec<IpAddr>)>,
 }
 
 impl Disco {
-    pub fn new(secret: [u8; 32], networks: Vec<(Ipv4Addr, Ipv4Addr)>) -> Self {
+    pub fn new(secret: [u8; 32], config: &LocalConfig) -> Self {
+        let bases = [config.virtual_base_addr, config.user_space_base_addr];
         let secret = SecretKey::from(secret);
         Self {
             public: secret.public_key(),
             secret,
             clients: AHashMap::new(),
-            networks,
+            networks: bases.map(|base| (base, config.local_netmask)),
             own: None,
         }
     }
@@ -217,8 +220,13 @@ mod tests {
     }
 
     fn entry() -> Disco {
-        let network = ([100, 96, 0, 0].into(), [255, 255, 0, 0].into());
-        let mut disco = Disco::new([7; 32], vec![network]);
+        let config = LocalConfig {
+            virtual_base_addr: [100, 96, 0, 0].into(),
+            user_space_base_addr: [10, 10, 0, 0].into(),
+            local_netmask: [255, 255, 0, 0].into(),
+            ..LocalConfig::default()
+        };
+        let mut disco = Disco::new([7; 32], &config);
         disco.set_clients([(client(), [5; 32])].into());
         disco
     }
@@ -299,6 +307,8 @@ mod tests {
         assert_eq!(disco.answer(None, &message), Ok(None));
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(disco.answer(None, &message), called);
+        let address = udp.unwrap();
+        assert_eq!(disco.call(&client(), address).unwrap().0, [6; 32]);
     }
 
     #[test]
@@ -313,6 +323,7 @@ mod tests {
             "[2001:db8::1]:1",
             "100.96.0.2:1",
             "100.96.128.1:1",
+            "10.10.0.1:1",
             "198.51.100.7:1",
         ];
         let allowed = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|n| format!("192.168.1.{n}:{n}"));
@@ -328,7 +339,7 @@ mod tests {
     #[test]
     fn the_addresses_of_this_machine_are_read_again_after_a_while() {
         let mut disco = entry();
-        disco.refresh_own(Instant::now());
+        disco.answer(None, &real(REAL_CALL_ME_MAYBE)).unwrap();
         let loopback = IpAddr::from([127, 0, 0, 1]);
         assert!(disco.own.as_ref().unwrap().1.contains(&loopback));
         for (age, kept) in [(29, true), (30, false)] {
