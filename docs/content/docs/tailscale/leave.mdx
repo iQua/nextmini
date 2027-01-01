@@ -56,7 +56,7 @@ Three things don't happen by themselves, and you should know them:
 
 - **A connection to the relay that is open already stays open** until one side ends it. New ones are refused. The relay can't bring the laptop back, because the other machines don't accept its packets any more.
 - **A reusable key, or one that nobody has used yet, stays valid until it expires.** If the finder has such a key, they can join again. A key can't be taken back. So give reusable keys a short life.
-- **Without the controller, nobody hears of it.** If the controller is away, the command changes only the database, and says nothing about that. The others let the laptop in until they are connected to the controller again. [Changes that come late](/docs/tailscale/restarts#changes-that-come-late) has the other delays.
+- **Without the controller, nobody hears of it.** If the controller is away, the command changes only the database, and says so: `No controller is connected to this database, so the machine keeps its access until one is.` The others let the laptop in until they are connected to the controller again. [Changes that come late](/docs/tailscale/restarts#changes-that-come-late) has the other delays.
 
 **The laptop is found.** It comes back as a new machine, with a new key and a new address:
 

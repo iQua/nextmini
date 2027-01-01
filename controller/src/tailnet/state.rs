@@ -259,6 +259,9 @@ async fn subscribe(pool: &PgPool) -> sqlx::Result<PgListener> {
     let mut listener = PgListener::connect_with(pool).await?;
     // Learn of an outage before the pool starts waiting for a new connection.
     listener.eager_reconnect(false);
+    // The commands that change the tailnet look for this name, see `store::controller_listens`.
+    let name = sqlx::query("SELECT set_config('application_name', $1, false)");
+    listener.execute(name.bind(store::LISTENER)).await?;
     listener
         .listen_all([store::APPROVALS, store::REMOVALS])
         .await?;
@@ -581,6 +584,15 @@ mod tests {
             "Hostinfo":{"Hostname":"host"}
         }))
         .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn a_running_controller_is_found_in_its_database(pool: PgPool) -> anyhow::Result<()> {
+        store::create_tables(&pool).await?;
+        assert!(!store::controller_listens(&pool).await?);
+        let _tailnet = Tailnet::start(pool.clone(), Default::default(), None, None, None).await?;
+        assert!(store::controller_listens(&pool).await?);
+        Ok(())
     }
 
     #[sqlx::test]

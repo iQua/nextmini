@@ -18,7 +18,7 @@ Nextmini has two programs, `controller` and `nextmini`, and a Python module. In 
 | `controller tailnet-approve ID --user NAME` | Approves a login that waits |
 | `controller tailnet-nodes` | Lists the Tailscale machines. `--remove NAME` removes one, and with `--no-expiry NAME` its key never expires. |
 
-The `tailnet` commands need the database. They work while the controller runs.
+The `tailnet` commands need the database. They work while the controller runs. If no controller is connected to the database, `tailnet-approve`, `--remove` and `--no-expiry` still change it, and print a line that says what waits for a controller.
 
 `Ctrl+C` or `SIGTERM` stops the controller. The nodes go on and connect again later.
 

@@ -788,13 +788,15 @@ def test_nextmini_lists_and_removes_machines_by_name():
         b.wait_ready()
         assert b.ip != old_ip
         wait_for_join([a], b)
-        control.nodes("--remove", b.name)
+        assert control.nodes("--remove", b.name) == ""
         until(lambda: not a.peer(b), "online removal", timeout=5)
         assert b.name not in control.nodes()
         a.stop()
         control.stop()
         assert a.name in control.nodes()
-        control.nodes("--remove", a.name)
+        note = control.nodes("--remove", a.name)
+        assert note == ("No controller is connected to this database, "
+                        "so the machine keeps its access until one is.")
         assert control.query("SELECT count(*) FROM tailnet_nodes") == "0"
 
 
