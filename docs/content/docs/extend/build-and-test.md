@@ -107,7 +107,7 @@ Is your build alive? Let two nodes send 10 MB to each other, all on your machine
 
    That is 80 million bits in 0.073 seconds, or 1.1 Gbit/s, with a build that isn't optimized.
 
-4. Stop all three with `Ctrl+C`. Then remove the database and the folder:
+4. Stop all three with `Ctrl+C`. Then remove the database and the folder, in the root of the repository:
 
    ```bash
    docker stop nextmini-try
@@ -116,7 +116,7 @@ Is your build alive? Let two nodes send 10 MB to each other, all on your machine
 
 The controller [keeps the experiment](/docs/reference/controller#restarts-and-new-experiments). If you change routes or flows in the file, start it once in `try` with `cargo run --locked -p controller -- --reset-db`. This deletes the results.
 
-**A database for longer.** `./utils/start-database.sh` starts one that stays. It takes port and password from the file `.env`, where you must replace the placeholder first. The container is called `nextmini-database`, or as you say in `DATABASE_CONTAINER_NAME`. If there is one with this name that the script didn't make, or with another port, it refuses to touch it.
+**A database for longer.** `./utils/start-database.sh` starts one that stays. It takes port and password from the file `.env`, and refuses to start while the password there is still `password`. The container is called `nextmini-database`, or as you say in `DATABASE_CONTAINER_NAME`. If there is one with this name that the script didn't make, or with another port, it refuses to touch it.
 
 For programs, pings and many nodes, you need TUN interfaces and network namespaces. Use the [examples](/docs/examples) in Docker, or the [testbed](/docs/extend/testbed).
 

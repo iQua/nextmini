@@ -93,6 +93,7 @@ The program `scripts/multicast_node.py` also has options that you can add to the
 
 | Option | Meaning |
 | --- | --- |
+| `--group-label`, `--receiver-ids`, `--source-node-id`, `--receive-timeout-ms`, `--artifact-dir` | The same as the variables above |
 | `--tensor-path` | Sends this file in place of a new tensor in `tensor-auto-1g.pt` |
 | `--generate-tensor` | Makes the tensor. Without `--tensor-path`, it does so anyway. |
 | `--chunk-size` | Block size in bytes, 8,500 at first |
