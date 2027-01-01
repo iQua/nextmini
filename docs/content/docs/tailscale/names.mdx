@@ -115,7 +115,7 @@ Packets come to the relay locked. It sees which two machines talk, when, and how
 -verify-client-url https://control.lab:8443/verify -verify-client-url-fail-open=false
 ```
 
-The answer is yes or no and says nothing about the user. Every machine in your list may use the relay, also Bob's. Whether a packet may reach its destination is decided there, by the app that receives it. With the second option, the relay lets no new machine in while it can't reach the controller. Connections that are open already continue.
+The answer is yes or no and says nothing about the user. Every machine in your list may use the relay, also Bob's, and so may [the entry](/docs/tailscale/reach-nodes) to your nodes. Whether a packet may reach its destination is decided there, by the app that receives it. With the second option, the relay lets no new machine in while it can't reach the controller. Connections that are open already continue.
 
 Your machines use no other relays than those in your file. Nextmini never adds those of Tailscale.
 

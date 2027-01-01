@@ -28,6 +28,8 @@ class Endpoint:
 
 
 class Control:
+    uses_relay = True
+
     def __init__(self, endpoint):
         self.endpoint = endpoint
         self.host = endpoint.host
@@ -146,7 +148,7 @@ server_url = "{self.endpoint.url}"
 key_file = "tailnet.key"
 tls_cert = "{self.endpoint.cert}"
 tls_key = "tls.key"
-relays = "relays.json"
+{'relays = "relays.json"' if self.uses_relay else ""}
 {self.tailnet_settings}
 """)
 

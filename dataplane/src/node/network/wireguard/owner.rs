@@ -1,6 +1,6 @@
 //! The task that owns the node's secret key, its peers, their sessions and the sockets.
 use std::collections::VecDeque;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use blake2::Blake2sMac;
 use blake2::digest::{KeyInit, Mac, consts::U16};
@@ -9,19 +9,24 @@ use futures_util::FutureExt;
 use gotatun_noise::TunnResult;
 use gotatun_packet::Packet;
 use nextmini_messages::{
-    Access, FIRST_TREE_PATH, Protocol, RoutingTableEntry, TailnetClient, TunnelPeer,
+    Access, FIRST_TREE_PATH, Protocol, RelayServer, RoutingTableEntry, TailnetClient, TunnelPeer,
 };
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use super::{Endpoint, Peer, Peers, charge, filter, ipv4, node_key, socket::Socket, well_formed};
+use super::{
+    Endpoint, Peers, RELAY, charge, filter, ipv4, node_key, public_key, socket::Socket, well_formed,
+};
 use crate::node::config::{LocalConfig, WIREGUARD_QUEUE};
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::{Header, IPV4, WIREGUARD};
 use crate::node::home::Home;
+use crate::node::network::derp::{Event, Relay};
+use crate::node::network::disco::{self, Disco};
 use crate::node::network::framing::Drops;
 use crate::node::packet::{Envelope, Packet as IpPacket, PacketBuf};
 use crate::node::processor::ProcessorHandle;
@@ -35,6 +40,8 @@ const OUTGOING: usize = 256;
 const WAITING: usize = 256;
 /// Handshake requests that may wait for a later turn. A turn affords only one key exchange.
 const REQUESTS: usize = 256;
+/// Messages from the relay in one turn.
+const RELAYED: usize = 64;
 
 pub(crate) enum Update {
     Peer {
@@ -46,6 +53,8 @@ pub(crate) enum Update {
     },
     Routes(Vec<RoutingTableEntry>),
     Clients(Vec<TailnetClient>, Option<Vec<Access>>),
+    /// The servers of the relay through which clients without a direct way reach the entry.
+    Relay(Vec<RelayServer>),
 }
 
 impl Update {
@@ -116,18 +125,7 @@ impl Port {
                                 long, lower `mtu` or raise the MTU of the network below");
                         }
                     }
-                    (Ok(()), Some((flow_id, hop, bytes))) => match sent.last_mut() {
-                        Some(m) if (m.flow_id, m.remote_node_id) == (flow_id, hop) => {
-                            m.bytes += bytes;
-                        }
-                        _ => sent.push(FlowMetric {
-                            flow_id,
-                            local_node_id: node_id,
-                            remote_node_id: hop,
-                            bytes,
-                        }),
-                    },
-                    (Ok(()), None) => {}
+                    (Ok(()), account) => count(sent, node_id, account),
                 }
             });
             match result.now_or_never() {
@@ -137,6 +135,21 @@ impl Port {
         }
         self.outgoing.drain(..done);
         self.accounts.drain(..done);
+    }
+}
+
+fn count(sent: &mut Vec<FlowMetric>, node_id: NodeId, account: Account) {
+    let Some((flow_id, hop, bytes)) = account else {
+        return;
+    };
+    match sent.last_mut() {
+        Some(m) if (m.flow_id, m.remote_node_id) == (flow_id, hop) => m.bytes += bytes,
+        _ => sent.push(FlowMetric {
+            flow_id,
+            local_node_id: node_id,
+            remote_node_id: hop,
+            bytes,
+        }),
     }
 }
 
@@ -168,6 +181,7 @@ pub(crate) fn start(
     reporter: ControllerReporterHandle,
 ) -> Result<(Tunnel, AbortOnDropHandle<()>), String> {
     let (sender, updates) = mpsc::channel(64);
+    let workers = Handle::current();
     let context = home.runtime.enter(); // The sockets register with the thread that polls them.
     let mut ports = Vec::new();
     for socket in sockets {
@@ -181,6 +195,7 @@ pub(crate) fn start(
     }
     let local = vec![config.local_address, config.user_space_address];
     let mtu = usize::from(config.mtu()).min(MAX_MTU);
+    let disco = Disco::new(secret.to_bytes());
     let mut peers = Peers::new(secret, local, mtu, 100);
     if config.protocol != Protocol::WireGuard {
         // For the queue of the clients.
@@ -207,6 +222,10 @@ pub(crate) fn start(
         next_tick: Instant::now(),
         config,
         ports,
+        sent: Vec::new(),
+        relay: None,
+        disco,
+        workers,
         updates,
         processors,
         reporter,
@@ -219,6 +238,10 @@ pub(crate) fn start(
 struct Owner {
     config: LocalConfig,
     ports: Vec<Port>,
+    sent: Vec<FlowMetric>,
+    relay: Option<Relay>,
+    disco: Disco,
+    workers: Handle, // for the relay, whose encryption must not use this task's thread
     updates: mpsc::Receiver<(Update, oneshot::Sender<()>)>,
     peers: Peers,
     /// Handshakes, answers and keepalives need a route, but no processor sees them.
@@ -244,7 +267,14 @@ impl Owner {
             self.peers.start_turn();
             let mut update = None;
             let mut batch = None;
+            let mut relayed = None;
             {
+                let relay = async {
+                    match &mut self.relay {
+                        Some(relay) => relay.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let ready = eligible(&self.peers, &self.ports);
                 let (first, second) = self.ports.split_first_mut().unwrap();
                 let second = async {
@@ -261,6 +291,7 @@ impl Owner {
                     Some(next) = self.hops.recv(&ready) => batch = Some(next),
                     _ = first.ready() => {}
                     _ = second => {}
+                    Some(event) = relay => relayed = Some(event),
                     _ = sleep_until(self.next_tick) => {}
                     _ = std::future::ready(()), if !self.requests.is_empty() => {}
                 }
@@ -289,6 +320,19 @@ impl Owner {
                 }
                 self.ports[port].received = received;
             }
+            for _ in 0..RELAYED {
+                let next = || self.relay.as_mut()?.try_recv();
+                match relayed.take().or_else(next) {
+                    Some(Event::Packet(key, message)) => {
+                        if let Err(reason) = self.accept_relayed(key, message) {
+                            self.drops.record(reason, None);
+                        }
+                    }
+                    Some(Event::Connected) => self.peers.relay = true,
+                    Some(Event::Disconnected) => self.peers.relay = false,
+                    None => break,
+                }
+            }
             if !self.arrived.is_empty() {
                 let arrived = std::mem::take(&mut self.arrived);
                 self.processors.process_packets(arrived).await;
@@ -313,7 +357,7 @@ impl Owner {
                 self.drops
                     .add(expired, "no session with the destination", None, None);
             }
-            let mut sent = Vec::new();
+            let mut sent = std::mem::take(&mut self.sent);
             for port in &mut self.ports {
                 port.flush(self.config.node_id, &mut self.drops, &mut sent);
             }
@@ -340,8 +384,21 @@ impl Owner {
                 return;
             }
             Update::Clients(clients, access) => {
+                let keys = clients.iter().filter_map(|c| c.disco_key.as_deref());
+                let keys = keys.filter_map(|key| public_key(key, "discokey:"));
+                self.disco.set_clients(keys.collect());
                 self.peers.set_clients(clients, access);
                 self.next_tick = Instant::now();
+                return;
+            }
+            Update::Relay(servers) => {
+                // The controller repeats it at each reconnect.
+                if self.relay.as_ref().map_or(&[][..], Relay::servers) != servers {
+                    self.peers.relay = false;
+                    let secret = self.peers.secret.to_bytes();
+                    self.relay =
+                        (!servers.is_empty()).then(|| Relay::start(&self.workers, servers, secret));
+                }
                 return;
             }
         };
@@ -379,11 +436,34 @@ impl Owner {
         }
     }
 
+    /// The key tells senders apart like an address, and proves as little.
+    fn accept_relayed(&mut self, key: [u8; 32], message: Packet) -> Result<(), &'static str> {
+        if disco::is_disco(&message) {
+            let nowhere = (Ipv4Addr::UNSPECIFIED, 0).into();
+            if let (Some(pong), Some(relay)) = (self.disco.answer(nowhere, &message)?, &self.relay)
+            {
+                relay.send(key, Packet::copy_from(&pong[..]))?;
+            }
+            return Ok(());
+        }
+        let ip = Ipv6Addr::from(*key.first_chunk::<16>().unwrap());
+        self.accept((RELAY, (ip, 0).into()), message)
+    }
+
     /// Anybody can send these bytes. A relay reads only the outer header, and checks that it
     /// comes from a neighbour. Everything else needs a tag from the peer's session. Without
     /// encryption, the neighbour's address is the only check. Clients are always encrypted, and
     /// the first byte tells their messages from the packets of a neighbour.
     fn accept(&mut self, from: Endpoint, mut message: Packet) -> Result<(), &'static str> {
+        if disco::is_disco(&message) {
+            let pong = self.disco.answer(from.1, &message)?;
+            let port = &mut self.ports[from.0];
+            if let Some(pong) = pong.filter(|_| port.outgoing.len() < OUTGOING) {
+                port.outgoing.push((from.1, Packet::copy_from(&pong[..])));
+                port.accounts.push(None);
+            }
+            return Ok(());
+        }
         let mut source = None;
         let encrypted = self.config.wireguard_encryption;
         if message.first() == Some(&5) || !encrypted && !self.config.is_entry() {
@@ -441,8 +521,7 @@ impl Owner {
         match result {
             TunnResult::WriteToTunnel(ip) if !ip.is_empty() => arrived = Some(ip),
             TunnResult::WriteToNetwork(reply) if source.is_none() => {
-                self.ports[from.0].outgoing.push((from.1, reply.into()));
-                self.ports[from.0].accounts.push(None);
+                self.emit(id, from, reply.into(), None)?;
             }
             TunnResult::WriteToNetwork(reply) => self.relay_control(id, reply.into())?,
             _ => {}
@@ -550,7 +629,7 @@ impl Owner {
     fn control(&mut self, id: NodeId, message: Packet) {
         let peer = &self.peers.peers[&id];
         let relayed = peer.waiting.iter().any(|(hop, _)| *hop != id);
-        let result = if peer.endpoint().is_some() && !relayed {
+        let result = if self.peers.way(id).is_some() && !relayed {
             self.post(id, None, message, None)
         } else {
             self.relay_control(id, message)
@@ -575,16 +654,36 @@ impl Owner {
         mut message: Packet,
         account: Account,
     ) -> Result<(), &'static str> {
-        let peer = self.peers.peers.get(&hop);
-        let (port, to) = peer.and_then(Peer::endpoint).ok_or("unknown next hop")?;
+        let to = self.peers.way(hop).ok_or("unknown next hop")?;
         if let Some(header) = header {
             let mut bytes = BytesMut::with_capacity(Header::LEN + message.len());
             bytes.extend_from_slice(&header.to_bytes());
             bytes.extend_from_slice(&message);
             message = Packet::from_bytes(bytes);
         }
-        self.ports[port].outgoing.push((to, message));
-        self.ports[port].accounts.push(account);
+        if to.0 == RELAY
+            && let Some(known) = self.peers.copy_way(hop)
+        {
+            self.emit(hop, known, Packet::copy_from(&message), None)?;
+        }
+        self.emit(hop, to, message, account)
+    }
+
+    fn emit(
+        &mut self,
+        peer: NodeId,
+        (port, to): Endpoint,
+        message: Packet,
+        account: Account,
+    ) -> Result<(), &'static str> {
+        if port == RELAY {
+            let relay = self.relay.as_ref().ok_or("no relay")?;
+            relay.send(self.peers.peers[&peer].key, message)?;
+            count(&mut self.sent, self.config.node_id, account);
+        } else {
+            self.ports[port].outgoing.push((to, message));
+            self.ports[port].accounts.push(account);
+        }
         Ok(())
     }
 }

@@ -158,6 +158,8 @@ Packets for a neighbor wait in its queue until the session is ready. Packets for
 
 Without encryption, the same task sends the packets with their header and makes no sessions. The processors then check path and ends, as on other links.
 
+The entry node for Tailscale clients has one more task, in `network/derp.rs`. It owns the connection to [Tailscale's kind of relay](/docs/tailscale/reach-nodes#what-you-should-know). Two channels with room for 256 packets each join it with the WireGuard task. A packet that finds no room is dropped, so a slow relay holds up nobody.
+
 Transfers and split TCP beside WireGuard never use this thread. They have threads of their own.
 
 ## TCP inside a node

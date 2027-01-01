@@ -112,7 +112,7 @@ Look at the drawing again. From the laptop to node 1, a packet is locked with th
 
 ## Other kinds of links
 
-The nodes here have WireGuard links. An entry works with every [kind of link](/docs/links). The way from a machine to the entry is always the same: WireGuard, locked, to a UDP port of the entry. Only the number of this port differs, and your firewall must let it in:
+The nodes here have WireGuard links. An entry works with every [kind of link](/docs/links). The direct way from a machine to the entry is always the same: WireGuard, locked, to a UDP port of the entry. Only the number of this port differs. Without `relays`, your firewall must let it in:
 
 | Links between the nodes | UDP port of the entry for the machines |
 | --- | --- |
@@ -135,12 +135,13 @@ Use the last two only in a network that you trust.
 
 ## What you should know
 
-- **`tailscale ping` needs `--icmp`** for a node. Without it, you get no answer. The ordinary `ping` works.
-- **Who begins?** A node can reach a machine that hasn't sent anything yet only if no router with address translation (NAT) is between it and the entry. So begin on the laptop.
-- **The entry needs an IPv4 address that the machines reach directly.** The relay doesn't help here yet.
+- **The entry needs no open port if the controller has `relays`**, as here. It connects to the relay by itself, like a machine. If it is behind a router, or a network lets no UDP through, the packets go over the relay. The app keeps looking for a direct way and changes to it without breaking your connections. `tailscale ping -c 1 100.96.0.1` shows the way: `via DERP(lab)` is the relay, an address is the direct way. If you ask for another node, the entry answers for it.
+- **The relay sees which machine talks to the entry, when, and how much, but not what.** [Rules for nodes](/docs/tailscale/node-rules) count on this way too.
+- **Without `relays`**, the entry needs an IPv4 address and a UDP port that the machines reach directly. Then a machine behind a router with address translation (NAT) must send first, before a node can reach it. And `tailscale ping` gets an answer only with `--icmp`.
+- **The links between the nodes don't use the relay.** If the entry is behind a router and its neighbors are not, take WireGuard links.
 - **A node in max mode** is possible, but not as the entry: the controller refuses `operating_mode = "max"` there. The other nodes then open a TCP connection for each connection of a machine, without a limit on their number, and close it [after some silence](/docs/reference/transport#max-mode).
 - **The proxy of [split TCP](/docs/links/split-tcp)** on a node reaches the nodes, but not your machines.
-- **In [namespace mode](/docs/run/namespace-mode)**, a machine on the same computer reaches the entry. Others don't reach it yet, because its address exists only on that computer.
+- **In [namespace mode](/docs/run/namespace-mode)**, the address of the entry exists only on that computer. Machines elsewhere reach it over the relay. For this, the entry must get out: set `auto_enable_ip_forward = true` and `auto_add_nat = true`, and with Docker on the same computer also `auto_add_forward_rules = true`.
 - We tested this with Tailscale 1.104.7 on Linux only.
 
 [On real machines](/docs/tailscale/own-machines#add-nodes), the steps are the same. If several people need the nodes, or if you want to open only some ports, [write rules](/docs/tailscale/node-rules) in place of `entry_user`.

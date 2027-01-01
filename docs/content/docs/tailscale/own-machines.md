@@ -109,7 +109,7 @@ For each further machine, make a new key and repeat step 7. For all commands of 
 
 ## Add nodes
 
-The machines can also reach [the nodes of an experiment](/docs/tailscale/reach-nodes). Here, node 1 runs on the server and is the entry. Node 2 runs on another Linux machine, `192.168.1.11`. The laptop never talks to it directly. UDP port 51820 must be open on both, on the server also for the laptop, and TCP port 3000 on the server for node 2.
+The machines can also reach [the nodes of an experiment](/docs/tailscale/reach-nodes). Here, node 1 runs on the server and is the entry. Node 2 runs on another Linux machine, `192.168.1.11`. The laptop never talks to it directly. UDP port 51820 must be open between the two, and TCP port 3000 on the server for node 2. Open UDP port 51820 on the server for the laptop too if you can. If not, for example because a router is in between, the laptop reaches node 1 over the relay. It then needs only the ports of the control server and of the relay.
 
 **Node 1 can read everything between your machines and the nodes, and every node can open every port of Alice's machines.** [Rules](/docs/tailscale/node-rules) can limit the second.
 
@@ -181,9 +181,9 @@ Only these ports must be open for everybody:
 | TCP 8443 | the control server |
 | TCP 443, UDP 3478 | the relay |
 | TCP 80 | the relay, if it gets its certificate from Let's Encrypt |
-| UDP 51820 | the entry, if you have added nodes |
+| UDP 51820 | the entry, if you have added nodes. If this port stays closed, the machines use the relay. |
 
-If node 1 is the entry, write the public IPv4 address of the server as `public_network_addr` into `node1.toml`, and restart node 1. The machines use this address.
+If node 1 is the entry, write the public IPv4 address of the server as `public_network_addr` into `node1.toml`, and restart node 1. The machines use this address. If node 1 runs elsewhere, behind a router and without an open port, it needs no such line: it meets the machines at the relay.
 
 **The certificate of the control server.** You need a certificate for its name that the machines trust, with the whole chain, and the secret key for it, both as PEM files. Let only the account of the controller read the key: `chmod 600`. Then change the section `[tailnet]`:
 
@@ -243,6 +243,8 @@ openssl x509 -in relay.example.com.crt -outform der | sha256sum
 ```
 
 The controller reads `relays.json` when it starts, and stops if something in it is wrong. The file can have up to 1 MiB and several regions, with numbers from 1 to 65535. Each relay carries the number of its region, and its `Name` exists only once. `IPv4`, `IPv6`, `CertName` and `STUNOnly` are possible too. `"STUNPort": -1` switches STUN off for a relay. All other names are refused.
+
+**With [nodes](#add-nodes), use one region.** The entry connects only to the one with the lowest number. A machine at home in another region can't be reached by a node until it sends something itself. The entry also checks the certificate of the relay. Without a pin, it accepts only one from a public authority, such as Let's Encrypt.
 
 Restart the controller. New machines join with `--login-server=https://control.example.com:8443`. A machine that joined with the old address needs a new key of the same user, and `--force-reauth` in the same command. It keeps its name and its address.
 

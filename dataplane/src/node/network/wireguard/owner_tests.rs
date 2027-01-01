@@ -19,6 +19,8 @@ use crate::node::controller::{
 use crate::node::header::{Header, IPV4, TEST_HEADER, WIREGUARD};
 use crate::node::home::Home;
 use crate::node::local::interface::{LocalInterfaceHandle, LocalInterfaceMessage};
+use crate::node::network::derp::tests::TestRelay;
+use crate::node::network::{derp, disco};
 use crate::node::{NodeId, config::LocalConfig, packet, processor::ProcessorHandle};
 
 const TEXT: &[u8] = b"nobody between the two ends reads this";
@@ -470,9 +472,9 @@ async fn restart(encrypted: bool) {
     assert!(a.delivered.try_recv().is_err() && new.delivered.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn an_entry_applies_the_rules_of_the_controller_in_both_directions() {
-    const CLIENT: NodeId = 200;
+const CLIENT: NodeId = 200;
+
+async fn entry() -> Node {
     let config = LocalConfig {
         node_id: 1,
         entry: Some(1),
@@ -483,25 +485,52 @@ async fn an_entry_applies_the_rules_of_the_controller_in_both_directions() {
         private_network_port: "0".into(),
         ..Default::default()
     };
-    let mut entry = Node::with(Home::workers(), config, &[]).await;
+    Node::with(Home::workers(), config, &[]).await
+}
+
+fn tailnet_client(number: NodeId, key: [u8; 32], endpoint: Option<SocketAddr>) -> TailnetClient {
+    TailnetClient {
+        number,
+        node_key: format!("nodekey:{}", hex::encode(key)),
+        disco_key: None,
+        endpoint: endpoint.map(|e| e.to_string()),
+    }
+}
+
+/// They may open port 443 of node 1.
+fn clients(clients: Vec<TailnetClient>) -> ControllerToDataplane {
+    let access = Access {
+        clients: clients.iter().map(|c| c.number).collect(),
+        nodes: vec![NodeAccess {
+            first: 1,
+            last: 1,
+            services: vec![(6, 443, 443)],
+        }],
+    };
+    ControllerToDataplane::SetClients {
+        clients,
+        access: Some(vec![access]),
+    }
+}
+
+/// The first packet of a TCP connection, which only a rule lets pass.
+fn connect(from: NodeId, to: NodeId, port: u16) -> packet::Packet {
+    let packet = packet::Packet::build_ipv4_tcp_packet(address(from), 9, address(to), port, b"");
+    let mut bytes = packet.bytes().to_vec();
+    bytes[33] = 2; // SYN
+    packet::Packet::from_vec(bytes)
+}
+
+#[tokio::test]
+async fn an_entry_applies_the_rules_of_the_controller_in_both_directions() {
+    let mut entry = entry().await;
     let ways = [path(1, [CLIENT, 1], 1), path(2, [1, CLIENT], CLIENT)];
     let mut client = Node::new(CLIENT, &ways).await;
-    let message = ControllerToDataplane::SetClients {
-        clients: vec![TailnetClient {
-            number: CLIENT,
-            node_key: format!("nodekey:{}", hex::encode(client.key)),
-            disco_key: None,
-            endpoint: Some(client.socket.to_string()),
-        }],
-        access: Some(vec![Access {
-            clients: vec![CLIENT],
-            nodes: vec![NodeAccess {
-                first: 1,
-                last: 1,
-                services: vec![(6, 443, 443)],
-            }],
-        }]),
-    };
+    let message = clients(vec![tailnet_client(
+        CLIENT,
+        client.key,
+        Some(client.socket),
+    )]);
     ControllerInterfaceHandle::receive(entry.updates.clone(), message).await;
     // The first handshake comes at once, and the entry must know the client by then. Like
     // Tailscale's client, this one takes packets of all nodes from the entry.
@@ -512,13 +541,6 @@ async fn an_entry_applies_the_rules_of_the_controller_in_both_directions() {
         neighbour: Some(entry.socket),
     };
     client.updates.update(peer).await;
-    let connect = |from, to, port| {
-        let packet =
-            packet::Packet::build_ipv4_tcp_packet(address(from), 9, address(to), port, b"");
-        let mut bytes = packet.bytes().to_vec();
-        bytes[33] = 2; // SYN
-        packet::Packet::from_vec(bytes)
-    };
     // The refused packet goes first, so it would also arrive first.
     client.send(connect(CLIENT, 1, 80)).await;
     client.send(connect(CLIENT, 1, 443)).await;
@@ -527,6 +549,203 @@ async fn an_entry_applies_the_rules_of_the_controller_in_both_directions() {
     entry.send(connect(2, CLIENT, 9)).await;
     entry.send(connect(1, CLIENT, 9)).await;
     assert_eq!(client.next().await, connect(1, CLIENT, 9).bytes());
+}
+
+/// A Tailscale client that has only the relay.
+struct Relayed {
+    peers: super::Peers,
+    stream: derp::tests::Stream,
+}
+
+impl Relayed {
+    fn key(&self) -> [u8; 32] {
+        self.peers.public.to_bytes()
+    }
+
+    async fn send(&mut self, message: &[u8]) {
+        let key = self.key();
+        derp::tests::send(&mut self.stream, 5, &[&key, message]).await;
+    }
+
+    async fn read(&mut self) -> Packet {
+        let (kind, body) = derp::tests::read(&mut self.stream).await;
+        assert_eq!((kind, &body[..32]), (4, &self.key()[..]));
+        Packet::copy_from(&body[32..])
+    }
+
+    async fn handshake(&mut self) {
+        let init = self.peers.tunnel(1).format_handshake_initiation(true);
+        let init = init.unwrap();
+        self.peers.indices.insert(init.sender_idx.get(), (1, true));
+        self.send(&Packet::from(init)).await;
+        let reply = self.read().await;
+        self.peers.start_turn();
+        let from = (0, (Ipv4Addr::LOCALHOST, 0).into());
+        let confirm = match self.peers.receive(from, None, reply).unwrap().1 {
+            gotatun_noise::TunnResult::WriteToNetwork(confirm) => Packet::from(confirm),
+            _ => panic!("no session"),
+        };
+        self.send(&confirm).await;
+    }
+
+    async fn send_ip(&mut self, packet: &packet::Packet) {
+        let sealed = self.peers.seal(1, Packet::copy_from(packet.bytes()));
+        self.send(&sealed.unwrap()).await;
+    }
+
+    async fn next_ip(&mut self) -> Vec<u8> {
+        let message = self.read().await;
+        let from = (0, (Ipv4Addr::LOCALHOST, 0).into());
+        match self.peers.receive(from, None, message).unwrap().1 {
+            gotatun_noise::TunnResult::WriteToTunnel(ip) => ip.to_vec(),
+            _ => panic!("no packet"),
+        }
+    }
+}
+
+/// An entry with its relay, and a client that reaches it only there.
+async fn relayed_client(others: Vec<TailnetClient>) -> (Node, TestRelay, Relayed) {
+    let entry = entry().await;
+    let mut peers = super::Peers::new(StaticSecret::random(), vec![address(CLIENT)], 1280, 100);
+    let way = Some((0, entry.socket));
+    peers.install(1, entry.key.into(), way, vec![address(1)]);
+    let list = [
+        others,
+        vec![tailnet_client(CLIENT, peers.public.to_bytes(), None)],
+    ]
+    .concat();
+    ControllerInterfaceHandle::receive(entry.updates.clone(), clients(list)).await;
+    let relay = TestRelay::new().await;
+    let message = || ControllerToDataplane::SetRelay {
+        servers: vec![relay.server.clone()],
+    };
+    ControllerInterfaceHandle::receive(entry.updates.clone(), message()).await;
+    let (key, stream) = relay.accept().await;
+    assert_eq!(key, entry.key);
+    // The same servers again leave the connection alone.
+    ControllerInterfaceHandle::receive(entry.updates.clone(), message()).await;
+    (entry, relay, Relayed { peers, stream })
+}
+
+#[tokio::test]
+async fn a_client_reaches_the_entry_over_the_relay_and_the_rules_count_there_too() {
+    let (mut entry, _relay, mut client) = relayed_client(vec![]).await;
+    client.handshake().await;
+    client.send_ip(&connect(CLIENT, 1, 80)).await;
+    client.send_ip(&connect(CLIENT, 1, 443)).await;
+    assert_eq!(entry.next().await, connect(CLIENT, 1, 443).bytes());
+    entry.send(connect(2, CLIENT, 9)).await;
+    entry.send(connect(1, CLIENT, 9)).await;
+    assert_eq!(client.next_ip().await, connect(1, CLIENT, 9).bytes());
+    let (hop, bytes, _) = entry.metric().await;
+    assert_eq!((hop, bytes), (CLIENT, 40));
+}
+
+#[tokio::test]
+async fn until_a_client_answers_over_the_relay_its_known_address_gets_a_copy() {
+    let (mut entry, _relay, mut client) = relayed_client(vec![]).await;
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let known = tailnet_client(CLIENT, client.key(), udp.local_addr().ok());
+    ControllerInterfaceHandle::receive(entry.updates.clone(), clients(vec![known])).await;
+    entry.send(connect(1, CLIENT, 9)).await;
+    let relayed = client.read().await;
+    let mut copy = [0; 200];
+    let len = timeout(Duration::from_secs(5), udp.recv(&mut copy)).await;
+    let len = len.expect("no copy").unwrap();
+    assert_eq!((copy[0], &copy[..len]), (1, &relayed[..]));
+}
+
+#[tokio::test]
+async fn a_client_of_the_relay_gets_its_packets_directly_while_there_is_no_relay() {
+    for closed in [true, false] {
+        let (mut entry, _relay, mut client) = relayed_client(vec![]).await;
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let known = tailnet_client(CLIENT, client.key(), udp.local_addr().ok());
+        ControllerInterfaceHandle::receive(entry.updates.clone(), clients(vec![known])).await;
+        client.handshake().await;
+        client.send_ip(&connect(CLIENT, 1, 443)).await;
+        assert_eq!(entry.next().await, connect(CLIENT, 1, 443).bytes());
+        // Neither relay admits the entry from here on.
+        let other = TestRelay::new().await;
+        if closed {
+            drop(client);
+        } else {
+            let servers = vec![other.server.clone()];
+            let message = ControllerToDataplane::SetRelay { servers };
+            ControllerInterfaceHandle::receive(entry.updates.clone(), message).await;
+        }
+        let arrives = async {
+            let mut message = [0; 200];
+            loop {
+                entry.send(connect(1, CLIENT, 9)).await;
+                let wait = timeout(Duration::from_millis(50), udp.recv(&mut message));
+                if wait.await.is_ok() {
+                    break;
+                }
+            }
+        };
+        let arrived = timeout(Duration::from_secs(5), arrives).await;
+        assert!(arrived.is_ok(), "closed: {closed}");
+    }
+}
+
+#[tokio::test]
+async fn pings_are_answered_on_the_way_they_came() {
+    let (entry, _relay, mut client) = relayed_client(vec![]).await;
+    let secret = crypto_box::SecretKey::from([8; 32]);
+    let own = secret.public_key();
+    let mut known = tailnet_client(CLIENT, client.key(), None);
+    known.disco_key = Some(format!("discokey:{}", hex::encode(own.as_bytes())));
+    ControllerInterfaceHandle::receive(entry.updates.clone(), clients(vec![known])).await;
+    let shared = crypto_box::SalsaBox::new(&entry.key.into(), &secret);
+    let header = [b"TS\xf0\x9f\x92\xac", &own.as_bytes()[..]].concat();
+    let ping = |number| {
+        [
+            &header[..],
+            &disco::seal(&shared, &[&[1, 0][..], &[number; 12]].concat()),
+        ]
+        .concat()
+    };
+    let pong = |answer: &[u8]| {
+        assert_eq!(answer[6..38], entry.key);
+        disco::open(&shared, &answer[38..]).unwrap()[..14].to_vec()
+    };
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.send_to(&ping(5), entry.socket).await.unwrap();
+    let mut answer = [0; 200];
+    let len = timeout(Duration::from_secs(5), udp.recv(&mut answer)).await;
+    let len = len.expect("no answer").unwrap();
+    assert_eq!(pong(&answer[..len]), [&[2, 0][..], &[5; 12]].concat());
+    client.send(&ping(6)).await;
+    assert_eq!(pong(&client.read().await), [&[2, 0][..], &[6; 12]].concat());
+}
+
+#[tokio::test]
+async fn a_relay_that_never_reads_holds_up_neither_the_entry_nor_clients_on_udp() {
+    const NEAR: NodeId = 201;
+    let ways = [path(1, [NEAR, 1], 1), path(2, [1, NEAR], NEAR)];
+    let mut near = Node::new(NEAR, &ways).await;
+    let known = tailnet_client(NEAR, near.key, None);
+    let (mut entry, _relay, mut client) = relayed_client(vec![known]).await;
+    near.know(1, entry.key, Some(entry.socket)).await;
+    client.handshake().await;
+    client.send_ip(&connect(CLIENT, 1, 443)).await;
+    assert_eq!(entry.next().await, connect(CLIENT, 1, 443).bytes());
+
+    // From here on nobody reads the relay's side. This is more than all buffers hold.
+    let large = text(1, CLIENT, &[0; 1200]);
+    for i in 0..40_000 {
+        entry.send(large.clone()).await;
+        if i % 1000 == 0 {
+            near.send(connect(NEAR, 1, 443)).await;
+            assert_eq!(entry.next().await, connect(NEAR, 1, 443).bytes());
+            entry.send(connect(1, NEAR, 9)).await;
+            assert_eq!(near.next().await, connect(1, NEAR, 9).bytes());
+        }
+    }
+    // The connection still stands, so the client was cut off by nothing but the relay.
+    client.send_ip(&connect(CLIENT, 1, 443)).await;
+    assert_eq!(entry.next().await, connect(CLIENT, 1, 443).bytes());
 }
 
 #[tokio::test]

@@ -20,6 +20,21 @@ pub(super) async fn connect(
     pin: [u8; 32],
 ) -> Result<TlsStream<TcpStream>, String> {
     let name = ServerName::try_from(host.to_owned()).map_err(|_| "invalid controller host")?;
+    let hint = "TLS handshake failed. Check that the controller has require_invite = true";
+    pinned(pin)?.connect(name, tcp).await.map_err(|e| {
+        match e.get_ref().and_then(|err| err.downcast_ref::<Error>()) {
+            Some(Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)) => {
+                "the controller's certificate doesn't match the invite".into()
+            }
+            Some(Error::InvalidMessage(InvalidMessage::InvalidContentType)) => hint.into(),
+            None if matches!(e.kind(), UnexpectedEof | ConnectionReset) => hint.into(),
+            _ => e.to_string(),
+        }
+    })
+}
+
+/// Accepts only the server whose certificate has this SHA-256 hash.
+pub(crate) fn pinned(pin: [u8; 32]) -> Result<TlsConnector, String> {
     let provider = aws_lc_rs::default_provider();
     let verifier = PinnedSigner {
         pin,
@@ -31,20 +46,7 @@ pub(super) async fn connect(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    let hint = "TLS handshake failed. Check that the controller has require_invite = true";
-    TlsConnector::from(Arc::new(config))
-        .connect(name, tcp)
-        .await
-        .map_err(
-            |e| match e.get_ref().and_then(|err| err.downcast_ref::<Error>()) {
-                Some(Error::InvalidCertificate(
-                    CertificateError::ApplicationVerificationFailure,
-                )) => "the controller's certificate doesn't match the invite".into(),
-                Some(Error::InvalidMessage(InvalidMessage::InvalidContentType)) => hint.into(),
-                None if matches!(e.kind(), UnexpectedEof | ConnectionReset) => hint.into(),
-                _ => e.to_string(),
-            },
-        )
+    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 // The pin identifies the signer across hosts. The handshake must still prove key ownership.

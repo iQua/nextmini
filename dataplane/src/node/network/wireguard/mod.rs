@@ -27,7 +27,13 @@ mod socket;
 #[cfg(test)]
 mod tests;
 
+/// The port and the address. Messages over the relay have `RELAY` in place of a port.
 type Endpoint = (usize, SocketAddr);
+const RELAY: usize = usize::MAX;
+
+/// A client may be silent for so long before its way over UDP counts as closed. A NAT can forget
+/// it after 30 s, and a client that only receives answers every 10 s.
+const SILENCE: Duration = Duration::from_secs(15);
 
 /// GotaTun sends on the session of the last data packet, or on a newer confirmed one, until
 /// answers fill its ring of eight and overwrite it. Beyond this many in a row, only data on
@@ -87,6 +93,12 @@ struct Peer {
     disco_key: Option<String>,
     /// The client has restarted and lost its keys.
     renew: bool,
+    /// A valid message has come over UDP since the last tick, and the tick that last saw one.
+    /// Both are empty if the latest message came over the relay.
+    heard: bool,
+    direct: Option<Instant>,
+    /// The latest valid message came over the relay.
+    relayed: bool,
     /// None if this client may reach every node and port, and always None for a node.
     rules: Option<filter::Rules>,
 }
@@ -98,8 +110,12 @@ impl Peer {
 }
 
 fn node_key(text: &str) -> Option<[u8; 32]> {
+    public_key(text, "nodekey:")
+}
+
+fn public_key(text: &str, prefix: &str) -> Option<[u8; 32]> {
     let mut key = [0; 32];
-    hex::decode_to_slice(text.strip_prefix("nodekey:")?, &mut key).ok()?;
+    hex::decode_to_slice(text.strip_prefix(prefix)?, &mut key).ok()?;
     Some(key)
 }
 
@@ -120,6 +136,7 @@ struct Peers {
     reply_budget: u8,
     local_budget: u8,
     expired: usize, // packets that lost their place in `waiting`
+    relay: bool,    // whether it is connected
 }
 
 impl Peers {
@@ -146,6 +163,7 @@ impl Peers {
             reply_budget: 1,
             local_budget: 1,
             expired: 0,
+            relay: false,
         }
     }
 
@@ -167,10 +185,30 @@ impl Peers {
         self.indices.retain(|_, (owner, _)| *owner != id);
     }
 
+    /// Where messages for this peer go. Without a connected relay, an old or a reported address
+    /// is better than none.
+    fn way(&self, id: NodeId) -> Option<Endpoint> {
+        let peer = self.peers.get(&id)?;
+        if self.relay && peer.client && !peer.heard && peer.direct.is_none() {
+            return Some((RELAY, (Ipv4Addr::UNSPECIFIED, 0).into()));
+        }
+        peer.endpoint()
+    }
+
+    /// Where messages for the relay go too. It may have lost this client, or its own network,
+    /// and nobody hears of that. Tailscale's clients do the same with an address that is too old.
+    fn copy_way(&self, id: NodeId) -> Option<Endpoint> {
+        let peer = self.peers.get(&id)?;
+        peer.endpoint().filter(|_| !peer.relayed)
+    }
+
     fn learn(&mut self, id: NodeId, endpoint: Option<Endpoint>) {
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
         };
+        if endpoint.is_none() {
+            (peer.heard, peer.direct, peer.relayed) = (false, None, false);
+        }
         if peer.learned == endpoint {
             return;
         }
@@ -324,7 +362,13 @@ impl Peers {
         let mut left = self.order.len();
         while left > 0 {
             let id = self.order[0];
+            let reachable = self.way(id).is_some();
             let p = self.peers.get_mut(&id).unwrap();
+            if std::mem::take(&mut p.heard) {
+                p.direct = Some(now);
+            } else if p.direct.is_some_and(|t| now - t >= SILENCE) {
+                p.direct = None;
+            }
             let idle = p.plain
                 || (p.client || p.hint.is_none()) && p.tunnel.is_none()
                 || p.retry.is_some_and(|t| t > now);
@@ -337,7 +381,7 @@ impl Peers {
                 continue;
             }
             p.retry = None;
-            let renew = p.endpoint().is_some() && std::mem::take(&mut p.renew);
+            let renew = reachable && std::mem::take(&mut p.renew);
             // The answers to crossed requests may all get lost. Then nobody has a session to use.
             let limit = Duration::from_secs(if p.confirmed { 165 } else { 5 });
             let tunnel = self.tunnel(id);
@@ -424,6 +468,10 @@ impl Peers {
             }
             (id, packet)
         };
+        // Links between nodes do not use the relay.
+        if from.0 == RELAY && !self.peers[&id].client {
+            return None;
+        }
         // A handshake with a plain node would move its address.
         let direct = |p: &Peer| !p.plain && (p.client || p.hint.is_some());
         if source.map_or(!direct(&self.peers[&id]), |s| s != id) {
@@ -458,7 +506,11 @@ impl Peers {
                 }
                 peer.confirmed |= peer.unconfirmed_answers <= MAX_UNCONFIRMED;
                 peer.retry = None;
-                if source.is_none() {
+                peer.relayed = from.0 == RELAY;
+                if peer.relayed {
+                    (peer.heard, peer.direct) = (false, None);
+                } else if source.is_none() {
+                    peer.heard = true;
                     self.learn(id, Some(from));
                 }
             }

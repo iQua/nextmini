@@ -11,7 +11,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 use super::address::user_id;
 use super::entry::{ClientList, Entry, Network};
-use super::keys::{MachineKey, NodeKey};
+use super::keys::{DiscoKey, MachineKey, NodeKey};
 use super::messages::{
     DerpMap, DnsConfig, DnsRecord, FilterRule, MapDebug, MapResponse, Node, UserProfile,
 };
@@ -106,6 +106,8 @@ pub(super) struct Maps {
     // The previous owner lets a delta hide removals even after the row is gone.
     history: VecDeque<(i64, Option<String>)>,
     relays: DerpMap,
+    /// The relay region of the entry node.
+    home: Option<i64>,
     policy: Option<Policy>,
     /// The nodes that the grants of each user name. Empty without a policy.
     access: HashMap<String, Vec<NodeAccess>>,
@@ -128,6 +130,7 @@ impl Maps {
             },
             revision: 0,
             history: VecDeque::with_capacity(HISTORY),
+            home: relays.home().map(|(region, _)| region),
             relays,
             policy,
             access: HashMap::new(),
@@ -148,6 +151,13 @@ impl Maps {
     /// The registry knows a new key, address or state of the entry node.
     pub fn entry_changed(&mut self) {
         self.changed(ENTRY, None);
+    }
+
+    /// Whether the relay may let this key in.
+    pub fn knows(&self, key: NodeKey) -> bool {
+        let entry = self.entry.as_ref().map(|entry| entry.node.borrow());
+        let entry = entry.as_ref().and_then(|node| node.as_ref());
+        self.find(key).is_some() || entry.is_some_and(|node| node.key == key)
     }
 
     fn may_enter(&self, user: &str, network: &Network) -> bool {
@@ -219,10 +229,14 @@ impl Maps {
             machine: MachineKey(node.key.0),
             // Clients take routes only if they are told to, but every address of a peer.
             addresses: vec![entry, network.nodes()],
-            endpoints: vec![node.endpoint],
+            endpoints: node.endpoint.into_iter().collect(),
             online: Some(node.online),
             machine_authorized: true,
-            wireguard_only: true,
+            // Clients look for a direct way to a peer with a disco key, and use its relay until
+            // they have one. The entry has one key for everything.
+            disco_key: self.home.map(|_| DiscoKey(node.key.0)),
+            home_derp: self.home.unwrap_or_default(),
+            wireguard_only: self.home.is_none(),
             masquerade: Some(network.address(network.number(me.id))),
             ..Default::default()
         })
@@ -551,7 +565,6 @@ mod tests {
     use serde_json::json;
 
     use super::super::entry::{EntryNode, Network, channels};
-    use super::super::keys::DiscoKey;
     use super::*;
 
     fn with_grants(grants: serde_json::Value) -> Maps {
@@ -587,7 +600,7 @@ mod tests {
 
     #[test]
     fn only_the_entry_user_sees_the_entry_and_the_entry_hears_only_of_its_machines() {
-        let (registry, entry) = channels(network());
+        let (registry, entry) = channels(network(), vec![]);
         let mut maps = Maps::default();
         for (id, user) in [(1, "alice"), (2, "bob")] {
             maps.insert(device(id, user));
@@ -618,7 +631,7 @@ mod tests {
 
         let mut node = EntryNode {
             key: NodeKey([9; 32]),
-            endpoint: "192.0.2.2:7".parse().unwrap(),
+            endpoint: "192.0.2.2:7".parse().ok(),
             online: true,
         };
         registry.node.send_replace(Some(node.clone()));
@@ -634,6 +647,7 @@ mod tests {
             (&peer["IsWireGuardOnly"], &peer["Online"]),
             (&json!(true), &json!(true))
         );
+        assert!(peer["DiscoKey"].is_null() && peer["HomeDERP"].is_null());
         assert_eq!(peer["User"], user_id("alice"));
 
         // It stays while it is away. The clients' packets don't need the controller.
@@ -649,6 +663,37 @@ mod tests {
     }
 
     #[test]
+    fn with_a_relay_the_entry_needs_no_address_and_the_relay_may_let_it_in() {
+        let region = |id: i64, stun_only| {
+            let node = json!({"Name":id.to_string(), "RegionID":id, "HostName":"relay.example",
+                "STUNOnly":stun_only});
+            json!({"RegionID":id, "RegionCode":"a", "RegionName":"b", "Nodes":[node]})
+        };
+        let relays = json!({"Regions":{"3":region(3, true), "5":region(5, false)}});
+        let mut maps = Maps::new(vec![], serde_json::from_value(relays).unwrap(), None);
+        let (registry, entry) = channels(network(), vec![]);
+        maps.connect(entry);
+        maps.insert(device(1, "alice"));
+        let key = NodeKey([9; 32]);
+        assert!(maps.knows(NodeKey([1; 32])) && !maps.knows(key));
+        registry.node.send_replace(Some(EntryNode {
+            key,
+            endpoint: None,
+            online: true,
+        }));
+        let stream = maps.open(1, oneshot::channel().0);
+        let (_, map) = maps.changes(stream.key, None).unwrap();
+        let peer = serde_json::to_value(&map.peers[0]).unwrap();
+        assert_eq!(peer["DiscoKey"], DiscoKey(key.0).to_string());
+        assert_eq!(peer["HomeDERP"], 5);
+        assert!(peer["IsWireGuardOnly"].is_null() && peer["Endpoints"].is_null());
+        assert_eq!(peer["Addresses"], json!(["100.96.0.2/32", "100.96.0.0/17"]));
+        assert_eq!(peer["SelfNodeV4MasqAddrForThisPeer"], "100.96.128.1");
+        assert!(maps.knows(key) && maps.find(key).is_none());
+        assert!(!maps.knows(NodeKey([8; 32])));
+    }
+
+    #[test]
     fn with_a_policy_each_user_sees_and_reaches_only_the_nodes_of_their_grants() {
         let network = Network {
             user: None,
@@ -659,14 +704,14 @@ mod tests {
             {"src":["100.96.0.1", "100.96.0.2/31"], "dst":["bob"], "ip":["tcp:22"]},
         ]});
         let policy = Policy::parse(&grants.to_string(), Some(&network)).unwrap();
-        let (registry, entry) = channels(network);
+        let (registry, entry) = channels(network, vec![]);
         let mut maps = Maps::new(Vec::new(), DerpMap::default(), Some(policy));
         for (id, user) in [(1, "alice"), (2, "bob"), (3, "carol"), (4, "alice")] {
             maps.insert(device(id, user));
         }
         registry.node.send_replace(Some(EntryNode {
             key: NodeKey([9; 32]),
-            endpoint: "192.0.2.2:7".parse().unwrap(),
+            endpoint: "192.0.2.2:7".parse().ok(),
             online: true,
         }));
         maps.connect(entry);
@@ -719,7 +764,7 @@ mod tests {
 
     #[test]
     fn the_client_list_follows_reports_expiry_and_removal() {
-        let (mut registry, entry) = channels(network());
+        let (mut registry, entry) = channels(network(), vec![]);
         let mut maps = Maps::default();
         maps.connect(entry);
         maps.insert(device(1, "alice"));

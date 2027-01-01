@@ -107,6 +107,7 @@ And after the restart?
 - **The controller** knows the last addresses, keys and relays of all machines from the database. The first machine that comes back gets the whole list, even if the others aren't there yet. A machine counts as online only while it is connected. Machines can lose the way to the nodes for a few seconds, until the entry is connected again.
 - **A machine** is found again at once if it sends something. If it only waits, it can take about six seconds until a node reaches it.
 - **The entry without the controller** goes on with its last list. Whoever you remove in this time keeps the way to the nodes until the entry is connected again. Otherwise, a removed machine loses it within seconds.
+- **The relay** is found again within a few seconds, by the machines and by the entry. If it was the only way, the connections wait for it and then go on.
 - **A login that waits for your approval** survives the restart of both services. If the answer is lost, the machine asks again and finds itself approved.
 
 **One case needs a new key.** With version 1.104.7, a new machine saves its identity when it gets its first list. If it restarts before that, or if the answer to its first key is lost, it can't come back: the key is used up. Give it a new one. The old entry stays in the list, so remove it.
@@ -116,6 +117,8 @@ And after the restart?
 When you remove a machine, the database tells the controller at once. But suppose that the connection between the two is dead, and neither has noticed. The controller asks after 60 seconds of silence whether the database is still there, and waits up to 10 seconds for an answer. Then it connects again and reads the list anew. **So in the worst case, a removal takes 70 seconds longer, and the time to connect again.**
 
 While the database is away, the controller passes on new addresses and keys of a machine from its memory. To the machine, it answers with the HTTP status 503, so that it sends them again until they are stored. If a change can't be stored, the controller changes nothing more, and removes no [`--ephemeral` machine](/docs/tailscale/join#what-a-key-allows), until it has read the list again.
+
+**If you add `relays` later, or take it away**, restart the entry too. Before that, machines that know it already don't look for it at a new relay, and the entry stays with the old one. And install a new version on the entry before the controller: an entry from before this use of the relay can't read the message about it, and loses the controller.
 
 ## How many machines fit
 

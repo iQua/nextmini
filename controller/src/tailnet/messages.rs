@@ -1,6 +1,8 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::{collections::BTreeMap, fmt, ops::Not};
 
+use data_encoding::HEXLOWER;
+use nextmini_messages::RelayServer;
 use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
@@ -238,6 +240,17 @@ pub struct DerpMap {
     pub omit_default_regions: bool,
 }
 
+impl DerpMap {
+    /// The region in which clients find the entry node, with the servers that are more than STUN.
+    pub fn home(&self) -> Option<(i64, Vec<RelayServer>)> {
+        self.regions.iter().find_map(|(&id, region)| {
+            let relays = region.nodes.iter().filter(|node| !node.stun_only);
+            let servers: Vec<_> = relays.map(DerpNode::server).collect();
+            (!servers.is_empty()).then_some((id, servers))
+        })
+    }
+}
+
 impl Default for DerpMap {
     fn default() -> Self {
         Self {
@@ -302,6 +315,26 @@ pub struct DerpNode {
     pub stun_only: bool,
     #[serde(rename = "DERPPort", skip_serializing_if = "Option::is_none")]
     pub derp_port: Option<u16>,
+}
+
+impl DerpNode {
+    fn server(&self) -> RelayServer {
+        let given = |ip: &Option<String>| ip.clone().filter(|ip| !["", "none"].contains(&&**ip));
+        let address = given(&self.ipv4).or_else(|| given(&self.ipv6));
+        let certificate = self.cert_name.as_deref().unwrap_or_default();
+        let pin = certificate.strip_prefix("sha256-raw:");
+        let name = if pin.is_some() || certificate.is_empty() {
+            &self.host_name
+        } else {
+            certificate
+        };
+        RelayServer {
+            name: name.to_owned(),
+            address: address.unwrap_or_else(|| self.host_name.clone()),
+            port: self.derp_port.filter(|port| *port != 0).unwrap_or(443),
+            pin: pin.and_then(|pin| HEXLOWER.decode(pin.as_bytes()).ok()?.try_into().ok()),
+        }
+    }
 }
 
 #[derive(Serialize)]

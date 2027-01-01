@@ -205,7 +205,7 @@ The section `[tailnet]` turns on a second listener, for [Tailscale clients](/doc
 | `server_url` | required | The address that clients use. It must be `https://`, except for localhost and private addresses. |
 | `key_file` | required | Secret key of the server. It is created if it is missing. |
 | `tls_cert`, `tls_key` | none | Certificate and key for HTTPS, both or neither |
-| `relays` | none | JSON file with your [own relays](/docs/tailscale/own-machines#from-anywhere), at most 1 MiB |
+| `relays` | none | JSON file with your [own relays](/docs/tailscale/own-machines#from-anywhere), at most 1 MiB. The entry uses the region with the lowest number. |
 | `policy` | none | JSON file with [access rules](/docs/tailscale/access-rules) |
 | `login` | `"off"` | `"operator"` lets people ask to join with [a link](/docs/tailscale/join#a-link-in-place-of-a-key). Needs HTTPS. |
 | `node_key_days` | none | Days until [the key of a machine expires](/docs/tailscale/leave#keys-that-end), 1 to 3650 |

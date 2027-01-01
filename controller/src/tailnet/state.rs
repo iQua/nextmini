@@ -464,10 +464,8 @@ async fn run(
         };
         let job = match command {
             Command::Verify(key, machine, reply) => {
-                let _ = reply.send(
-                    maps.find(key)
-                        .is_some_and(|node| machine.is_none_or(|owner| node.machine_key == owner)),
-                );
+                let owns = |owner| maps.find(key).is_some_and(|node| node.machine_key == owner);
+                let _ = reply.send(machine.map_or_else(|| maps.knows(key), owns));
                 continue;
             }
             Command::Changes(key, since, reply) => {
@@ -572,7 +570,7 @@ async fn run(
 
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests {
-    use super::super::entry::{Network, channels};
+    use super::super::entry::{EntryNode, Network, channels};
     use super::super::keys::NodeKey;
     use super::super::store::KeyOptions;
     use super::*;
@@ -723,14 +721,17 @@ mod tests {
     ) -> anyhow::Result<()> {
         store::create_tables(&pool).await?;
         // Room for the numbers 9 to 14.
-        let (registry, entry) = channels(Network {
-            entry: 1,
-            user: Some("alice".into()),
-            base_addr: [100, 96, 0, 0].into(),
-            net_mask: [255, 255, 255, 240].into(),
-            port: None,
-            others: vec![],
-        });
+        let (registry, entry) = channels(
+            Network {
+                entry: 1,
+                user: Some("alice".into()),
+                base_addr: [100, 96, 0, 0].into(),
+                net_mask: [255, 255, 255, 240].into(),
+                port: None,
+                others: vec![],
+            },
+            vec![],
+        );
         assert!(!store::has_user(&pool, "alice").await?);
         let mut options = KeyOptions::new("alice");
         options.reusable = true;
@@ -762,6 +763,17 @@ mod tests {
         assert!(matches!(join(8).await, Answer::Full));
         // The machines that have a number are not affected.
         assert!(matches!(join(7).await, Answer::Registered(_)));
+
+        // The relay asks for the entry too. It is no machine of any user.
+        let key = NodeKey([99; 32]);
+        assert!(!actor.known(key, None).await);
+        registry.node.send_replace(Some(EntryNode {
+            key,
+            endpoint: None,
+            online: true,
+        }));
+        assert!(actor.known(key, None).await);
+        assert!(!actor.known(key, Some(MachineKey([99; 32]))).await);
         Ok(())
     }
 

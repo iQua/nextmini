@@ -612,6 +612,11 @@ pub enum ControllerToDataplane {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         access: Option<Vec<Access>>,
     },
+    /// The servers of the relay through which Tailscale clients without a direct way reach the
+    /// entry node. They are tried in this order.
+    SetRelay {
+        servers: Vec<RelayServer>,
+    },
     /// Instructs a node to send probe traffic to a neighbor and measure bandwidth.
     ProbeLink {
         remote_node_id: usize,
@@ -629,6 +634,17 @@ pub struct TailnetClient {
     /// A new one means that the client has restarted and lost its sessions.
     pub disco_key: Option<String>,
     pub endpoint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+pub struct RelayServer {
+    /// The name in the certificate.
+    pub name: String,
+    /// The name or the IP address to dial.
+    pub address: String,
+    pub port: u16,
+    /// The SHA-256 hash of the certificate. Without one, a public authority must have signed it.
+    pub pin: Option<[u8; 32]>,
 }
 
 /// The nodes that clients with the same rules share a grant with.

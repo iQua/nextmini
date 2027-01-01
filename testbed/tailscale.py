@@ -33,6 +33,14 @@ class Relay:
         local_dns(host)
         self.port = host.port()
         self.stun = host.port(socket.SOCK_DGRAM)
+        self.host, self.endpoint = host, endpoint
+        self.start()
+        pem = (lab.path / f"{self.ip}.crt").read_text()
+        self.cert_name = "sha256-raw:" + hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
+    def start(self):
+        host = self.host
+        path = host.lab.path
         self.daemon = host.start(
             "derper", "derper",
             "-a", f"{self.ip}:{self.port}",
@@ -40,18 +48,16 @@ class Relay:
             "-stun-port", str(self.stun),
             "-hostname", self.ip,
             "-certmode", "manual",
-            "-certdir", lab.path,
-            "-c", lab.path / "derper.json",
-            "-verify-client-url", endpoint.admission_url,
+            "-certdir", path,
+            "-c", path / "derper.json",
+            "-verify-client-url", self.endpoint.admission_url,
             "-verify-client-url-fail-open=false",
-            SSL_CERT_FILE=str(endpoint.cert),
+            SSL_CERT_FILE=str(self.endpoint.cert),
         )
         # In manual mode with an IP hostname, derper makes its own certificate.
         self.daemon.wait_for(
             lambda: host.run("ss", "-Hlnt", "sport", "=", f":{self.port}"), "DERP listener"
         )
-        pem = (lab.path / f"{self.ip}.crt").read_text()
-        self.cert_name = "sha256-raw:" + hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
 
 
 class Tailnet:
@@ -140,16 +146,22 @@ class Client:
             raise RuntimeError(f"{self.name} attempted public bootstrap DNS")
 
     def wait_ready(self):
+        uses_relay = self.net.control.uses_relay
+        # Without a relay the client works, but never says so.
+        states = ["Running"] if uses_relay else ["Running", "Starting"]
+
         def online():
             if self.sock.is_socket():
                 status = self.status()
-                if status["BackendState"] == "Running":
+                if status["BackendState"] in states:
                     return next(ip for ip in status["TailscaleIPs"] if ":" not in ip)
 
         self.ip = self.daemon.wait_for(online, "logged in")
         regions = json.loads(self.cli("debug", "derp-map"))["Regions"]
-        if set(regions) != {"999"}:
+        if set(regions) != ({"999"} if uses_relay else set()):
             raise RuntimeError("Unexpected DERP regions")
+        if not uses_relay:
+            return
         (node,) = regions["999"]["Nodes"]
         relay = self.net.relay
         if (

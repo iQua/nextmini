@@ -167,7 +167,9 @@ async fn run(args: Vec<std::ffi::OsString>) -> AnyResult<()> {
         Err(e) => anyhow::bail!("Failed to bind controller port {}: {e}", config.port),
     };
     let db_pool = Arc::new(init_db(&config, reset).await?);
-    let (clients, entry) = config.entry().map(tailnet::entry::channels).unzip();
+    let relay = tailnet_server.as_ref().map(|server| server.relay());
+    let channels = |network| tailnet::entry::channels(network, relay.unwrap_or_default());
+    let (clients, entry) = config.entry().map(channels).unzip();
     if let Some(server) = tailnet_server {
         server.start(db_pool.as_ref().clone(), entry).await?;
     }

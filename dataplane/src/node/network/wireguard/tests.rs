@@ -993,3 +993,85 @@ fn without_encryption_only_clients_have_sessions_and_a_handshake_moves_no_node()
     let message = entry.seal(CLIENT, plain(LOCAL, number(CLIENT))).unwrap();
     assert!(arrives(&mut stock, message));
 }
+
+/// The port of the way to the client, which is `RELAY` for the relay.
+fn way(entry: &Peers) -> usize {
+    entry.way(CLIENT).unwrap().0
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_is_reached_where_it_was_heard_last_and_over_the_relay_after_silence() {
+    let pass = async |time| {
+        tokio::time::advance(time).await;
+        MockClock::advance(time);
+    };
+    let second = Duration::from_secs(1);
+    let (mut entry, mut stock) = entry();
+    assert_eq!(way(&entry), 0);
+    entry.relay = true;
+    assert_eq!(way(&entry), RELAY);
+    assert_eq!(entry.copy_way(CLIENT), Some(addr(0)));
+
+    let over_relay = (RELAY, addr(0).1);
+    let init = tick(&mut stock).pop().unwrap();
+    entry.start_turn();
+    let reply = take(entry.receive(over_relay, None, init));
+    let confirm = answer(&mut stock, reply);
+    entry.receive(over_relay, None, confirm).unwrap();
+    assert!(entry.peers[&CLIENT].confirmed);
+    assert_eq!((way(&entry), entry.copy_way(CLIENT)), (RELAY, None));
+
+    let [nowhere, moved] = [None, Some(addr(2))].map(|at| vec![client(&stock, "a", at)]);
+    let mut send = |entry: &mut Peers, from| {
+        let ip = plain(number(CLIENT), REMOTE);
+        let message = stock.seal(1, ip).unwrap();
+        entry.start_turn();
+        entry.receive(from, None, message).unwrap();
+    };
+    // A client that only receives sends a keepalive every 10 s.
+    for _ in 0..3 {
+        send(&mut entry, addr(1));
+        assert_eq!(way(&entry), 1);
+        for _ in 0..10 {
+            tick(&mut entry);
+            pass(second).await;
+        }
+        assert_eq!(way(&entry), 1);
+    }
+    pass(SILENCE).await;
+    tick(&mut entry);
+    assert_eq!(way(&entry), RELAY);
+    assert_eq!(entry.copy_way(CLIENT), Some(addr(1)));
+    entry.relay = false;
+    assert_eq!(way(&entry), 1);
+
+    entry.relay = true;
+    send(&mut entry, addr(1));
+    tick(&mut entry);
+    assert_eq!(way(&entry), 1);
+    send(&mut entry, over_relay);
+    assert_eq!((way(&entry), entry.copy_way(CLIENT)), (RELAY, None));
+    entry.relay = false;
+    assert_eq!(way(&entry), 1);
+    entry.relay = true;
+    // The client has left the address that it reported.
+    send(&mut entry, addr(0));
+    entry.set_clients(nowhere, None);
+    assert_eq!(way(&entry), RELAY);
+    // Nobody knows yet whether the relay still finds it in its new network.
+    send(&mut entry, over_relay);
+    entry.set_clients(moved, None);
+    assert_eq!(entry.copy_way(CLIENT), Some((0, addr(2).1)));
+}
+
+#[test]
+fn a_node_is_neither_heard_nor_reached_over_the_relay() {
+    let (mut a, mut b) = pair();
+    b.relay = true;
+    let init = tick(&mut a).pop().unwrap();
+    b.start_turn();
+    let over_relay = (RELAY, addr(0).1);
+    assert!(b.receive(over_relay, None, init).is_none());
+    assert_eq!(b.way(1), Some(addr(0)));
+    assert!(b.peers[&1].tunnel.is_none());
+}

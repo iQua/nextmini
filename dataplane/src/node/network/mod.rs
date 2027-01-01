@@ -14,6 +14,8 @@ use std::{io, net::UdpSocket};
 
 use tracing::warn;
 
+pub(crate) mod derp;
+pub(crate) mod disco;
 pub(crate) mod flow_stream;
 pub(crate) mod framing;
 pub mod hello;

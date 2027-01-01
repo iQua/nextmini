@@ -330,7 +330,8 @@ mod tests {
         let valid = json!({"Regions":{"999":{
             "RegionID":999, "RegionCode":"lab", "RegionName":"Testbed",
             "Nodes":[
-                {"Name":"999a", "RegionID":999, "HostName":"relay.example"},
+                {"Name":"999a", "RegionID":999, "HostName":"relay.example", "IPv4":"none",
+                 "IPv6":"2001:db8::1", "DERPPort":8443},
                 {"Name":"999b", "RegionID":999, "HostName":"192.0.2.1", "IPv4":"192.0.2.1",
                  "IPv6":"none", "STUNPort":-1, "CertName":format!("sha256-raw:{}", "ab".repeat(32))}
             ]
@@ -339,6 +340,17 @@ mod tests {
         let map = config.relays()?;
         assert!(map.omit_default_regions);
         assert_eq!(map.regions[&999].nodes.len(), 2);
+        let server = |name: &str, address: &str, port, pin| nextmini_messages::RelayServer {
+            name: name.into(),
+            address: address.into(),
+            port,
+            pin,
+        };
+        let servers = vec![
+            server("relay.example", "2001:db8::1", 8443, None),
+            server("192.0.2.1", "192.0.2.1", 443, Some([0xab; 32])),
+        ];
+        assert_eq!(map.home(), Some((999, servers)));
         let region = &valid["Regions"]["999"];
         let duplicate = format!(r#"{{"Regions":{{"999":{region},"999":{region}}}}}"#);
         let oversized = valid.to_string().replace("999", "65536");
