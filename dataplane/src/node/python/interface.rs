@@ -4,12 +4,12 @@ use std::net::Ipv4Addr;
 
 use bytes::Bytes;
 use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::oneshot;
 use tracing::{error, warn};
 
 use nextmini_messages::{GroupCall, GroupDirectoryEntry, GroupId, GroupRoutingTableEntry};
 
 use crate::node::packet::Packet;
-use crate::node::processor::recv_shared;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 /// The events of this node for Python code. All clones share one channel.
@@ -40,38 +40,61 @@ pub struct PayloadDelivery {
 type Packets = mpsc::Receiver<PythonDelivery>;
 
 /// The packets of one flow for any number of calls at the same time. Nobody shares the end of
-/// the channel: a call takes it, waits for its packet and passes the end on to the next call.
+/// the channel: it goes from call to call, in the order of the calls.
 /// A channel that all calls read would be simpler, but its lock also stops the processors.
 #[derive(Clone, Debug)]
 pub struct PythonReceiver {
-    idle: flume::Receiver<Packets>,
-    give_back: flume::Sender<Packets>,
+    line: flume::Sender<Turn>,
+    last: flume::Receiver<Turn>,
+}
+
+/// What a call leaves to the next one: the packets, or the call that it was waiting for itself.
+#[derive(Debug)]
+enum Turn {
+    Now(Packets),
+    After(oneshot::Receiver<Turn>),
 }
 
 impl PythonReceiver {
     #[allow(dead_code)]
     pub fn new(packets: Packets) -> Self {
-        let (give_back, idle) = flume::unbounded();
-        let _ = give_back.send(packets);
-        Self { idle, give_back }
+        let (line, last) = flume::bounded(1);
+        let _ = line.send(Turn::Now(packets));
+        Self { line, last }
     }
 
-    /// The next packet, or `None` when no processor can deliver any more. Dropping the future
-    /// leaves the packet for the next call.
+    /// The next packet, or `None` when no processor can deliver any more. The place in the line
+    /// counts from this call, not from the first poll. Dropping the future leaves the packet for
+    /// the next call.
     #[allow(dead_code)]
-    pub async fn recv(&self) -> Option<PythonDelivery> {
-        let mut turn = Turn(recv_shared(&self.idle).await, &self.give_back);
-        turn.0.as_mut()?.recv().await
+    pub fn recv(&self) -> impl Future<Output = Option<PythonDelivery>> + use<> {
+        let (next, after) = oneshot::channel();
+        // The channel always holds the end of the line, except between these two statements.
+        // Nothing waits there, so a second thread stops only as long as at any lock of a channel.
+        let turn = self.last.recv().ok();
+        let _ = self.line.send(Turn::After(after));
+        let mut place = Place(turn, Some(next));
+        async move {
+            loop {
+                match place.0.as_mut()? {
+                    Turn::Now(packets) => return packets.recv().await,
+                    Turn::After(before) => {
+                        let turn = before.await.ok();
+                        place.0 = turn;
+                    }
+                }
+            }
+        }
     }
 }
 
-/// The turn of one call. It ends with the call, also if that is cancelled.
-struct Turn<'a>(Option<Packets>, &'a flume::Sender<Packets>);
+/// The place of one call in the line. The next call gets it when this one ends or is cancelled.
+struct Place(Option<Turn>, Option<oneshot::Sender<Turn>>);
 
-impl Drop for Turn<'_> {
+impl Drop for Place {
     fn drop(&mut self) {
-        if let Some(packets) = self.0.take() {
-            let _ = self.1.send(packets);
+        if let (Some(turn), Some(next)) = (self.0.take(), self.1.take()) {
+            let _ = next.send(turn);
         }
     }
 }
@@ -359,6 +382,50 @@ mod tests {
                 "a call sleeps in round {round} although it is its turn"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn waiting_calls_get_the_packets_in_the_order_of_the_calls() {
+        const MOMENT: tokio::time::Duration = tokio::time::Duration::from_millis(1);
+        let (sender, packets) = mpsc::channel(16);
+        let receiver = PythonReceiver::new(packets);
+        let mut calls = Vec::new();
+        for _ in 0..10 {
+            let receiver = receiver.clone();
+            calls.push(tokio::spawn(async move {
+                receiver.recv().await.unwrap().src_port
+            }));
+            tokio::time::sleep(MOMENT).await;
+        }
+        // One call gives up while it has the turn, one while it waits for it.
+        for cancelled in [5, 0] {
+            calls.remove(cancelled).abort();
+        }
+        for port in 0..8 {
+            let ip = Ipv4Addr::LOCALHOST;
+            let packet = Packet::build_ipv4_tcp_packet(ip, port, ip, 5000, b"x");
+            assert!(deliver(&sender, true, packet).await.is_ok());
+            tokio::time::sleep(MOMENT).await;
+        }
+        let mut got = Vec::new();
+        for call in calls {
+            got.push(call.await.unwrap());
+        }
+        assert_eq!(got, (0..8).collect::<Vec<u16>>());
+    }
+
+    #[tokio::test]
+    async fn a_call_keeps_its_place_even_if_a_later_one_runs_first() {
+        let (sender, packets) = mpsc::channel(4);
+        let receiver = PythonReceiver::new(packets);
+        let (first, second) = (receiver.recv(), receiver.recv());
+        for port in [1, 2] {
+            let ip = Ipv4Addr::LOCALHOST;
+            let packet = Packet::build_ipv4_tcp_packet(ip, port, ip, 5000, b"x");
+            assert!(deliver(&sender, true, packet).await.is_ok());
+        }
+        let (second, first) = tokio::join!(second, first);
+        assert_eq!([first, second].map(|p| p.unwrap().src_port), [1, 2]);
     }
 
     #[tokio::test]

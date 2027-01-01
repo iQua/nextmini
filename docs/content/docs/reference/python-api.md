@@ -131,7 +131,7 @@ On [WireGuard links](/docs/reference/transport#wireguard-links), `send_to_node` 
 
 A `PayloadDelivery` has `payload` (bytes), `frozen_payload` (a `PacketView`), `flow_id`, `src_ip`, `dst_ip`, `src_port` and `dst_port`. The fields `message_id`, `total_len` and `fragment_count` are always `None` today.
 
-`recv(timeout_ms=None)` waits for a packet and returns `None` on timeout. Use `recv_async()` to await a packet. Both raise `RuntimeError` once the node has stopped, or after a later call has registered the same flow again. Blocking calls release the Python GIL so other threads can run.
+`recv(timeout_ms=None)` waits for a packet and returns `None` on timeout. Use `recv_async()` to await a packet. Calls that wait at the same time get the packets in the order of the calls. Both raise `RuntimeError` once the node has stopped, or after a later call has registered the same flow again. Blocking calls release the Python GIL so other threads can run.
 
 ## Multicast control
 

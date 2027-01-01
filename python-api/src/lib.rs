@@ -353,9 +353,10 @@ impl PacketReceiver {
     }
 
     fn recv_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let packets = self.0.get()?.clone();
+        // The order counts from here. The runtime may start the tasks in another one.
+        let packet = self.0.get()?.recv();
         future_into_py(py, async move {
-            let delivery = packets.recv().await.ok_or_else(Self::closed)?;
+            let delivery = packet.await.ok_or_else(Self::closed)?;
             Python::attach(|py| delivery_to_pyobject(py, delivery))
         })
     }
