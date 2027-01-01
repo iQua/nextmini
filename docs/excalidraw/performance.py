@@ -491,6 +491,48 @@ def splice():
 
 
 @drawing
+def splice_effort():
+    """To scale: 150 pixels are one second of CPU time for each gigabyte."""
+    p = Page()
+    left, scale = 92, 150
+    rows = (("Copying", 1.02, 3.03, "4.05 s"), ("splice", 0.66, 2.81, "3.47 s"))
+    for i, (name, relay, ends, total) in enumerate(rows):
+        y = i * 62
+        p.text(0, y + 9, name, 18, INK, "left")
+        p.box(left, y, relay * scale, 40, "the relay", BLUE, round=False)
+        p.box(left + relay * scale, y, ends * scale, 40, "both ends, with TUN", ORANGE, round=False)
+        p.text(left + (relay + ends) * scale + 12, y + 9, total, 18, INK, "left")
+    return p
+
+
+@drawing
+def results():
+    p = Page()
+    panels = (
+        ("Gbit/s, longer is better", (17.11, 14.41, 16.62, 13.79), "{:.2f}"),
+        ("CPU time per gigabyte, shorter is better", (1.74, 3.53, 1.94, 3.14), "{:.2f} s"),
+        ("Typical ping, shorter is better", (0.80, 1.88, 0.91, 14.13), "{:.2f} ms"),
+        ("Packets that TCP sent again, fewer is better", (175, 0, 13455, 544), "{:,}"),
+    )
+    p.box(0, 0, 24, 20, "", BLUE, round=False)
+    p.text(32, 0, "Nextmini, a QUIC link", 16, INK, "left")
+    p.box(220, 0, 24, 20, "", PURPLE, round=False)
+    p.text(252, 0, "Tailscale", 16, INK, "left")
+    for n, (title, values, form) in enumerate(panels):
+        x, y = n % 2 * 414, 46 + n // 2 * 186
+        p.text(x, y, title, 16, INK, "left")
+        for i, value in enumerate(values):
+            top = y + 30 + i * 29 + i // 2 * 12
+            if i % 2 == 0:
+                p.text(x, top + 16, ("one", "eight")[i // 2], 16, MUTED, "left")
+            w = value / max(values) * 250
+            if value:
+                p.box(x + 48, top, w, 24, "", (BLUE, PURPLE)[i % 2], round=False)
+            p.text(x + 48 + w + 8, top + 2, form.format(value), 16, INK, "left")
+    return p
+
+
+@drawing
 def queue_length():
     p = Page()
     left, H = 150, 40

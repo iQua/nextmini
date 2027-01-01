@@ -128,7 +128,37 @@ The order matters too. We tried to let the memory grow with the transfer and to 
 
 **How it works.** Between the two sockets lies a **pipe**, a small buffer of the operating system. One `splice` moves data from the first socket into the pipe, another from the pipe to the second socket. In a transfer of 9.7 GB, we counted 296,355 of these calls and fewer than 3,000 ordinary reads and writes. On other systems, the node copies.
 
-**What it brought.** One connection on the desktop, three runs each:
+**What it brought.** On the desktop, eight connections went from node 1 over the relay, node 2, to node 4. For the comparison, we changed one line, so that the relay copies as it does on macOS:
+
+| Relay | Speed | Lowest and highest run | CPU time of the relay for each gigabyte |
+| --- | ---: | ---: | ---: |
+| Copies | 14.23 Gbit/s | 13.93 to 14.27 | 1.02 s |
+| Uses `splice` | 14.92 Gbit/s | 14.44 to 15.49 | **0.66 s** |
+
+*Medians of three runs, December 2026, packets of 1,400 bytes. Another copy loop with larger buffers was not tried.*
+
+The relay has a third less to do, and still the data is only 5% faster. Is that a disappointment? Look at who does the work:
+
+<Figure
+  name="perf-splice-effort"
+  width={780}
+  height={114}
+  alt="When copying, the relay uses 1.02 seconds of CPU time for each gigabyte and both ends together 3.03. With splice, the relay uses 0.66 and both ends 2.81."
+>
+  CPU time of the three nodes for each gigabyte. `splice` changes only the blue part. The orange one became a little shorter too, and we haven't looked for the reason.
+</Figure>
+
+Nodes 1 and 4 have a TUN interface. They turn packets into a stream and back into packets. For a gigabyte, that takes 2.81 seconds or more, on average 1.4 for each end. The relay needs less than that even when it copies. So the relay was probably never the [slowest part](/docs/performance/time-budget#the-slowest-thread-sets-the-speed), and a faster relay could hardly raise the speed.
+
+**Make the slowest part faster, not the one that is easiest to improve.** What `splice` saves here is work, and the other programs on the machine can use it.
+
+**What it costs.** A relay that doesn't see the data can't do anything with it: no error correction, no trees, none of our queues. Each connection keeps six files open in the relay, two sockets and two pipes with two ends each. And it works only between TCP links.
+
+*In the code:* `splice_bidirectional` in `connector.rs`. You can [try it yourself](/docs/links/splice).
+
+### Without TUN interfaces
+
+What if the ends have no TUN interface? In another test, a program spoke to the first node as to a [proxy](/docs/links/splice), so no node had to handle packets. One connection on the desktop, three runs each:
 
 | Way | Speed | Lowest and highest run |
 | --- | ---: | ---: |
@@ -136,16 +166,10 @@ The order matters too. We tried to let the memory grow with the transfer and to 
 | Through one node in max mode | 81.7 Gbit/s | 78.1 to 83.7 |
 | Through nine nodes | 45.4 Gbit/s | 43.1 to 51.7 |
 
-With one node in between, the programs at the ends are the limit. How much of this is due to `splice` itself? We haven't compared it with copying yet, so we can't say.
-
-{/* The comparison of max mode with and without splice on the desktop goes here. */}
-
-**What it costs.** A relay that doesn't see the data can't do anything with it: no error correction, no trees, none of our queues. Each connection keeps six files open in the relay, two sockets and two pipes with two ends each. And it works only between TCP links.
-
-*In the code:* `splice_bidirectional` in `connector.rs`. You can [try it yourself](/docs/links/splice).
+With one node in between, the programs at the ends are the limit. This test differs from the one above in the ends and in the number of connections, so don't compare the two tables. How fast this way would be with copying, we haven't measured.
 
 ## What to remember
 
 - Packets that arrive together share one buffer. A single waiting packet can keep all of it.
 - A copy is worth its time if it spares the busiest thread.
-- What a relay doesn't need to see can stay in the operating system.
+- What a relay doesn't need to see can stay in the operating system. That saves work, and it brings speed only where the relay is the slowest part.

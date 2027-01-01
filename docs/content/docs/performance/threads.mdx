@@ -58,12 +58,16 @@ Which end dials? The one that joined the controller later. If the five nodes sta
 | Machine | All on the workers | A thread for each socket | |
 | --- | ---: | ---: | --- |
 | Cloud VM | 1.66 / 2.15 Gbit/s | **4.35 / 4.26 Gbit/s** | 2.6 / 2.0 times as fast |
+| Desktop | 12.12 / 13.49 Gbit/s | **17.11 / 16.62 Gbit/s** | 41 / 23% faster |
 | Laptop VM | **9.17 / 10.77 Gbit/s** | 8.66 / 9.12 Gbit/s | Slower, but the workers used 9 / 20% more CPU time |
 
-*Median of six rounds, December 2026, an earlier version. The threads of the next two sections are part of the layout.*
+*Medians, December 2026. Six rounds with an earlier version, on the desktop three with the version of [What we measured](/docs/performance/results). The threads of the next two sections are part of the layout.*
 
-**Where it hurts.** The second row is no mistake. On the laptop VM, the workers are faster, and we don't know why. The cloud VM has a peculiarity that probably adds to its gain: after a pause of a quarter of a millisecond, the same work takes it almost three times as long. That punishes a layout with many short pauses.
+On the desktop, the threads also saved effort: the whole machine used 1.74 / 1.94 instead of 2.95 / 3.61 seconds of CPU time for each gigabyte.
 
+**Where it hurts.** The last row is no mistake. On the laptop VM, the workers are faster, and we don't know why. The cloud VM has a peculiarity that probably adds to its gain: after a pause of a quarter of a millisecond, the same work takes it almost three times as long. That punishes a layout with many short pauses.
+
+- **A ping can take longer.** Beside one connection on the desktop, a typical ping took 0.59 ms on the workers and 0.80 ms with the threads. Beside eight, it was 0.98 and 0.91 ms.
 - **One thread is one core.** When it is full, the link can't get faster, however many cores are free.
 - **Accepted links share the limit.** A node on the cloud VM sent to three neighbors at once. If it had dialed them, it sent 8.9 Gbit/s in total. If it had accepted their links, 4.2 (five rounds, an earlier version).
 - **Many neighbors mean many threads.** A node that dials 64 neighbors has 64 of them.
@@ -180,4 +184,4 @@ This was the cause of a large loss in an earlier version. We found it with a pro
 
 - Work that follows a packet stays on one thread, because each change of the core costs time.
 - A second thread pays off when it has enough to do: a TUN interface under load, or large blocks at a relay.
-- The best layout depends on the machine. The thread for each QUIC socket at least doubles the speed on one of ours and lowers it on another.
+- The best layout depends on the machine. The thread for each QUIC socket makes two of ours much faster and one slower.
