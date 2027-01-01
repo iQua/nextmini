@@ -17,7 +17,6 @@ use super::tcp_max::OPENING_VERSION;
 use crate::node::config::LocalConfig;
 use crate::node::connector::ConnectorMessage;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::links::Rule;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::transfer::{self, Opening};
@@ -183,7 +182,7 @@ impl IncomingLinks {
         .await;
         let scheduler = SchedulerHandle::new(self.config.clone(), interface);
         self.processors
-            .add_link(remote_node_id, scheduler, Rule::Replace)
+            .add_link(remote_node_id, scheduler)
             .await
             .map_err(|_| io::Error::other(format!("failed to add node {remote_node_id}")))?;
         info!(remote_node_id, "Accepted incoming link");

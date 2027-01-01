@@ -10,7 +10,6 @@ use tracing::{info, warn};
 use crate::node::NodeId;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
-use crate::node::links::Rule;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::LinkSender;
@@ -42,7 +41,6 @@ impl Neighbor {
     }
 
     async fn dial(&self) -> io::Result<(LinkSender, AbortHandle)> {
-        let known = self.processors.link(self.id).await?;
         let (scheduler, task) = NetworkInterfaceHandle::connect(
             self.config.clone(),
             self.id,
@@ -52,15 +50,7 @@ impl Neighbor {
         )
         .await?;
         let link = scheduler.sender();
-        // The peer may have dialed meanwhile. The node with the lower number gives way.
-        let rule = if self.config.node_id < self.id {
-            Rule::UnlessNewerThan(known)
-        } else {
-            Rule::Replace
-        };
-        if !self.processors.add_link(self.id, scheduler, rule).await? {
-            task.abort();
-        }
+        self.processors.add_link(self.id, scheduler).await?;
         Ok((link, task))
     }
 

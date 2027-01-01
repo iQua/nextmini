@@ -24,7 +24,6 @@ use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::MAX_HOPS;
 use crate::node::home::Home;
-use crate::node::links::Rule;
 use crate::node::packet::Packet;
 use crate::node::processor::{ProcessorHandle, ProcessorMessage};
 use crate::node::scheduler::sched::SchedulerHandle;
@@ -682,8 +681,7 @@ impl Node {
         .await
         .unwrap();
         let scheduler = SchedulerHandle::new(self.config.clone(), interface);
-        let added = self.processors.add_link(peer_id, scheduler, Rule::Replace);
-        assert!(added.await.unwrap());
+        self.processors.add_link(peer_id, scheduler).await.unwrap();
     }
 
     // An unread message holds a scheduler, which would keep a replaced link alive.
@@ -856,12 +854,13 @@ async fn of_two_crossed_links_the_node_with_the_higher_number_keeps_its_own() {
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (mut low, server) = Node::bind(1, Protocol::Tcp).await;
     let _low = AbortOnDropHandle::new(tokio::spawn(server));
-    let (_task, mut own) = low.keep(&peer).await;
+    let (task, mut own) = low.keep(&peer).await;
     let accepted = low.gets_link_from_node_2().await;
     assert!(closes(&mut own).await, "two links stay open");
     assert!(!dials_again(&peer).await, "the lower node dialed again");
     drop(accepted);
     accept_link(&peer).await;
+    drop(task);
 
     let (mut high, server) = Node::bind(3, Protocol::Tcp).await;
     let _high = AbortOnDropHandle::new(tokio::spawn(server));
@@ -932,6 +931,7 @@ async fn a_neighbor_out_of_reach_is_logged_once_a_minute() {
     let log = read_log(&mut lines);
     assert_eq!(log.matches("Cannot dial a neighbor").count(), 3, "{log}");
 }
+
 // The time of a socket with its own thread does not stand still, so this node has none.
 #[tokio::test(start_paused = true)]
 async fn a_silent_quic_neighbor_is_dialed_for_ever_without_a_growing_number_of_files() {
@@ -966,7 +966,6 @@ async fn a_silent_quic_neighbor_is_dialed_for_ever_without_a_growing_number_of_f
     let after = quic::open_files();
     assert!(after <= before + 4, "{before} files, later {after}");
 }
-
 
 #[cfg(target_os = "linux")]
 async fn assert_stopped(task: tokio::task::JoinHandle<()>) {

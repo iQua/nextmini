@@ -16,24 +16,11 @@ pub(super) struct Links(mpsc::UnboundedSender<Request>);
 #[derive(Debug)]
 enum Request {
     /// The workers come with the request. Holding them here would keep them alive for ever.
-    Add(
-        Box<ProcessorHandle>,
-        NodeId,
-        SchedulerHandle,
-        Rule,
-        Answer<bool>,
-    ),
+    Add(Box<ProcessorHandle>, NodeId, SchedulerHandle, Answer<()>),
     Newest(NodeId, Answer<Option<LinkSender>>),
 }
 
 type Answer<T> = oneshot::Sender<T>;
-
-#[derive(Debug)]
-pub(crate) enum Rule {
-    Replace,
-    /// Leaves the present link if it works and is another one than this.
-    UnlessNewerThan(Option<LinkSender>),
-}
 
 impl Links {
     pub(super) fn start() -> Self {
@@ -46,19 +33,12 @@ impl Links {
                         let link = newest.get(&node).filter(|link| !link.is_closed());
                         let _ = answer.send(link.cloned());
                     }
-                    Request::Add(workers, node, link, rule, added) => {
-                        if let Rule::UnlessNewerThan(known) = rule
-                            && let Some(present) = newest.get(&node).filter(|l| !l.is_closed())
-                            && known.is_none_or(|known| !known.same_channel(present))
-                        {
-                            let _ = added.send(false);
-                            continue;
-                        }
+                    Request::Add(workers, node, link, added) => {
                         let sender = link.sender();
                         // Without an answer, the caller sees that the workers have ended.
                         if workers.add_node(node, link).is_ok() {
                             newest.insert(node, sender);
-                            let _ = added.send(true);
+                            let _ = added.send(());
                         }
                     }
                 }
@@ -81,14 +61,9 @@ impl Links {
 }
 
 impl ProcessorHandle {
-    /// Returns whether the processors send on this link now.
-    pub(crate) async fn add_link(
-        &self,
-        node: NodeId,
-        link: SchedulerHandle,
-        rule: Rule,
-    ) -> io::Result<bool> {
-        let add = |added| Request::Add(self.clone().into(), node, link, rule, added);
+    /// Returns once the processors send on this link.
+    pub(crate) async fn add_link(&self, node: NodeId, link: SchedulerHandle) -> io::Result<()> {
+        let add = |added| Request::Add(self.clone().into(), node, link, added);
         self.links().ask(add).await
     }
 
@@ -118,7 +93,7 @@ mod tests {
             tasks.spawn(async move {
                 for _ in 0..500 {
                     let link = SchedulerHandle::new_for_test(mpsc::channel(1).0, false);
-                    processors.add_link(2, link, Rule::Replace).await.unwrap();
+                    processors.add_link(2, link).await.unwrap();
                 }
             });
         }
