@@ -189,7 +189,7 @@ There is a difference to `link_rates`: `tc` works on the cable, so it slows down
 
 ### Run from a Mac
 
-Docker on macOS runs a Linux virtual machine, and namespace mode works inside a privileged container there. This needs no Rust on the Mac. The three containers share one network namespace, so the two files from the [first run](#first-run) work without changes.
+Docker on macOS runs a Linux virtual machine, and namespace mode works inside a privileged container there. This needs no Rust on the Mac. The three containers share one network namespace, so the two files from the [first run](#first-run) work without changes. Run `cd ~/nextmini`, make the two files as in step 2 there, and stay in this folder for the commands below.
 
 ```bash
 docker build -t nextmini-controller -f controller/Dockerfile .

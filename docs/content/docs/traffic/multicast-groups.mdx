@@ -229,10 +229,10 @@ The unit tests of these steps need [Rust](https://rustup.rs) and a C compiler on
 
 ```bash
 cd ~/nextmini
-cargo check --locked --workspace
+cargo check --locked -p controller -p nextmini
 cargo test --locked -p controller build_group_routes_for_node_includes_local_delivery
 cargo test --locked -p controller build_routes_for_node_multicast_entries
 cargo test --locked -p nextmini returns_multicast_next_hops_from_group_routes
 ```
 
-Each test command reports `1 passed`. See [the next page but one](/docs/traffic/error-correction) for a larger transfer and [multicast groups](/docs/extend/controller#groups) for operating notes.
+Each test command reports `1 passed`. See [the next page](/docs/traffic/error-correction) for a larger transfer and [multicast groups](/docs/extend/controller#groups) for operating notes.

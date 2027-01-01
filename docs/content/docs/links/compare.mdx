@@ -38,7 +38,7 @@ Nothing is missing with TCP and QUIC, but now and then a packet is late. With Wi
 | [Max mode](/docs/links/max-mode) | yes | no | no |
 | [Split TCP](/docs/links/split-tcp) | no | yes | over QUIC beside the links |
 | Waiting instead of dropping, [backpressure](/docs/how-it-works/queues#let-the-waiting-travel-back) | yes | yes | no |
-| A relay counts each flow | yes | yes | no |
+| A relay reports each flow by itself | yes | yes | no |
 | Largest network | no fixed limit | no fixed limit | 512 nodes |
 | Largest packet, unless you change it | 1,400 bytes | 1,400 bytes | 1,280 bytes |
 
@@ -51,6 +51,8 @@ All three run in Docker, in [Linux namespaces](/docs/run/namespace-mode) and bet
 | TCP | the TCP port of the node, 8080 by default |
 | QUIC | the same number for UDP |
 | WireGuard | the same number for UDP, and packets that are up to 88 bytes larger than yours |
+
+[Max mode](/docs/links/max-mode) also needs TCP port 8081 by default, and [split TCP](/docs/links/split-tcp) UDP port 8081. Lossless transfers in a WireGuard network need the UDP port that you set as `transfer_port`.
 
 For the speed, don't choose by the name. It depends on the machine and on what you send. [How fast is it?](/docs/performance) has the measurements.
 

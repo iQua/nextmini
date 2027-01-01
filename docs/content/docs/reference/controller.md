@@ -25,7 +25,7 @@ A node opens `max_server_port` only if somebody needs it:
 | TCP | if a node uses max mode, or a route in this file leads outside the topology. Routes that are only in the database don't count. | TCP, all addresses, on every node |
 | QUIC or WireGuard | if a node has `split_tcp = "proxy"` | UDP, all addresses, on every node. In addition TCP on `127.0.0.1` for SOCKS5, on the nodes with the proxy. |
 
-With TCP links, the port asks nobody who they are. With the others, it accepts only nodes of this network. The port must differ from `transfer_port`, and with QUIC and WireGuard also from the [ports of the links](/docs/reference/node#network-interface-configuration). A firewall between neighbors must let UDP through in both directions. A node can't start split TCP flows toward a neighbor whose NAT blocks the port.
+With TCP links, the port asks nobody who they are. With the others, it accepts only nodes of this network. The port must differ from `transfer_port` and from the [ports of the links](/docs/reference/node#network-interface-configuration), with every kind of link. A firewall between neighbors must let UDP through in both directions. A node can't start split TCP flows toward a neighbor whose NAT blocks the port.
 
 ## Node invites
 
@@ -45,7 +45,7 @@ Without invites, the nodes talk to the controller over plain WebSocket. Anyone w
 | `base_addr` | `10.0.0.0` | Node 1 gets this address plus 1, node 2 plus 2, and so on |
 | `net_mask` | `255.255.0.0` | Size of the network. All node numbers must fit into it, and none is larger than 16,777,215. |
 | `user_space_base_addr` | `192.168.0.0` | The same for the flows of the controller and for Python |
-| `external_base_addr` | `172.16.8.3` | The same for the real addresses in Docker, from which a node can [compute its number](/docs/reference/node#node-identity) |
+| `external_base_addr` | `172.16.8.3` | The same for the real addresses in Docker. A node [computes its number](/docs/reference/node#node-identity) before it talks to the controller, with the value in its own file. So if you change it, change it in both. |
 
 [Addresses and names](/docs/network/addresses) explains the three kinds and changes them.
 
@@ -178,7 +178,7 @@ flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000, flow_we
 | | `"tcp"` | `"lossless_unicast"` |
 | --- | --- | --- |
 | Links | All | TCP and QUIC. WireGuard needs `transfer_port`, or the controller doesn't start. |
-| At the same time | 256 flows for each receiving node. Further ones wait and try again, and the node warns. | No such limit |
+| At the same time | 256 flows for each receiving node. Further ones wait and try again, and the node warns. | With TCP links, no such limit. With QUIC and WireGuard, about 512 transfers over the same link. A further one waits for 10 seconds and then fails. |
 | Finished when | the receiver has confirmed all data | the receiver has confirmed all data |
 | After a failure | `is_finished` stays `f`, and `finish_time` is empty | The same |
 | `flow_rate` | | The flow may send 50 milliseconds of it at once, or one block if that is more. A block is at most 100 milliseconds of it. |

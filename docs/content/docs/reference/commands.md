@@ -77,10 +77,10 @@ Use them as their [pages](/docs/examples) show.
 | Command | What it does |
 | --- | --- |
 | `cargo build --locked --release -p controller -p nextmini` | Builds both programs |
-| `cargo nextest run --locked --workspace` | Runs all [unit tests](/docs/extend/build-and-test#run-the-checks) |
+| `cargo nextest run --locked --workspace` | Runs all [unit tests](/docs/extend/build-and-test#run-the-checks). Needs [Python 3.13](/docs/extend/build-and-test#prepare-the-toolchain). |
 | `./testbed/run e2e` | Runs the [tests with real networks](/docs/extend/testbed) in Docker. `-k NAME` picks some, and all other options go to pytest as well. |
 | `./testbed/run bench` | Measures the kinds of links [side by side](/docs/extend/testbed#run-the-matrix) |
-| `utils/linux-dev.sh nextest run --locked -p nextmini` | Runs a `cargo` command in a Linux container, [for work on macOS](/docs/extend/build-and-test#check-linux-code-from-macos) |
+| `utils/linux-dev.sh clippy --locked -p nextmini` | Runs a `cargo` command in a Linux container, [for work on macOS](/docs/extend/build-and-test#check-linux-code-from-macos) |
 | `utils/start-database.sh` | Starts a PostgreSQL for development, as `.env` says |
 | `python3 utils/test-namespace.py` | Tests start and end of namespace mode. It needs Linux, root and `NEXTMINI_BIN`. |
 | `python3 tcp/update.py COMMIT` | Fetches another version of the [TCP core](/docs/extend/node#tcp-inside-a-node). `--check` only compares. |

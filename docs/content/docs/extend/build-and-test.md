@@ -19,7 +19,7 @@ source .venv/bin/activate
 export PYO3_PYTHON="$(command -v python)"
 ```
 
-Repeat the last two lines in each new terminal. The tests of the Python module need them.
+Repeat the last two lines in each new terminal. Every command with `--workspace` needs them, because it builds the Python module too.
 
 ## Build
 

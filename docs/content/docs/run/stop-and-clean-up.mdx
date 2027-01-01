@@ -41,7 +41,7 @@ A run removes only what it created. It never changes or deletes an interface or 
 
 ```bash
 ip -brief link | grep "^nm" || echo "No Nextmini devices are left."
-sudo iptables -S | grep "nextmini:" || echo "No Nextmini rules are left."
+{ sudo iptables -S; sudo iptables -t nat -S; } | grep "nextmini:" || echo "No Nextmini rules are left."
 ```
 
 The controller and the database are not part of this. Stop the controller with `Ctrl+C`. The database keeps your results until you remove its container:
@@ -65,7 +65,7 @@ Rules carry the comment `nextmini:<PID>` with the launcher's PID, and the bridge
 
 ```bash
 ip -brief link | grep "^nm"
-sudo iptables -S | grep "nextmini:"
+{ sudo iptables -S; sudo iptables -t nat -S; } | grep "nextmini:"
 ```
 
 ```text

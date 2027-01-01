@@ -114,10 +114,6 @@ src_node_id = 1
 dst_node_id = 2
 flow_spec = { flow_len = { Bytes = 10_000_000 }, flow_rate = 10_000_000 }
 
-[[nodes]]
-node_id = 1
-operating_mode = "max"
-
 [db]
 user = "pgusr"
 password = "pgpwrd"
