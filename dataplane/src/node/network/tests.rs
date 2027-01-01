@@ -8,7 +8,7 @@ use nextmini_messages::{Protocol, RouteForwardingMode, RoutingTableEntry};
 use s2n_quic::{Client, Server, client::Connect};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -34,7 +34,7 @@ fn reporter() -> ControllerReporterHandle {
     ControllerReporterHandle::new(controller, 60)
 }
 
-async fn expect_join(rx: &mut broadcast::Receiver<ProcessorMessage>, id: usize) {
+async fn expect_join(rx: &mut mpsc::UnboundedReceiver<ProcessorMessage>, id: usize) {
     assert!(matches!(
         timeout(WAIT, rx.recv()).await.expect("listener blocked on a previous handshake").unwrap(),
         ProcessorMessage::AddNode { node_id, .. } if node_id == id
@@ -43,7 +43,7 @@ async fn expect_join(rx: &mut broadcast::Receiver<ProcessorMessage>, id: usize) 
 
 async fn listen_tcp() -> (
     SocketAddr,
-    broadcast::Receiver<ProcessorMessage>,
+    mpsc::UnboundedReceiver<ProcessorMessage>,
     AbortOnDropHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -54,10 +54,13 @@ async fn listen_tcp() -> (
 
 fn serve_tcp(
     listener: TcpListener,
-) -> (broadcast::Receiver<ProcessorMessage>, AbortOnDropHandle<()>) {
+) -> (
+    mpsc::UnboundedReceiver<ProcessorMessage>,
+    AbortOnDropHandle<()>,
+) {
     let config = LocalConfig::default();
-    let processors = ProcessorHandle::new(config.clone());
-    let rx = processors.broadcast_sender().subscribe();
+    let mut processors = ProcessorHandle::new(config.clone());
+    let rx = processors.watch_workers();
     let server = TcpServer::new(config, processors, reporter());
     let task = tokio::spawn(async move { server.serve(listener).await });
     (rx, AbortOnDropHandle::new(task))
@@ -179,7 +182,7 @@ async fn tcp_admits_every_valid_peer_of_a_burst_above_the_handshake_limit() {
     let mut joined = HashSet::new();
     while joined.len() < peers {
         match timeout(WAIT, rx.recv()).await {
-            Ok(Ok(ProcessorMessage::AddNode { node_id, .. })) => {
+            Ok(Some(ProcessorMessage::AddNode { node_id, .. })) => {
                 joined.insert(node_id);
             }
             _ => panic!("only {} of {peers} valid peers joined", joined.len()),
@@ -376,8 +379,8 @@ async fn quic_join_after(bad_handshake: Option<&[u8]>) {
     let (server, client) = quic_endpoints(None);
     let addr = server.local_addr().unwrap();
     let config = LocalConfig::default();
-    let processors = ProcessorHandle::new(config.clone());
-    let mut rx = processors.broadcast_sender().subscribe();
+    let mut processors = ProcessorHandle::new(config.clone());
+    let mut rx = processors.watch_workers();
     let listener = QuicServer::new(config, processors, reporter());
     let task = AbortOnDropHandle::new(tokio::spawn(async move { listener.serve(server).await }));
     let connect = || client.connect(Connect::new(addr).with_server_name("node-1"));
@@ -603,7 +606,7 @@ async fn beside_wireguard_links_the_quic_server_refuses_a_packet_link() {
 struct Node {
     config: LocalConfig,
     processors: ProcessorHandle,
-    messages: broadcast::Receiver<ProcessorMessage>,
+    messages: mpsc::UnboundedReceiver<ProcessorMessage>,
     addr: SocketAddr,
     signer: Option<rcgen::CertifiedIssuer<'static, rcgen::KeyPair>>,
 }
@@ -620,8 +623,8 @@ impl Node {
             num_packet_processors: 2,
             ..Default::default()
         };
-        let processors = ProcessorHandle::new(config.clone());
-        let messages = processors.broadcast_sender().subscribe();
+        let mut processors = ProcessorHandle::new(config.clone());
+        let messages = processors.watch_workers();
         let mut signer = None;
         let (addr, server): (_, ServerTask) = match protocol {
             Protocol::Tcp => {
@@ -675,7 +678,7 @@ impl Node {
     async fn link_added(&mut self) {
         assert!(matches!(
             timeout(WAIT, self.messages.recv()).await,
-            Ok(Ok(ProcessorMessage::AddNode { .. }))
+            Ok(Some(ProcessorMessage::AddNode { .. }))
         ));
     }
 
@@ -916,7 +919,7 @@ fn read_log(lines: &mut mpsc::UnboundedReceiver<String>) -> String {
 
 async fn check_incompatible_peer(protocol: Protocol, hello: &[u8]) {
     let (_log, mut lines) = capture_logs();
-    let (node, serve) = Node::bind(1, protocol).await;
+    let (mut node, serve) = Node::bind(1, protocol).await;
     let _server = AbortOnDropHandle::new(tokio::spawn(serve));
     let mut data = hello.to_vec();
     let packet =
@@ -934,7 +937,7 @@ async fn check_incompatible_peer(protocol: Protocol, hello: &[u8]) {
         }])
         .await;
     node.processors.sync_workers().await;
-    let joins = node.processors.broadcast_sender().subscribe();
+    while node.messages.try_recv().is_ok() {}
     data.extend_from_slice(&(packet.packet_size as u32).to_be_bytes());
     data.extend_from_slice(packet.bytes());
     async fn check(
@@ -958,7 +961,10 @@ async fn check_incompatible_peer(protocol: Protocol, hello: &[u8]) {
     } else {
         check(TcpStream::connect(node.addr).await.unwrap(), &data).await;
     }
-    assert!(joins.is_empty(), "a bad hello installed a scheduler");
+    assert!(
+        node.messages.is_empty(),
+        "a bad hello installed a scheduler"
+    );
     assert!(delivered.try_recv().is_err());
     let log = read_log(&mut lines);
     assert!(
@@ -1249,7 +1255,7 @@ async fn an_old_lossless_packet_is_dropped_and_the_largest_ip_packet_after_it_ar
         a.config.channel_backpressure = true;
         let mut packets;
         (a.processors, packets) = ProcessorHandle::new_sequential_stub_for_test(a.config.clone());
-        a.messages = a.processors.broadcast_sender().subscribe();
+        a.messages = a.processors.watch_workers();
         a.dial(&b).await;
         b.link_added().await;
         b.processors

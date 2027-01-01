@@ -93,7 +93,7 @@ impl NetworkInterfaceHandle {
         }
     }
 
-    /// The dial, socket tasks and both halves of the scheduler share one runtime.
+    /// The dial, the socket tasks and the scheduler share one runtime.
     pub(crate) async fn connect(
         config: LocalConfig,
         peer: NodeId,

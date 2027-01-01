@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn runs_reserve_one_channel_slot_per_eight_packets_rounded_up() {
-        use crate::node::scheduler::sched::SchedulerReaderMessage::{InboundPacket, InboundRun};
+        use crate::node::scheduler::sched::SchedulerMessage::{InboundPacket, InboundRun};
 
         let (sender, mut receiver) = mpsc::channel(4);
         let send = |ids: &[u8]| {

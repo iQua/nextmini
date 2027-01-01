@@ -11,8 +11,8 @@ The `Dataplane` constructor reads the TOML file, builds a `LocalConfig`, and for
 
 From there, `Dataplane::new` performs two explicit wiring steps before returning:
 
-1. It creates a `PythonInterfaceHandle` with the configured channel capacity and backpressure policy.
-2. It attaches that handle to the processor via `connect_python_interface` and to the controller interface via `attach_python_interface`.
+1. It creates a `PythonInterfaceHandle`, a channel for the events of the node.
+2. It attaches that handle to the controller interface via `attach_python_interface`.
 
 After that, `Conductor::run` is spawned in the same process. Startup handshake, server startup, controller event handling, and scheduler wiring run as background tasks, so Python code can begin interacting with a live runtime immediately.
 
@@ -20,7 +20,7 @@ After that, `Conductor::run` is spawned in the same process. Startup handshake, 
 
 `send_to_node` builds an IPv4 packet and waits for `ProcessorHandle::process_packet` to return. Lossless transfers use dedicated streams.
 
-For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and register a receiver slot in `PythonInterfaceHandle`. For local IPv4 packets, `python_interface.deliver` sends the payload to a matching listener as `PayloadDelivery`. If no listener is ready, normal forwarding continues to the user-space sender or local socket. Lossless transfers bypass these packet receivers.
+For receiving, `register_receiver_from_node` and `register_receiver_for_group` compute a `FlowId` and call `ProcessorHandle::register_python_receiver`. It creates a channel and sends one end to every processor worker. A worker looks for new receivers before it delivers a local packet, so a receiver gets every packet that arrives after its registration. The worker sends the payload to the matching receiver as `PayloadDelivery`. If there is none, or its queue is full while `channel_backpressure` is off, normal forwarding continues to the user-space sender or local socket. Lossless transfers bypass these packet receivers.
 
 That boundary is channel based, so `channel_backpressure` controls whether full queues block or drop at that edge.
 

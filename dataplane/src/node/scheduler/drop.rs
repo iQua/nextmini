@@ -21,35 +21,6 @@ pub enum DropStrategy {
     Red,
 }
 
-/// Defines the interface for all packet drop strategies.
-pub trait PacketDrop {
-    fn should_drop(&mut self, packet_size: usize, byte_size: usize, queue_length: usize) -> bool;
-}
-
-/// TailDrop is a packet drop strategy that drops packets when the buffer is full.
-pub struct TailDrop {
-    capacity: usize, // 0 for unlimited
-    capacity_unit: CapacityUnit,
-}
-
-impl TailDrop {
-    pub fn new(capacity: usize, capacity_unit: CapacityUnit) -> TailDrop {
-        TailDrop {
-            capacity,
-            capacity_unit,
-        }
-    }
-}
-
-impl PacketDrop for TailDrop {
-    fn should_drop(&mut self, packet_size: usize, byte_size: usize, queue_length: usize) -> bool {
-        match self.capacity_unit {
-            CapacityUnit::Bytes => self.capacity > 0 && byte_size + packet_size > self.capacity,
-            CapacityUnit::Packets => self.capacity > 0 && queue_length + 1 > self.capacity,
-        }
-    }
-}
-
 /// Random Early Detection (Floyd and Jacobson, 1993) starts dropping before the queue is full.
 ///
 /// Each arrival updates a moving average of the queue length, so a short burst passes and a
@@ -107,10 +78,13 @@ impl Red {
             1.0
         }
     }
-}
 
-impl PacketDrop for Red {
-    fn should_drop(&mut self, packet_size: usize, byte_size: usize, queue_length: usize) -> bool {
+    pub fn should_drop(
+        &mut self,
+        packet_size: usize,
+        byte_size: usize,
+        queue_length: usize,
+    ) -> bool {
         if self.capacity == 0 {
             return false; // unlimited
         }
@@ -138,30 +112,6 @@ impl PacketDrop for Red {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tail_drop_allows_when_capacity_unlimited() {
-        let mut dropper = TailDrop::new(0, CapacityUnit::Packets);
-
-        assert!(!dropper.should_drop(128, 0, 0));
-        assert!(!dropper.should_drop(128, 0, 10));
-    }
-
-    #[test]
-    fn tail_drop_rejects_when_packet_capacity_exceeded() {
-        let mut dropper = TailDrop::new(2, CapacityUnit::Packets);
-
-        assert!(dropper.should_drop(128, 0, 2));
-        assert!(!dropper.should_drop(128, 0, 1));
-    }
-
-    #[test]
-    fn tail_drop_rejects_when_byte_capacity_exceeded() {
-        let mut dropper = TailDrop::new(256, CapacityUnit::Bytes);
-
-        assert!(dropper.should_drop(200, 100, 1));
-        assert!(!dropper.should_drop(100, 100, 1));
-    }
 
     #[test]
     fn red_keeps_packets_of_a_short_queue_while_the_average_is_high() {

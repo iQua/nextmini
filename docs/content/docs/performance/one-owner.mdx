@@ -1,0 +1,176 @@
+---
+title: "Every piece of state has one owner"
+description: "The tasks of a node share no state and send each other messages. What that saves, what sharing had cost us, and when a task is not worth it."
+---
+
+Your machine has 18 cores, and node 1 has a processor for each of them. All 18 look up routes. Now the controller sends a new route. Who writes it into the table, and what do the processors do in the meantime?
+
+The usual answer is a **lock**. There is one table, and whoever wants to use it takes the lock first. The others wait. Some locks let in many readers at once, but each reader still has to sign in and out. All of them write to the same piece of memory for that, and it moves from core to core.
+
+Nextmini answers differently. A node consists of many **tasks**. A task is a part of the program that runs by itself: it waits for something, handles it, and waits again. Each processor is one. No table is used by two tasks. Everything that a node has to remember, its **state**, belongs to exactly one task. Whoever wants something from it sends a message. This is called the **actor model**.
+
+## One packet and its owners
+
+A program on node 1 sends a packet to node 4, and the link to node 2 is a TCP link. Three tasks handle the packet before it leaves node 1. What does each of them own?
+
+<Figure
+  name="perf-owners"
+  width={808}
+  height={268}
+  alt="The task that reads TUN owns the reading end of TUN and a list of recent connections. The processor owns the routes and the flows it has seen. The task of the link to node 2 owns the queue and the sending end of the connection. Two channels lead from one task to the next. A fourth task, which talks to the controller, sends the processor a new route."
+>
+  Follow the blue packet from left to right. The green boxes stay where they are: no arrow leads into the property of another task.
+</Figure>
+
+1. **The task that reads** from the TUN interface makes the packet and gives it to a processor. From then on, it doesn't have the packet any more.
+2. **The processor** owns its routes. It finds the path to node 4, writes it into the header, and passes the packet to the link to node 2.
+3. **The task of the link** owns the queue and the sending end of the connection. Another task reads what comes in. The task of the link decides whether there is a place, and later sends the packet.
+
+Between two tasks there is a **channel**, a pipe for messages. One for packets has 1,000 places by default. If it is full, the sender drops the packet or waits, as [you have set it](/docs/how-it-works/queues).
+
+Two things follow, and together they replace the lock:
+
+- **The packet has one owner at every moment.** To pass it on is to give it away. The bytes stay where they are in memory. Several packets may [lie in one buffer](/docs/performance/copy-less#one-buffer-for-many-packets), each in a place of its own. Only if one packet goes to several neighbors do they use the same bytes, and then they only read them.
+- **A task does one thing after the other.** While the processor looks at its routes, nobody can change them, because only the processor could.
+
+The link gets its news in the same way. If you change its rate, the task of the link receives a message and sets its own number.
+
+## A table for each processor
+
+Back to the new route. 18 processors need it, and only one task may own a table. So each processor has a table of its own, and the new route is sent 18 times.
+
+<Figure
+  name="perf-route-copies"
+  width={812}
+  height={246}
+  alt="On the left, four processors use one table with a lock. Processor 2 is using it and the three others wait. On the right, each processor has its own table, and a new route goes to all four."
+>
+  Four of the processors. On the left, count who waits for each packet. On the right, nobody does, but the new route takes four messages.
+</Figure>
+
+Routes change now and then, and packets come a million times a second. So the rare case gets more work, and the frequent one gets less.
+
+When is the new route in force? A node asks every processor to confirm it, and waits for 18 answers. Only then does it report to the controller that its routes are ready.
+
+*In the code:* `tell_workers` and `sync_workers` in `processor.rs`.
+
+## What sharing had cost us
+
+Until the end of December 2026, our own code broke the rule in a few places. Each of them had a good reason. Here are three, and what became of them.
+
+### The queue of a link
+
+**The problem.** Every TCP or QUIC link had two tasks for sending. One put packets into the queue, the other took them out and sent them. This sounds reasonable: while a send waits for the network, somebody has to accept new packets. But now two tasks changed one queue, and they needed help:
+
+- an array with counters that two cores may change at the same time,
+- a bell, with which the first task wakes the second,
+- a count of free places, if the sender should wait at a full queue,
+- two locks, if the flows have [weights](/docs/traffic/weighted-flows).
+
+**The idea.** One task does both.
+
+<Figure
+  name="perf-link-task"
+  width={738}
+  height={302}
+  alt="Before, a first task put packets into the queue and a second one took them out. They shared counters, a bell and a count of free places. Now one task takes packets in, keeps the queue and sends."
+>
+  Look at what stands under the queue. At the top, two tasks had to share it. At the bottom, one task does it alone.
+</Figure>
+
+**How it works.** The difficult moment is a send that has to wait. If the task did nothing else, packets would pile up in its channel. There, nobody looks at weights or at the [reserve for small flows](/docs/performance/queues#a-reserve-for-small-flows). So the task waits for two things at once: the end of the send, and the next packet. It puts the packet into the queue and goes on waiting.
+
+**What it costs.** In the instant in which it hands packets to the operating system, the task can't do anything else. On the desktop, a relay with TCP links lost 214, 30 and 1 packets in front of its queue in three runs (an earlier version). Before, it was at most one. Neither weights nor the reserve decide there. The relay still carried more data than before.
+
+*In the code:* `LinkScheduler::run` and `Intake::take_during` in `scheduler/link.rs`.
+
+### News for the processors
+
+**The problem.** A program in Python can [receive packets](/docs/traffic/python-node). The list of these receivers existed once, with a lock. At 200,000 packets a second, the processors took it 200,000 times.
+
+So we gave each processor a list of its own. A new receiver was announced over the channel that all processors shared for routes and other news. But that took three locks instead of one. A receiver may have been announced a moment ago, so the processor has to look for news before each packet for a program. In this kind of channel, each look takes three locks, even if nothing is there. So this version never went into use.
+
+The shared channel had a second fault. It kept the last 1,024 messages. If a processor was so busy that more of them waited, it lost the oldest ones for good. In a test with 5,000 messages, a flow was never announced, and its packet got lost.
+
+**The idea.** Each processor gets its own channel for news. To look into it when it is empty takes no lock.
+
+**What it costs.** This channel has no limit, so that nothing gets lost. If news came faster than a processor can read it, memory would fill. That is acceptable only because news is rare. Packets never travel this way.
+
+*In the code:* `handle_waiting_messages` in `processor.rs`.
+
+### The table of servers
+
+**The problem.** The controller can start [flows that need no program](/docs/how-it-works/design). The nodes then use a TCP of their own. When the first packet of such a flow reaches node 4, some processor has to start the receiving end. The table of these servers had a lock.
+
+**The idea.** A task is a good owner here, because it is rarely asked.
+
+**How it works.** A processor that doesn't know a flow gives its packet to this task. The task starts the server and tells all processors where to find it. The following packets go there directly.
+
+**What it costs.** The first packets of each flow take one step more.
+
+*In the code:* `Servers` in `flow/mod.rs`.
+
+### What it brought
+
+We measured all three together, with data that goes from node 1 over node 2 to node 4, and eight connections:
+
+| Machine | Links | Before | After | | CPU time for each gigabyte |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Desktop | TCP | 18.27 Gbit/s | 18.85 Gbit/s | +3.2% | 3.23 → 3.30 s |
+| | QUIC | 14.26 Gbit/s | 14.95 Gbit/s | +4.8% | 2.76 → 2.66 s |
+| Cloud VM | TCP | 2.15 Gbit/s | 2.22 Gbit/s | +3.2% | 26.6 → 26.0 s |
+| | QUIC | 3.65 Gbit/s | 4.21 Gbit/s | +15.5% | 11.8 → 10.4 s |
+
+*Medians of three runs each, in turns, December 2026. The desktop ran the version before the last step, still with the shared channel for news.*
+
+Don't trust the 15.5% too much. In another series on the same machine, the version before the last step gained only 2.1%, and the old version itself was faster than here. We can't explain the whole difference. What the table shows is that eight connections didn't become slower. With one connection, we measured only the new queue: 2.3% slower with TCP and 6.6% faster with QUIC (cloud VM, three pairs, an earlier version).
+
+Packets for a Python program rose from 194,497 to 200,542 a second, 3.1% more (1,300 bytes each, over a relay that waits at full queues, cloud VM, three pairs). One of the three pairs was 4.3% slower.
+
+So this isn't a trick for speed. The gain is somewhere else: the code is about 800 lines shorter, no news gets lost, and nobody has to think about what happens if two tasks are in the same place.
+
+## When a task is too small
+
+If one owner is so good, why doesn't a single task own the routes, and the processors ask it? Let's compute it with single packets on the cloud VM. To hand something to another thread took [0.65 µs, and to choose a route 0.41 µs](/docs/performance/batches#packets-of-one-flow-travel-as-a-run) (an earlier version).
+
+**Question + choice + answer = 0.65 + 0.41 + 0.65 = 1.71 µs.**
+
+<Figure
+  name="perf-small-task"
+  width={802}
+  height={112}
+  alt="To ask a task for the route takes 0.65 microseconds for the question, 0.41 for the choice and 0.65 for the answer, 1.71 in total. With its own table, the processor needs 0.41."
+>
+  The blue part is the work. The orange parts are only the way to the one who does it.
+</Figure>
+
+At 10 Gbit/s, a packet has one microsecond in total. And this task would work for all 18 processors, so it would be the [slowest thread](/docs/performance/time-budget#the-slowest-thread-sets-the-speed) for all of them.
+
+A task is worth it if it has something to wait for, such as the network, a clock or a program, or if each message brings a lot of work. To add a number or to look something up is too little. Such state belongs to a task that exists already:
+
+- The task of a link counts the packets of small flows itself.
+- Each task that passes packets on counts those that it had to drop.
+
+Even messages without content cost something. When we sent one for every packet of a run, the Threadripper became [9 / 8% slower](/docs/performance/what-didnt-help#a-message-for-each-packet) with one / eight connections.
+
+## What the model costs
+
+- **Memory.** Each processor has its own routes. One takes about 80 bytes, so 1,000 routes for 18 processors need 1.4 MB. This is computed, not measured.
+- **Not everybody knows the same at the same time.** For a moment, processor 3 uses the new route and processor 7 still the old one. That is why the node waits for confirmations. Even after that, a few packets that had their route already may still take the old one.
+- **Order holds only for one sender.** The messages of one task arrive in the order in which it sent them. If two tasks tell the processors something in the same instant, processor 3 may hear it in another order than processor 7. So news that belongs together should come from one task.
+- **Hand-overs.** Every step to another task can be a step to another core. [The next page](/docs/performance/threads) shows when that is expensive.
+
+## Where locks remain
+
+Sharing hasn't vanished from the program. It has moved to a few places, most of them in libraries:
+
+- A channel uses locks and shared counters inside. That is one small piece of a library and not a part of every table.
+- Packets in one buffer share a counter. It says how many of them are left, so that the last one can give the memory back.
+- The QUIC library keeps each connection behind a lock. This had consequences for [the place of our tasks](/docs/performance/threads#one-place-for-all-tasks-of-a-quic-stream).
+- Python calls the node from threads of its own. Where the two meet, in the Python module, there are still locks.
+
+## What to remember
+
+- Each piece of state belongs to one task. Others send it a message, and nobody waits for a lock.
+- What is read for every packet and rarely changed is copied to each reader.
+- A task needs something to wait for or a lot to do. Otherwise the message costs more than the work.

@@ -1821,7 +1821,6 @@ dependencies = [
  "bytes",
  "clap",
  "clap-serde-derive",
- "crossbeam-queue",
  "data-encoding",
  "flume",
  "futures-util",

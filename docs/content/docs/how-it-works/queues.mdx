@@ -35,10 +35,10 @@ Packets for node 5 go through node 2 as well, but they wait in a queue of their 
 
 ## What is dropped
 
-A packet that finds the queue full is dropped. That hits every second one here: of the 116,554 packets of the program, 58,358 didn't arrive. Node 2 counts them and says so in its log:
+A packet that finds the queue full is dropped. That hits every second one here: of the 116,554 packets of the program, 58,358 didn't arrive. Node 2 counts the packets that it drops on this link. While it drops, it writes the total into its log every half second. The last line of such a run looks like this:
 
 ```text
-Fifo: dropped 3709 packets in the last 500ms (queue len: 1000/1000, total dropped: 52214)
+WARN nextmini::node::network::framing: Dropped packet drops=55904 reason="scheduler queue is full" flow_id=13292280040172171410502583263734792192 header=None
 ```
 
 Did you notice that no `ping` was lost, although the queue was full? The queue keeps 256 more places in reserve. Only flows with fewer than eight packets in the queue may use them. A small flow, such as a ping or the start of a new connection, therefore gets through beside a large one.

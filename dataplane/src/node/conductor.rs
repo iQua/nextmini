@@ -91,9 +91,7 @@ impl Conductor {
 
         #[cfg(feature = "python-extension")]
         if config.integration_test.enabled {
-            let py_if =
-                PythonInterfaceHandle::new(config.channel_capacity, config.channel_backpressure);
-            processors.connect_python_interface(py_if.clone());
+            let py_if = PythonInterfaceHandle::default();
             controller_interface
                 .attach_python_interface(py_if.clone())
                 .await;

@@ -102,7 +102,7 @@ If data arrives but too little of it, search all logs for packets that were drop
 docker compose logs | grep -i "dropped"
 ```
 
-`Fifo: dropped 80 packets in the last 500ms (queue len: 1000/1000, total dropped: 81)` means that a link got more than it can carry. A few such lines are normal with TCP, which finds its speed in this way. Many of them mean that the sender is too fast. [When a queue is full](/docs/how-it-works/queues) explains what you can do.
+`Dropped packet drops=3724 reason="scheduler queue is full"` means that a link got more than it can carry. The number counts all packets that it has dropped so far. A few such lines are normal with TCP, which finds its speed in this way. Many of them mean that the sender is too fast. [When a queue is full](/docs/how-it-works/queues) explains what you can do.
 
 ## It works, but with old settings
 

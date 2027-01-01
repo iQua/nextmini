@@ -98,7 +98,7 @@ We measured only one part alone: a place for eight packets instead of a place fo
 
 ## 256 packets in one turn
 
-**The problem.** Behind the queue of a link, one task takes out packets and sends them. After each turn, it steps aside so that the other tasks of its thread can run. The thread then looks for new messages, timers and sockets, even if nothing has happened. With 32 packets in a turn, one gigabyte takes 22,000 such pauses.
+**The problem.** One task keeps the queue of a link, takes out packets and sends them. After each turn, it steps aside so that the other tasks of its thread can run. The thread then looks for new messages, timers and sockets, even if nothing has happened. With 32 packets in a turn, one gigabyte takes 22,000 such pauses.
 
 **The idea.** Longer turns, fewer pauses. With 256 packets in a turn, 2,800 are left.
 
@@ -124,7 +124,7 @@ We measured only one part alone: a place for eight packets instead of a place fo
 
 **What it costs.** The other tasks of the thread wait longer. 256 packets of 1,400 bytes take 0.29 ms at 10 Gbit/s. Even longer turns are not worth it: 512 packets brought another 2% on the Threadripper, and nothing clear on the cloud VM.
 
-*In the code:* `MAX_ROUND_PACKETS` in `scheduler/writer.rs`.
+*In the code:* `MAX_ROUND_PACKETS` in `scheduler/link.rs`.
 
 ## 44 datagrams in one call
 
@@ -180,7 +180,7 @@ In the other direction, `recvmmsg` fetches up to eight messages with many packet
 
 **The idea.** Go shopping with a basket. The reader fetches as much as is there, up to 32 KiB, and then takes length after length and packet after packet out of its own memory. 32 KiB hold 23 packets of 1,400 bytes with their lengths. That is one call instead of 46.
 
-**How it works.** The buffer sits between the socket and the reader, and the rest of the reader didn't change. In the other direction, the task that writes gives all packets of a turn to the system in one call, each with its length in front. This half was not measured on its own.
+**How it works.** The buffer sits between the socket and the reader, and the rest of the reader didn't change. In the other direction, the link task gives all packets of a turn to the system in one call, each with its length in front. This half was not measured on its own.
 
 **What it brought.** On the laptop VM, one flow of 4 GB that starts and ends inside the nodes, without a TUN interface: the reads fell from 8.9 million to 163,000, and the speed rose from 7.03 to 8.86 Gbit/s (seven rounds, an earlier version).
 
