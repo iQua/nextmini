@@ -97,7 +97,7 @@ You can see the 200 ms in the last row. On the cloud VM, the large connections s
 
 **What it costs.** Nothing that we could measure. A program with very many small flows can fill the reserve too, but never more than its 256 places. The reserve exists only for the ordinary queue, not with backpressure or [weights](/docs/traffic/weighted-flows).
 
-*In the code:* `FifoReserve` in `scheduler/`.
+*In the code:* `SMALL_FLOW_PACKETS` in `scheduler/queue.rs`.
 
 ## Room for what arrives
 

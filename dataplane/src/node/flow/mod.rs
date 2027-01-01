@@ -3,19 +3,19 @@ mod tests;
 
 use std::io::{self, ErrorKind};
 use std::net::SocketAddrV4;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ahash::AHashMap;
 use nextmini_messages::{Flow, FlowLen};
 use nextmini_tcp::{Endpoint, State};
-use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::{info, warn};
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
+use crate::node::network::framing::Drops;
 use crate::node::packet::Packet;
 use crate::node::processor::ProcessorHandle;
 use crate::node::{FlowId, FlowIdExt};
@@ -26,7 +26,7 @@ pub type UserSpaceSender = mpsc::Sender<Packet>;
 const MAX_SERVERS: usize = 256;
 
 pub struct UserSpaceFlows {
-    server: Arc<UserSpaceServer>,
+    node: Arc<Node>,
     next_client_port: u16,
     clients: AHashMap<u16, UserSpaceSender>,
 }
@@ -37,23 +37,24 @@ impl UserSpaceFlows {
         processors: ProcessorHandle,
         reporter: FlowStatsReporterHandle,
     ) -> Self {
-        let server = Arc::new(UserSpaceServer {
-            runtime: Handle::current(),
+        let node = Arc::new(Node {
             config,
             processors,
             reporter,
-            senders: Mutex::default(),
         });
-        server.processors.connect_server(server.clone());
+        let (sender, input) = mpsc::channel(node.config.channel_capacity.max(1));
+        node.processors.connect_server(sender);
+        // A flow can outlive the link thread that received its SYN. This task starts it here.
+        tokio::spawn(Servers::new(node.clone()).run(input));
         Self {
-            next_client_port: server.config.user_space_client_port,
+            next_client_port: node.config.user_space_client_port,
             clients: AHashMap::new(),
-            server,
+            node,
         }
     }
 
     pub fn add_flows(&mut self, flows: Vec<Flow>) {
-        let cfg = &self.server.config;
+        let cfg = &self.node.config;
         let node_id = cfg.node_id;
         self.clients.retain(|_, sender| !sender.is_closed());
         for flow in flows {
@@ -71,7 +72,7 @@ impl UserSpaceFlows {
                 warn!(node_id, peer, "Invalid TCP destination or MTU");
                 continue;
             };
-            let sender = self.server.spawn(id, tcp, Some(flow));
+            let sender = self.node.spawn(id, tcp, Some(flow));
             self.clients.insert(port, sender);
         }
     }
@@ -97,44 +98,72 @@ fn addresses(id: FlowId) -> (SocketAddrV4, SocketAddrV4) {
     )
 }
 
-#[derive(Debug)]
-pub struct UserSpaceServer {
-    // A flow can outlive the link thread that received its SYN.
-    runtime: Handle,
-    config: LocalConfig,
-    processors: ProcessorHandle,
-    reporter: FlowStatsReporterHandle,
-    // Only setup and teardown need to coordinate between processor workers.
-    senders: Mutex<AHashMap<FlowId, UserSpaceSender>>,
+/// One task owns the table of the flows that others opened to this node. Processor workers pass it
+/// the packets of flows that they don't know yet.
+struct Servers {
+    node: Arc<Node>,
+    senders: AHashMap<FlowId, UserSpaceSender>,
 }
 
-impl UserSpaceServer {
-    pub fn add_server(self: &Arc<Self>, packet: &Packet) -> Option<UserSpaceSender> {
-        let id = packet.flow_id;
-        if id.dst_ip() != self.config.user_space_address {
-            return None;
+impl Servers {
+    fn new(node: Arc<Node>) -> Self {
+        let senders = AHashMap::new();
+        Self { node, senders }
+    }
+
+    async fn run(mut self, mut input: mpsc::Receiver<Packet>) {
+        let mut drops = Drops::default();
+        while let Some(packet) = input.recv().await {
+            let flow_id = packet.flow_id;
+            if let Some(sender) = self.add_server(&packet)
+                && sender.try_send(packet).is_err()
+            {
+                let reason = "user-space queue full or closed";
+                drops.add(1, reason, None, Some(flow_id));
+            }
         }
-        let mut senders = self.senders.lock().unwrap();
-        if let Some(sender) = senders.get(&id) {
+    }
+
+    /// Finds the server of a flow, or starts it if the packet opens a connection.
+    fn add_server(&mut self, packet: &Packet) -> Option<UserSpaceSender> {
+        let id = packet.flow_id;
+        // A flow closes its queue after it has disconnected from the workers, so they see the
+        // old disconnect before the registration of a new flow with the same ID.
+        if let Some(sender) = self.senders.get(&id)
+            && !sender.is_closed()
+        {
             return Some(sender.clone());
         }
-        if !packet.is_tcp_syn() || senders.len() >= MAX_SERVERS {
+        if !packet.is_tcp_syn() {
+            return None;
+        }
+        self.senders.retain(|_, sender| !sender.is_closed());
+        if self.senders.len() >= MAX_SERVERS {
             return None;
         }
         let (local, peer) = addresses(id);
-        let tcp = Endpoint::listen(local, peer, self.config.mtu())?;
+        let tcp = Endpoint::listen(local, peer, self.node.config.mtu())?;
         if !tcp.accepts_syn(packet.bytes()) {
             return None;
         }
-        let sender = self.spawn(id, tcp, None);
-        senders.insert(id, sender.clone());
-        if senders.len() == MAX_SERVERS {
-            let node_id = self.config.node_id;
+        let sender = self.node.spawn(id, tcp, None);
+        self.senders.insert(id, sender.clone());
+        if self.senders.len() == MAX_SERVERS {
+            let node_id = self.node.config.node_id;
             warn!(node_id, limit = MAX_SERVERS, "TCP server limit reached");
         }
         Some(sender)
     }
+}
 
+/// What every flow of this node uses.
+struct Node {
+    config: LocalConfig,
+    processors: ProcessorHandle,
+    reporter: FlowStatsReporterHandle,
+}
+
+impl Node {
     fn spawn(self: &Arc<Self>, id: FlowId, tcp: Endpoint, flow: Option<Flow>) -> UserSpaceSender {
         let (sender, mut input) = mpsc::channel(self.config.channel_capacity.max(1));
         self.processors
@@ -148,7 +177,7 @@ impl UserSpaceServer {
             }
         }
         let node = self.clone();
-        self.runtime.spawn(async move {
+        tokio::spawn(async move {
             let passive = flow.is_none();
             let node_id = node.config.node_id;
             match node.drive(id, tcp, &mut input, flow).await {
@@ -161,11 +190,6 @@ impl UserSpaceServer {
                 }
                 Err(error) => warn!(node_id, flow_id = id, %error, "User-space TCP flow failed"),
                 _ => {}
-            }
-            // Order the old disconnect before another worker can register a new incarnation.
-            let mut entries = passive.then(|| node.senders.lock().unwrap());
-            if let Some(map) = &mut entries {
-                map.remove(&id);
             }
             node.processors.disconnect_user_space_sender(id);
             input.close();

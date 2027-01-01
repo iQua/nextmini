@@ -124,7 +124,7 @@ We measured only one part alone: a place for eight packets instead of a place fo
 
 **What it costs.** The other tasks of the thread wait longer. 256 packets of 1,400 bytes take 0.29 ms at 10 Gbit/s. Even longer turns are not worth it: 512 packets brought another 2% on the Threadripper, and nothing clear on the cloud VM.
 
-*In the code:* `MAX_ROUND_PACKETS` in `scheduler/writer.rs`.
+*In the code:* `MAX_ROUND_PACKETS` in `scheduler/link.rs`.
 
 ## 44 datagrams in one call
 

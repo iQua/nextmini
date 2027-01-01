@@ -886,6 +886,7 @@ impl ControllerInterfaceHandle {
 
 #[cfg(test)]
 mod tests {
+    use crate::node::processor::ProcessorMessage;
     use std::net::Ipv4Addr;
 
     use nextmini_messages::GroupDirectoryEntry;
@@ -1147,7 +1148,7 @@ mod tests {
         use futures_util::FutureExt;
 
         let mut receiver = state();
-        let python = PythonInterfaceHandle::new(1, false);
+        let python = PythonInterfaceHandle::default();
         receiver
             .controller
             .attach_python_interface(python.clone())
@@ -1172,10 +1173,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_group_with_two_trees_keeps_one_link_to_a_neighbor() {
-        use crate::node::processor::ProcessorMessage;
-
         let mut receiver = state();
-        let mut messages = receiver.processors.broadcast_sender().subscribe();
+        let mut messages = receiver.processors.watch_workers();
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = peer.local_addr().unwrap();
         let routes = [0, 1].map(|tree_id| GroupRoutingTableEntry {
@@ -1260,7 +1259,7 @@ mod tests {
         use futures_util::FutureExt;
 
         let mut receiver = state();
-        let python = PythonInterfaceHandle::new(1, false);
+        let python = PythonInterfaceHandle::default();
         receiver
             .controller
             .attach_python_interface(python.clone())
@@ -1350,8 +1349,8 @@ mod tests {
         let processors = ProcessorHandle::new(config.clone());
         let mut receiver = test_receiver(config, processors);
         let controller = receiver.controller.clone();
-        let first = PythonInterfaceHandle::new(1, false);
-        let second = PythonInterfaceHandle::new(1, false);
+        let first = PythonInterfaceHandle::default();
+        let second = PythonInterfaceHandle::default();
         let group = |group_id| ControllerToDataplane::GroupCreated {
             group_id,
             group_ip: Ipv4Addr::new(239, 1, 1, 1),
@@ -1373,6 +1372,17 @@ mod tests {
         ));
     }
 
+    /// Every worker that hasn't confirmed yet also holds this sender.
+    async fn next_request(
+        updates: &mut mpsc::UnboundedReceiver<ProcessorMessage>,
+    ) -> mpsc::UnboundedSender<()> {
+        loop {
+            if let ProcessorMessage::Sync(done) = updates.recv().await.expect("workers ended") {
+                return done;
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_group_route_update_waits_for_every_worker_and_defers_flows_until_routes_are_quiet() {
         use nextmini_messages::{FlowLen, FlowSpec};
@@ -1390,7 +1400,8 @@ mod tests {
             channel_backpressure: true,
             ..Default::default()
         };
-        let processors = ProcessorHandle::new(config.clone());
+        let mut processors = ProcessorHandle::new(config.clone());
+        let mut updates = processors.watch_workers();
         let mut receiver = test_receiver(config.clone(), processors.clone());
 
         let (scheduler_sender, mut scheduler_receiver) = mpsc::channel(1);
@@ -1401,6 +1412,7 @@ mod tests {
             )
             .expect("install test scheduler");
         processors.sync_workers().await;
+        next_request(&mut updates).await;
 
         let routes = vec![GroupRoutingTableEntry {
             route_id: 9_000_002,
@@ -1415,7 +1427,6 @@ mod tests {
             routes,
         };
 
-        let base_route_nonce = processors.sync_snapshot_for_test().0;
         receiver
             .process_control_msg(ControllerToDataplane::InstallRoutes {
                 routes: vec![RoutingTableEntry {
@@ -1427,15 +1438,10 @@ mod tests {
                 }],
             })
             .await;
-        let (installed_nonce, installed_ack_count, worker_count) =
-            processors.sync_snapshot_for_test();
-        assert!(
-            installed_nonce > base_route_nonce,
-            "base topology readiness must include a worker route-ACK barrier"
-        );
         assert_eq!(
-            installed_ack_count, worker_count,
-            "base routes were marked installed before every worker acknowledged them"
+            next_request(&mut updates).await.strong_count(),
+            1,
+            "base routes were marked installed before every worker had them"
         );
         for message in [
             ControllerToDataplane::InstallGroupDirectory {
@@ -1463,23 +1469,20 @@ mod tests {
             processors.process_packet(parked.clone()).await;
         }
 
-        let baseline_nonce = processors.sync_snapshot_for_test().0;
+        while updates.try_recv().is_ok() {}
         let message = update(routes);
         let update_task = tokio::spawn(async move {
             receiver.process_control_msg(message).await;
             receiver
         });
+        let request = next_request(&mut updates).await;
         timeout(Duration::from_secs(2), async {
-            loop {
-                let (nonce, ack_count, worker_count) = processors.sync_snapshot_for_test();
-                if nonce > baseline_nonce && ack_count + 1 == worker_count {
-                    break;
-                }
+            while request.strong_count() != 2 {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("route update should reach a real N-1/N worker barrier");
+        .expect("the route update should wait for exactly one worker");
         sleep(Duration::from_millis(100)).await;
         assert!(
             !update_task.is_finished(),
@@ -1494,10 +1497,10 @@ mod tests {
             .await
             .expect("route update should finish after the parked worker resumes")
             .expect("route update task should not panic");
-        let (_, ack_count, worker_count) = processors.sync_snapshot_for_test();
         assert_eq!(
-            ack_count, worker_count,
-            "route update returned before the last ACK"
+            request.strong_count(),
+            1,
+            "the route update returned before the last worker had it"
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

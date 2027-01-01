@@ -17,7 +17,6 @@ byteorder = "1.5.1"
 bytes.workspace = true
 clap.workspace = true
 clap-serde-derive = "1.0.0"
-crossbeam-queue = "0.3.14"
 flume = "0.12.0"
 futures-util.workspace = true
 gotatun-noise.workspace = true

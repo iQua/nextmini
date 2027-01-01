@@ -1,13 +1,8 @@
-//! Python dataplane interface that exposes per-flow delivery handles so Python
-//! receivers can tap raw packets or TCP payloads without bespoke socket glue.
+//! Hands the payload of local packets to Python receivers, and events of the node to Python code.
 
-use std::fmt;
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 
-use ahash::AHashMap;
 use bytes::Bytes;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::{error, warn};
 
@@ -16,32 +11,11 @@ use nextmini_messages::{GroupCall, GroupDirectoryEntry, GroupId, GroupRoutingTab
 use crate::node::packet::Packet;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
-#[derive(Clone)]
-/// Shared entry point used by the dataplane to push packets or payloads toward
-/// Python receivers.
-pub struct PythonInterfaceHandle {
-    inner: Arc<Inner>,
-}
-
-impl fmt::Debug for PythonInterfaceHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PythonInterfaceHandle")
-            .field("capacity", &self.inner.capacity)
-            .finish()
-    }
-}
-
-struct Inner {
-    capacity: usize,
-    senders: Mutex<AHashMap<FlowId, ReceiverEntry>>,
-    event_tx: mpsc::UnboundedSender<PythonEvent>,
-    event_rx: Mutex<mpsc::UnboundedReceiver<PythonEvent>>,
-    backpressure: bool,
-}
-
+/// The events of this node for Python code. All clones share one channel.
 #[derive(Clone, Debug)]
-struct ReceiverEntry {
-    sender: mpsc::Sender<PayloadDelivery>,
+pub struct PythonInterfaceHandle {
+    sender: flume::Sender<PythonEvent>,
+    events: flume::Receiver<PythonEvent>,
 }
 
 /// Payload delivery to Python receivers (previously supported Raw packets, now payload-only)
@@ -62,91 +36,63 @@ pub struct PayloadDelivery {
     pub fragment_count: Option<u16>,
 }
 
-impl PythonInterfaceHandle {
-    #[allow(dead_code)]
-    pub fn new(capacity: usize, backpressure: bool) -> Self {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-
-        Self {
-            inner: Arc::new(Inner {
-                capacity,
-                senders: Mutex::new(AHashMap::new()),
-                event_tx,
-                event_rx: Mutex::new(event_rx),
-                backpressure,
-            }),
+/// Delivers the payload of a packet. Returns the packet if the receiver is full or gone.
+pub(crate) async fn deliver(
+    receiver: &mpsc::Sender<PythonDelivery>,
+    backpressure: bool,
+    packet: Packet,
+) -> Result<(), Packet> {
+    let flow_id = packet.flow_id;
+    let permit = if backpressure {
+        match receiver.reserve().await {
+            Ok(permit) => permit,
+            Err(_) => return Err(packet),
         }
-    }
-
-    #[allow(dead_code)]
-    pub async fn register_receiver(&self, flow_id: FlowId) -> mpsc::Receiver<PythonDelivery> {
-        let (tx, rx) = mpsc::channel(self.inner.capacity);
-        let mut map = self.inner.senders.lock().await;
-        map.insert(flow_id, ReceiverEntry { sender: tx });
-
-        rx
-    }
-
-    pub async fn deliver(&self, packet: Packet) -> Result<(), Packet> {
-        let flow_id = packet.flow_id;
-        let entry = {
-            let map = self.inner.senders.lock().await;
-            map.get(&flow_id).cloned()
-        };
-
-        let Some(entry) = entry else {
-            return Err(packet);
-        };
-
-        // Always deliver payload (no raw packet mode)
-        self.deliver_payload(entry, packet).await
-    }
-
-    async fn deliver_payload(&self, entry: ReceiverEntry, packet: Packet) -> Result<(), Packet> {
-        let flow_id = packet.flow_id;
-        let permit = if self.inner.backpressure {
-            match entry.sender.reserve().await {
-                Ok(permit) => permit,
-                Err(_) => return Err(packet),
+    } else {
+        match receiver.try_reserve() {
+            Ok(permit) => permit,
+            Err(TrySendError::Full(_)) => {
+                warn!(
+                    flow = %flow_id,
+                    payload_len = packet.tcp_payload_len(),
+                    "PythonInterface: queue full; skipping Python delivery."
+                );
+                return Err(packet);
             }
-        } else {
-            match entry.sender.try_reserve() {
-                Ok(permit) => permit,
-                Err(TrySendError::Full(_)) => {
-                    warn!(
-                        flow = %flow_id,
-                        payload_len = packet.tcp_payload_len(),
-                        "PythonInterface: queue full; skipping Python delivery."
-                    );
-                    return Err(packet);
-                }
-                Err(TrySendError::Closed(_)) => return Err(packet),
-            }
-        };
+            Err(TrySendError::Closed(_)) => return Err(packet),
+        }
+    };
 
-        let payload_range = packet.tcp_payload_range();
-        let bytes = packet.into_bytes();
-        let bytes = match payload_range {
-            Some(range) => bytes.slice(range),
-            None => bytes,
-        };
-        let delivery = PayloadDelivery {
-            flow_id,
-            bytes,
-            src_ip: flow_id.src_ip(),
-            dst_ip: flow_id.dst_ip(),
-            src_port: flow_id.src_port(),
-            dst_port: flow_id.dst_port(),
-            message_id: None,
-            total_len: None,
-            fragment_count: None,
-        };
-        permit.send(delivery);
-        Ok(())
+    let payload_range = packet.tcp_payload_range();
+    let bytes = packet.into_bytes();
+    let bytes = match payload_range {
+        Some(range) => bytes.slice(range),
+        None => bytes,
+    };
+    permit.send(PayloadDelivery {
+        flow_id,
+        bytes,
+        src_ip: flow_id.src_ip(),
+        dst_ip: flow_id.dst_ip(),
+        src_port: flow_id.src_port(),
+        dst_port: flow_id.dst_port(),
+        message_id: None,
+        total_len: None,
+        fragment_count: None,
+    });
+    Ok(())
+}
+
+impl Default for PythonInterfaceHandle {
+    fn default() -> Self {
+        let (sender, events) = flume::unbounded();
+        Self { sender, events }
     }
+}
 
+impl PythonInterfaceHandle {
     pub async fn publish_event(&self, event: PythonEvent) {
-        if let Err(err) = self.inner.event_tx.send(event) {
+        if let Err(err) = self.sender.send(event) {
             error!(
                 "PythonInterface: failed to publish event to Python: {}",
                 err
@@ -156,8 +102,7 @@ impl PythonInterfaceHandle {
 
     #[allow(dead_code)]
     pub async fn next_event(&self) -> Option<PythonEvent> {
-        let mut rx = self.inner.event_rx.lock().await;
-        rx.recv().await
+        self.events.recv_async().await.ok()
     }
 }
 
@@ -200,15 +145,7 @@ mod tests {
 
     #[tokio::test]
     async fn deliver_success_for_registered_flow() {
-        let handle = PythonInterfaceHandle::new(4, false);
-        let flow_id = Packet::flow_id_from_parts(
-            Ipv4Addr::new(10, 0, 0, 1),
-            4000,
-            Ipv4Addr::new(10, 0, 0, 2),
-            5000,
-        );
-
-        let mut receiver = handle.register_receiver(flow_id).await;
+        let (sender, mut receiver) = mpsc::channel(4);
 
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
@@ -218,7 +155,7 @@ mod tests {
             &[1, 2, 3, 4],
         );
 
-        assert!(handle.deliver(packet.clone()).await.is_ok());
+        assert!(deliver(&sender, false, packet.clone()).await.is_ok());
 
         // Now receives payload (headers stripped)
         let payload = receiver.recv().await.expect("should receive payload");
@@ -231,15 +168,7 @@ mod tests {
 
     #[tokio::test]
     async fn deliver_fails_when_queue_full() {
-        let handle = PythonInterfaceHandle::new(1, false);
-        let flow_id = Packet::flow_id_from_parts(
-            Ipv4Addr::new(10, 0, 0, 1),
-            4000,
-            Ipv4Addr::new(10, 0, 0, 2),
-            5000,
-        );
-        let mut receiver = handle.register_receiver(flow_id).await;
-
+        let (sender, mut receiver) = mpsc::channel(1);
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
@@ -247,14 +176,14 @@ mod tests {
             5000,
             &[1, 2, 3, 4],
         );
-        assert!(handle.deliver(packet.clone()).await.is_ok());
-        assert!(handle.deliver(packet.clone()).await.is_err());
+        assert!(deliver(&sender, false, packet.clone()).await.is_ok());
+        assert!(deliver(&sender, false, packet.clone()).await.is_err());
         receiver.recv().await;
     }
 
     #[tokio::test]
-    async fn deliver_returns_error_without_receiver() {
-        let handle = PythonInterfaceHandle::new(4, false);
+    async fn deliver_returns_the_packet_when_the_receiver_is_gone() {
+        let sender = mpsc::channel(4).0;
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
@@ -262,20 +191,12 @@ mod tests {
             5000,
             &[1, 2, 3, 4],
         );
-        assert!(handle.deliver(packet).await.is_err());
+        assert!(deliver(&sender, false, packet).await.is_err());
     }
 
     #[tokio::test]
     async fn delivers_tcp_payload_with_metadata() {
-        let handle = PythonInterfaceHandle::new(4, false);
-        let flow_id = Packet::flow_id_from_parts(
-            Ipv4Addr::new(10, 0, 0, 1),
-            4000,
-            Ipv4Addr::new(10, 0, 0, 2),
-            5000,
-        );
-        let mut receiver = handle.register_receiver(flow_id).await;
-
+        let (sender, mut receiver) = mpsc::channel(4);
         let packet = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
             4000,
@@ -283,7 +204,7 @@ mod tests {
             5000,
             &[1, 2, 3, 4],
         );
-        assert!(handle.deliver(packet).await.is_ok());
+        assert!(deliver(&sender, false, packet).await.is_ok());
 
         let payload = receiver.recv().await.expect("should receive payload");
         assert_eq!(payload.bytes.as_ref(), &[1, 2, 3, 4]);
@@ -294,16 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn backpressure_waits_instead_of_dropping() {
-        // Create handle with backpressure enabled and capacity of 1
-        let handle = PythonInterfaceHandle::new(1, true);
-        let flow_id = Packet::flow_id_from_parts(
-            Ipv4Addr::new(10, 0, 0, 1),
-            4000,
-            Ipv4Addr::new(10, 0, 0, 2),
-            5000,
-        );
-        let mut receiver = handle.register_receiver(flow_id).await;
-
+        let (sender, mut receiver) = mpsc::channel(1);
         // First packet should succeed
         let packet1 = Packet::build_ipv4_tcp_packet(
             Ipv4Addr::new(10, 0, 0, 1),
@@ -312,7 +224,7 @@ mod tests {
             5000,
             &[1, 2, 3, 4],
         );
-        assert!(handle.deliver(packet1.clone()).await.is_ok());
+        assert!(deliver(&sender, true, packet1).await.is_ok());
 
         // Second packet should also succeed (waits instead of dropping)
         let packet2 = Packet::build_ipv4_tcp_packet(
@@ -324,8 +236,7 @@ mod tests {
         );
 
         // Spawn delivery in background since it will block
-        let handle_clone = handle.clone();
-        let deliver_task = tokio::spawn(async move { handle_clone.deliver(packet2).await });
+        let deliver_task = tokio::spawn(async move { deliver(&sender, true, packet2).await });
 
         // Give it a moment to start blocking
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
