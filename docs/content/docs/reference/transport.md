@@ -1,63 +1,81 @@
 ---
-title: "Transport configuration"
-description: "Select the link protocol on the controller and tune QUIC congestion control on each node."
+title: "Settings and limits of the links"
+description: "TCP, QUIC and WireGuard links, max mode, split TCP and the connections beside the links: their settings, ports, limits and who is protected from whom."
 ---
 
-This page has every setting and limit of the links. If you still have to choose, begin with [Choose the links](/docs/links).
+[Choose the links](/docs/links) helps you to decide. This page has every setting and every limit.
 
-## Controller settings
-
-The [controller](/docs/reference/controller) sends the link protocol and scheduling discipline to each node at startup. Put these fields at the top of the controller's `config.toml`, before any TOML table. Nodes reject `protocol` and `scheduler_type` in their files and have no `--protocol` or `--scheduler-type` flags.
+The controller chooses for the whole network. Put these lines at the top of its [`config.toml`](/docs/reference/controller#protocol-settings):
 
 ```toml
 protocol = "quic"
 scheduler_type = "fifo"
 ```
 
-The link protocol defaults to `tcp`. Use `wireguard` for [datagrams that are encrypted by default](#wireguard-links) or `quic` for QUIC streams. The top-level `flow_transport` setting separately selects how the controller generates application traffic. The `protocol` field inside `[routing]` selects a routing algorithm.
+A node refuses both in its own file and has no option for them. Don't confuse `protocol` with `flow_transport`, which is for the [flows of the controller](/docs/reference/controller#flow-configuration), or with `protocol` in `[routing]`.
 
-[Max mode](/docs/extend/node#max-mode) and SOCKS5 for external clients and servers require `tcp`. With `quic` or `wireguard`, [split TCP](/docs/extend/node#split-tcp) offers a local SOCKS5 proxy for connections to nodes' virtual IPv4 addresses. Enable it with [`split_tcp = "proxy"`](/docs/reference/controller#node-specifications). Each hop uses a separate QUIC connection on UDP `max_server_port` for these streams.
+## What works with which links
 
-Nextmini no longer has plain UDP links, and the controller refuses `protocol = "udp"`. Use `protocol = "wireguard"` in its place, with `wireguard_encryption = false` for packets that are readable on the wire. Unlike plain UDP links, [WireGuard links](#wireguard-links) allow at most 512 nodes and carry no ordinary multicast. TCP and QUIC links do both.
+| | TCP | QUIC | WireGuard |
+| --- | --- | --- | --- |
+| Nodes | no limit | no limit | at most 512 |
+| Largest `mtu` | 65,535 | 65,535 | 9,000 |
+| Packets to a [multicast group](/docs/traffic/multicast-groups) | yes | yes | no |
+| [Lossless transfers](/docs/how-it-works/lossless) | yes | yes | with `transfer_port` |
+| [Max mode](#max-mode) | yes | no | no |
+| [Split TCP](#split-tcp) | no | yes | yes |
+| SOCKS5 for clients and servers outside | yes | no | no |
+| [Probes](/docs/run/measure-a-link) | yes | no | no |
+| `channel_backpressure` | yes | yes | no |
+
+On macOS, the TUN interface carries at most 9,000 bytes with all links. Plain UDP links no longer exist. The controller refuses `protocol = "udp"`. Take WireGuard, if you like [without encryption](#wireguard-links-without-encryption).
+
+## Who is protected from whom
+
+| Link | Others on the way | Relays | Who is at the other end? |
+| --- | --- | --- | --- |
+| TCP, also in max mode | can read and change | can read and change | Nobody checks |
+| QUIC | can't read | can read and change | Checked by certificate |
+| WireGuard | can't read | can't read or change | Checked by key |
+| WireGuard without encryption | can read, change and forge | can read and change | Only the address is checked |
+| Transfers and split TCP, beside WireGuard too | as with QUIC, and with TCP links as with TCP | can read and change | Checked by certificate, except with TCP links |
+
+**All of this is only as good as the connection to the controller.** It hands out the certificates and keys. Without [invites](/docs/run/invites), anyone who reaches it can take a free number, and somebody on the way can replace the keys. Set `require_invite = true` unless everything runs on one trusted machine or network. The ports of SOCKS5 and PostgreSQL need protection of their own.
 
 ## WireGuard links
 
-With `protocol = "wireguard"`, nodes exchange ordinary traffic in encrypted [WireGuard](https://www.wireguard.com/protocol/) messages, unless you [turn encryption off for an experiment](#wireguard-links-without-encryption). The two end nodes of a flow share the encryption keys. This also holds over several hops: a relay forwards messages that it cannot read or change.
+[WireGuard links](/docs/links/wireguard) encrypt from the first node of a path to the last.
 
-```toml
-protocol = "wireguard"
-```
+| What | Value |
+| --- | --- |
+| Port | UDP, [`private_network_port` or `public_network_port`](/docs/reference/node#network-interface-configuration). Neighbors must reach each other there. |
+| Largest packet of a program | `mtu`, 1,280 bytes by default. Set the same on all nodes. A node refuses larger packets. |
+| More bytes on the cable | 60 to a neighbor, 88 behind a relay. A message that is too long is dropped with a warning, never divided. |
+| Order | A packet that is more than 8,000 packets behind the newest one of the same two nodes is lost. Take paths of similar delay. |
+| A neighbor that doesn't answer | After 90 seconds, its packets are dropped. The node tries again every 30 seconds. |
+| Keys | New at each start and only in memory. The controller passes on the public half. |
 
-Each node makes a new X25519 key when it starts and keeps the secret in memory. The controller passes on the public keys. A restarted node replaces its old key on all other nodes. Links and routes stay up while the controller is away.
+All nodes need the same release. Links go on while the controller is away. A node that restarts gets a new key, which replaces the old one everywhere.
 
-**Set [`require_invite = true`](/docs/reference/controller#node-invites) unless everything runs on one trusted machine.** The keys are only as trustworthy as the controller connection that delivers them. Without invites, anyone who can reach the controller can claim a free node ID, and someone on the path can replace keys.
+### What a relay sees
 
-A relay still sees the numbers of the two end nodes and the path, and the size, count and timing of messages. It also sees a random-looking label per flow, which separates flows in its queues but does not tell their addresses or ports.
+The numbers of the two end nodes, the path, and the size, number and time of the messages. It also sees a label for each flow. The label separates the flows in the queues, but tells nothing about addresses and ports.
 
-In the `metrics` table, the source reports the exact flow and size of its packets. A relay reports the virtual addresses of the end nodes with both ports zero, and up to 15 bytes of padding per packet. With `wrr`, relays give all flows the same weight.
-
-Limits:
-
-- The controller needs a [topology](/docs/reference/controller#topology-configuration) with at most 512 nodes. It counts them from a preset or from the edges. If you have neither, set `topology.n_nodes`. All nodes need the same Nextmini release.
-- Neighbors must reach each other over UDP on `private_network_port` or `public_network_port`, 8080 by default.
-- The MTU defaults to 1,280 bytes. The network below must carry 60 bytes more on a direct link and 88 bytes more behind a relay. Nodes never fragment these messages. If one is too long, the node drops it and logs a warning. You can set `mtu` up to 9,000, with the same value on all nodes. A node refuses packets above its own `mtu`.
-- Ordinary multicast, max mode, link probes and `channel_backpressure = true` do not work on these links.
-- A packet that arrives more than 8,000 packets behind the newest one of the same two nodes is lost. Use paths of similar delay between two nodes.
-- After 90 seconds without an answer from a neighbor, a node drops the packets for it and tries again after 30 seconds.
+In the table [`metrics`](/docs/reference/database#metrics), the source therefore reports the exact flow and size. A relay reports the two nodes with ports 0, and up to 15 more bytes for each packet. With `"wrr"`, relays give every flow the same weight.
 
 ### WireGuard links without encryption
 
-Set `wireguard_encryption = false` beside `protocol = "wireguard"` on the controller to see the packets in a capture, or to measure what encryption costs. The same packets then travel over the same links, queues and routes, each behind the [28-byte header](/docs/extend/node#link-records) and readable.
+`wireguard_encryption = false` is for experiments on a network that you trust: to read the packets in a capture, or to measure what encryption costs. Links, queues and routes stay the same.
 
-**Anyone on the way can read, change and forge these packets.** Use this only for experiments on a trusted network. The controller and every node log a warning when they start. Transfers and split TCP beside the links stay encrypted between neighbors.
-
-- The setting holds for the whole network. Restart the controller and all nodes to change it. Nodes with different settings drop each other's messages and log it. A node never falls back to the other mode.
-- A node takes packets only from the address and port that the controller gave for a neighbor. `private_network_port` and `public_network_port` must therefore be equal, and NAT between neighbors must not change the address or the port.
-- The network below must carry 56 bytes more than the MTU, also behind a relay. Relays report the exact flow and size of each packet. With `wrr`, relays still give all flows the same weight, as on QUIC links.
+- It holds for the whole network. Restart the controller and all nodes after a change. Nodes with different settings drop each other's messages and say so in the log. The controller and each node warn at their start.
+- `private_network_port` and `public_network_port` must be equal. A node accepts packets only from the address and port that the controller has named, so NAT between neighbors must not change them.
+- The cable must carry 56 bytes more than `mtu`, also behind a relay.
+- Relays report the exact flow and size. With `"wrr"`, they still give every flow the same weight, as on QUIC links.
+- Transfers and split TCP stay encrypted between neighbors.
 
 ### Transfers and split TCP beside WireGuard
 
-[Lossless transfers](/docs/reference/lossless) and [split TCP](/docs/extend/node#split-tcp) don't travel in WireGuard messages. They use separate QUIC connections between neighbors, as on QUIC links. Both are off by default.
+Both use QUIC connections of their own, and both are off at first.
 
 ```toml
 protocol = "wireguard"
@@ -68,38 +86,88 @@ node_id = 1
 split_tcp = "proxy"   # split TCP, on max_server_port (8081 by default)
 ```
 
-**Relays can read this data.** QUIC encrypts it on each hop, but every relay on the path decrypts it and could change it. Only ordinary traffic is hidden from relays, and only with encryption on. Encrypt the data yourself if a relay must not see it.
+- **Relays can read this data**, also when the links hide everything else. Encrypt it yourself if they must not.
+- Every node listens on UDP `transfer_port`, and with split TCP also on UDP `max_server_port`. A port that is off isn't opened.
+- The ports of the links, `transfer_port` and `max_server_port` must all differ. A node that can't open one of them doesn't start. For many nodes on one machine, use [namespace mode](/docs/run/namespace-mode).
+- A node connects when the first transfer or flow needs it, and keeps the connection.
+- Without `transfer_port`, the controller refuses `flow_transport = "lossless_unicast"`, and transfers in Python raise an error.
 
-- Every node listens on UDP `transfer_port`, and with split TCP also on UDP `max_server_port`. Neighbors must reach each other there. A port that is off opens no socket.
-- A node dials a neighbor when the first transfer or split TCP flow needs it, and then keeps the connection.
-- The link ports of each node, `transfer_port` and `max_server_port` must all differ. A node that can't open one of them refuses to start. For several nodes on one host, use [namespace mode](/docs/run/namespace-mode).
-- Without `transfer_port`, the controller refuses `flow_transport = "lossless_unicast"`, and Python transfer calls raise an error.
-- The connections use [QUIC certificates](#quic-certificates) from the controller.
+## QUIC links
 
-## Dataplane settings
+| Setting of a node | Default | Meaning |
+| --- | --- | --- |
+| [`quic_congestion_control`](/docs/reference/node#transport-and-scheduling) | `"cubic"` | `"cubic"` or `"bbr"`, for connections that others open to this node. Its own ones always use CUBIC. It holds for links, split TCP and transfers. |
 
-Ordinary QUIC links and the QUIC connections for split TCP and transfers use CUBIC by default. The `quic_congestion_control` setting applies only to the side that accepts the connection. The dialing side always uses the library's default, CUBIC.
+[Congestion control](/docs/links/quic#congestion-control) shows when BBR helps. The limits:
 
-To use BBR on links a node accepts, put the following in the node's configuration file or pass `--quic-congestion-control bbr` to `nextmini`.
+| What | Value |
+| --- | --- |
+| Attempts to open a link | 10. For split TCP one, and the next flow tries again. |
+| A dead neighbor is noticed | after 30 seconds of silence |
+| Datagrams in one system call on Linux | 44, at most 65,507 bytes together |
+| Waiting data before that call | 128 KiB |
 
-```toml
-quic_congestion_control = "bbr"
-```
+If a connection doesn't come up, the log has the address and the TLS error. [When a link doesn't come up](/docs/links/quic#when-a-link-doesnt-come-up) continues from there.
 
-To absorb bursts, each QUIC socket requests a 4 MiB receive buffer if the host default is smaller, and each WireGuard socket 7 MiB. On Linux, a node with `CAP_NET_ADMIN` can request more than `net.core.rmem_max`. If the socket reports less than it requested, the node logs the available size and keeps using the socket.
+### QUIC certificates
 
-On Linux, QUIC can send up to 44 datagrams together using UDP segmentation offload. At 1,472 bytes per datagram, the group fits within the 65,507-byte UDP payload limit. The internal send queue stays at 128 KiB. On macOS, QUIC uses the library's default socket provider.
+Each node makes a P-256 key at its start and keeps it in memory. The controller signs the public half with its [`signer.pem`](/docs/reference/controller#protocol-settings). The certificate has the name of the node, such as `node-7`.
 
-## QUIC certificates
+- Both sides accept only certificates from this controller. Programs that were built separately can still connect.
+- The side that dials checks the number of its neighbor. On links, both sides do. The ports for split TCP and transfers check only that the other one belongs to the network.
+- A certificate says who the neighbor is, not who sent a packet or flow first.
+- It is valid from 1970 to 4096. When a node leaves, its number is free again, but its certificate stays valid. If a key leaks, replace `signer.pem`, give out new invites and restart all nodes.
 
-Each node generates a P-256 key at startup and keeps the private key in memory. The [controller](/docs/reference/controller#protocol-settings) signs the public key after registration. A certificate has one name, such as `node-7`. Both ends of a QUIC connection trust only certificates issued by that controller. Nodes built separately can connect.
+## Buffers of the sockets
 
-The dialer checks the next hop's number. On packet links, both peers also compare the number in the hello with the certificate. A listener for split TCP or transfers checks membership only. A relay can read what it forwards. The certificate does not authenticate the original source of a packet or flow.
+A burst must not overflow the socket, so a node asks for 4 MiB for what arrives on a QUIC socket, and for 7 MiB in each direction on a WireGuard socket. On Linux, a node with `CAP_NET_ADMIN` can go beyond `net.core.rmem_max`. Otherwise the log says how much it got, and the node goes on. [Room for what arrives](/docs/performance/queues#room-for-what-arrives) explains the sizes.
 
-**Use [node invites](/docs/reference/controller#node-invites) or keep the controller on a trusted network.** Without invites, registration uses plain WebSocket. Anyone who can reach it can claim a free number, and someone on the path can replace the signer in the reply. Set `require_invite = true` on the controller and `invite` on each node to protect that connection with TLS 1.3.
+## Max mode
 
-All invited nodes trust each other. An invite does not bind a node to a number. The controller refuses a second registration while the first is connected. A disconnect frees the number without revoking the certificate. Certificates are valid from 1970 to 4096 without renewal. If a credential leaks, replace the signer, distribute a new invite if enabled and restart all nodes.
+Each flow has TCP connections of its own. [Max mode](/docs/links/max-mode) shows it, and [inside a node](/docs/extend/node#max-mode) is how it works.
 
-TCP, max mode and WireGuard links with `wireguard_encryption = false` have no link encryption or peer authentication. Protect the SOCKS5 ports and PostgreSQL separately.
+| What | Value |
+| --- | --- |
+| Port | TCP `max_server_port`, 8081. It asks nobody who they are. Use it only where you trust every machine. |
+| Waiting packets of a flow | `queue_capacity`. Then the newest is dropped. With `channel_backpressure`, the flow waits, and other flows of this source may have to wait too. |
+| Time to connect | 10 seconds. Then the waiting packets are dropped, and the next packet tries again. |
+| Open files in a relay | 2 for each flow, and on Linux 4 more for its two pipes. Raise the limit for thousands of flows. |
+| Doesn't apply | Rates, schedulers, `Red`, and everything that looks at packets in a relay |
 
-If a connection fails, check the dataplane logs for the peer address and TLS error. The client makes up to ten attempts for an ordinary link. For split TCP it tries once. A new flow can try again after a failed dial.
+When does the connection of a flow close?
+
+| State of the flow | After silence of |
+| --- | --- |
+| TCP that both sides have closed, or that was reset | 2 seconds |
+| Open TCP that uses this connection in both directions | 2 hours and 4 minutes |
+| All others: UDP, ping, and TCP without an answer on this connection | 60 seconds |
+
+If a machine disappears while data is on its way, an open flow can hang for about 15 minutes, as long as TCP tries again. If a relay restarts, the next packet of the flow opens a new connection, and a download goes on.
+
+The same port serves SOCKS5 for a client and a server outside the network, as in [Web traffic](/docs/traffic/curl). The client waits at most 10 seconds for an answer.
+
+## Split TCP
+
+[Split TCP](/docs/links/split-tcp) offers a SOCKS5 proxy on `127.0.0.1`. It knows only `CONNECT` to the address of a node, without a password.
+
+| What | Value |
+| --- | --- |
+| Port | TCP `max_server_port` on `127.0.0.1` for programs, and UDP with the same number between the nodes |
+| Flows at once to a neighbor | 128. A further one waits for a place, at most 10 seconds. |
+| Data of a flow on its way on each hop | 512 KiB. With a round trip of 50 ms, that is about 84 Mbit/s. |
+| Time for the last node to reach the server | 5 seconds |
+| Time for the whole opening | 10 seconds on each node |
+| A dead neighbor is noticed | after 30 seconds, sometimes 3 more |
+| Doesn't apply | Rates, weights, queues, and everything that looks at packets |
+
+The proxy answers with these codes:
+
+| Code | Meaning |
+| --- | --- |
+| `00` | Connected |
+| `01` | Timeout, or another failure |
+| `02` | This destination isn't allowed |
+| `04` | No route, or the next node can't be reached. While routes are replaced, a second attempt can succeed. |
+| `05` | The server has refused |
+
+The server sees the last node as its client. That is a connection on this one machine, so rules of a firewall on the TUN interface don't see it. A flow keeps its path when routes change.

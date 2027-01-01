@@ -1,27 +1,31 @@
 ---
 title: "Python API"
-description: "User-facing nextmini_py documentation for Python applications."
+description: "All calls of the module nextmini_py: their arguments and defaults, what they return, and when they raise an error."
 ---
 
-`nextmini_py` is the Python surface for running the Rust dataplane inside the same process. It is meant for applications that want direct packet send/receive, multicast control, and optional lossless sessions without managing a separate TUN workflow. If you write your first program, begin with [A Python program as a node](/docs/traffic/python-node).
+With the module `nextmini_py`, a Python program is a node. It sends and receives packets, makes multicast groups and sends files that arrive completely. The node runs inside the program and needs no TUN interface. If you write your first program, begin with [A Python program as a node](/docs/traffic/python-node). How the module works inside is in [Inside the Python module](/docs/extend/python-module).
 
 ## Build and install
 
-Install with CPython 3.13 and build either a develop wheel or a release wheel.
+You need CPython 3.13 and [Rust](/docs/install). Run this in the folder of the repository:
 
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
 uv pip install maturin
 maturin develop --locked --release -m python-api/Cargo.toml
-# or:
+```
+
+Or build a wheel that you can install elsewhere:
+
+```bash
 maturin build --locked --release -m python-api/Cargo.toml
 uv pip install --reinstall target/wheels/nextmini_py-*.whl
 ```
 
 ## Start a dataplane object
 
-The constructor takes a node TOML path and returns a live runtime handle. It raises `RuntimeError` if the controller's first message is not the reply to the node's start-up request, or if the controller closes the connection without a reply.
+`Dataplane` takes the path of a [node file](/docs/reference/node) and starts the node. It raises `RuntimeError` if the file is wrong, or if the controller closes the connection or answers with something other than its settings.
 
 ```python
 import nextmini_py as nm
@@ -30,11 +34,11 @@ dp = nm.Dataplane("/abs/path/to/node-config.toml")
 print(dp.node_id)
 ```
 
-Each object is one node. The constructor always turns the TUN interface off, so other programs on the machine cannot use this node's virtual address.
+Each object is one node. It never has a TUN interface, whatever the file says, so other programs on the machine can't use its address.
 
 ### Stop a node
 
-A node runs as long as its `Dataplane` object. When the last reference goes, for example with `del dp`, the node stops in the background and closes its ports, its links and its controller connection. A call that is running in another thread also holds a reference. Receivers and awaited calls do not.
+A node runs as long as its `Dataplane` object. When the last reference to it is gone, for example with `del dp`, the node stops in the background and closes its ports, its links and its controller connection. A call that is running in another thread also holds a reference. Receivers and awaited calls do not.
 
 - Receivers that Python still holds and awaited calls that are still running raise `RuntimeError`. Transfers through the node end on the other nodes too, without success. TCP neighbors see the closed connections at once. Over QUIC, a stopped node looks like one whose process has died. The sending side of a transfer notices within about 10 seconds and the receiving side within about 30.
 - A new `Dataplane` in the same process first waits until earlier nodes have stopped, so it can use the same ports. This wait takes at most 5 seconds for each node. In an asyncio program, use `await asyncio.to_thread(nm.Dataplane, path)`, because the constructor blocks the event loop.
@@ -46,14 +50,49 @@ Start other Python processes with the `spawn` method, or fork before the first `
 
 ### Run a node in each network namespace
 
-In [namespace mode](/docs/run/own-program#python), `nextmini --config-path nodes.toml -- .venv/bin/python worker.py` starts one copy of `worker.py` per namespace. Each copy starts its own node with `nextmini_py.Dataplane(os.environ["NEXTMINI_CONFIG"])`.
+In [namespace mode](/docs/run/own-program#python), `nextmini --config-path nodes.toml -- .venv/bin/python worker.py` starts one copy of `worker.py` in each namespace. Each copy starts its node with `nextmini_py.Dataplane(os.environ["NEXTMINI_CONFIG"])`.
 
-## Core classes
+## All calls
 
-`Dataplane` is the entry point.  
-`PacketBuilder` builds mutable payload buffers and converts them into `PacketView`.  
-`PacketView` is the immutable payload object used by the send/receive APIs.  
-`PacketReceiver` is returned by flow registration calls and yields `PayloadDelivery` objects through `recv` and `recv_async`.
+These are the methods of `Dataplane`. In all of them, `timeout_ms=None` means to wait without an end, and `0` only looks. Every call raises `RuntimeError` in a process that was forked after the node started.
+
+| Packets | Returns |
+| --- | --- |
+| `Dataplane(config_path)` | The running node |
+| `node_id` | Its number (an attribute, not a call) |
+| `get_network_info()` | A `dict` of strings: `node_id`, `private_network_addr`, `public_network_addr`, `private_network_port`, `public_network_port`, `private_network_interface`, `controller_addr` and `user_space_address` |
+| `wait_for_topology_ready(timeout_ms=None)` | `True` when all nodes are ready, `False` after the time. Call it before you send. |
+| `send_to_node(dst_node_id, frozen, src_port=None, dst_port=None)` | A number that nothing uses today |
+| `register_receiver_from_node(src_node_id, src_port=None, dst_port=None)` | A `PacketReceiver` |
+| `register_receiver_for_group(src_node_id, group_ip, src_port=None, dst_port=None)` | A `PacketReceiver` |
+
+| Groups | Returns |
+| --- | --- |
+| `create_group(label)` | Nothing. Wait with `group_is_ready`. |
+| `group_is_ready(timeout_ms=None)` | `(group_id, group_ip, src_node_id)`, or `None` after the time |
+| `join_group(group_id)`, `leave_group(group_id)` | Nothing |
+| `wait_for_local_membership(group_id, timeout_ms=None)` | `True`, or `False` after the time |
+| `set_group_routes(group_id, edges)` | Nothing. `edges` is one tree as a list of pairs, from the source outward. |
+| `set_group_routes_multi(group_id, trees)` | Nothing. `trees` is a list of `(tree_id, edges)`. |
+| `wait_for_group_routes(group_id, src_node_id, min_routes=1, timeout_ms=None)` | `True` when a message with at least this many trees has come, or `False` after the time |
+
+| Lossless transfers | Returns |
+| --- | --- |
+| `send_data(group_id, dest_ip, receiver_ids, buffer, *, block_size=8500)` | A session number |
+| `send_data_from_file(group_id, dest_ip, receiver_ids, path, *, block_size=8500)` | A session number |
+| `receive_data(group_id, source_node_id)` | A session number |
+| `receive_data_async(group_id, source_node_id)` | The same, to `await` |
+| `receive_data_to_file(group_id, source_node_id, output_path)` | A session number |
+| `lossless_wait(session_id, timeout_ms=None)` | `True` if the transfer succeeded |
+| `lossless_wait_async(session_id, timeout_ms=None)` | The same, to `await` |
+| `lossless_receivers(session_id)` | The receivers that have confirmed, in ascending order |
+| `get_data_buffer(session_id, consume=True)` | The data as a `PacketView`. An unknown number raises `KeyError`. |
+
+| Other classes | What they are |
+| --- | --- |
+| `PacketReceiver` | `recv(timeout_ms=None)` and `recv_async()` give one `PayloadDelivery` after the other |
+| `PayloadDelivery` | One packet that has arrived |
+| `PacketBuilder`, `PacketView` | [Data to send](#packet-buffers) |
 
 ## Unicast send and receive
 
@@ -88,7 +127,7 @@ input("Press Enter when node 2 has printed the packet. ")
 
 On [WireGuard links](/docs/reference/transport#wireguard-links), `send_to_node` raises an error if the payload is longer than the MTU minus 40 bytes, 1,240 by default.
 
-`register_receiver_from_node` subscribes to a `(src_node_id, src_port, dst_port)` flow. If you omit the ports, both calls use `user_space_client_port` (45535) and `user_space_server_port` (8888) from the node file. `send_to_node` sends one `PacketView` as an IPv4/TCP payload. It raises `RuntimeError` before sending if the payload exceeds 65,495 bytes. The packet is not acknowledged or sent again if it is lost. Use a [lossless session](#lossless-sessions) when every byte must arrive.
+`register_receiver_from_node` asks for the packets of one flow: this sender and these two ports. Without ports, both calls use `user_space_client_port` (45535) and `user_space_server_port` (8888) from the node file. `send_to_node` sends one packet. It raises `RuntimeError` if the data is longer than 65,495 bytes. Nobody confirms the packet or sends it again if it is lost. Use a [lossless session](#lossless-sessions) when every byte must arrive.
 
 A `PayloadDelivery` has `payload` (bytes), `frozen_payload` (a `PacketView`), `flow_id`, `src_ip`, `dst_ip`, `src_port` and `dst_port`. The fields `message_id`, `total_len` and `fragment_count` are always `None` today.
 
@@ -96,7 +135,7 @@ A `PayloadDelivery` has `payload` (bytes), `frozen_payload` (a `PacketView`), `f
 
 ## Multicast control
 
-Group operations go through the same controller-facing dataplane path used by native binaries.
+One node makes a group and becomes its source. Others join. [Multicast groups](/docs/traffic/multicast-groups) shows each message on the way.
 
 ```python
 import nextmini_py as nm
@@ -114,13 +153,7 @@ if not dp.wait_for_group_routes(group_id, src_node, min_routes=1, timeout_ms=30_
 control_rx = dp.register_receiver_for_group(src_node_id=src_node, group_ip=group_ip)
 ```
 
-Use this pattern for source-side orchestration:
-1. create a group
-2. wait for group assignment
-3. optionally set group routes
-4. wait until routes are visible locally
-
-Receivers use `join_group(group_id)` to become members after the source has created the group, register a payload receiver with `register_receiver_for_group`, and can confirm membership with `wait_for_local_membership(group_id, timeout_ms=None)`. A member stops receiving after `leave_group(group_id)`. The controller refuses to join a node to a group that does not exist yet. The programs must therefore exchange the group ID first, for example with `send_to_node` as `examples/lp/toy/toy_demo.py` does.
+A receiver calls `join_group(group_id)`, waits with `wait_for_local_membership` and takes packets from `register_receiver_for_group`. After `leave_group(group_id)`, it gets nothing more. The group must exist before somebody joins. So the programs must first tell each other its number, for example with `send_to_node` as `examples/lp/toy/toy_demo.py` does.
 
 The node that creates a group is its only source. The controller refuses route changes from any other node, and trees that repeat a tree ID or use one above 255. To install several trees, call `set_group_routes_multi(group_id, [(tree_id, edges), ...])` and pass the number of trees as `min_routes` when waiting.
 
@@ -144,19 +177,15 @@ dp.set_group_routes(group_id, edges)
 installed = dp.wait_for_group_routes(group_id, source_node_id, timeout_ms=30_000)
 ```
 
-`group_is_ready` returns or raises once for each `create_group`, in the order of the calls. A wait that reaches its limit does not take back the call, so the late answer goes to the next `group_is_ready`. Repeating a join or a route call for a group discards the refusals of earlier ones that have already arrived. The controller sends refusals only to nodes that can read them. For an older node they stay in the controller log.
-
-`wait_for_topology_ready(timeout_ms=None)` gates control-plane readiness before traffic start.
+`group_is_ready` returns or raises once for each `create_group`, in the order of the calls. A wait that reaches its limit does not take back the call, so the late answer goes to the next `group_is_ready`. Repeating a join or a route call for a group discards the refusals of earlier ones that have already arrived. An older node that can't read refusals doesn't get them. They are then only in the log of the controller.
 
 ## Lossless sessions
 
-A transfer uses a [dedicated stream](/docs/extend/node#lossless-transfer-streams) per tree and hop. A relay can also receive the data. Plain transfers use one tree. FEC sends coded symbols across trees and Cloudcast stripes whole blocks. All three modes require TCP or QUIC links, or WireGuard links with [`transfer_port`](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard) on the controller. Otherwise the calls raise `RuntimeError`. Relays can read the data, also beside WireGuard links.
+A [lossless transfer](/docs/how-it-works/lossless) brings every byte to up to 1,024 receivers. A relay can be a receiver too. The [settings](/docs/reference/lossless) of the sender choose between plain blocks, FEC and Cloudcast. Transfers need TCP or QUIC links, or WireGuard links with [`transfer_port`](/docs/reference/transport#transfers-and-split-tcp-beside-wireguard) on the controller. Otherwise the calls raise `RuntimeError`. Relays can read the data, also beside WireGuard links.
 
-**Breaking change.** Remove `src_port` and `dst_port` from calls to `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`. Passing either keyword raises `TypeError`. The packet methods `send_to_node`, `register_receiver_from_node` and `register_receiver_for_group` still accept both ports.
+Each call returns a new session number, which means something only on this node. Group and source decide which sender and receivers belong together. Several sends with the same two run one after the other.
 
-`send_data` and `send_data_from_file` return a new local ID on every call. Receivers get their own IDs. The group and source identify which transfers to match. Sends with the same key run in order. Both calls take a positive `block_size` in bytes, defaulting to 8,500. Plain transfers on one tree use at least 256 KiB per block on the wire unless paced. The maximum is 4 MiB for plain transfers and Cloudcast. See [block size limits](/docs/reference/lossless#block-size-limits) for pacing and FEC.
-
-Both calls raise `RuntimeError` at startup if the requested block size exceeds the limit, even for a smaller buffer or file. A block over 4 MiB raises an error that includes the maximum in bytes.
+`block_size` is in bytes. The [limits](/docs/reference/lossless#block-size-limits) depend on the mode. A plain transfer on one tree uses at least 256 KiB, whatever you say, unless it has a rate. Above the limit, 4 MiB for plain transfers and Cloudcast, both calls raise `RuntimeError` with the largest size, also if the data is smaller.
 
 ```python
 import nextmini_py as nm
@@ -241,20 +270,26 @@ Ctrl-C during a synchronous `lossless_wait` raises `KeyboardInterrupt` and leave
 
 ## Packet buffers
 
-Use `PacketBuilder` when assembling payload data in pieces.
+`PacketView` is the data of a packet or a transfer. It never changes. If your data comes in pieces, collect it in a `PacketBuilder` first.
 
-`PacketBuilder(size=4096)` creates a mutable staging buffer.  
-`write()` appends bytes, and `freeze()` creates a sendable `PacketView`.  
-`PacketView(data)` or `PacketView.from_buffer(data)` creates an immutable payload.  
-`slice(start, length=None)` returns a subview, while `read()` exposes bytes and `__len__()` reports length.  
-`memoryview(view)` reads a `PacketView` without a copy.
+| Call | What it does |
+| --- | --- |
+| `PacketView(data)`, `PacketView.from_buffer(data)` | Makes a view from `bytes` |
+| `view.slice(start, length=None)` | A part of it, without a copy |
+| `view.read()`, `len(view)` | The data as `bytes`, and its length |
+| `memoryview(view)` | Reads it without a copy |
+| `PacketBuilder(size=4096)` | An empty buffer with room for `size` bytes |
+| `builder.write(data)` | Adds `bytes` at the end |
+| `builder.freeze()` | Gives a `PacketView` |
 
-## Troubleshooting
+## When no packets arrive [#troubleshooting]
 
-`get_network_info()` returns the node ID, the private and public addresses and ports, the private interface, the controller address and the user-space address.
+- Did `wait_for_topology_ready` return `True` on both sides?
+- Did the receiver register before the sender sent, with the same two ports?
+- Is there a [route](/docs/network/routes#when-a-route-doesnt-work) from the sender to the receiver?
+- Is a [queue](/docs/network/queues) on the way full? A packet that is lost isn't sent again.
+- What does the log say with `RUST_LOG=info`?
 
-If no packets arrive, confirm the following:
-- `Dataplane(...)` loaded a valid config
-- the controller process is reachable
-- `channel_capacity` and `operating_mode` fit your workload
-- runtime logs are on with `RUST_LOG=info` or `RUST_LOG=debug`
+## Changes from older versions
+
+The five calls that send and receive data, `send_data`, `send_data_from_file`, `receive_data`, `receive_data_async` and `receive_data_to_file`, no longer take `src_port` and `dst_port`. Remove them, or the call raises `TypeError`. `send_to_node` and the two `register_receiver` calls still take both.
