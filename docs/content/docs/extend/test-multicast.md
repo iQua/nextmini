@@ -16,7 +16,7 @@ cargo nextest run --locked -p nextmini -p controller -E 'test(group) or test(mul
 ```
 
 ```text
-     Summary [   6.107s] 130 tests run: 130 passed, 1119 skipped
+     Summary [   6.077s] 130 tests run: 130 passed, 1117 skipped
 ```
 
 The tables of a node are tested in `dataplane/src/node/route.rs`, and the trees of the controller in `controller/src/utils.rs` and `controller/tests/`.
@@ -32,7 +32,7 @@ The [testbed](/docs/extend/testbed) sends files along trees between real nodes, 
 ```text
 testbed/e2e/test_plain_transfer.py::test_relay_and_two_leaves_receive_a_plain_file[tcp] PASSED [ 70%]
 …
-================ 20 passed, 366 deselected in 68.46s (0:01:08) =================
+================ 20 passed, 365 deselected in 69.35s (0:01:09) =================
 ```
 
 ## Step 3: 1 GB in Docker

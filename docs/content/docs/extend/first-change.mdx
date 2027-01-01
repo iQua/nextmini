@@ -254,7 +254,12 @@ CI doesn't run the tests with real networks. So run them all once yourself befor
 ./testbed/run e2e
 ```
 
-@@E2EALL@@
+```text
+SKIPPED [2] testbed/e2e/test_tailnet_nodes.py:283: split TCP needs QUIC or WireGuard links
+================= 384 passed, 2 skipped in 1642.61s (0:27:22) ==================
+```
+
+This takes a while, here 27 minutes. The two skipped tests don't fit their kind of link.
 
 ## Before you ask others
 
@@ -267,7 +272,7 @@ If you only wanted to practice, this removes everything:
 ```bash
 git restore dataplane testbed
 rm testbed/e2e/test_queue.py
-git switch -
+git switch main
 git branch -D head-drop
 ```
 

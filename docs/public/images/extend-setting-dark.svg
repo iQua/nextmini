@@ -16,7 +16,7 @@
 <text x="646.00" y="86.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">LocalConfig</text>
 <rect x="506.00" y="182.00" width="280.00" height="60.00" rx="14.00" fill="#2c2150" stroke="#a88ff2" stroke-width="2.00"/>
 <text x="646.00" y="218.30" font-size="18.00" fill="#ececec" text-anchor="middle" dominant-baseline="alphabetic">scheduler/queue.rs</text>
-<path d="M 216.00 52.00 L 478.02 69.47" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 486.00 70.00 L 471.71 73.86 L 472.35 64.28 Z" fill="#ececec" stroke="none"/>
+<path d="M 216.00 52.00 L 466.00 52.00 L 466.00 70.00 L 498.00 70.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 506.00 70.00 L 492.00 74.80 L 492.00 65.20 Z" fill="#ececec" stroke="none"/>
 <path d="M 216.00 220.00 L 268.00 220.00" fill="none" stroke="#ececec" stroke-width="2.00"/><path d="M 276.00 220.00 L 262.00 224.80 L 262.00 215.20 Z" fill="#ececec" stroke="none"/>
 <path d="M 426.00 212.00 L 466.00 212.00 L 466.00 96.00 L 498.00 96.00" fill="none" stroke="#74aef2" stroke-width="3.00"/><path d="M 506.00 96.00 L 489.50 102.20 L 489.50 89.80 Z" fill="#74aef2" stroke="none"/>
 <text x="456.00" y="149.60" font-size="16.00" fill="#74aef2" text-anchor="end" dominant-baseline="alphabetic">StartUp</text>

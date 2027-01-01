@@ -82,7 +82,7 @@ def extend_setting():
     p.text(640, 10, "Node", 16)
     p.box(500, 44, 280, 60, "LocalConfig", PLAIN, 18)
     p.box(500, 176, 280, 60, "scheduler/queue.rs", PURPLE, 18)
-    p.arrow((210, 46), (480, 64), color=INK)
+    p.arrow((210, 46), (460, 46), (460, 64), (500, 64), color=INK)
     p.arrow((210, 214), (270, 214), color=INK)
     p.arrow((420, 206), (460, 206), (460, 90), (500, 90), color=BLUE[1], width=3)
     p.text(450, 128, "StartUp", 16, BLUE[1], "right")
