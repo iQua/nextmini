@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="812" height="272" viewBox="0 0 812 272">
+<g font-family="Helvetica, Arial, sans-serif" stroke-linecap="round" stroke-linejoin="round">
+<rect x="6.00" y="6.00" width="210.00" height="92.00" rx="14.00" fill="transparent" stroke="#5f6367" stroke-width="2.00"/>
+<text x="111.00" y="33.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">file of the node</text>
+<text x="111.00" y="71.55" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">queue_capacity</text>
+<rect x="6.00" y="174.00" width="210.00" height="92.00" rx="14.00" fill="transparent" stroke="#5f6367" stroke-width="2.00"/>
+<text x="111.00" y="201.60" font-size="16.00" fill="#5f6367" text-anchor="middle" dominant-baseline="alphabetic">file of the controller</text>
+<text x="111.00" y="239.55" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">scheduler_type</text>
+<rect x="276.00" y="174.00" width="150.00" height="92.00" rx="14.00" fill="#dbe9ff" stroke="#3b6fb6" stroke-width="2.00"/>
+<text x="351.00" y="201.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Controller</text>
+<text x="351.00" y="239.55" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Config</text>
+<rect x="486.00" y="6.00" width="320.00" height="260.00" rx="14.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>
+<text x="646.00" y="31.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Node</text>
+<rect x="506.00" y="50.00" width="280.00" height="60.00" rx="14.00" fill="#fffffe" stroke="#5f6367" stroke-width="2.00"/>
+<text x="646.00" y="86.30" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">LocalConfig</text>
+<rect x="506.00" y="182.00" width="280.00" height="60.00" rx="14.00" fill="#ece4ff" stroke="#7b5cc4" stroke-width="2.00"/>
+<text x="646.00" y="218.30" font-size="18.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">scheduler/queue.rs</text>
+<path d="M 216.00 52.00 L 466.00 52.00 L 466.00 70.00 L 498.00 70.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 506.00 70.00 L 492.00 74.80 L 492.00 65.20 Z" fill="#1e1e1e" stroke="none"/>
+<path d="M 216.00 220.00 L 268.00 220.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 276.00 220.00 L 262.00 224.80 L 262.00 215.20 Z" fill="#1e1e1e" stroke="none"/>
+<path d="M 426.00 212.00 L 466.00 212.00 L 466.00 96.00 L 498.00 96.00" fill="none" stroke="#3b6fb6" stroke-width="3.00"/><path d="M 506.00 96.00 L 489.50 102.20 L 489.50 89.80 Z" fill="#3b6fb6" stroke="none"/>
+<text x="456.00" y="149.60" font-size="16.00" fill="#3b6fb6" text-anchor="end" dominant-baseline="alphabetic">StartUp</text>
+<path d="M 646.00 110.00 L 646.00 174.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 646.00 182.00 L 641.20 168.00 L 650.80 168.00 Z" fill="#1e1e1e" stroke="none"/>
+</g></svg>

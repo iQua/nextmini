@@ -75,7 +75,7 @@ The planned rates are always 8, 3, 5 and 8, and every method shows `match`. The 
 
 ## Follow one block
 
-The trainer creates a [multicast group](/docs/extend/multicast-groups) and installs the trees. Workers join. The trainer waits for the forwarding entries and receivers, then starts a lossless [Python API](/docs/reference/python-api) session. Nextmini sends a manifest (`MANIFEST`) describing the file layout and up to 255 trees. The workers that reply `READY` form the group for this transfer.
+The trainer creates a [multicast group](/docs/extend/controller#groups) and installs the trees. Workers join. The trainer waits for the forwarding entries and receivers, then starts a lossless [Python API](/docs/reference/python-api) session. Nextmini sends a manifest (`MANIFEST`) describing the file layout and up to 255 trees. The workers that reply `READY` form the group for this transfer.
 
 The sender visits writable trees in round-robin order. A full queue blocks further work on that tree until it drains. Each worker pools distinct RaptorQ symbols by source block across all trees. After each round, workers report completion or a deficit for each incomplete block. The sender uses the largest reported deficit per block to decide how many extra symbols to send. In Figure 2b of the paper, two source symbols and one extra symbol suffice to reconstruct a block while its third source symbol is still in flight.
 

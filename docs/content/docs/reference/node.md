@@ -1,144 +1,147 @@
 ---
-title: "Dataplane configuration"
-description: "Reference for dataplane startup inputs, node and network settings, runtime state, and lossless runtime configuration."
+title: "Settings of a node"
+description: "Every setting of the node file and its option on the command line: the default, the limits, and the lesson that uses it."
 ---
 
-The dataplane configuration file (typically `config.toml` or `node.toml`) defines node-specific settings.
+A node reads `config.toml` in the folder where it starts, or the file that you name with `--config-path`. Without a file, give it at least the address of the controller:
 
-## Startup CLI inputs
+```bash
+nextmini --node-id 4 192.168.1.10:3000
+```
 
-The node reads `./config.toml` if present. Without that file, supply the controller address on the command line. A file named with `-c` or `--config-path` must exist and be readable. Invalid TOML, unknown keys and incorrect types, including in nested tables, stop startup with a diagnostic.
-
-Boolean options require a value. The CLI column shows an example for each one. Use `true` to enable an option or `false` to disable it.
-
-| Input | Default | Description |
-|-------|---------|-------------|
-| `CONTROLLER_ADDR` (positional) | unset | Optional positional override for `controller_addr`. When provided, it takes precedence over values from the config file and CLI flags. |
-| `-c`, `--config-path` | `config.toml` | Select a file on the command line. The file itself cannot set `config_path`. |
+- **Options are named like settings**, with `-` in place of `_`: `queue_capacity` is `--queue-capacity`. An option wins over the file. In the tables, *file only* marks the settings without an option.
+- On/off options need a value: `--channel-backpressure true`.
+- A file that you name must exist. An unknown name, a wrong type or invalid TOML stops the node with a message.
+- The kind of links, the scheduler, max mode and split TCP aren't here. The [controller](/docs/reference/controller) sets them for all nodes.
 
 ## Controller connection
 
-Supply a host, a `host:port` pair or a WebSocket URL. Without an invite the node uses plain `ws://` and rejects `wss://` at startup. Use plain WebSocket only on a trusted network.
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `controller_addr` | required | Host, `host:port` or a `ws://` address. `nextmini ADDRESS` wins over `--controller-addr`, and both win over the file. |
+| `invite` | none | The secret line from [`controller invite`](/docs/run/invites). File only, because others can see the options of a program. |
+| `controller_connect_timeout_ms` | `5000` | Longest time for one attempt to connect, in milliseconds. File only. |
 
-If the controller [requires invites](/docs/reference/controller#node-invites), put `invite = "<entire line from controller invite>"` at the top of the node file. Replace the text between the quotes, including the angle brackets. The node then uses TLS 1.3 even for a bare address or a `ws://` override. It checks the controller certificate and handshake signature before sending the membership proof. A different signer produces the message “the controller's certificate doesn't match the invite”. Check the address and obtain the current line from the controller operator.
+**With an invite**, the node uses TLS 1.3, whatever the address says. It checks the certificate of the controller before it proves that it belongs here. `the controller's certificate doesn't match the invite` means a wrong address or an old line. Without an invite, the node refuses `wss://`. Keep the file private (mode `0600`) and out of Git. Don't use `RUST_LOG=trace` with an invite, because the log then contains the line.
 
-Keep the file private (mode `0600`) and out of version control. The Python API and namespace children use the same setting. There is no command-line option because arguments are visible in process listings. Avoid `RUST_LOG=trace` with invites. The WebSocket library logs frame contents at that level, including the secret proof.
+**If the connection breaks**, the node goes on and connects again by itself. Its links and flows keep working.
 
-The node reconnects automatically. Remove `restart_on_disconnect` and the `--restart-on-disconnect` flag from older configurations. Neither is needed.
+| What | Value |
+| --- | --- |
+| A sign of life to the controller | every 10 seconds, or after 256 messages |
+| Connection counts as broken | after 30 seconds without an answer |
+| First new attempt | within half a second |
+| Further attempts | every 2 to 2.5 seconds |
+| Messages that wait meanwhile | 16,384. Then the oldest ones are dropped. |
 
-The node pings the controller every 10 seconds or after 256 outgoing messages, whichever comes first. At the message limit it waits for a pong before sending more messages. Each side closes the connection after 30 seconds without an incoming frame. After a disconnect the node waits up to 500 ms before trying again. After each failed attempt it waits 2 to 2.5 seconds. The startup exchange has its own 30-second limit.
+- The reports about flows wait for a confirmation and are repeated. Metrics aren't: a break can cost about 30 seconds of them, and more if the queue is full. They keep their time. When the node is back, its log says how long it was away and how much it kept and dropped.
+- New connections to known neighbors still work without the controller. A link that breaks can stay down if the neighbor restarts at the same address meanwhile.
+- A number that is in use stops a node that starts. A node that comes back tries again until the controller has closed the old connection.
+- A node doesn't take new settings from the controller while it runs. [Restart it](/docs/reference/controller#restarts-and-new-experiments).
 
-A duplicate node ID stops the first startup. On reconnect the node retries while the controller releases the previous connection. A dropped Python `Dataplane` object keeps its node ID until the process exits.
-
-Traffic can continue over existing links. New connections, including max mode connections, can use known addresses. A broken peer link can stay down if the peer restarts at the same address while the controller is unavailable.
-
-The node keeps up to 16,384 outgoing messages, including flow reports awaiting confirmation. It drops the oldest when the queue fills. On reconnect it logs the time offline and the numbers kept and dropped. Metrics keep their original timestamps. A network cut can lose about 30 seconds of metrics that the node wrote before detecting the cut. Queue overflow can lose more.
-
-Restart the nodes after changing the topology or other controller settings. A running node keeps its original settings and refuses a changed startup reply. Also restart the nodes after `--reset-db` or switching databases. See [Restarts and new experiments](/docs/reference/controller#restarts-and-new-experiments).
-
-| Field | Type | Default | CLI Flag | Description |
-|-------|------|---------|----------|-------------|
-| `controller_addr` | `String` | unset | `--controller-addr` | Required here or on the command line, for example `ws://192.168.1.1:3000`. |
-| `invite` | `String` | unset | (not exposed) | Shared secret line for the controller. File only. |
-| `controller_connect_timeout_ms` | `u64` | `5000` | (not exposed) | Timeout in milliseconds for each WebSocket connection attempt, including reconnects. Config-file only. |
+Remove `restart_on_disconnect` from old files. It is no longer needed.
 
 ## Node identity
 
-| Field | Type | Default | CLI Flag | Description |
-|-------|------|---------|----------|-------------|
-| `node_id` | `usize` | `0` | `--node-id` | Unique node number, starting at 1. See below for the default. |
-| `n_nodes` | `usize` | `1` | `--n-nodes` | Number of nodes this process starts. A value above 1 selects [namespace mode](/docs/run/namespace-mode), which requires Linux. The controller sets the size of the experiment. |
-| `node_id_offset` | `usize` | `0` | `--node-id-offset` | Offset added to the node numbers in [namespace mode](/docs/reference/namespace#settings). |
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `node_id` | `0` (none) | Number of the node, 1 to 16,777,215, and within the [network](/docs/reference/controller#network-address-configuration) |
+| `n_nodes` | `1` | Number of nodes that this command starts. More than 1 means [namespace mode](/docs/run/namespace-mode), only on Linux. |
+| `node_id_offset` | `0` | Added to the numbers in [namespace mode](/docs/reference/namespace#settings) |
+| `external_base_addr` | `172.16.8.3` | For the calculation below. File only. |
+| `local_netmask` | `255.255.255.0` | For the calculation below. File only. |
 
-The controller does not assign node numbers. A single node with `node_id = 0` subtracts `external_base_addr` from its private IPv4 address. With the defaults, `172.16.8.4` becomes node 1 and `172.16.8.5` becomes node 2. The Docker examples without a `node_id` rely on this. The address must be above the base and in the same subnet under `local_netmask`. This only happens if `private_network_addr` is unset and the node finds the address itself. In every other case the node is left without a number. The controller refuses node 0 and the dataplane exits with that reason, so set `node_id` yourself on any other network.
+**Always set the number.** Without one, a node subtracts `external_base_addr` from its own private address, so `172.16.8.4` becomes node 1. Some of the Docker examples rely on this. It works only if the node finds this address itself, and if it is higher than the base and in the same network under `local_netmask`. Otherwise the node has no number, and the controller refuses it.
 
 ## Network interface configuration
 
-| Field | Type | Default | CLI Flag | Description |
-|-------|------|---------|----------|-------------|
-| `private_network_name` | `String` | `""` | `--private-network-name` | Shared private network identifier. |
-| `private_network_interface` | `String` | `"eth0"` | `--private-network-interface` | Network interface for private network. |
-| `private_network_addr` | `String` | `""` | `--private-network-addr` | Explicit IPv4 address for private network interface (auto-detected when empty). |
-| `private_network_port` | `String` | `"8080"` | `--private-network-port` | Port for private network communication. |
-| `public_network_interface` | `String` | `"eth0"` | `--public-network-interface` | Network interface for public network. |
-| `public_network_addr` | `String` | `""` | `--public-network-addr` | Explicit IPv4 address for public network interface (auto-detected when empty). |
-| `public_network_port` | `String` | `"8080"` | `--public-network-port` | Port for public network communication. |
-| `tun_interface_name` | `String` | `"utun"` | `--tun-interface-name` | Name of the TUN interface. |
-| `mtu` | `i32` | `1400`, or `1280` on WireGuard links | `--mtu` | TUN MTU in bytes, from 68 to 65535. The dataplane refuses other values when it reads the configuration. The TUN reader on macOS carries at most 9000 bytes. With WireGuard links, the node refuses to start with more than 9000. |
-| `enable_local_interface` | `bool` | `true` | `--enable-local-interface false` | Enable the kernel TUN interface. Disable it when using the Python API. |
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `private_network_name` | `""` | Nodes with the same name here reach each other over their private addresses. All others use the public ones. |
+| `private_network_interface` | `"eth0"` | Interface in the private network |
+| `private_network_addr` | that of the interface | Its IPv4 address |
+| `private_network_port` | `"8080"` | Port for the links there, in quotes |
+| `public_network_interface` | `"eth0"` | The same for the public network |
+| `public_network_addr` | that of the interface | |
+| `public_network_port` | `"8080"` | |
+| `enable_local_interface` | `true` | `false` runs the node without a TUN interface. Python programs always do. |
+| `tun_interface_name` | `"utun"` | Name of the TUN interface |
+| `mtu` | `1400`, with WireGuard links `1280` | Largest packet of a program in bytes, 68 to 65,535. With WireGuard links and on macOS, at most 9,000. All nodes need the same value. |
 
-For node ID inference before the controller handshake, the file also accepts `external_base_addr` (default `172.16.8.3`) and `local_netmask` (default `255.255.255.0`). The controller supplies both values at startup. The spelling `external_base_address` is invalid.
+[Several machines](/docs/run/several-machines) uses both kinds of addresses. The packets on the cable are larger than `mtu`. For WireGuard, [the exact sizes](/docs/reference/transport#wireguard-links) matter.
 
 ## Processing configuration
 
-| Field | Type | Default | CLI Flag | Description |
-|-------|------|---------|----------|-------------|
-| `num_tun_queues` | `usize` | `1` | `--num-tun-queues` | Number of TUN queues on Linux. Other platforms use one queue. |
-| `num_packet_processors` | `usize` | `0` | `--num-packet-processors` | Number of packet processors (0 = use CPU count). |
-| `channel_capacity` | `usize` | `1000` | `--channel-capacity` | Slots per channel between actors. Each slot holds one individual packet or up to eight packets of a [run](/docs/extend/node#packet-runs-and-queue-limits). |
-| `fanout_pending_capacity` | `usize` | `channel_capacity` | `--fanout-pending-capacity` | Pending packets per child when `channel_backpressure` is enabled. Values below 1 become 1. Larger buffers delay backpressure. |
-| `queue_capacity` | `usize` | `1000`, or `4000` on WireGuard links | `--queue-capacity` | Base capacity of each scheduler queue in packets. With backpressure off, FIFO with `TailDrop` reserves [256 extra places for small flows](/docs/extend/node#packet-runs-and-queue-limits). The channel feeding the scheduler can hold up to eight times as many packets as it has slots when packets travel together. Without a value, a WireGuard link [with a rate](/docs/reference/controller#link-rate-configuration) also gets 1,000, because the rate limits it and a longer queue would only add delay. |
-| `channel_backpressure` | `bool` | `false` | `--channel-backpressure true` | Wait for space when a packet channel is full. With the default setting, a full channel can drop packets. When this is on, a slow node can hold up to 40 MiB of unread data for each QUIC link. |
+| Setting | Default | Meaning and limits |
+| --- | --- | --- |
+| `num_packet_processors` | `0` | Number of [processors](/docs/how-it-works/packet#one-processor-for-each-flow). `0` means one for each CPU. |
+| `num_tun_queues` | `1` | Queues of the TUN interface. Only Linux can have several. |
+| `channel_capacity` | `1000` | Places between two tasks, at least 1. A place holds one packet, or up to eight that [travel together](/docs/extend/node#packets-that-travel-together). |
+| `queue_capacity` | `1000`, with WireGuard links `4000` | [Places in the queue](/docs/network/queues) of each link, in packets. A WireGuard link with a [rate](/docs/reference/controller#link-rate-configuration) has 1,000 too. `0` takes `channel_capacity`. |
+| `channel_backpressure` | `false` | `true` makes a node [wait](/docs/how-it-works/queues#let-the-waiting-travel-back) where it would drop a packet. Not with WireGuard links. With QUIC, up to 40 MiB for each link then wait in a slow node. |
+| `fanout_pending_capacity` | `channel_capacity` | Places in front of each link for copies to several neighbors, at least 1. Used only with `channel_backpressure`. More places delay the waiting. |
+
+A queue with `TailDrop` has [256 more places](/docs/performance/queues#a-reserve-for-small-flows) for flows with fewer than eight packets in it, unless `channel_backpressure` or `"wrr"` is on. In front of a queue, more packets can wait: `channel_capacity` places with up to eight packets each.
 
 ## Transport and scheduling
 
-The [controller](/docs/reference/controller) selects the link protocol and scheduling discipline for all nodes. Each dataplane configures its own queue drop strategy and [QUIC congestion control](/docs/reference/transport).
-
-| Field | Type | Default | CLI Flag | Description |
-|-------|------|---------|----------|-------------|
-| `quic_congestion_control` | `CongestionControl` | `cubic` | `--quic-congestion-control` | Congestion control for links the node accepts, either `cubic` or `bbr`. The dialing side always uses the library default, CUBIC. |
-| `scheduler_drop_strategy` | `DropStrategy` | `TailDrop` | `--scheduler-drop-strategy` | Use `TailDrop` or `Red` in TOML and `tail-drop` or `red` on the command line. The source of a max-mode flow bypasses the scheduler. Its full queue drops the newest packet unless backpressure is enabled. |
+| Setting | Default | Values and meaning |
+| --- | --- | --- |
+| `scheduler_drop_strategy` | `"TailDrop"` | What a full queue drops. `"Red"` begins [earlier](/docs/network/queues#drop-earlier). On the command line: `tail-drop`, `red`. A flow in max mode doesn't use this queue. Its own one drops the newest packet. |
+| `quic_congestion_control` | `"cubic"` | [`"cubic"` or `"bbr"`](/docs/links/quic#congestion-control) for QUIC connections that other nodes open to this one. Those that it opens itself use CUBIC. |
 
 ## Processing mode
 
-| Field | Type | Default | CLI Flag | Description |
-|-------|------|---------|----------|-------------|
-| `feature` | `Feature` | `sequential` | `--feature` | Processing mode: `sequential` (in-order) or `concurrent` (parallel, may reorder). |
+| Setting | Default | Values and meaning |
+| --- | --- | --- |
+| `feature` | `"sequential"` | `"sequential"`: one processor for each flow, and packets stay in order. `"concurrent"`: all processors share all packets, which can overtake each other. |
 
-## Runtime-populated dataplane state
-
-The node rejects the following fields in its configuration file. It also rejects `flow`. Configure flows on the [controller](/docs/reference/controller#flow-configuration).
-
-| Field | Runtime source |
-|-------|----------------|
-| `local_address` | Computed from node identity and controller-provided base network settings. |
-| `virtual_base_addr` | Received from controller startup configuration (`base_addr`). |
-| `user_space_base_addr` | Received from controller startup configuration. |
-| `user_space_address` | Computed from node identity and user-space base network. |
-| `operating_mode` | Updated from controller node specifications. |
-| `protocol`, `wireguard_encryption`, `scheduler_type` | Received from the [controller configuration](/docs/reference/controller#protocol-settings). |
-| `quic` | Holds the node's QUIC key and the certificates signed by the controller. |
-| `split_tcp` | Set per node in the [controller configuration](/docs/reference/controller#node-specifications). The node rejects `proxy` unless the links use QUIC or WireGuard. |
-| `max_server_port` | The controller sends `0` to disable the listeners. With [split TCP](/docs/extend/node#split-tcp) enabled, every node accepts QUIC flow streams on this UDP port. Nodes set to `proxy` also accept SOCKS5 on loopback over TCP. |
-| `transfer_port` | Received from the [controller configuration](/docs/reference/controller#server-settings). With WireGuard links, the node accepts lossless transfers on this UDP port. `0` turns them off. |
+[Many flows](/docs/performance/many-flows) compares the two.
 
 ## TCP reordering configuration
 
-| Field | Type | Default | CLI Flag | Description |
-|-------|------|---------|----------|-------------|
-| `enforce_tcp_order` | `bool` | `true` | `--enforce-tcp-order false` | Reorder TCP packets by sequence number before delivery. |
-| `delay_tolerance` | `u64` | `500` | `--delay-tolerance` | Max microseconds to hold a flow waiting for missing TCP segment. |
-| `backlog_tolerance` | `u64` | `0` | `--backlog-tolerance` | Max queued TCP packets before forcing delivery (0 = disabled). |
+The last node can put the TCP packets of a flow back in order before the program gets them.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enforce_tcp_order` | `true` | `false` delivers them as they come |
+| `delay_tolerance` | `500` | Longest wait for a missing packet, in microseconds |
+| `backlog_tolerance` | `0` (off) | Number of waiting packets after which it stops waiting |
 
 ## User-space ports
 
-| Field | Type | Default | CLI Flag | Description |
-|-------|------|---------|----------|-------------|
-| `user_space_client_port` | `u16` | `45535` | `--user-space-client-port` | User-space client port. |
-| `user_space_server_port` | `u16` | `8888` | `--user-space-server-port` | User-space server port. |
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `user_space_client_port` | `45535` | First port on the sending side of the controller's flows, and the usual source port in Python |
+| `user_space_server_port` | `8888` | Port on the receiving side |
 
 ## Metrics
 
-| Field | Type | Default | CLI Flag | Description |
-|-------|------|---------|----------|-------------|
-| `metrics_collection_interval` | `u64` | `5` | `--metrics-collection-interval` | Metrics collection interval in seconds. |
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `metrics_collection_interval` | `5` | Seconds between two reports, at least 1, into the table [`metrics`](/docs/reference/database#metrics) |
+
+[Read the results](/docs/run/results#what-did-each-link-carry) uses them.
 
 ## Namespace mode configuration
 
-With `n_nodes` above 1, the node file describes many nodes on one Linux machine. [Namespace mode](/docs/reference/namespace#settings) lists the settings for its bridge, addresses, start-up delays, forwarding and NAT.
+[Settings of namespace mode](/docs/reference/namespace#settings) has a page of its own: the bridge, its addresses, the waiting times, forwarding and NAT.
 
 ## Lossless session configuration
 
-A partial `[lossless_runtime_config]` table inherits defaults for omitted fields, including `default_block_size = 8500`. For controller-managed lossless flows and all lossless Python or namespace transfers, set `queue_records` from 1 to 256 to bound each outgoing stream's queue. See [Lossless session configuration](/docs/reference/lossless) for the settings that apply to each transport.
+The section `[lossless_runtime_config]` also has [its own page](/docs/reference/lossless). Transfers don't pass through processors and queues, so these settings don't change them: `num_packet_processors`, `feature`, `channel_backpressure`, `fanout_pending_capacity`, `queue_capacity` and `scheduler_drop_strategy`. Link rates do apply.
 
-Transfer streams bypass packet processors and the scheduler. Changing `num_packet_processors`, `feature`, `channel_backpressure`, `fanout_pending_capacity`, packet queue sizes or drop policy does not change how these streams forward records. [Link rates](/docs/reference/controller#link-rate-configuration) still apply to their payload bytes.
+## What the node gets from the controller [#runtime-populated-dataplane-state]
+
+These names are in the code and in the log, but the node refuses them in its file.
+
+| Name | Comes from |
+| --- | --- |
+| `protocol`, `wireguard_encryption`, `scheduler_type` | [Protocol settings](/docs/reference/controller#protocol-settings) |
+| `max_server_port`, `transfer_port` | [Server settings](/docs/reference/controller#server-settings). `0` means that nobody listens. |
+| `operating_mode`, `split_tcp` | [Node specifications](/docs/reference/controller#node-specifications) |
+| `entry`, `entry_port` | [Tailscale clients](/docs/reference/controller#tailscale-clients) |
+| `virtual_base_addr`, `user_space_base_addr` | [Network addresses](/docs/reference/controller#network-address-configuration) |
+| `local_address`, `user_space_address` | The number of the node and these base addresses |
+| `quic` | The key of the node and the certificates that the controller signed |
+| `flow` | An older name. [Flows](/docs/reference/controller#flow-configuration) belong to the controller. |

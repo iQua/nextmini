@@ -1,86 +1,46 @@
 ---
-title: "Config enums"
-description: "Reference for all enum values used in Nextmini controller and dataplane configuration."
+title: "Allowed values"
+description: "The words that a setting accepts, how they are written, and what each one means."
 ---
 
-## Protocol
+Write these values exactly as they stand here, also their capital letters. In the file, they are in quotes.
 
-Transport protocol for inter-node communication.
+## For the controller
 
-| Value | Description |
-|-------|-------------|
-| `tcp` | TCP transport (default). |
-| `wireguard` | [WireGuard](/docs/reference/transport#wireguard-links) transport, encrypted unless `wireguard_encryption = false`. |
-| `quic` | QUIC transport with configurable congestion control. |
+| Setting | Value | Meaning |
+| --- | --- | --- |
+| [`protocol`](/docs/reference/controller#protocol-settings) | `tcp` (default) | One [TCP](/docs/links/tcp) connection for each link |
+| | `quic` | One [QUIC](/docs/links/quic) connection, encrypted from node to node |
+| | `wireguard` | [WireGuard](/docs/links/wireguard), encrypted from end to end |
+| [`flow_transport`](/docs/reference/controller#flow-configuration) | `tcp` (default) | The controller's flows are TCP inside the nodes |
+| | `lossless_unicast` | They are [lossless transfers](/docs/traffic/lossless-transfers) |
+| [`scheduler_type`](/docs/reference/controller#protocol-settings) | `fifo` (default) | First in, first out |
+| | `wrr` | [A turn for each flow](/docs/network/queues#a-queue-for-each-flow), by weight |
+| [`operating_mode`](/docs/reference/controller#node-specifications) | `normal` (default) | All flows share the links |
+| | `max` | [A connection for each flow](/docs/links/max-mode), with TCP links |
+| [`split_tcp`](/docs/reference/controller#node-specifications) | `off` (default) | No proxy. The node still passes on the flows of others. |
+| | `proxy` | A [SOCKS5 proxy](/docs/links/split-tcp) for the programs on this node, with QUIC or WireGuard links |
+| `type` in [`[topology]`](/docs/reference/controller#topology-configuration) | `full_mesh`, `ring`, `fat_tree`, `torus` | A [ready-made shape](/docs/network/topologies#four-ready-made-shapes) |
+| `protocol` in [`[routing]`](/docs/reference/controller#routing-configuration) | `shortest_path` | A shortest path for each pair of nodes |
+| `login` in [`[tailnet]`](/docs/reference/controller#tailscale-clients) | `off` (default) | Tailscale machines join only with a key |
+| | `operator` | They can also ask with a link |
 
-## FlowTransport
+## For a node
 
-Transport for controller-managed flows.
+| Setting | Value | Meaning |
+| --- | --- | --- |
+| [`scheduler_drop_strategy`](/docs/reference/node#transport-and-scheduling) | `TailDrop` (default) | A full queue [drops the new packet](/docs/network/queues#fill-a-queue) |
+| | `Red` | It [begins earlier](/docs/network/queues#drop-earlier), before it is full |
+| [`feature`](/docs/reference/node#processing-mode) | `sequential` (default) | One processor for each flow. Packets stay in order. |
+| | `concurrent` | All processors for all packets. They can overtake each other. |
+| [`quic_congestion_control`](/docs/reference/node#transport-and-scheduling) | `cubic` (default) | CUBIC |
+| | `bbr` | [BBR](/docs/links/quic#congestion-control), for connections that others open to this node |
+| [`session_mode`](/docs/reference/lossless#fields) | `plain` (default) | Blocks on one tree |
+| | `fec` | Coded symbols on several trees |
+| | `cloudcast` | A share of the blocks on each tree |
 
-| Value | Description |
-|-------|-------------|
-| `tcp` | TCP-based flow transport (default). |
-| `lossless_unicast` | Controller-managed transfer on a dedicated TCP or QUIC stream at each hop. |
+As options, two words of the drop strategy are written differently: `--scheduler-drop-strategy tail-drop` and `red`.
 
-## SchedulingDiscipline
+## Only in messages
 
-Scheduler discipline for packet queues.
-
-| Value | Description |
-|-------|-------------|
-| `fifo` | First-in, first-out (default). |
-| `wrr` | Weighted round-robin. |
-
-## DropStrategy
-
-Use the TOML spelling for `scheduler_drop_strategy` and the CLI spelling for `--scheduler-drop-strategy`.
-
-| TOML | CLI | Description |
-|------|-----|-------------|
-| `TailDrop` | `tail-drop` | Drop the incoming packet when the queue is full (default). With backpressure off, FIFO has [extra places for small flows](/docs/extend/node#packet-runs-and-queue-limits). |
-| `Red` | `red` | [Random Early Detection](/docs/extend/node#packet-runs-and-queue-limits) drops packets before a lasting queue fills. |
-
-## Feature
-
-Packet processing mode.
-
-| Value | Description |
-|-------|-------------|
-| `sequential` | Single processor per flow, guarantees packet order (default). |
-| `concurrent` | Multiple processors, higher throughput but may reorder packets. |
-
-## OperatingMode
-
-Node operating mode.
-
-| Value | Description |
-|-------|-------------|
-| `normal` | Standard operation (default). |
-| `max` | One connection per flow. Requires TCP links. |
-
-## SplitTcp
-
-Set `split_tcp` in the controller's [node specifications](/docs/reference/controller#node-specifications).
-
-| Value | Description |
-|-------|-------------|
-| `off` | No local split TCP proxy (default). The node can still relay or receive flows from other nodes. |
-| `proxy` | Serve SOCKS5 on loopback for applications that choose [split TCP](/docs/extend/node#split-tcp). Requires QUIC or WireGuard links. |
-
-## CongestionControl
-
-Congestion control on the accepting side of a QUIC link. The dialing side always uses CUBIC.
-
-| Value | Description |
-|-------|-------------|
-| `bbr` | BBR congestion control. |
-| `cubic` | CUBIC congestion control (default). |
-
-## RouteForwardingMode
-
-How routes forward traffic. The controller sets this value in its route messages. No configuration file accepts it.
-
-| Value | Description |
-|-------|-------------|
-| `unicast` | Point-to-point forwarding (default). |
-| `multicast` | Fan-out to multiple next hops. |
+`RouteForwardingMode` is `unicast` or `multicast`. The controller sends it with each route: to one next node, or as copies to several. No file accepts it.
