@@ -35,6 +35,7 @@ fn current_time_millis() -> i64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types)]
 static TEST_TIME_MILLIS: AtomicI64 = AtomicI64::new(0);
 
 #[cfg(test)]
@@ -834,6 +835,7 @@ impl FlowStatsReporter {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types)]
 mod tests {
     use std::net::Ipv4Addr;
 

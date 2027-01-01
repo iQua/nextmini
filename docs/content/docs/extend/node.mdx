@@ -42,7 +42,7 @@ What does this mean for your change?
 - **Give each new piece of state one owner.** Ask who changes it most often, and put it there. A counter of dropped packets belongs to the task that drops them.
 - **Others ask by message.** Add a variant to an enum such as `ProcessorMessage` or `SchedulerUpdate`, and a method to the handle that sends it.
 - **Don't wait in a circle.** If task A waits for room in the channel to B, and B for room in the channel to A, both stand still. So the channels for routes, rates and links have no limit, and a busy processor misses no update.
-- **`Arc` only for what never changes**, such as the configuration, a certificate or the TUN device. You will find no `Mutex`, no `RwLock` and no atomic number between the tasks of a node. Keep it so.
+- **`Arc` only for what never changes**, such as the configuration, a certificate or the TUN device. You will find no `Mutex`, no `RwLock` and no atomic number between the tasks of a node, and [Clippy](/docs/extend/build-and-test#run-the-checks) refuses them.
 
 Why so strict, what does it cost, and when is a new task not worth it? [Every piece of state has one owner](/docs/performance/one-owner) answers this with measurements, and with three places where our own code once broke the rule.
 

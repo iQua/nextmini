@@ -181,6 +181,7 @@ mod tests {
     }
 
     #[sqlx::test]
+    #[allow(clippy::disallowed_types)]
     async fn warns_once_when_a_kept_experiment_skips_configured_seeds(
         pool: PgPool,
     ) -> anyhow::Result<()> {

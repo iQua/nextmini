@@ -132,7 +132,7 @@ cargo deny --locked check advisories licenses sources
 | Check | What it asks |
 | --- | --- |
 | `fmt` | Is the code written in the usual form? Without `--check`, it repairs it. |
-| `clippy` | Is there something that often goes wrong? A warning counts as a mistake. |
+| `clippy` | Is there something that often goes wrong? A warning counts as a mistake. It also refuses [locks and atomic numbers](/docs/extend/node#one-task-owns-it), which `clippy.toml` lists. |
 | `nextest` | Do all unit tests pass? |
 | `deny` | Does a library have a known hole, a license that doesn't fit, or a strange source? |
 
