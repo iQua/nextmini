@@ -24,6 +24,7 @@ use crate::node::controller::interface::ControllerInterfaceHandle;
 use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::header::MAX_HOPS;
 use crate::node::home::Home;
+use crate::node::links::Rule;
 use crate::node::packet::Packet;
 use crate::node::processor::{ProcessorHandle, ProcessorMessage};
 use crate::node::scheduler::sched::SchedulerHandle;
@@ -617,7 +618,16 @@ type ServerTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 impl Node {
     // Peers can dial the node at once, but it accepts them only when the task runs.
     async fn bind(node_id: usize, protocol: Protocol) -> (Self, ServerTask) {
+        Self::bind_with(node_id, protocol, false).await
+    }
+
+    async fn bind_with(
+        node_id: usize,
+        protocol: Protocol,
+        channel_backpressure: bool,
+    ) -> (Self, ServerTask) {
         let config = LocalConfig {
+            channel_backpressure,
             node_id,
             protocol: protocol.clone(),
             transfer_port: 8082,
@@ -672,7 +682,8 @@ impl Node {
         .await
         .unwrap();
         let scheduler = SchedulerHandle::new(self.config.clone(), interface);
-        self.processors.add_node(peer_id, scheduler).unwrap();
+        let added = self.processors.add_link(peer_id, scheduler, Rule::Replace);
+        assert!(added.await.unwrap());
     }
 
     // An unread message holds a scheduler, which would keep a replaced link alive.
@@ -810,7 +821,7 @@ async fn a_link_that_ends_is_dialed_again_and_keeps_its_rate() {
     node.processors.limit_rate(2, limit).await;
     drop(first);
     let mut second = accept_link(&peer).await;
-    while node.processors.link(2).await.unwrap().unwrap().is_closed() {}
+    while node.processors.link(2).await.unwrap().is_none() {}
     let to = (node.address().to_bits() + 1).into();
     let packet = Packet::build_ipv4_tcp_packet(node.address(), 1, to, 2, &[0; 960]);
     let start = std::time::Instant::now();
@@ -863,9 +874,14 @@ async fn of_two_crossed_links_the_node_with_the_higher_number_keeps_its_own() {
 
 #[tokio::test]
 async fn both_nodes_of_a_pair_settle_on_one_link_after_dialing_at_the_same_time() {
-    for protocol in [Protocol::Tcp, Protocol::Quic] {
-        let (mut a, a_server) = Node::bind(1, protocol.clone()).await;
-        let (mut b, b_server) = Node::bind(2, protocol).await;
+    for (protocol, backpressure) in [
+        (Protocol::Tcp, false),
+        (Protocol::Tcp, true),
+        (Protocol::Quic, false),
+        (Protocol::Quic, true),
+    ] {
+        let (mut a, a_server) = Node::bind_with(1, protocol.clone(), backpressure).await;
+        let (mut b, b_server) = Node::bind_with(2, protocol, backpressure).await;
         let keep = |node: &Node, peer: &Node| {
             let mut config = node.config.clone();
             let signer = peer.signer.as_ref();
@@ -887,18 +903,10 @@ async fn both_nodes_of_a_pair_settle_on_one_link_after_dialing_at_the_same_time(
             let mut messages = std::mem::replace(&mut node.messages, mpsc::unbounded_channel().1);
             async move {
                 let quiet = Duration::from_secs(4);
-                while let Ok(Some(message)) = timeout(quiet, async {
-                    loop {
-                        let message = messages.recv().await;
-                        if !matches!(message, Some(ProcessorMessage::Link(..))) {
-                            return message;
-                        }
-                    }
-                })
-                .await
-                {
-                    drop(message);
-                }
+                while timeout(quiet, messages.recv())
+                    .await
+                    .is_ok_and(|m| m.is_some())
+                {}
             }
         };
         let (a_settles, b_settles) = (settle(&mut a), settle(&mut b));

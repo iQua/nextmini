@@ -45,6 +45,38 @@ def test_a_reset_tcp_link_comes_back():
         until(ping, "ping after the reset", timeout=8)
 
 
+def old_port(net, i):
+    text = (net.lab.path / f"node{i + 1}.toml").read_text()
+    return re.search(r'public_network_port = "(\d+)"', text)[1]
+
+
+def sockets(net):
+    """Each QUIC link has one UDP socket of its own, at the node that dialed it."""
+    option = "-Htn" if net.protocol == "tcp" else "-Huan"
+    rows = [host.run("ss", option).splitlines() for host in net.hosts]
+    return [len([row for row in rows if "192.0.2.254" not in row]) for rows in rows]
+
+
+@pytest.mark.parametrize("backpressure", [False, True], ids=["drop", "backpressure"])
+@pytest.mark.parametrize("protocol", ["tcp", "quic"])
+def test_a_pair_keeps_one_link_when_a_node_restarts_while_the_other_redials(protocol, backpressure):
+    config = f"channel_backpressure = {str(backpressure).lower()}\n"
+    with Nextmini(protocol, extra_node_config=config) as net:
+        def works():
+            return all(net.hosts[i].ping(net.address(1 - i)) for i in (0, 1))
+
+        assert works()
+        count = sum(sockets(net))
+        for i in (0, 1, 0, 1, 0, 1):
+            # The same port, so the other node can reach the new process with its own dial.
+            net.restart_node(i, port=old_port(net, i))
+            until(works, f"both directions after a restart of node {i + 1}")
+        until(lambda: sum(sockets(net)) == count, "one link")
+        time.sleep(4)  # A second dial would have replaced the link by now.
+        assert sum(sockets(net)) == count, sockets(net)
+        assert works()
+
+
 def test_every_pair_has_one_link_after_restarts():
     with Nextmini("tcp", 3, mesh=True) as net:
         def links():
@@ -55,8 +87,7 @@ def test_every_pair_has_one_link_after_restarts():
 
         # Every node dials or accepts at the same address as before, as with a fixed port.
         for i in (0, 1, 2):
-            text = (net.lab.path / f"node{i + 1}.toml").read_text()
-            net.restart_node(i, port=re.search(r'public_network_port = "(\d+)"', text)[1])
+            net.restart_node(i, port=old_port(net, i))
             until(links, f"one link per pair after a restart of node {i + 1}")
         time.sleep(4)  # A second dial would have replaced a link by now.
         before = links()

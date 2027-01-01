@@ -24,6 +24,7 @@ use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::UserSpaceSender;
 use crate::node::header::{Header, IPV4};
 use crate::node::home::{self, Changes, Homes};
+use crate::node::links::Links;
 use crate::node::local::interface::LocalInterfaceHandle;
 use crate::node::network::framing::Drops;
 use crate::node::network::tcp_max::TcpMaxClient;
@@ -32,7 +33,7 @@ use crate::node::packet::{Envelope, Packet};
 use crate::node::python::interface::{self, PythonDelivery};
 use crate::node::route::{HopBuffer, RoutingTable};
 use crate::node::run::Run;
-use crate::node::scheduler::sched::{LinkSender, SchedulerHandle};
+use crate::node::scheduler::sched::SchedulerHandle;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 // Message types for the processor actor.
@@ -84,8 +85,6 @@ pub enum ProcessorMessage {
     ConnectPythonReceiver(FlowId, mpsc::Sender<PythonDelivery>),
     /// Every worker confirms on the channel of the caller that it has handled what came before.
     Sync(mpsc::UnboundedSender<()>),
-    /// Every worker answers with the link that it sends on to this neighbor.
-    Link(NodeId, mpsc::UnboundedSender<Option<LinkSender>>),
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +119,7 @@ impl ProcessorHandle {
             homes: None,
             config,
             workers: Vec::new(),
+            links: Links::start(),
             packet_senders: vec![packet_sender],
             drops: Drops::default(),
             connector_packet_sender,
@@ -183,6 +183,14 @@ impl ProcessorHandle {
         }
     }
 
+    pub(super) fn links(&self) -> &Links {
+        match self {
+            Self::Sequential(handle) => &handle.links,
+            Self::Concurrent(handle) => &handle.links,
+        }
+    }
+
+    /// Only one task may call this. TCP and QUIC links go through `add_link`.
     pub fn add_node(&self, node_id: NodeId, scheduler: SchedulerHandle) -> io::Result<()> {
         let config = self.config();
         let dispatcher = config.channel_backpressure.then(|| {
@@ -199,14 +207,6 @@ impl ProcessorHandle {
         reached
             .then_some(())
             .ok_or(io::ErrorKind::BrokenPipe.into())
-    }
-
-    /// The newest link to a neighbor, dead or alive. Fails once the workers have ended.
-    pub(crate) async fn link(&self, node_id: NodeId) -> io::Result<Option<LinkSender>> {
-        let (answer, mut answers) = mpsc::unbounded_channel();
-        self.tell_workers(ProcessorMessage::Link(node_id, answer));
-        let first = answers.recv().await;
-        first.ok_or(io::ErrorKind::BrokenPipe.into())
     }
 
     pub fn send_link_probe_packets(&self, node_id: NodeId, packets: Vec<Packet>) {
@@ -492,6 +492,7 @@ pub struct SequentialProcHandle {
     homes: Option<Homes>,
     config: LocalConfig,
     workers: Vec<mpsc::UnboundedSender<ProcessorMessage>>,
+    links: Links,
     packet_senders: Vec<mpsc::Sender<ProcessorPacket>>,
     connector_packet_sender: mpsc::Sender<ProcessorPacket>,
     connector_message_sender: mpsc::Sender<ConnectorMessage>,
@@ -543,6 +544,7 @@ impl SequentialProcHandle {
             drops: Drops::default(),
             config,
             workers,
+            links: Links::start(),
             packet_senders,
             connector_packet_sender,
             connector_message_sender,
@@ -644,6 +646,7 @@ pub struct ConcurrentProcHandle {
     homes: Option<Homes>,
     config: LocalConfig,
     workers: Vec<mpsc::UnboundedSender<ProcessorMessage>>,
+    links: Links,
     packet_sender: flume::Sender<ProcessorPacket>,
     connector_packet_sender: mpsc::Sender<ProcessorPacket>,
     connector_message_sender: mpsc::Sender<ConnectorMessage>,
@@ -687,6 +690,7 @@ impl ConcurrentProcHandle {
             homes,
             config,
             workers,
+            links: Links::start(),
             packet_sender,
             connector_packet_sender,
             connector_message_sender,
@@ -1043,9 +1047,6 @@ impl Processor {
             ProcessorMessage::ConnectPythonReceiver(flow_id, sender) => {
                 self.python_receivers.insert(flow_id, sender);
             }
-            ProcessorMessage::Link(node_id, answer) => {
-                let _ = answer.send(self.schedulers.get(&node_id).map(SchedulerHandle::sender));
-            }
             ProcessorMessage::Sync(done) => {
                 let _ = done.send(());
             }
@@ -1308,6 +1309,7 @@ mod tests {
             drops: Drops::default(),
             config,
             workers: Vec::new(),
+            links: Links::unused(),
             packet_senders,
             connector_packet_sender,
             connector_message_sender,
@@ -1986,6 +1988,7 @@ mod tests {
             homes: None,
             config,
             workers: Vec::new(),
+            links: Links::unused(),
             packet_sender,
             connector_packet_sender,
             connector_message_sender,

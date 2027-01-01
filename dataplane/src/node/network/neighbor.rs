@@ -10,6 +10,7 @@ use tracing::{info, warn};
 use crate::node::NodeId;
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
+use crate::node::links::Rule;
 use crate::node::network::interface::NetworkInterfaceHandle;
 use crate::node::processor::ProcessorHandle;
 use crate::node::scheduler::sched::LinkSender;
@@ -40,14 +41,8 @@ impl Neighbor {
         (AbortOnDropHandle::new(task), connected)
     }
 
-    /// The link that the processors send on, whichever side dialed it.
-    async fn link(&self) -> io::Result<Option<LinkSender>> {
-        let link = self.processors.link(self.id).await?;
-        Ok(link.filter(|link| !link.is_closed()))
-    }
-
     async fn dial(&self) -> io::Result<(LinkSender, AbortHandle)> {
-        let before = self.link().await?;
+        let known = self.processors.link(self.id).await?;
         let (scheduler, task) = NetworkInterfaceHandle::connect(
             self.config.clone(),
             self.id,
@@ -57,15 +52,14 @@ impl Neighbor {
         )
         .await?;
         let link = scheduler.sender();
-        let arrived = self.link().await?.is_some_and(|link| {
-            before
-                .as_ref()
-                .is_none_or(|before| !before.same_channel(&link))
-        });
-        if arrived && self.config.node_id < self.id {
-            task.abort();
+        // The peer may have dialed meanwhile. The node with the lower number gives way.
+        let rule = if self.config.node_id < self.id {
+            Rule::UnlessNewerThan(known)
         } else {
-            self.processors.add_node(self.id, scheduler)?;
+            Rule::Replace
+        };
+        if !self.processors.add_link(self.id, scheduler, rule).await? {
+            task.abort();
         }
         Ok((link, task))
     }
@@ -77,7 +71,7 @@ impl Neighbor {
         let (mut ended, mut pause) = (false, RETRY);
         let mut logged: Option<Instant> = None;
         loop {
-            let link = self.link().await?;
+            let link = self.processors.link(peer).await?;
             // The peer's link has replaced ours, and ours still works. If the peer dialed at the
             // same time, it can have replaced its own link by ours. Then each node sends on
             // another link, and if both gave way, nobody would dial again. So the node with the
