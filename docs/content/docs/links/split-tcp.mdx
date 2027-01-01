@@ -138,7 +138,7 @@ bash compare.sh small
 10485760 bytes in 0.785017 s  --socks5 127.0.0.1:8081
 ```
 
-The ordinary connection takes each loss as a sign to slow down. With one packet in a hundred, it never gets fast, and needed 23 to 34 seconds. The split one needed 0.8. Node 2 loses just as many packets, but it sends them again itself, and doesn't slow down for each of them.
+The ordinary connection takes each loss as a sign to slow down. With one packet in a hundred, it never gets fast, and needed 23 to 34 seconds. The split one needed 0.8, and 0.8 to 1.1 when we lost packets right from the start of the nodes. Node 2 loses just as many packets, but it sends them again itself, and doesn't slow down for each of them.
 
 ## Who repairs, and how fast?
 
