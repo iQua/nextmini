@@ -16,7 +16,7 @@
 <text x="108.00" y="205.60" font-size="16.00" fill="#7b5cc4" text-anchor="middle" dominant-baseline="alphabetic">Queue</text>
 <path d="M 215.00 235.00 L 283.00 235.00" fill="none" stroke="#1e1e1e" stroke-width="2.00"/><path d="M 291.00 235.00 L 277.00 239.80 L 277.00 230.20 Z" fill="#1e1e1e" stroke="none"/>
 <rect x="296.00" y="216.00" width="80.00" height="38.00" rx="9.50" fill="#fffffe" stroke="#4b9a5a" stroke-width="2.00"/>
-<text x="336.00" y="240.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Writer</text>
+<text x="336.00" y="240.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">Link task</text>
 <path d="M 380.00 235.00 L 548.00 235.00" fill="none" stroke="#3b6fb6" stroke-width="4.00"/><path d="M 556.00 235.00 L 537.00 242.60 L 537.00 227.40 Z" fill="#3b6fb6" stroke="none"/>
 <text x="468.00" y="221.60" font-size="16.00" fill="#1e1e1e" text-anchor="middle" dominant-baseline="alphabetic">link to node 2</text>
 <ellipse cx="592.00" cy="235.00" rx="30.00" ry="30.00" fill="#e7f5e9" stroke="#4b9a5a" stroke-width="2.00"/>

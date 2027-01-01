@@ -180,7 +180,7 @@ In the other direction, `recvmmsg` fetches up to eight messages with many packet
 
 **The idea.** Go shopping with a basket. The reader fetches as much as is there, up to 32 KiB, and then takes length after length and packet after packet out of its own memory. 32 KiB hold 23 packets of 1,400 bytes with their lengths. That is one call instead of 46.
 
-**How it works.** The buffer sits between the socket and the reader, and the rest of the reader didn't change. In the other direction, the task that writes gives all packets of a turn to the system in one call, each with its length in front. This half was not measured on its own.
+**How it works.** The buffer sits between the socket and the reader, and the rest of the reader didn't change. In the other direction, the link task gives all packets of a turn to the system in one call, each with its length in front. This half was not measured on its own.
 
 **What it brought.** On the laptop VM, one flow of 4 GB that starts and ends inside the nodes, without a TUN interface: the reads fell from 8.9 million to 163,000, and the speed rose from 7.03 to 8.86 Gbit/s (seven rounds, an earlier version).
 
