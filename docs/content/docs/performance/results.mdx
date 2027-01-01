@@ -26,7 +26,7 @@ Eight connections send in bursts, and our queue has [1,000 places](/docs/perform
 
 Each program pays for a burst in its own way. Ours drops packets, and the pings beside them stay short. Tailscale loses few, and the pings wait 14 ms. We haven't looked into Tailscale to see where they wait.
 
-What does that mean for you? The speeds above already contain the repeated packets, so a large download doesn't suffer. On a real network with a long way, a repeated packet arrives at least one round trip later, and we haven't measured what that costs. If you would rather wait than lose packets, make [`queue_capacity`](/docs/reference/node) larger. The page on queues shows [what this brought on two machines](/docs/performance/queues#why-not-for-quic).
+What does that mean for you? The speeds above already contain the repeated packets, so you don't have to subtract them. On a real network with a long way, a repeated packet arrives at least one round trip later, and we haven't measured what that costs. If you would rather wait than lose packets, make [`queue_capacity`](/docs/reference/node) larger. The page on queues shows [what this brought on two machines](/docs/performance/queues#why-not-for-quic).
 
 ## What the threads bring
 
