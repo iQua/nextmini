@@ -44,3 +44,9 @@ memory-report.txt
 
 # Copies of examples that readers make, some with secret keys
 /examples/my-*/
+
+# What start.sh writes if somebody runs it without a copy
+/examples/private-network/*.crt
+/examples/private-network/*.join
+/examples/private-network/*.key
+/examples/private-network/relays.json
