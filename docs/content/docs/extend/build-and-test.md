@@ -170,10 +170,8 @@ Much of a node exists only on Linux: `splice`, packets in bundles, namespaces. O
 
 ```bash
 utils/linux-dev.sh clippy --locked --workspace --all-targets --all-features -- -D warnings
-utils/linux-dev.sh nextest run --locked --workspace -E 'not test(kernel_wireguard)'
+utils/linux-dev.sh nextest run --locked --workspace
 ```
-
-The test left out needs `ip` and `wg`, which this container doesn't have. It checks our WireGuard against the one in the Linux kernel. The container of the [testbed](/docs/extend/testbed) has both programs.
 
 The first run takes longer, because a volume for this branch has to be filled. The container is privileged, so use it only with code that you trust. `DATABASE_URL` is passed on. For the database above, write `host.docker.internal` in place of `127.0.0.1`.
 

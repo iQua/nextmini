@@ -7,7 +7,7 @@ use tokio::io::Result;
 use tokio::io::{BufReader, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::node::config::LocalConfig;
 use crate::node::controller::reporter::ControllerReporterHandle;
@@ -47,63 +47,24 @@ impl TcpServer {
     }
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
 pub struct TcpClient {
     pub config: LocalConfig,
 }
 
 impl TcpClient {
-    pub async fn connect(&self, remote_node_id: usize, remote_addr: &str) -> TcpStream {
-        let mut retry_count = 0;
-        const MAX_RETRY: usize = 10;
-        let mut delay = Duration::from_secs(1);
-        let connect_timeout = Duration::from_secs(1);
-
-        loop {
-            match timeout(connect_timeout, TcpStream::connect(remote_addr)).await {
-                Ok(Ok(mut stream)) => {
-                    // disables Nagle's algorithm to reduce extra latency in the outer TCP
-                    if let Err(e) = stream.set_nodelay(true) {
-                        warn!("Failed to set TCP_NODELAY on client stream: {}", e);
-                    }
-
-                    stream
-                        .write_all(&hello::encode(self.config.node_id))
-                        .await
-                        .expect("Failed to send the link hello to the node.");
-
-                    info!("Connected to node {} with TCP.", remote_node_id);
-                    return stream;
-                }
-                Ok(Err(e)) => {
-                    warn!(
-                        "Failed to connect to node address {} with error: {}, retrying in {} seconds.",
-                        remote_addr,
-                        e,
-                        delay.as_secs()
-                    );
-                }
-                Err(_) => {
-                    warn!(
-                        "Timed out connecting to node address {} after {:?}; retrying in {} seconds.",
-                        remote_addr,
-                        connect_timeout,
-                        delay.as_secs()
-                    );
-                }
-            }
-
-            tokio::time::sleep(delay).await;
-            retry_count += 1;
-
-            if retry_count >= MAX_RETRY {
-                error!(
-                    "Maximum retry reached for establishing a TCP connection to {}.",
-                    remote_addr
-                );
-            }
-
-            delay = delay.mul_f32(1.5); // Exponential backoff
+    pub async fn connect(&self, remote_node_id: usize, remote_addr: &str) -> Result<TcpStream> {
+        let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(remote_addr)).await??;
+        // disables Nagle's algorithm to reduce extra latency in the outer TCP
+        if let Err(e) = stream.set_nodelay(true) {
+            warn!("Failed to set TCP_NODELAY on client stream: {}", e);
         }
+        stream
+            .write_all(&hello::encode(self.config.node_id))
+            .await?;
+        info!("Connected to node {} with TCP.", remote_node_id);
+        Ok(stream)
     }
 }
 

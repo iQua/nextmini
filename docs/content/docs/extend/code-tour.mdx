@@ -128,6 +128,7 @@ If you add a setting of the controller, these are the places to touch. The compi
 | start and end of a node | `Conductor` in `dataplane/src/node/conductor.rs` |
 | the connection to the controller | `connection.rs` and `interface.rs` in `dataplane/src/node/controller/` |
 | the first bytes of a link | `hello.rs` and `listener.rs` in `dataplane/src/node/network/` |
+| a link that breaks and comes back | `neighbor.rs` in `dataplane/src/node/network/`, and `dataplane/src/node/links.rs` |
 | a new kind of link | `dataplane/src/node/network/interface.rs`, where the three kinds meet |
 | max mode, and everything that isn't a packet on a link | `dataplane/src/node/connector.rs` |
 | lossless transfers | `dataplane/src/node/transfer/`, explained in [Inside a lossless transfer](/docs/extend/transfers) |

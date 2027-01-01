@@ -6,11 +6,10 @@
 //! on loopback. The dialer opens one bidirectional stream per flow and the last
 //! node returns the result of its TCP connect before the proxy replies.
 //!
-//! For ordinary links, TCP retries the initial dial indefinitely and QUIC tries ten
-//! times. Closing an established link stops its
-//! scheduler without redialing. A link that a newer one replaces stops sending
-//! but receives until the peer closes it. Max mode requires TCP. Each of its flows
-//! has a connection of its own, which closes with the flow.
+//! The node that dialed a link dials again when it ends, see `neighbor`. A link that a
+//! newer one replaces stops sending but receives until the node that dialed it closes
+//! it. Max mode requires TCP. Each of its flows has a connection of its own, which
+//! closes with the flow.
 use std::{io, net::UdpSocket};
 
 use tracing::warn;
@@ -20,6 +19,7 @@ pub(crate) mod framing;
 pub mod hello;
 pub mod interface;
 mod listener;
+pub(crate) mod neighbor;
 #[cfg(target_os = "linux")]
 mod own_io;
 pub mod quic;

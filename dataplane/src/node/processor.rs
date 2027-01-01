@@ -24,6 +24,7 @@ use crate::node::controller::reporter::ControllerReporterHandle;
 use crate::node::flow::UserSpaceSender;
 use crate::node::header::{Header, IPV4};
 use crate::node::home::{self, Changes, Homes};
+use crate::node::links::Links;
 use crate::node::local::interface::LocalInterfaceHandle;
 use crate::node::network::framing::Drops;
 use crate::node::network::tcp_max::TcpMaxClient;
@@ -118,6 +119,7 @@ impl ProcessorHandle {
             homes: None,
             config,
             workers: Vec::new(),
+            links: Links::start(),
             packet_senders: vec![packet_sender],
             drops: Drops::default(),
             connector_packet_sender,
@@ -181,6 +183,14 @@ impl ProcessorHandle {
         }
     }
 
+    pub(super) fn links(&self) -> &Links {
+        match self {
+            Self::Sequential(handle) => &handle.links,
+            Self::Concurrent(handle) => &handle.links,
+        }
+    }
+
+    /// Only one task may call this. TCP and QUIC links go through `add_link`.
     pub fn add_node(&self, node_id: NodeId, scheduler: SchedulerHandle) -> io::Result<()> {
         let config = self.config();
         let dispatcher = config.channel_backpressure.then(|| {
@@ -482,6 +492,7 @@ pub struct SequentialProcHandle {
     homes: Option<Homes>,
     config: LocalConfig,
     workers: Vec<mpsc::UnboundedSender<ProcessorMessage>>,
+    links: Links,
     packet_senders: Vec<mpsc::Sender<ProcessorPacket>>,
     connector_packet_sender: mpsc::Sender<ProcessorPacket>,
     connector_message_sender: mpsc::Sender<ConnectorMessage>,
@@ -533,6 +544,7 @@ impl SequentialProcHandle {
             drops: Drops::default(),
             config,
             workers,
+            links: Links::start(),
             packet_senders,
             connector_packet_sender,
             connector_message_sender,
@@ -634,6 +646,7 @@ pub struct ConcurrentProcHandle {
     homes: Option<Homes>,
     config: LocalConfig,
     workers: Vec<mpsc::UnboundedSender<ProcessorMessage>>,
+    links: Links,
     packet_sender: flume::Sender<ProcessorPacket>,
     connector_packet_sender: mpsc::Sender<ProcessorPacket>,
     connector_message_sender: mpsc::Sender<ConnectorMessage>,
@@ -677,6 +690,7 @@ impl ConcurrentProcHandle {
             homes,
             config,
             workers,
+            links: Links::start(),
             packet_sender,
             connector_packet_sender,
             connector_message_sender,
@@ -1295,6 +1309,7 @@ mod tests {
             drops: Drops::default(),
             config,
             workers: Vec::new(),
+            links: Links::unused(),
             packet_senders,
             connector_packet_sender,
             connector_message_sender,
@@ -1973,6 +1988,7 @@ mod tests {
             homes: None,
             config,
             workers: Vec::new(),
+            links: Links::unused(),
             packet_sender,
             connector_packet_sender,
             connector_message_sender,

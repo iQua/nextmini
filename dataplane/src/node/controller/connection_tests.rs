@@ -388,7 +388,7 @@ async fn disconnected_queue_keeps_the_latest_16384_messages() {
 }
 
 #[tokio::test]
-async fn a_peer_known_when_topology_was_ready_is_not_dialed_after_reconnecting() {
+async fn a_known_peer_without_a_link_is_dialed_after_reconnecting() {
     let (listener, mut socket, _node) = start().await;
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = peer.local_addr().unwrap().to_string();
@@ -415,11 +415,9 @@ async fn a_peer_known_when_topology_was_ready_is_not_dialed_after_reconnecting()
     )
     .await;
     install(&mut next).await;
-    assert!(
-        timeout(Duration::from_millis(50), peer.accept())
-            .await
-            .is_err()
-    );
+    let dial = timeout(Duration::from_secs(2), peer.accept()).await;
+    dial.expect("the peer may have restarted meanwhile")
+        .unwrap();
 }
 
 #[tokio::test]
