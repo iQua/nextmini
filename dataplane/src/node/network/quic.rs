@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use tokio::io::Result;
 
-use nextmini_messages::Protocol;
+use nextmini_messages::{Protocol, SplitTcp};
 use s2n_quic::provider::event::{ConnectionInfo, ConnectionMeta, Subscriber, events};
 use s2n_quic::provider::{congestion_controller, io, limits::Limits, tls::default as tls};
 use s2n_quic::stream::BidirectionalStream;
@@ -51,19 +51,28 @@ fn socket_io(addr: SocketAddr, home: Option<Home>) -> Result<impl io::Provider> 
 }
 
 /// Names a port that is taken before the node reports that it is ready. The listeners start later.
-/// Call this while the sockets of the links are open, because their ports count as well.
+/// Call this while the sockets of WireGuard links are open, because their ports count as well.
 pub(crate) fn check_side_ports(config: &LocalConfig) -> std::result::Result<(), String> {
+    let taken = |kind, port, name, e| {
+        format!(
+            "cannot open {kind} port {port}, the controller's {name}: {e}. The ports of this node's links must differ from it"
+        )
+    };
+    let max = ("max_server_port", config.max_server_port);
+    let quic = [("transfer_port", config.transfer_port), max];
     let mut open = Vec::new();
-    for (name, port) in [
-        ("transfer_port", config.transfer_port),
-        ("max_server_port", config.max_server_port),
-    ] {
-        if port != 0 {
-            let socket = std::net::UdpSocket::bind(("0.0.0.0", port)).map_err(|e| {
-                format!("cannot open UDP port {port}, the controller's {name}: {e}. The ports of this node's links must differ from it")
-            })?;
-            open.push(socket);
+    if config.protocol != Protocol::Tcp {
+        for (name, port) in quic.into_iter().filter(|(_, port)| *port != 0) {
+            let socket = std::net::UdpSocket::bind(("0.0.0.0", port));
+            open.push(socket.map_err(|e| taken("UDP", port, name, e))?);
         }
+    }
+    // The SOCKS5 proxy, or max mode, which has it on the same port.
+    let (name, port) = max;
+    let tcp = config.protocol == Protocol::Tcp;
+    if port != 0 && (tcp || config.split_tcp == SplitTcp::Proxy) {
+        let address = if tcp { "0.0.0.0" } else { "127.0.0.1" };
+        std::net::TcpListener::bind((address, port)).map_err(|e| taken("TCP", port, name, e))?;
     }
     Ok(())
 }

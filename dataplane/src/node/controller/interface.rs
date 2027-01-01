@@ -75,12 +75,10 @@ impl ControllerInterfaceHandle {
             config.metrics_collection_interval,
         );
 
-        let links = match secret {
-            Some(secret) => {
-                let sockets = owner::bind(&config)?;
-                if config.protocol == Protocol::WireGuard {
-                    quic::check_side_ports(&config)?;
-                }
+        let sockets = secret.as_ref().map(|_| owner::bind(&config)).transpose()?;
+        quic::check_side_ports(&config)?;
+        let links = match secret.zip(sockets) {
+            Some((secret, sockets)) => {
                 let (config, processors) = (config.clone(), processors.clone());
                 // macOS carried a quarter more on the node's workers than on one thread.
                 let home = if cfg!(target_os = "linux") {

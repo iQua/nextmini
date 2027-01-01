@@ -125,18 +125,39 @@ async fn an_unparseable_quic_address_leaves_the_controller_connection_alive() {
 }
 
 #[tokio::test]
-async fn a_side_port_that_is_taken_ends_a_wireguard_node_at_its_start() {
+async fn a_side_port_that_is_taken_ends_a_node_at_its_start() {
+    use nextmini_messages::SplitTcp::{Off, Proxy};
+    use {Protocol::Quic, Protocol::Tcp, Protocol::WireGuard};
     let taken = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let taken = taken.local_addr().unwrap().port();
+    // macOS lets one program have the port of 127.0.0.1 and another one that of 0.0.0.0.
+    let programs = ["127.0.0.1:0", "0.0.0.0:0"].map(|address| {
+        loop {
+            let program = std::net::TcpListener::bind(address).unwrap();
+            let port = program.local_addr().unwrap().port();
+            // The node looks at the UDP port first, which can belong to somebody else.
+            if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+                break program;
+            }
+        }
+    });
+    let [program, everywhere] = [0, 1].map(|i| programs[i].local_addr().unwrap().port());
     let free = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let link = free.local_addr().unwrap().port();
     drop(free);
-    for (transfer, max, name) in [
-        (taken, 0, "transfer_port"),
-        (link, 0, "transfer_port"),
-        (0, taken, "max_server_port"),
-        (0, link, "max_server_port"),
-    ] {
+    for (case, (links, transfer, max, split, said)) in [
+        (WireGuard, taken, 0, Off, "UDP port"),
+        (WireGuard, link, 0, Off, "UDP port"),
+        (WireGuard, 0, taken, Proxy, "UDP port"),
+        (WireGuard, 0, link, Proxy, "UDP port"),
+        (WireGuard, 0, program, Proxy, "TCP port"),
+        (Quic, 0, taken, Proxy, "UDP port"),
+        (Quic, 0, program, Proxy, "TCP port"),
+        (Tcp, 0, everywhere, Off, "TCP port"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = config(&listener);
         cfg.private_network_port = link.to_string();
@@ -145,19 +166,27 @@ async fn a_side_port_that_is_taken_ends_a_wireguard_node_at_its_start() {
         let Down::StartUp {
             protocol,
             transfer_port,
+            node_spec,
             ..
         } = &mut reply
         else {
             unreachable!()
         };
-        (*protocol, *transfer_port) = (Protocol::WireGuard, Some(transfer));
+        (*protocol, *transfer_port) = (links, Some(transfer));
+        node_spec.split_tcp = split;
         let (node, _socket) = tokio::join!(ControllerInterfaceHandle::new(cfg), async {
             let mut socket = accept(&listener).await;
             send(&mut socket, reply).await;
             socket
         });
-        let error = node.err().expect("the node started");
-        assert!(error.contains(name), "{error}");
+        let error = node.err();
+        let error = error.unwrap_or_else(|| panic!("the node started in case {case}"));
+        let name = if transfer == 0 {
+            "max_server_port"
+        } else {
+            "transfer_port"
+        };
+        assert!(error.contains(name) && error.contains(said), "{error}");
     }
 }
 
