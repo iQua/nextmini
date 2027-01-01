@@ -390,10 +390,9 @@ impl Owner {
                 return;
             }
             Update::Clients(clients, access) => {
-                let keys = clients.iter().filter_map(|client| {
-                    let key = public_key(client.disco_key.as_deref()?, "discokey:")?;
-                    Some((key, node_key(&client.node_key)?))
-                });
+                let keys = clients
+                    .iter()
+                    .filter_map(|client| public_key(client.disco_key.as_deref()?, "discokey:"));
                 self.disco.set_clients(keys.collect());
                 self.peers.set_clients(clients, access);
                 self.next_tick = Instant::now();
@@ -449,7 +448,7 @@ impl Owner {
         if disco::is_disco(&message) {
             return match self.disco.answer(None, &message)? {
                 Some(Answer::Pong(pong)) => self.relay_disco(key, &pong),
-                Some(Answer::Call(client, addresses)) => self.open_way(client, addresses),
+                Some(Answer::Call(client, addresses)) => self.open_way((client, key), addresses),
                 None => Ok(()),
             };
         }
@@ -466,10 +465,10 @@ impl Owner {
     /// hears of the outer address, and its own pings open the router in front of it.
     fn open_way(
         &mut self,
-        client: [u8; 32],
+        client: stun::Caller,
         addresses: Vec<SocketAddr>,
     ) -> Result<(), &'static str> {
-        let ping = self.disco.ping(&client).unwrap_or_default();
+        let ping = self.disco.ping(&client.0).unwrap_or_default();
         for address in addresses {
             self.send_disco(0, address, &ping);
         }
@@ -482,9 +481,9 @@ impl Owner {
         Ok(())
     }
 
-    fn call(&self, client: [u8; 32], address: SocketAddr) -> Result<(), &'static str> {
+    fn call(&self, (client, key): stun::Caller, address: SocketAddr) -> Result<(), &'static str> {
         match self.disco.call(&client, address) {
-            Some((key, message)) => self.relay_disco(key, &message),
+            Some(message) => self.relay_disco(key, &message),
             None => Ok(()), // It has just lost its access.
         }
     }

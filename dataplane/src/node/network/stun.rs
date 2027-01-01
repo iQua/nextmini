@@ -11,6 +11,10 @@ const XOR_MAPPED_ADDRESS: [u8; 2] = [0, 0x20];
 const FRESH: Duration = Duration::from_secs(25);
 const PAUSE: Duration = Duration::from_secs(1);
 
+/// The disco key of a client, and the key that the relay named as the sender of its call. The
+/// answer goes there, because another client can report the same disco key.
+pub(crate) type Caller = ([u8; 32], [u8; 32]);
+
 /// The second byte of a WireGuard message is 0.
 pub(crate) fn is_answer(message: &[u8]) -> bool {
     message.starts_with(&[1, 1])
@@ -23,7 +27,7 @@ pub(crate) struct Outer {
     /// When the last question went out, and its number until the answer comes.
     asked: Option<(Instant, Option<[u8; 12]>)>,
     address: Option<(SocketAddr, Instant)>,
-    waiting: Vec<[u8; 32]>,
+    waiting: Vec<Caller>,
 }
 
 impl Outer {
@@ -42,7 +46,7 @@ impl Outer {
     }
 
     /// Remembers the client for the answer. Returns the question if it is time for one.
-    pub fn ask(&mut self, client: [u8; 32]) -> Option<(SocketAddr, Vec<u8>)> {
+    pub fn ask(&mut self, client: Caller) -> Option<(SocketAddr, Vec<u8>)> {
         let server = self.server?;
         let recent = self.asked.is_some_and(|(at, _)| at.elapsed() < PAUSE);
         if !recent {
@@ -65,7 +69,7 @@ impl Outer {
         &mut self,
         from: SocketAddr,
         message: &[u8],
-    ) -> Result<(SocketAddr, Vec<[u8; 32]>), &'static str> {
+    ) -> Result<(SocketAddr, Vec<Caller>), &'static str> {
         let asked = self.asked.filter(|_| self.server == Some(from));
         let Some((at, Some(number))) = asked else {
             return Err("unexpected STUN answer");
@@ -164,15 +168,16 @@ mod tests {
     async fn only_the_last_question_counts_and_all_who_wait_hear_the_answer() {
         let server = "192.0.2.9:3478".parse().unwrap();
         let mut outer = Outer::new(Some(server));
+        let caller = |n| ([n; 32], [n + 10; 32]);
         let number = |question: Vec<u8>| question[8..20].try_into().unwrap();
-        let (to, first) = outer.ask([1; 32]).unwrap();
+        let (to, first) = outer.ask(caller(1)).unwrap();
         assert_eq!(to, server);
         // At most one question in a second.
         tokio::time::advance(PAUSE - Duration::from_millis(1)).await;
-        assert!(outer.ask([2; 32]).is_none() && outer.ask([1; 32]).is_none());
+        assert!(outer.ask(caller(2)).is_none() && outer.ask(caller(1)).is_none());
         tokio::time::advance(Duration::from_millis(1)).await;
-        let (_, second) = outer.ask([3; 32]).unwrap();
-        assert!(outer.ask([4; 32]).is_none());
+        let (_, second) = outer.ask(caller(3)).unwrap();
+        assert!(outer.ask(caller(4)).is_none());
 
         let (late, right) = (answer(number(first)), answer(number(second)));
         let other = "192.0.2.8:3478".parse().unwrap();
@@ -180,7 +185,7 @@ mod tests {
         assert_eq!(outer.address(), None);
         let address = "127.0.0.1:46095".parse().unwrap();
         let learned = outer.learn(server, &right);
-        assert_eq!(learned, Ok((address, vec![[3; 32], [4; 32]])));
+        assert_eq!(learned, Ok((address, vec![caller(3), caller(4)])));
         assert_eq!(outer.address(), Some(address));
         assert!(
             outer.learn(server, &right).is_err(),
@@ -193,7 +198,7 @@ mod tests {
     #[test]
     fn without_an_ipv4_relay_nothing_is_asked() {
         for server in [None, "[2001:db8::1]:3478".parse().ok()] {
-            assert!(Outer::new(server).ask([1; 32]).is_none());
+            assert!(Outer::new(server).ask(([1; 32], [2; 32])).is_none());
         }
     }
 }

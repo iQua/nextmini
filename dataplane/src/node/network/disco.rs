@@ -1,6 +1,6 @@
 //! Disco, the messages with which a Tailscale client looks for a direct way to this node. The
 //! client tries every address it knows and uses the one that answers.
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ahash::AHashMap;
@@ -49,7 +49,6 @@ pub(crate) enum Answer {
 }
 
 struct Client {
-    node_key: [u8; 32],
     shared: SalsaBox,
     called: Option<Instant>,
 }
@@ -80,16 +79,13 @@ impl Disco {
         }
     }
 
-    /// From the disco key of each client to its node key.
-    pub fn set_clients(&mut self, keys: HashMap<[u8; 32], [u8; 32]>) {
-        self.clients.retain(|key, _| keys.contains_key(key));
-        for (key, node_key) in keys {
-            let client = self.clients.entry(key).or_insert_with(|| Client {
-                node_key,
+    pub fn set_clients(&mut self, keys: HashSet<[u8; 32]>) {
+        self.clients.retain(|key, _| keys.contains(key));
+        for key in keys {
+            self.clients.entry(key).or_insert_with(|| Client {
                 shared: SalsaBox::new(&PublicKey::from(key), &self.secret),
                 called: None,
             });
-            client.node_key = node_key;
         }
     }
 
@@ -178,15 +174,14 @@ impl Disco {
         )
     }
 
-    /// Asks the client for pings to this address. The result goes to its node key at the relay.
-    pub fn call(&self, client: &[u8; 32], address: SocketAddr) -> Option<([u8; 32], Vec<u8>)> {
+    /// Asks the client for pings to this address.
+    pub fn call(&self, client: &[u8; 32], address: SocketAddr) -> Option<Vec<u8>> {
         let IpAddr::V4(ip) = address.ip() else {
             return None;
         };
         let port = address.port().to_be_bytes();
         let body = [&ip.to_ipv6_mapped().octets()[..], &port].concat();
-        let message = self.seal(client, CALL_ME_MAYBE, &body)?;
-        Some((self.clients[client].node_key, message))
+        self.seal(client, CALL_ME_MAYBE, &body)
     }
 
     fn seal(&self, client: &[u8; 32], kind: u8, body: &[u8]) -> Option<Vec<u8>> {
@@ -227,7 +222,7 @@ mod tests {
             ..LocalConfig::default()
         };
         let mut disco = Disco::new([7; 32], &config);
-        disco.set_clients([(client(), [5; 32])].into());
+        disco.set_clients([client()].into());
         disco
     }
 
@@ -273,7 +268,7 @@ mod tests {
         let mut damaged = ping.clone();
         damaged[123] ^= 1;
         assert!(disco.answer(from, &damaged).is_err());
-        disco.set_clients(HashMap::new());
+        disco.set_clients(HashSet::new());
         let stranger = Err("disco message from an unknown machine");
         assert_eq!(disco.answer(from, &ping), stranger);
     }
@@ -303,12 +298,10 @@ mod tests {
         tokio::time::advance(ROUND - Duration::from_millis(1)).await;
         assert_eq!(disco.answer(None, &message), Ok(None));
         // A new list of clients does not reset the limit.
-        disco.set_clients([(client(), [6; 32])].into());
+        disco.set_clients([client()].into());
         assert_eq!(disco.answer(None, &message), Ok(None));
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(disco.answer(None, &message), called);
-        let address = udp.unwrap();
-        assert_eq!(disco.call(&client(), address).unwrap().0, [6; 32]);
     }
 
     #[test]
@@ -377,12 +370,11 @@ mod tests {
             (&[1, 0][..], &disco.public.as_bytes()[..])
         );
         let address = "192.0.2.1:46095".parse().unwrap();
-        let (node_key, message) = disco.call(&client(), address).unwrap();
-        assert_eq!(node_key, [5; 32]);
+        let message = disco.call(&client(), address).unwrap();
         let real = real(REAL_CALL_ME_MAYBE);
         let plain = |message: &[u8]| open(key(&disco), &message[38..]).unwrap();
         assert_eq!(plain(&message), plain(&real));
-        disco.set_clients(HashMap::new());
+        disco.set_clients(HashSet::new());
         assert!(disco.ping(&client()).is_none() && disco.call(&client(), address).is_none());
     }
 }
