@@ -90,7 +90,7 @@ impl Rules {
     }
 
     fn remove_stale(&mut self) -> io::Result<()> {
-        for table in ["filter", "nat"] {
+        for table in ["filter", "nat", "mangle"] {
             let lines = iptables(&["-t", table, "-S"])?;
             for line in String::from_utf8_lossy(&lines).lines() {
                 let Some(args) = line.strip_prefix("-A ") else {
@@ -153,9 +153,9 @@ impl Rules {
             &["-i", tun, "-s", &clients, "!", "-o", tun, "-j", "ACCEPT"],
         )?;
         // DNAT can turn a public address into a private service before FORWARD.
-        // Insert this rule last so it takes precedence over the client ACCEPT.
+        // mangle runs before filter even if Docker inserts an ACCEPT later.
         rules.add_rule(
-            "filter",
+            "mangle",
             "FORWARD",
             &[
                 "-i",

@@ -19,6 +19,7 @@ from testbed.lab import Lab, run, until
 
 OUTSIDE, SITE, DNS = "203.0.113.1", "203.0.113.2", "203.0.113.53"
 ALLOW = "allow_exit = true\n"
+EXIT_TABLES = ("filter", "nat", "mangle")
 
 
 class WithExit(WithEntry):
@@ -60,7 +61,7 @@ def select(client):
 def rules(host):
     return [
         line
-        for table in ("filter", "nat")
+        for table in EXIT_TABLES
         for line in host.run("iptables", "-t", table, "-S").splitlines()
         if "--comment nextmini:exit:nm0:" in line.replace('"', "")
     ]
@@ -77,7 +78,7 @@ def test_only_the_exit_rules_are_removed_after_a_crash_restart_and_stop(old):
         machine.run("iptables", "-I", "INPUT", "-m", "comment", "--comment", "nextmini:exit:nm01:0", "-j", "RETURN")
 
         def state():
-            return [machine.run("iptables", "-t", table, "-S") for table in ("filter", "nat")]
+            return [machine.run("iptables", "-t", table, "-S") for table in EXIT_TABLES]
 
         before = state()
         network.start_node(FAR, ALLOW)
@@ -363,6 +364,11 @@ def test_clients_cannot_reach_a_port_published_by_the_exit_with_dnat():
         select(client)
         until(lambda: client.host.ping(SITE), "public server")
         assert not opens(site, inside, OUTSIDE, port)
+        assert not opens(client.host, inside, OUTSIDE, port)
+
+        # Docker can insert a rule ahead of the exit's filter rules on restart.
+        exit_host.run("iptables", "-t", "filter", "-I", "FORWARD", "-d", "172.30.0.2", "-j", "ACCEPT")
+        assert opens(site, inside, OUTSIDE, port)
         assert not opens(client.host, inside, OUTSIDE, port)
         assert opens(client.host, site, SITE, port)
 
