@@ -137,6 +137,7 @@ struct Peers {
     local_budget: u8,
     expired: usize, // packets that lost their place in `waiting`
     relay: bool,    // whether it is connected
+    exit: Option<NodeId>,
 }
 
 impl Peers {
@@ -164,6 +165,7 @@ impl Peers {
             local_budget: 1,
             expired: 0,
             relay: false,
+            exit: None,
         }
     }
 
@@ -301,7 +303,7 @@ impl Peers {
         }
         let rules = access.map(|groups| {
             let mut rules = AHashMap::<_, Arc<[_]>>::new();
-            for Access { clients, nodes } in groups {
+            for Access { clients, nodes, .. } in groups {
                 let nodes = Arc::from(nodes);
                 rules.extend(clients.into_iter().map(|id| (id, Arc::clone(&nodes))));
             }

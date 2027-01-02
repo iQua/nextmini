@@ -9,7 +9,8 @@ use futures_util::FutureExt;
 use gotatun_noise::TunnResult;
 use gotatun_packet::Packet;
 use nextmini_messages::{
-    Access, FIRST_TREE_PATH, Protocol, RelayServer, RoutingTableEntry, TailnetClient, TunnelPeer,
+    Access, Exit, FIRST_TREE_PATH, Protocol, RelayServer, RoutingTableEntry, TailnetClient,
+    TunnelPeer,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
@@ -54,6 +55,7 @@ pub(crate) enum Update {
     },
     Routes(Vec<RoutingTableEntry>),
     Clients(Vec<TailnetClient>, Option<Vec<Access>>),
+    Exits(Vec<Exit>),
     /// The servers of the relay through which clients without a direct way reach the entry.
     Relay(Vec<RelayServer>),
 }
@@ -396,6 +398,13 @@ impl Owner {
                 self.disco.set_clients(keys.collect());
                 self.peers.set_clients(clients, access);
                 self.next_tick = Instant::now();
+                return;
+            }
+            Update::Exits(exits) => {
+                self.peers.exit = match exits.as_slice() {
+                    [exit] if exit.to == ["internet"] && self.config.is_entry() => Some(exit.node),
+                    _ => None,
+                };
                 return;
             }
             Update::Relay(servers) => {

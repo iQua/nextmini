@@ -198,6 +198,11 @@ pub struct LocalConfig {
     #[serde(skip)]
     pub entry_port: Option<u16>,
 
+    /// The owner of this node agrees to forward client traffic to the Internet.
+    #[default(false)]
+    #[arg(skip)]
+    pub allow_exit: bool,
+
     #[default(0)]
     #[arg(long)]
     pub node_id: NodeId,
@@ -1166,6 +1171,17 @@ mod tests {
     use clap_serde_derive::ClapSerde;
     use serde::Deserialize;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn a_node_can_opt_in_to_forwarding_exit_traffic() {
+        assert!(!LocalConfig::parse_file("").unwrap().allow_exit);
+        assert!(
+            LocalConfig::parse_file("allow_exit = true")
+                .unwrap()
+                .allow_exit
+        );
+        assert!(LocalConfig::parse_file("allow_exit = 'yes'").is_err());
+    }
 
     fn start(
         protocol: super::Protocol,

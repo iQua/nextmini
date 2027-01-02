@@ -15,6 +15,16 @@ pub fn first_client(net_mask: Ipv4Addr) -> usize {
     (!net_mask.to_bits() >> 1) as usize + 1
 }
 
+/// The controller, entry and exit use the same boundary. Documentation addresses
+/// are useful for an isolated experiment, so they count as Internet addresses.
+pub fn is_internet(ip: Ipv4Addr, mask: Ipv4Addr, bases: [Ipv4Addr; 3]) -> bool {
+    !matches!(ip.octets(), [0 | 224.., ..] | [100, 64..=127, ..])
+        && !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !bases.iter().any(|base| ip & mask == *base & mask)
+}
+
 /// Report a TOML error without printing a source line, which can contain credentials.
 pub fn config_diagnostic(
     source: &str,
@@ -176,6 +186,9 @@ pub enum DataplaneToController {
         /// that also sends its `node_key` may set this, because of the order in the array.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reads_refusals: bool,
+        /// Only after node_key and reads_refusals.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_exit: bool,
     },
     Metrics {
         metrics: Vec<Metric>,
@@ -615,6 +628,10 @@ pub enum ControllerToDataplane {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         access: Option<Vec<Access>>,
     },
+    /// Only the entry chooses an exit for a client's traffic.
+    SetExits {
+        exits: Vec<Exit>,
+    },
     /// The servers of the relay through which Tailscale clients without a direct way reach the
     /// entry node. They are tried in this order.
     SetRelay {
@@ -627,6 +644,13 @@ pub enum ControllerToDataplane {
         /// Total bytes of probe data to push through the link.
         probe_bytes: usize,
     },
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Exit {
+    pub node: usize,
+    pub to: Vec<String>,
 }
 
 /// A Tailscale client as the entry node sees it.
@@ -656,6 +680,9 @@ pub struct Access {
     pub clients: Vec<usize>,
     /// Sorted by number, without overlaps.
     pub nodes: Vec<NodeAccess>,
+    /// Services these clients may open on the Internet. None grants no access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet: Option<Vec<(u8, u16, u16)>>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
@@ -684,6 +711,98 @@ pub struct RoutingTableEntry {
 #[cfg(test)]
 mod tests {
     use super::{ControllerToDataplane, DataplaneToController, GroupCall, Metric, TunnelPeer};
+
+    #[test]
+    fn the_internet_excludes_private_special_and_all_three_node_networks() {
+        let public = |ip: &str| {
+            super::is_internet(
+                ip.parse().unwrap(),
+                [255, 255, 255, 0].into(),
+                [
+                    [8, 1, 2, 0].into(),
+                    [8, 1, 3, 0].into(),
+                    [8, 1, 4, 9].into(),
+                ],
+            )
+        };
+        for ip in [
+            "0.255.255.255",
+            "10.1.2.3",
+            "100.64.0.0",
+            "100.127.255.255",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.0",
+            "172.31.255.255",
+            "192.168.5.4",
+            "224.0.0.0",
+            "239.255.255.255",
+            "240.0.0.0",
+            "255.255.255.255",
+            "8.1.2.20",
+            "8.1.3.80",
+            "8.1.4.2",
+        ] {
+            assert!(!public(ip), "{ip}");
+        }
+        for ip in [
+            "9.9.9.9",
+            "8.1.5.0",
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.0.2.1",
+            "198.51.100.5",
+            "203.0.113.9",
+            "223.255.255.255",
+        ] {
+            assert!(public(ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn the_entry_receives_a_list_of_exits_with_their_destinations() {
+        let expected = serde_json::json!({
+            "type": "SetExits",
+            "exits": [{"node": 4, "to": ["internet"]}]
+        });
+        let message: ControllerToDataplane = serde_json::from_value(expected.clone()).unwrap();
+        let bytes = rmp_serde::to_vec(&message).unwrap();
+        let decoded: ControllerToDataplane = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn internet_services_follow_node_grants_without_changing_old_access_bytes() {
+        use super::{Access, NodeAccess};
+        let grants = vec![NodeAccess {
+            first: 2,
+            last: 4,
+            services: vec![(17, 53, 53)],
+        }];
+        let old = rmp_serde::to_vec(&(&[32769], &grants)).unwrap();
+        let decoded: Access = rmp_serde::from_slice(&old).unwrap();
+        assert_eq!(rmp_serde::to_vec(&decoded).unwrap(), old);
+        let services = [(6, 80, 443)];
+        let new = rmp_serde::to_vec(&(&[32769], &grants, services)).unwrap();
+        let decoded: Access = rmp_serde::from_slice(&new).unwrap();
+        assert_eq!(rmp_serde::to_vec(&decoded).unwrap(), new);
+    }
+
+    #[test]
+    fn a_node_appends_its_consent_only_when_it_allows_exit_traffic() {
+        let old = ("StartUp", "lan", "a", "b", 4, [1], (), "key", true);
+        let mut bytes = rmp_serde::to_vec(&old).unwrap();
+        for allowed in [false, true] {
+            if allowed {
+                bytes[0] += 1;
+                bytes.push(0xc3); // MessagePack true
+            }
+            let decoded: DataplaneToController = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(rmp_serde::to_vec(&decoded).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn messages_without_keys_keep_their_old_bytes_and_only_new_nodes_accept_a_peer_key() {
@@ -748,6 +867,7 @@ mod tests {
         assert_eq!(decode(&old), list(None));
 
         let rules = list(Some(vec![Access {
+            internet: None,
             clients: vec![32_769],
             nodes: vec![NodeAccess {
                 first: 3,
@@ -779,6 +899,7 @@ mod tests {
                 invite: None,
                 node_key: Some("key".into()),
                 reads_refusals: reads,
+                allow_exit: false,
             };
             let bytes = rmp_serde::to_vec(&startup).unwrap();
             // The type and seven fields, as before the new one.

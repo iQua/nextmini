@@ -200,6 +200,7 @@ impl Maps {
         let rules = users.into_iter().map(|(user, clients)| Access {
             clients,
             nodes: self.access[user].clone(),
+            internet: None,
         });
         let new = ClientList {
             clients: list.into_values().collect(),
@@ -726,10 +727,12 @@ mod tests {
         let expected = [
             Access {
                 clients: vec![32_769, 32_772],
+                internet: None,
                 nodes: vec![nodes(3, 3, &[(6, 443, 443)])],
             },
             Access {
                 clients: vec![32_770],
+                internet: None,
                 nodes: vec![nodes(1, 1, &[]), nodes(2, 3, &[])],
             },
         ];

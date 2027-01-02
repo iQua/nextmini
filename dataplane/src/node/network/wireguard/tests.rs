@@ -897,6 +897,7 @@ fn new_rules_replace_the_old_ones_and_leave_sessions_and_unchanged_clients_alone
         };
         Access {
             clients: vec![client],
+            internet: None,
             nodes: vec![node],
         }
     };

@@ -259,6 +259,7 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         invite,
         node_key,
         reads_refusals,
+        allow_exit: _,
     }) = request
     else {
         return refuse(socket, deadline, unreadable.into()).await;
@@ -1100,6 +1101,7 @@ mod tests {
                 invite: invite.clone(),
                 node_key: None,
                 reads_refusals: false,
+                allow_exit: false,
             };
             if let Some(secret) = invite {
                 assert!(!format!("{request:?}").contains(&secret.0));
@@ -1145,6 +1147,7 @@ mod tests {
             invite: None,
             node_key,
             reads_refusals: false,
+            allow_exit: false,
         };
         let request = Message::binary(rmp_serde::to_vec(&request).unwrap());
         node.send(request).await.unwrap();

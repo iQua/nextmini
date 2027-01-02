@@ -501,6 +501,7 @@ fn tailnet_client(number: NodeId, key: [u8; 32], endpoint: Option<SocketAddr>) -
 fn clients(clients: Vec<TailnetClient>) -> ControllerToDataplane {
     let access = Access {
         clients: clients.iter().map(|c| c.number).collect(),
+        internet: None,
         nodes: vec![NodeAccess {
             first: 1,
             last: 1,
