@@ -252,7 +252,7 @@ The entry remembers the client and destination addresses, the protocol and both 
 
 A change of priority leaves an open connection on its original exit. Only that exit may answer. The entry remembers up to 65,536 connections. It forgets the oldest first and chooses again when the client next sends a packet for a forgotten connection. Taking away a private range at an exit also stops existing traffic there.
 
-When an exit disconnects, the controller sends the entry a new choice. A silent connection to the controller expires after 30 seconds. During a [controller restart](/docs/tailscale/restarts), the entry keeps its previous list while the nodes rejoin, for up to 10 seconds after the controller starts.
+When an exit disconnects, the controller sends the entry a new choice. A silent connection to the controller expires after 30 seconds. After a [controller restart](/docs/tailscale/restarts) or a lost connection to the controller, the entry keeps its previous list until all nodes in the `exits` table are connected or 10 seconds have passed since the entry registered again.
 
 Without a matching exit, the entry resets new TCP connections immediately and drops other packets. An existing connection stays with its missing exit. If that exit returns before the client sends again, the connection can continue. Otherwise the next TCP packet from the client gets a reset.
 

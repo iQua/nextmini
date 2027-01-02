@@ -173,7 +173,7 @@ struct Registry {
     clients: Option<Clients>,
     exits: Option<ExitTable>,
     exit_warned: HashSet<usize>,
-    unseen: HashSet<usize>,
+    rejoin_until: Option<Instant>,
 }
 
 impl Registry {
@@ -201,11 +201,7 @@ impl Registry {
             clients: None,
             exits: None,
             exit_warned: HashSet::new(),
-            unseen: config
-                .entry()
-                .filter(|n| n.resolver.is_some())
-                .map(|n| n.others.into_iter().collect())
-                .unwrap_or_default(),
+            rejoin_until: None,
         }
     }
 
@@ -214,7 +210,6 @@ impl Registry {
         // delay unrelated deliveries, leaves or duplicate-ID refusals.
         let mut pending = HashMap::new();
         let mut saves = FuturesUnordered::new();
-        let deadline = Instant::now() + REJOIN;
         let mut changed = true;
         loop {
             let count = self.active.len();
@@ -227,8 +222,11 @@ impl Registry {
             changed = false;
             self.publish_entry();
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline), if !self.unseen.is_empty() => {
-                    self.unseen.clear();
+                Some(()) = async {
+                    tokio::time::sleep_until(self.rejoin_until?).await;
+                    Some(())
+                } => {
+                    self.rejoin_until = None;
                     changed = true;
                 }
                 Some(()) = async { self.clients.as_mut()?.list.changed().await.ok() } => if let Err(error) = self.send_clients() {
@@ -283,6 +281,15 @@ impl Registry {
         let (Some(table), Some(link)) = (&self.exits, &self.clients) else {
             return Ok(());
         };
+        // Keep the entry's last choices until the listed exits have rejoined.
+        if self.rejoin_until.is_some()
+            && table
+                .values()
+                .flatten()
+                .all(|id| self.active.contains_key(id))
+        {
+            self.rejoin_until = None;
+        }
         let connected: Vec<_> = self
             .active
             .iter()
@@ -304,9 +311,7 @@ impl Registry {
                 self.exit_warned.insert(id);
             }
             if id == link.entry {
-                // A restart leaves the entry's last complete view in force until nodes
-                // have rejoined. This also protects pins whose rows have since gone.
-                if !self.unseen.is_empty() {
+                if self.rejoin_until.is_some() {
                     continue;
                 }
                 exits.connected.clone_from(&connected);
@@ -463,7 +468,6 @@ impl Registry {
 
     fn register(&mut self, node: Node) -> Result<Session> {
         let id = node.id as usize;
-        self.unseen.remove(&id);
         let (sender, queue) = mpsc::channel(NODE_QUEUE_CAPACITY);
         let key = Key {
             id,
@@ -517,6 +521,7 @@ impl Registry {
             "Registered node"
         );
         if let Some(link) = self.clients.as_ref().filter(|link| link.entry == id) {
+            self.rejoin_until = Some(Instant::now() + REJOIN);
             let peer = &self.active[&id];
             let servers = link.relay.clone();
             let direct = entry_node(&peer.node, None).is_some_and(|node| node.endpoint.is_some());
@@ -1034,7 +1039,6 @@ mod tests {
             ("203.0.113.4".parse().unwrap(), vec![2]),
             ("203.0.113.0/24".parse().unwrap(), vec![3]),
         ]));
-        nodes.unseen = HashSet::from([2, 3]);
         nodes
     }
 
@@ -1106,8 +1110,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_returning_entry_waits_only_for_missing_exits_in_the_table() {
+        let mut nodes = with_exits();
+        let mut entry = nodes.register(node(1)).unwrap();
+        let primary = nodes.register(exit(3)).unwrap();
+        let secondary = nodes.register(exit(2)).unwrap();
+        nodes.sync_exits().unwrap();
+        assert_eq!(snapshot(&mut entry).unwrap().connected, [2, 3]);
+
+        // The control network goes away. The same registry sees the entry return first.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for session in [entry, primary, secondary] {
+            nodes.leave(&session.key);
+        }
+        let mut entry = nodes.register(node(1)).unwrap();
+        let secondary = nodes.register(exit(2)).unwrap();
+        nodes.sync_exits().unwrap();
+        assert!(snapshot(&mut entry).is_none());
+
+        // Removing node 3 ends the wait. A later loss counts immediately.
+        nodes.exits = Some(BTreeMap::from([(Destination::INTERNET, vec![2])]));
+        nodes.sync_exits().unwrap();
+        assert_eq!(snapshot(&mut entry).unwrap().connected, [2]);
+        nodes.leave(&secondary.key);
+        nodes.sync_exits().unwrap();
+        assert_eq!(
+            snapshot(&mut entry).unwrap().choices,
+            [(Destination::INTERNET, None)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_substitute_takes_over_when_its_primary_never_starts() {
         let mut nodes = with_exits();
+        let table = nodes.exits.take().unwrap();
+        let start = Instant::now();
         let mut entry = nodes.register(node(1)).unwrap();
         let _secondary = nodes.register(exit(2)).unwrap();
         let pool = Arc::new(
@@ -1115,9 +1152,11 @@ mod tests {
                 .connect_lazy("postgres://localhost/unused")
                 .unwrap(),
         );
-        let (_tx, rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
         let task = tokio::spawn(nodes.run(pool, rx));
-        let start = Instant::now();
+        // A late initial table does not restart the entry's ten seconds.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(tx.send(Command::Exits(table)).await.is_ok());
         loop {
             if let ControllerToDataplane::SetExits { exits } =
                 rmp_serde::from_slice(&entry.queue.recv().await.unwrap().into_data()).unwrap()
