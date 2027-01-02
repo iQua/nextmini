@@ -18,8 +18,10 @@ pub fn first_client(net_mask: Ipv4Addr) -> usize {
 /// The controller, entry and exit use the same boundary. Documentation addresses
 /// are useful for an isolated experiment, so they count as Internet addresses.
 pub fn is_internet(ip: Ipv4Addr, mask: Ipv4Addr, bases: [Ipv4Addr; 3]) -> bool {
-    !matches!(ip.octets(), [0 | 224.., ..] | [100, 64..=127, ..])
-        && !ip.is_private()
+    !matches!(
+        ip.octets(),
+        [0 | 224.., ..] | [100, 64..=127, ..] | [168, 63, 129, 16] | [192, 0, 0, _]
+    ) && !ip.is_private()
         && !ip.is_loopback()
         && !ip.is_link_local()
         && !bases.iter().any(|base| ip & mask == *base & mask)
@@ -731,9 +733,13 @@ mod tests {
             "100.64.0.0",
             "100.127.255.255",
             "127.0.0.1",
+            "168.63.129.16",
             "169.254.169.254",
             "172.16.0.0",
             "172.31.255.255",
+            "192.0.0.0",
+            "192.0.0.9",
+            "192.0.0.255",
             "192.168.5.4",
             "224.0.0.0",
             "239.255.255.255",
@@ -750,8 +756,12 @@ mod tests {
             "8.1.5.0",
             "100.63.255.255",
             "100.128.0.0",
+            "168.63.129.15",
+            "168.63.129.17",
             "172.15.255.255",
             "172.32.0.0",
+            "191.255.255.255",
+            "192.0.1.0",
             "192.0.2.1",
             "198.51.100.5",
             "203.0.113.9",
