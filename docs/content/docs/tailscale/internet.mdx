@@ -214,7 +214,12 @@ Node 4 sent the answer to node 1. The address of the website is still there afte
 
 Use a [Linux node](/docs/reference/node#forwarding-for-tailscale-clients) with a TUN interface, `iptables` and a way to the Internet. Set `allow_exit = true` in its file. Give the controller the public IPv4 address of a resolver that this node can reach, for example `resolver = "9.9.9.9"`. You can use the same node as entry and exit, even in a network with just one node.
 
-There is [one exit for the whole Internet](/docs/reference/controller#internet-access). It won't take you into a private network behind it or to a service on its own outside address. You can still reach the nodes under their own rules.
+There is [one exit for the whole Internet](/docs/reference/controller#internet-access). It refuses packets for private addresses. You can still reach the nodes under their own rules.
+
+- **Protect the host.** The exit protects only the outside addresses in its own network namespace. In a container or in [namespace mode](/docs/run/namespace-mode#an-internet-exit), clients can reach the host at its public address like any other Internet server. Use the host's firewall to refuse connections from the container network or the bridge to services you want to keep private.
+- **Check who trusts the exit.** Other machines see Alice's requests coming from the exit's address. If a firewall opens a port to that address, every client whose grant allows that port can reach it. This includes the controller's port and the link ports of other nodes with public addresses. In that case, set [`require_invite = true`](/docs/run/invites) at the top of the controller's file and use links that check the other end.
+- **Use QUIC or encrypted WireGuard** unless only your own machines can reach the exit's link ports. TCP links and WireGuard links with `wireguard_encryption = false` don't check who sends. Anyone who reaches such a port can send packets to the Internet from your exit's address. A modified node can also pass off its own packets as answers from a website. QUIC checks each neighbor, so you still have to trust the nodes in between. Encrypted WireGuard checks the exit itself.
+- **Limit access at the entry.** The exit puts its rule ahead of your own forwarding rules, so they don't limit which connections clients can open on the Internet. Use [grants](/docs/tailscale/node-rules#a-rule-for-the-internet) to choose the users and ports.
 
 The app sends IPv6 into the tunnel too. The entry immediately resets an ordinary IPv6 TCP connection so programs can try IPv4. It drops other IPv6 packets.
 
