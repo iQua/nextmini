@@ -270,11 +270,12 @@ impl Dns {
         let client = address(ip, 12);
         let port = word(ip, start)?;
         if ip[9] == 6 {
-            // The app retries SERVFAIL over TCP too. Only a recent truncated
-            // answer permits a retry through the resolver's own exit.
+            // Only name rules need this check. We don't read TCP answers, so a
+            // retry after SERVFAIL could silently send the next connection
+            // through the exit for its address range.
             if ip[start + 13] & 0x12 == 2 {
                 self.tcp.remove(client, port);
-                if self.truncated.get(client, ()).is_some()
+                if (exits.names().is_empty() || self.truncated.get(client, ()).is_some())
                     && let Some(node) = exits.choice(resolver)
                 {
                     self.tcp.insert(client, port, node, 120);
@@ -851,6 +852,24 @@ mod tests {
         ip[32] = 0x50;
         ip[33] = flags;
         ip
+    }
+
+    #[test]
+    fn tcp_dns_can_start_without_a_udp_question_when_no_names_are_listed() {
+        let mut dns = Dns::default();
+        let mut exits = routes();
+        exits.dns.as_mut().unwrap().names.clear();
+        let mut syn = tcp(CLIENT, 2, false);
+        assert_eq!(dns.query(&exits, &mut syn), Some(Action::Forward(4)));
+        assert_eq!(address(&syn, 16), RESOLVER);
+        checksums(&syn);
+    }
+
+    #[test]
+    fn tcp_dns_without_a_truncated_answer_is_reset_when_a_name_is_listed() {
+        let mut dns = Dns::default();
+        let mut syn = tcp(CLIENT, 2, false);
+        assert_eq!(dns.query(&routes(), &mut syn), Some(Action::Reset));
     }
 
     #[tokio::test(start_paused = true)]

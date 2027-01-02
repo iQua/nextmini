@@ -738,6 +738,18 @@ def test_the_kept_table_wins_and_an_invalid_row_does_not_hide_valid_exits():
         assert transfer(client.host, network.site, SITE) == exit_ip(6)
         assert transfer(client.host, network.second, SECOND) == exit_ip(5)
 
+        # With only ranges, DNS can start over TCP. Drop the app's parallel
+        # UDP question so only the TCP answer can satisfy the lookup.
+        dns = start_exit_resolver(network.site)
+        network.site.run("iptables", "-I", "INPUT", "-p", "udp", "-d", DNS, "-j", "DROP")
+        enable_dns(client)
+        name = "edge.example.net"
+        answer = client.host.run(
+            "env", "RES_OPTIONS=use-vc attempts:1 timeout:2", "getent", "ahostsv4", f"{name}."
+        )
+        assert answer.split()[0] == SITE
+        assert dns_visitors(dns, name, "tcp") == [exit_ip(6)]
+
         # Keep both sites, but no range covering the resolver.
         offset = log.stat().st_size
         control.query(f"UPDATE exits SET destination = '{SITE}' WHERE destination = '{WIDE}'")
