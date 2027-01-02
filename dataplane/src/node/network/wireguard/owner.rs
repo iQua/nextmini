@@ -413,6 +413,10 @@ impl Owner {
                         warn!("Removed exit destination {range}");
                     }
                 }
+                for (id, peer) in &mut self.peers.peers {
+                    peer.exit = exits.connected.binary_search(id).is_ok();
+                }
+                self.peers.connections.update(&exits);
                 self.peers.exits = exits;
                 return;
             }
@@ -609,13 +613,11 @@ impl Owner {
         };
         if let Some(mut ip) = arrived {
             let base = self.config.virtual_base_addr;
-            let allowed = if peer.client && matches!(envelope, Envelope::Exit(_)) {
-                filter::internet(peer.rules.as_ref(), &ip, false)
-            } else {
-                peer.rules
+            let allowed = matches!(envelope, Envelope::Exit(_))
+                || peer
+                    .rules
                     .as_ref()
-                    .is_none_or(|rules| rules.client_sends(base, &ip))
-            };
+                    .is_none_or(|rules| rules.client_sends(base, &ip));
             if !allowed {
                 filter::record(&mut self.drops, &ip);
             } else {
@@ -673,15 +675,24 @@ impl Owner {
         }
         let to = header.destination as NodeId;
         let peer = self.peers.peers.get_mut(&to).ok_or("unknown destination")?;
-        let allowed = if peer.client && self.config.is_outside(packet.flow_id.src_ip()) {
-            self.peers.exits.choice(packet.flow_id.src_ip()) == Some(header.source as NodeId)
-                && filter::internet(peer.rules.as_ref(), packet.bytes(), true)
-        } else {
-            peer.rules
-                .as_mut()
-                .is_none_or(|rules| rules.node_sends(self.config.virtual_base_addr, packet.bytes()))
-        };
-        if !allowed {
+        if peer.client && self.config.is_outside(packet.flow_id.src_ip()) {
+            let Some(segment) = filter::exit_packet(peer.rules.as_ref(), packet.bytes(), true)
+            else {
+                filter::record(&mut self.drops, packet.bytes());
+                return Ok(());
+            };
+            self.peers
+                .connections
+                .route(
+                    &self.peers.exits,
+                    packet.bytes(),
+                    segment,
+                    Some(header.source as NodeId),
+                )
+                .ok_or("no matching connection for exit reply")?;
+        } else if let Some(rules) = &mut peer.rules
+            && !rules.node_sends(self.config.virtual_base_addr, packet.bytes())
+        {
             filter::record(&mut self.drops, packet.bytes());
             return Ok(());
         }

@@ -391,7 +391,7 @@ def test_only_the_chosen_exit_can_answer_for_an_internet_address(links):
         def wrong_node(source, target):
             log = network.nodes[ENTRY].log
             before = log.stat().st_size
-            reason = "WireGuard message refused" if links == "wireguard" else "not allowed by the access rules"
+            reason = "no matching connection for exit reply"
             with other.bind(SITE, socket.SOCK_DGRAM, port=source) as sock:
                 def refused():
                     # The entry rate-limits warnings, including handshake drops during startup.

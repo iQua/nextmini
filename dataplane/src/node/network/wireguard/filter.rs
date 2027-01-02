@@ -21,7 +21,7 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(super) enum Kind {
     Connect,
     Udp,
     Ping,
@@ -53,6 +53,11 @@ fn parse(ip: &[u8]) -> Option<(Kind, u16, u16)> {
         (1, 8..) => Kind::Ping,
         _ => return None,
     };
+    if ip[9] == 1 {
+        // Request and reply share the identifier, not their type, checksum or sequence.
+        let id = u16::from_be_bytes([body[4], body[5]]);
+        return Some((kind, id, id));
+    }
     let port = |bytes| u16::from_be_bytes(bytes);
     Some((kind, port([a, b]), port([c, d])))
 }
@@ -68,20 +73,22 @@ fn granted(services: &[(u8, u16, u16)], protocol: u8, port: u16) -> bool {
     services.any(|&(p, first, last)| p == protocol && (first..=last).contains(&port))
 }
 
-/// The owner has checked the addresses and the exit. The service port is always
-/// on the Internet side, including after the TCP handshake.
-pub(super) fn internet(rules: Option<&Rules>, ip: &[u8], reply: bool) -> bool {
+/// Check the service before creating or refreshing a connection. The service port is
+/// always on the far side, including after the TCP handshake.
+pub(super) fn exit_packet(
+    rules: Option<&Rules>,
+    ip: &[u8],
+    reply: bool,
+) -> Option<(Kind, u16, u16)> {
     if !matches!(ip, [0x45..=0x4f, ..]) || ip.len() <= usize::from(ip[0] & 15) * 4 {
-        return false;
+        return None;
     }
-    let Some((kind, from, to)) = parse(ip) else {
-        return false;
-    };
+    let packet @ (kind, from, to) = parse(ip)?;
     if reply && matches!(kind, Kind::Connect) {
-        return false;
+        return None;
     }
     let Some(rules) = rules else {
-        return true;
+        return Some(packet);
     };
     let allowed = |services: &[(u8, u16, u16)]| match ip[9] {
         1 => !services.is_empty(),
@@ -100,6 +107,7 @@ pub(super) fn internet(rules: Option<&Rules>, ip: &[u8], reply: bool) -> bool {
     } else {
         rules.access.internet.as_deref().is_some_and(allowed)
     }
+    .then_some(packet)
 }
 
 /// The rules of one client.
@@ -157,7 +165,7 @@ impl Rules {
     }
 }
 
-fn address(ip: &[u8], at: usize) -> Ipv4Addr {
+pub(super) fn address(ip: &[u8], at: usize) -> Ipv4Addr {
     let bytes = ip.get(at..).and_then(|bytes| bytes.first_chunk::<4>());
     bytes.map_or(Ipv4Addr::UNSPECIFIED, |bytes| (*bytes).into())
 }
@@ -242,6 +250,10 @@ mod tests {
     }
 
     const SITE: u32 = Ipv4Addr::new(203, 0, 113, 1).to_bits() - BASE.to_bits();
+
+    fn internet(rules: Option<&Rules>, ip: &[u8], reply: bool) -> bool {
+        exit_packet(rules, ip, reply).is_some()
+    }
 
     fn internet_rules(services: Vec<(u8, u16, u16)>) -> Rules {
         Rules::new(Arc::new(Access {

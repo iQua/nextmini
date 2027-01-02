@@ -840,7 +840,8 @@ fn an_exit_accepts_only_the_private_destinations_it_receives_from_the_controller
         Some(addr(0)),
         vec![number(1)],
     );
-    let packet = |here: &Peers, ip| here.permits(1, number(CLIENT), Ipv4Addr::from(ip));
+    let packet =
+        |here: &Peers, ip| here.permits(1, &here.peers[&1], number(CLIENT), Ipv4Addr::from(ip));
     let site = [10, 20, 1, 6];
     here.config.allow_exit = true;
     assert!(packet(&here, site).is_none());
@@ -879,7 +880,10 @@ fn a_client_reaches_public_addresses_as_itself_only_with_an_exit() {
             (number(CLIENT + 1), server, false),
             (LOCAL, server, false),
         ] {
-            let message = stock.seal(1, plain(from, to)).unwrap();
+            // Each case opens a new connection even when it reuses the same ports.
+            let mut syn = plain(from, to);
+            syn.buf_mut()[33] = 2;
+            let message = stock.seal(1, syn).unwrap();
             assert_eq!(arrives(&mut entry, message), allowed, "{from} to {to}");
         }
     }

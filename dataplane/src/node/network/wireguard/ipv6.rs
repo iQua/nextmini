@@ -28,14 +28,8 @@ pub(super) fn reset(ip: &[u8]) -> Option<[u8; 60]> {
     reply[53] = RST | ACK;
 
     // The IPv6 pseudo-header adds the TCP length and protocol to the two addresses.
-    let mut sum: u32 = 20 + 6;
-    for &word in reply[8..].as_chunks::<2>().0 {
-        sum += u32::from(u16::from_be_bytes(word));
-    }
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    reply[56..58].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    let checksum = super::checksum(20 + 6, &reply[8..]);
+    reply[56..58].copy_from_slice(&checksum);
     Some(reply)
 }
 
