@@ -150,6 +150,7 @@ This grant lets Alice use TCP port 443 and ping at just four addresses, from `10
 
 - Use a single address or a range in `dst`. It must fit entirely within one private range in the controller's file. Use the same `ip` values as for nodes. In `src`, use user names or `"autogroup:member"`.
 - Neither `"*"` nor `"autogroup:internet"` in `dst` grants access to these addresses. If your resolver is private, grant UDP and TCP port 53 at its address too.
+- With a public resolver, users limited to private ranges need a second grant with their names in `src` and `{"dst": ["autogroup:internet"], "ip": ["udp:53", "tcp:53"]}`, or names won't resolve while the exit is on.
 - A grant for even one address behind an exit lets the user choose the entry in the app. With `entry_user` in place of a policy, that user's machines can use the whole list.
 
 ## Find out why something doesn't work
