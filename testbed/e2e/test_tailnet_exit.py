@@ -1055,9 +1055,11 @@ def test_only_a_truncated_answer_needs_tcp_and_aaaa_is_empty():
         dns = named_exits(network)
         client = network.laptop()
         enable_dns(client)
-        answer = ask(client, "www.example.org", 28)
-        assert answer[3] & 15 == 0 and answer[6:8] == b"\0\0"
-        assert not dns_visitors(dns, "www.example.org", kind=28)
+        for kind in (28, 65):  # AAAA and HTTPS
+            answer = ask(client, "www.example.org", kind)
+            assert answer[3] & 15 == 0 and answer[6:8] == b"\0\0"
+            assert not dns_visitors(dns, "www.example.org", kind=kind)
+            assert not dns_visitors(dns, "www.example.org", "tcp", kind)
         assert ask(client, "www.example.org", 16).endswith(b"\x02ok")
         assert set(dns_visitors(dns, "www.example.org", kind=16)) == {exit_ip(5)}
         name = "large.example.org"

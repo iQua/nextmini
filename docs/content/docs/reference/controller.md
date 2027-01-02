@@ -249,7 +249,9 @@ Node 5 gets both ranges and the public addresses the laptop looks up under `yout
 
 #### How the entry uses DNS
 
-Leave DNS on in the app. While the exit is on, the app sends ordinary questions to the entry. It forwards each question to `resolver` through the exit for the name. Unlisted names use the exit for the resolver's address. If the resolver is private, all forwarded questions go through its range. A name whose exits are all unavailable gets `SERVFAIL` at once. IPv6 address questions (AAAA) get an empty answer.
+Leave DNS on in the app. While the exit is on, the app sends ordinary questions to the entry. The entry immediately returns an empty `NOERROR` reply for IPv6 address (AAAA) and HTTPS (type 65) questions.
+
+The entry forwards other questions to `resolver` through the exit for the name. Unlisted names use the exit for the resolver's address. If the resolver is private, all forwarded questions go through its range. A name whose exits are all unavailable gets `SERVFAIL` at once.
 
 The entry remembers each public IPv4 address in the answer under the name the laptop asked for, even across aliases. The last name asked for on that laptop wins, including an unlisted name. The entry keeps up to 65,536 addresses across all laptops, oldest forgotten first. Each lasts for the answer's lifetime or five minutes, whichever is longer. Until the entry sees a lookup, the address ranges apply.
 

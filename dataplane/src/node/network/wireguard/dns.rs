@@ -291,23 +291,24 @@ impl Dns {
         }
         let key = (port, word(ip, start + 8)?);
         let (name, kind) = read_query(&mut ip[start + 8..])?;
-        if kind != 28
-            && let Some(exit) = exits.resolver_choice(&name)
-        {
+        let rcode = if matches!(kind, 28 | 65) {
+            // Empty AAAA and HTTPS replies keep browsers on the A records we learn.
+            0 // NOERROR
+        } else if let Some(exit) = exits.resolver_choice(&name) {
             self.pending
                 .insert(client, key, Question { name, kind, exit }, 30);
             rewrite(ip, 16, resolver);
             return Some(Action::Forward(exit));
-        }
-        self.pending.remove(client, key);
-        if kind != 28 {
+        } else {
             self.truncated.remove(client, ());
-        }
+            2 // SERVFAIL
+        };
+        self.pending.remove(client, key);
         let entry = address(ip, 16);
         ip[16..20].copy_from_slice(&client.octets());
         ip[start..start + 4].rotate_left(2);
         ip[start + 10] |= 0x80;
-        ip[start + 11] = 0x80 | (ip[start + 11] & 0x10) | if kind == 28 { 0 } else { 2 };
+        ip[start + 11] = 0x80 | (ip[start + 11] & 0x10) | rcode;
         rewrite(ip, 12, entry);
         Some(Action::Reply)
     }
@@ -657,13 +658,21 @@ mod tests {
     }
 
     #[test]
-    fn aaaa_and_a_missing_name_exit_get_immediate_checked_replies() {
+    fn aaaa_and_https_get_empty_replies_even_when_the_named_exit_is_lost() {
         let mut dns = Dns::default();
         let mut exits = routes();
-        exits.dns.as_mut().unwrap().names[0].1 = None;
-        for (kind, rcode) in [(28, 0), (1, 2), (65, 2)] {
+        for (exit, kind, rcode) in [
+            (Some(5), 28, 0),
+            (Some(5), 65, 0),
+            (None, 28, 0),
+            (None, 65, 0),
+            (None, 1, 2),
+            (None, 16, 2),
+        ] {
+            exits.dns.as_mut().unwrap().names[0].1 = exit;
             let mut ip = datagram(CLIENT, &query(7, Q, kind));
             assert_eq!(dns.query(&exits, &mut ip), Some(Action::Reply));
+            assert!(dns.pending.map.is_empty());
             assert_eq!(address(&ip, 12), ENTRY);
             assert_eq!(address(&ip, 16), CLIENT);
             assert_eq!(&ip[20..24], [0, 53, 207, 9]);
@@ -673,7 +682,6 @@ mod tests {
             );
             checksums(&ip);
         }
-        assert!(dns.pending.map.is_empty());
     }
 
     #[test]

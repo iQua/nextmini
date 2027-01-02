@@ -105,6 +105,7 @@ The entry remembered the name for Alice's laptop. It consulted the changed table
 - Large websites often load video, pictures and scripts from other names. Open your browser's developer tools, choose **Network** and reload the page. Look at the host in each request URL as you play a video or open a picture. Add the names you want to send through the same exit.
 - Two sites can share an address. Once the laptop connects, the entry sees only the address. The last name that laptop asked for decides, even if the name has no rule. Another laptop has its own choices. For an exact choice by address, use [ranges](/docs/tailscale/choose-exit) and leave out competing names.
 - The entry keeps a name for the lifetime of the answer, at least five minutes. If the laptop looked it up before switching on the exit, or before the entry restarted, the address ranges apply until the laptop looks it up again.
+- The entry gives an empty answer for HTTPS records (DNS type 65) so browsers use the A record for the site's address. Browsers that rely on HTTPS records to discover HTTP/3 or Encrypted Client Hello connect without those features at first.
 - A name can choose an exit only for a public address. A [private address](/docs/tailscale/node-rules#private-ranges) still needs its own range and permission.
 
 ## Let the entry see the questions
