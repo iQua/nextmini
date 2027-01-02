@@ -9,7 +9,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, warn};
 
 use nextmini_messages::{
-    ControllerToDataplane, DataplaneToController, Exit, Flow, FlowTransport, GroupDirectoryEntry,
+    ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupDirectoryEntry,
     GroupRoutingTableEntry, Protocol, RoutingTableEntry, TunnelPeer,
 };
 
@@ -164,8 +164,8 @@ struct ControllerToDataplaneReceiver {
     /// The task with the WireGuard links, and on the entry with the Tailscale clients. Other
     /// links are dialed from here.
     tunnel: Option<Tunnel>,
-    /// The controller sends exits before its first client list, and omits an empty list.
-    pending_exits: Option<Vec<Exit>>,
+    /// The app can lose the entry's key while the controller restarts.
+    renew_clients: bool,
     /// One task for each neighbor that this node has to dial.
     links: HashMap<usize, AbortOnDropHandle<()>>,
     /// Flows start once every node is ready, so the report and the start wait for these links.
@@ -220,7 +220,7 @@ impl ControllerToDataplaneReceiver {
             replayed_groups: HashSet::new(),
             neighbor_addrs: HashMap::new(),
             tunnel: None,
-            pending_exits: None,
+            renew_clients: false,
             links: HashMap::new(),
             first_links: FuturesUnordered::new(),
             first_links_deadline: Instant::now(),
@@ -281,7 +281,7 @@ impl ControllerToDataplaneReceiver {
     }
 
     fn new_connection(&mut self) {
-        self.pending_exits = Some(Vec::new());
+        self.renew_clients = true;
         self.routes_installed = false;
         self.group_directory_installed = false;
         self.local_topology_ready_sent = false;
@@ -322,13 +322,24 @@ impl ControllerToDataplaneReceiver {
             ControllerToDataplane::SetClients { clients, access } => match &self.tunnel {
                 Some(tunnel) => {
                     tunnel
-                        .update(Update::Clients(clients, access, self.pending_exits.take()))
+                        .update(Update::Clients(
+                            clients,
+                            access,
+                            std::mem::take(&mut self.renew_clients),
+                        ))
                         .await
                 }
                 None => error!("Ignored Tailscale clients, because this node is not the entry"),
             },
 
-            ControllerToDataplane::SetExits { exits } => self.pending_exits = Some(exits),
+            ControllerToDataplane::SetExits { exits } => {
+                if self.config.allow_exit {
+                    self.processors.set_exit_ranges(exits.private.clone());
+                }
+                if let Some(tunnel) = &self.tunnel {
+                    tunnel.update(Update::Exits(exits)).await;
+                }
+            }
 
             ControllerToDataplane::SetRelay { servers } => match &self.tunnel {
                 Some(tunnel) => tunnel.update(Update::Relay(servers)).await,
@@ -979,20 +990,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reconnected_controller_may_omit_an_exit_it_used_to_advertise() {
+    async fn a_reconnected_controller_waits_for_the_first_client_list_to_renew_sessions() {
         let mut receiver = state();
-        let exits = vec![nextmini_messages::Exit {
-            node: 5,
-            to: vec!["internet".to_owned()],
-        }];
+        receiver.new_connection();
+        assert!(receiver.renew_clients);
         receiver
             .process_control_msg(ControllerToDataplane::SetExits {
-                exits: exits.clone(),
+                exits: Default::default(),
             })
             .await;
-        assert_eq!(receiver.pending_exits, Some(exits));
-        receiver.new_connection();
-        assert_eq!(receiver.pending_exits, Some(vec![]));
+        assert!(receiver.renew_clients);
     }
 
     #[tokio::test]

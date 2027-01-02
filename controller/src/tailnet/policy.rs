@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
-use anyhow::{Context, Result, ensure};
-use nextmini_messages::{Access, NodeAccess, first_client};
+use anyhow::{Context, Result, anyhow, ensure};
+use nextmini_messages::{Access, Destination, NodeAccess, PrivateAccess, first_client};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -37,6 +37,7 @@ struct Rule {
     users: Vec<String>,
     to: Vec<Nodes>,
     internet: bool,
+    private: Vec<Destination>,
     services: Vec<Service>,
 }
 
@@ -137,25 +138,36 @@ impl Policy {
             let Grant { src, dst, ip } =
                 serde_json::from_str(raw.get()).with_context(|| format!("grants[{i}]"))?;
             let internet = dst.iter().any(|s| s == "autogroup:internet");
+            let mut private = Vec::new();
             if internet {
                 ensure!(
                     network.is_some_and(|n| n.resolver.is_some()),
                     "grants[{i}]: autogroup:internet needs tailnet.exits"
-                );
-                ensure!(
-                    src.iter().all(|s| s != "*" && !is_address(s)),
-                    "grants[{i}].src: use only users or autogroup:member with autogroup:internet"
                 );
             }
             for (field, selectors) in [("src", &src), ("dst", &dst)] {
                 ensure!(!selectors.is_empty(), "empty grants[{i}].{field}");
                 for (j, name) in selectors.iter().enumerate() {
                     if let Some(network) = network.filter(|_| is_address(name)) {
+                        if network.numbers(name).is_some() {
+                            continue;
+                        }
                         ensure!(
-                            network.numbers(name).is_some(),
+                            field == "dst" && !network.private.is_empty(),
                             "grants[{i}].{field}[{j}]: {name} lies outside the addresses of nodes, which are {}",
                             network.nodes()
                         );
+                        let range = name
+                            .parse::<Destination>()
+                            .map_err(|e| anyhow!("grants[{i}].dst[{j}]: {e}"))?;
+                        ensure!(
+                            network
+                                .private
+                                .iter()
+                                .any(|p| p.mask <= range.mask && p.contains(range.network)),
+                            "grants[{i}].dst[{j}]: {name} must lie within a private range in tailnet.exits"
+                        );
+                        private.push(range);
                         continue;
                     }
                     let valid = match name.as_str() {
@@ -171,11 +183,12 @@ impl Policy {
                     ensure!(valid, "invalid selector at grants[{i}].{field}[{j}]");
                 }
             }
-            ensure!(
-                !src.iter().any(|s| s == "*" || is_address(s))
-                    || !dst.iter().any(|d| d == "autogroup:self"),
-                "grants[{i}].src: use only users or autogroup:member with autogroup:self"
-            );
+            if internet || !private.is_empty() || dst.iter().any(|d| d == "autogroup:self") {
+                ensure!(
+                    src.iter().all(|s| s != "*" && !is_address(s)),
+                    "grants[{i}].src: use only users or autogroup:member with exit destinations or autogroup:self"
+                );
+            }
             ensure!(
                 !src.iter().chain(&dst).all(|s| is_address(s)),
                 "grants[{i}]: nodes always reach each other. Name a user in src or dst"
@@ -215,6 +228,7 @@ impl Policy {
                 users,
                 to,
                 internet,
+                private,
                 services,
             });
         }
@@ -239,8 +253,13 @@ impl Policy {
     /// The nodes that share a grant with this user and the services the user may open.
     pub fn access(&self, user: &str) -> Access {
         let mut parts: Vec<(Nodes, &[Service])> = Vec::new();
+        let mut private = Vec::new();
         for rule in self.granted(user) {
             parts.extend(rule.to.iter().map(|&nodes| (nodes, &rule.services[..])));
+            private.extend(rule.private.iter().map(|&range| PrivateAccess {
+                range,
+                services: ports(rule.services.iter()),
+            }));
         }
         for rule in self.grants.iter().filter(|rule| rule.reaches(None, user)) {
             parts.extend(rule.from.iter().map(|&nodes| (nodes, &[][..])));
@@ -270,7 +289,9 @@ impl Policy {
         Access {
             clients: Vec::new(),
             nodes: access,
-            internet: (!internet.is_empty()).then_some(internet),
+            // Compact MessagePack needs the Internet field before private services.
+            internet: (!internet.is_empty() || !private.is_empty()).then_some(internet),
+            private,
         }
     }
 
@@ -377,6 +398,7 @@ mod tests {
             entry: 1,
             user: None,
             resolver: None,
+            private: vec![],
             port: None,
             base_addr: [100, 96, 0, 0].into(),
             net_mask: [255, 255, 0, 0].into(),
@@ -411,6 +433,49 @@ mod tests {
         let policy = read(grant("autogroup:member", dest, "tcp:443")).unwrap();
         assert_eq!(policy.access("alice").internet, Some(vec![(6, 443, 443)]));
         assert!(!policy.allows("alice", "bob"));
+    }
+
+    #[test]
+    fn only_explicit_private_destinations_inside_an_exit_range_grant_access() {
+        let network = Network {
+            resolver: Some([9, 9, 9, 9].into()),
+            private: vec!["10.20.0.0/16".parse().unwrap()],
+            ..network()
+        };
+        let read = |rules| Policy::parse(&json!({"grants":rules}).to_string(), Some(&network));
+        for src in ["*", "100.96.0.3", "100.96.0.4/30"] {
+            assert!(read(vec![grant(src, "10.20.1.2", "*")]).is_err());
+        }
+        for dst in ["10.21.0.1", "10.20.0.0/15", "10.20.1.1/24", "203.0.113.8"] {
+            assert!(read(vec![grant("alice", dst, "*")]).is_err(), "{dst}");
+        }
+        assert!(read(vec![grant("10.20.1.2", "alice", "*")]).is_err());
+        let policy = read(vec![
+            grant("alice", "10.20.1.0/24", "tcp:443"),
+            grant("alice", "10.20.1.2", "udp:53-54"),
+            grant("bob", "*", "*"),
+            grant("bob", "autogroup:internet", "*"),
+        ])
+        .unwrap();
+        let alice = policy.access("alice");
+        assert!(alice.nodes.is_empty());
+        assert_eq!(alice.internet, Some(vec![]));
+        assert_eq!(
+            alice.private,
+            [
+                PrivateAccess {
+                    range: "10.20.1.0/24".parse().unwrap(),
+                    services: vec![(6, 443, 443)],
+                },
+                PrivateAccess {
+                    range: "10.20.1.2".parse().unwrap(),
+                    services: vec![(17, 53, 54)],
+                },
+            ]
+        );
+        assert!(policy.access("bob").private.is_empty());
+        assert!(!policy.allows("alice", "bob"));
+        assert!(read(vec![grant("autogroup:member", "10.20.0.0/16", "*")]).is_ok());
     }
 
     #[test]

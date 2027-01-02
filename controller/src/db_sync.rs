@@ -7,9 +7,10 @@ use tracing::{error, warn};
 
 use nextmini_messages::{ControllerToDataplane, FlowTransport, GroupRouteTree};
 
+use crate::config::Config;
 use crate::db::{DbEvent, RecomputedGroupRoutes};
 use crate::models::{DbFlow, DbFlowRoute, DbRoute, Group, Route};
-use crate::nodes::{Nodes, encode};
+use crate::nodes::{ExitTable, Nodes, encode};
 use crate::utils::{
     build_flows_for_node, build_group_routes_for_node_multitree, build_routes_for_node,
 };
@@ -18,9 +19,10 @@ pub fn spawn_db_sync(
     db_pool: Arc<Pool<Postgres>>,
     nodes: Nodes,
     mut receiver: mpsc::Receiver<DbEvent>,
-    flow_transport: FlowTransport,
+    config: Arc<Config>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let flow_transport = config.flow_transport;
         let mut weights = HashSet::new();
         let mut observe = |weight: i32| {
             if weights.len() < 2 && weights.insert(weight) && weights.len() == 2 {
@@ -37,6 +39,11 @@ pub fn spawn_db_sync(
         }
         while let Some(event) = receiver.recv().await {
             match event {
+                DbEvent::ExitsChanged => {
+                    if let Err(error) = sync_exits(&db_pool, &nodes, &config).await {
+                        error!(%error, "Could not refresh exits");
+                    }
+                }
                 DbEvent::RoutesChanged => {
                     if let Err(e) = sync_routes(&db_pool, &nodes).await {
                         error!("Failed to sync routes: {}", e);
@@ -76,6 +83,31 @@ pub fn spawn_db_sync(
         }
         warn!("DB sync task exiting: event channel closed.");
     })
+}
+
+async fn sync_exits(pool: &Pool<Postgres>, nodes: &Nodes, config: &Config) -> anyhow::Result<()> {
+    let Some(network) = config.entry() else {
+        return Ok(());
+    };
+    let mut exits = ExitTable::new();
+    if let Some(resolver) = network.resolver {
+        let rows = sqlx::query_as::<_, (i32, String, i32)>(
+            "SELECT node_id, destination, priority FROM exits ORDER BY priority, node_id, destination",
+        ).fetch_all(pool).await?;
+        for (node_id, destination, priority) in rows {
+            let id = node_id as usize;
+            match config.exit_destination(&network, id, &destination) {
+                Ok(range) => exits.entry(range).or_default().push(id),
+                Err(error) => {
+                    warn!(node_id, %destination, priority, %error, "Ignored invalid exit")
+                }
+            }
+        }
+        if !exits.keys().any(|d| d.contains(resolver)) {
+            warn!(%resolver, "No destination in exits covers the resolver");
+        }
+    }
+    nodes.exits(exits).await
 }
 
 pub async fn load_routes(db_pool: &Pool<Postgres>) -> anyhow::Result<Vec<Route>> {

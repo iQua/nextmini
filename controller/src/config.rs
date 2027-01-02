@@ -532,6 +532,13 @@ impl Config {
             entry,
             user: tailnet.entry_user.clone(),
             resolver: tailnet.resolver,
+            private: tailnet
+                .exits
+                .iter()
+                .flat_map(|exit| &exit.to)
+                .filter_map(|text| text.parse::<Destination>().ok())
+                .filter(|range| range.network.is_private())
+                .collect(),
             port: tailnet.entry_port.map(NonZeroU16::get),
             base_addr: self.base_addr,
             net_mask: self.net_mask,

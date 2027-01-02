@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 /// A zero mask stands for `internet`. A literal /0 would include protected addresses.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Destination {
+    #[serde(with = "crate::ip_ser")]
     pub network: Ipv4Addr,
+    #[serde(with = "crate::ip_ser")]
     pub mask: Ipv4Addr,
 }
 

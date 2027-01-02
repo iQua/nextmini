@@ -819,6 +819,38 @@ fn a_client_sends_only_as_itself_and_only_to_nodes() {
     assert!(arrives(&mut stock, message));
 }
 
+fn internet_exit(node: Option<usize>) -> ExitRoutes {
+    ExitRoutes {
+        choices: node
+            .map(|id| (nextmini_messages::Destination::INTERNET, Some(id)))
+            .into_iter()
+            .collect(),
+        connected: node.into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_exit_accepts_only_the_private_destinations_it_receives_from_the_controller() {
+    let mut here = Peers::new(StaticSecret::random(), vec![number(4)], 1280, 100);
+    on_network(&mut here, 4);
+    here.install(
+        1,
+        PublicKey::from(&StaticSecret::random()),
+        Some(addr(0)),
+        vec![number(1)],
+    );
+    let packet = |here: &Peers, ip| here.permits(1, number(CLIENT), Ipv4Addr::from(ip));
+    let site = [10, 20, 1, 6];
+    here.config.allow_exit = true;
+    assert!(packet(&here, site).is_none());
+    here.exits.private = vec!["10.20.1.4/30".parse().unwrap()];
+    assert_eq!(packet(&here, site), Some(Envelope::Exit(4)));
+    assert!(packet(&here, [10, 20, 1, 3]).is_none());
+    here.exits.private.clear();
+    assert!(packet(&here, site).is_none());
+}
+
 #[test]
 fn a_client_reaches_public_addresses_as_itself_only_with_an_exit() {
     let (mut entry, mut stock) = entry();
@@ -834,7 +866,7 @@ fn a_client_reaches_public_addresses_as_itself_only_with_an_exit() {
         (Some(1), true),
         (None, true),
     ] {
-        entry.exit = exit;
+        entry.exits = internet_exit(exit);
         entry.config.allow_exit = allow_exit;
         for (from, to, allowed) in [
             (
@@ -869,7 +901,7 @@ fn only_the_entry_and_its_selected_exit_exchange_internet_packets() {
         let mut there = Peers::new(StaticSecret::random(), vec![number(other)], 1280, 100);
         on_network(&mut here, node);
         here.config.allow_exit = allow;
-        here.exit = (node == 1).then_some(5);
+        here.exits = internet_exit((node == 1).then_some(5));
         here.install(other, there.public, Some(addr(0)), vec![number(other)]);
         there.install(node, here.public, Some(addr(0)), vec![number(node)]);
         let init = tick(&mut there).pop().unwrap();
@@ -972,6 +1004,7 @@ fn new_rules_replace_the_old_ones_and_leave_sessions_and_unchanged_clients_alone
         };
         Access {
             clients: vec![client],
+            private: vec![],
             internet: None,
             nodes: vec![node],
         }
@@ -1036,14 +1069,11 @@ async fn a_restarted_client_has_time_to_learn_the_entry_before_its_first_handsha
 
 #[tokio::test(start_paused = true)]
 async fn a_controller_restart_restores_a_download_with_or_without_an_exit() {
-    let exits = [nextmini_messages::Exit {
-        node: 3,
-        to: vec!["internet".into()],
-    }];
     let site = Ipv4Addr::new(203, 0, 113, 10);
-    for (list, server) in [(exits.as_slice(), site), (&[], LOCAL)] {
+    for (exit, server) in [(Some(3), site), (None, LOCAL)] {
         let (mut entry, mut stock) = entry();
-        entry.set_exits(list);
+        entry.exits = internet_exit(exit);
+        entry.renew_clients();
         assert!(tick(&mut entry).is_empty());
         let init = tick(&mut stock).pop().unwrap();
         let confirm = confirmation(&mut stock, &mut entry, init);
@@ -1055,8 +1085,8 @@ async fn a_controller_restart_restores_a_download_with_or_without_an_exit() {
         assert!(tick(&mut entry).is_empty());
         let mut again = Peers::new(stock.secret.clone(), vec![number(CLIENT)], 1280, 100);
         again.install(1, entry.public, Some(addr(0)), vec![server]);
-        entry.set_exits(list);
-        assert_eq!(entry.exit, list.first().map(|exit| exit.node));
+        entry.renew_clients();
+        assert_eq!(entry.exits, internet_exit(exit));
         assert!(tick(&mut entry).is_empty());
         advance(1000).await;
         let init = tick(&mut entry).pop().expect("no new handshake");
@@ -1065,8 +1095,11 @@ async fn a_controller_restart_restores_a_download_with_or_without_an_exit() {
         let message = entry.seal(CLIENT, plain(server, number(CLIENT))).unwrap();
         assert!(arrives(&mut again, message));
         assert!(tick(&mut entry).is_empty());
-        entry.set_exits(&[]);
-        assert!(entry.exit.is_none());
+        entry.exits = ExitRoutes::default();
+        assert!(!arrives(
+            &mut entry,
+            again.seal(1, plain(number(CLIENT), site)).unwrap()
+        ));
     }
 }
 

@@ -83,15 +83,22 @@ pub(super) fn internet(rules: Option<&Rules>, ip: &[u8], reply: bool) -> bool {
     let Some(rules) = rules else {
         return true;
     };
-    let Some(services) = rules.access.internet.as_deref() else {
-        return false;
-    };
-    match ip[9] {
+    let allowed = |services: &[(u8, u16, u16)]| match ip[9] {
         1 => !services.is_empty(),
         // Only the first fragment has ports.
         TCP | UDP if matches!(kind, Kind::Fragment) => services.iter().any(|&(p, ..)| p == ip[9]),
         TCP | UDP => granted(services, ip[9], if reply { from } else { to }),
         _ => false,
+    };
+    let remote = address(ip, if reply { 12 } else { 16 });
+    if remote.is_private() {
+        rules
+            .access
+            .private
+            .iter()
+            .any(|grant| grant.range.contains(remote) && allowed(&grant.services))
+    } else {
+        rules.access.internet.as_deref().is_some_and(allowed)
     }
 }
 
@@ -229,6 +236,7 @@ mod tests {
         Rules::new(Arc::new(Access {
             clients: vec![],
             nodes: nodes.to_vec(),
+            private: vec![],
             internet: None,
         }))
     }
@@ -239,6 +247,7 @@ mod tests {
         Rules::new(Arc::new(Access {
             clients: vec![],
             nodes: vec![],
+            private: vec![],
             internet: Some(services),
         }))
     }
@@ -265,6 +274,35 @@ mod tests {
                 assert!(!internet(rules, &tcp_reply(443, SYN)[..n], true));
             }
         }
+    }
+
+    #[test]
+    fn private_grants_do_not_extend_an_internet_grant_or_an_adjacent_range() {
+        let site = [10, 20, 0, 6];
+        let mut sent = tcp(SITE, 443, SYN);
+        let mut answer = tcp_reply(443, ACK);
+        sent[16..20].copy_from_slice(&site);
+        answer[12..16].copy_from_slice(&site);
+        let public = internet_rules(vec![(TCP, 443, 443)]);
+        let private = Rules::new(Arc::new(Access {
+            internet: Some(vec![]),
+            private: [("10.20.0.0/24", 80), ("10.20.0.4/30", 443)]
+                .map(|(range, port)| nextmini_messages::PrivateAccess {
+                    range: range.parse().unwrap(),
+                    services: vec![(TCP, port, port)],
+                })
+                .into(),
+            ..Default::default()
+        }));
+        assert!(!internet(Some(&public), &sent, false));
+        assert!(!internet(Some(&public), &answer, true));
+        assert!(internet(Some(&private), &sent, false));
+        assert!(internet(Some(&private), &answer, true));
+        assert!(!internet(Some(&private), &tcp(SITE, 443, SYN), false));
+        sent[19] = 3;
+        assert!(!internet(Some(&private), &sent, false));
+        sent[22..24].copy_from_slice(&80_u16.to_be_bytes());
+        assert!(internet(Some(&private), &sent, false));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use futures_util::FutureExt;
 use gotatun_noise::TunnResult;
 use gotatun_packet::Packet;
 use nextmini_messages::{
-    Access, Exit, FIRST_TREE_PATH, Protocol, RelayServer, RoutingTableEntry, TailnetClient,
+    Access, ExitRoutes, FIRST_TREE_PATH, Protocol, RelayServer, RoutingTableEntry, TailnetClient,
     TunnelPeer,
 };
 use tokio::runtime::Handle;
@@ -55,7 +55,8 @@ pub(crate) enum Update {
         neighbour: Option<SocketAddr>,
     },
     Routes(Vec<RoutingTableEntry>),
-    Clients(Vec<TailnetClient>, Option<Vec<Access>>, Option<Vec<Exit>>),
+    Clients(Vec<TailnetClient>, Option<Vec<Access>>, bool),
+    Exits(ExitRoutes),
     /// The servers of the relay through which clients without a direct way reach the entry.
     Relay(Vec<RelayServer>),
 }
@@ -397,14 +398,32 @@ impl Owner {
                 }
                 return;
             }
-            Update::Clients(clients, access, exits) => {
+            Update::Exits(exits) => {
+                let previous = &self.peers.exits.choices;
+                for &(range, node) in &exits.choices {
+                    if !previous.contains(&(range, node)) {
+                        match node {
+                            Some(id) => info!("Selected exit {id} for {range}"),
+                            None => warn!("No connected exit for {range}"),
+                        }
+                    }
+                }
+                for (range, _) in previous {
+                    if !exits.choices.iter().any(|(d, _)| d == range) {
+                        warn!("Removed exit destination {range}");
+                    }
+                }
+                self.peers.exits = exits;
+                return;
+            }
+            Update::Clients(clients, access, renew) => {
                 let keys = clients
                     .iter()
                     .filter_map(|client| public_key(client.disco_key.as_deref()?, "discokey:"));
                 self.disco.set_clients(keys.collect());
                 self.peers.set_clients(clients, access);
-                if let Some(exits) = exits {
-                    self.peers.set_exits(&exits);
+                if renew {
+                    self.peers.renew_clients();
                 }
                 self.next_tick = Instant::now();
                 return;
@@ -654,8 +673,8 @@ impl Owner {
         }
         let to = header.destination as NodeId;
         let peer = self.peers.peers.get_mut(&to).ok_or("unknown destination")?;
-        let allowed = if peer.client && self.config.is_internet(packet.flow_id.src_ip()) {
-            self.peers.exit == Some(header.source as NodeId)
+        let allowed = if peer.client && self.config.is_outside(packet.flow_id.src_ip()) {
+            self.peers.exits.choice(packet.flow_id.src_ip()) == Some(header.source as NodeId)
                 && filter::internet(peer.rules.as_ref(), packet.bytes(), true)
         } else {
             peer.rules

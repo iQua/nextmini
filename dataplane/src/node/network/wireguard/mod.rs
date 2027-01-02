@@ -11,7 +11,7 @@ use gotatun_noise::errors::WireGuardError;
 use gotatun_noise::handshake::parse_handshake_anon;
 use gotatun_noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter};
 use gotatun_packet::{Decoder, Ipv4, Ipv4Decoder, Ipv4Options, Packet, WgKind};
-use nextmini_messages::{Access, Exit, TailnetClient, first_client};
+use nextmini_messages::{Access, ExitRoutes, TailnetClient, first_client};
 use tokio::time::Instant;
 use tracing::warn;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -149,7 +149,7 @@ struct Peers {
     local_budget: u8,
     expired: usize, // packets that lost their place in `waiting`
     relay: bool,    // whether it is connected
-    exit: Option<NodeId>,
+    exits: ExitRoutes,
 }
 
 impl Peers {
@@ -177,7 +177,7 @@ impl Peers {
             local_budget: 1,
             expired: 0,
             relay: false,
-            exit: None,
+            exits: ExitRoutes::default(),
         }
     }
 
@@ -334,11 +334,7 @@ impl Peers {
         }
     }
 
-    fn set_exits(&mut self, exits: &[Exit]) {
-        self.exit = match exits {
-            [exit] if exit.to == ["internet"] && self.config.is_entry() => Some(exit.node),
-            _ => None,
-        };
+    fn renew_clients(&mut self) {
         // The first client list after a controller restart brings us here even
         // without an exit. The app can lose its session while the entry is off
         // the map, and a download alone won't reopen it.
@@ -361,8 +357,10 @@ impl Peers {
             if (1..first_client(config.local_netmask)).contains(&(number as usize)) {
                 return Some(Envelope::Local);
             }
-            let exit = self.exit?;
-            return (config.is_internet(to) && (exit != config.node_id || config.allow_exit))
+            let exit = self.exits.choice(to)?;
+            return (config.is_entry()
+                && config.is_outside(to)
+                && (exit != config.node_id || config.allow_exit))
                 .then_some(Envelope::Exit(exit));
         }
         let through = |entry, ip| config.entry == Some(entry) && config.client(ip).is_some();
@@ -370,9 +368,16 @@ impl Peers {
             && (self.local.contains(&to) || through(config.node_id, to))
         {
             Some(Envelope::Local)
-        } else if config.allow_exit && through(id, from) && config.is_internet(to) {
+        } else if config.allow_exit
+            && through(id, from)
+            && config.is_outside(to)
+            && self.exits.permits(to)
+        {
             Some(Envelope::Exit(config.node_id))
-        } else if self.exit == Some(id) && through(config.node_id, to) && config.is_internet(from) {
+        } else if through(config.node_id, to)
+            && config.is_outside(from)
+            && self.exits.choice(from) == Some(id)
+        {
             Some(Envelope::Exit(id))
         } else {
             None
@@ -587,7 +592,7 @@ impl Peers {
         }
         if ip[0] >> 4 == 6 && self.peers[&id].client {
             let mut result = TunnResult::Done;
-            if self.exit.is_some()
+            if !self.exits.choices.is_empty()
                 && let Some(reply) = ipv6::reset(&ip)
             {
                 ip.buf_mut().clear();

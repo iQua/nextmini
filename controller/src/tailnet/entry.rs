@@ -3,7 +3,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use nextmini_messages::{Access, RelayServer, TailnetClient, first_client};
+use nextmini_messages::{Access, Destination, RelayServer, TailnetClient, first_client};
 use tokio::sync::watch;
 
 use super::keys::NodeKey;
@@ -13,8 +13,10 @@ pub struct Network {
     pub entry: usize,
     /// The one user who may enter. None if the grants of the policy decide.
     pub user: Option<String>,
-    /// Present exactly when the network has an Internet exit.
+    /// Present exactly when the network has exits.
     pub resolver: Option<Ipv4Addr>,
+    /// Only these configured ranges may appear in private grants.
+    pub private: Vec<Destination>,
     pub port: Option<u16>,
     pub base_addr: Ipv4Addr,
     pub net_mask: Ipv4Addr,
