@@ -82,7 +82,7 @@ def test_only_the_exit_rules_are_removed_after_a_crash_restart_and_stop(old):
         before = state()
         network.start_node(FAR, ALLOW)
         first = rules(machine)
-        assert len(first) == 5
+        assert len(first) == 6
         assert machine.run("sysctl", "-n", "net.ipv4.ip_forward") == "1"
         assert not rules(network.hosts[ENTRY])
         network.nodes[FAR].stop(kill=True)
@@ -334,6 +334,37 @@ def test_private_addresses_metadata_and_the_exits_own_services_stay_private():
         assert not opens(client.host, exit_host, OUTSIDE, port)
         log = exit_host.run("iptables", "-nvxL", "INPUT")
         assert any("nextmini:exit:nm0:" in line and int(line.split()[0]) for line in log.splitlines())
+
+
+def test_clients_cannot_reach_a_port_published_by_the_exit_with_dnat():
+    with Lab() as lab:
+        network = Internet(lab, "wireguard", WithExit)
+        exit_host = network.hosts[FAR]
+        site = internet(lab, exit_host)
+        network.nodes[FAR].stop()
+
+        # Publish a service as Docker does, then restrict it before the exit starts.
+        inside = lab.host("inside")
+        bridge = lab.segment("bridge")
+        exit_host.connect(bridge, "172.30.0.1/24")
+        inside.connect(bridge, "172.30.0.2/24")
+        inside.run("ip", "route", "add", "default", "via", "172.30.0.1")
+        with inside.bind() as service:
+            port = service.getsockname()[1]
+        exit_host.run("sysctl", "-w", "net.ipv4.ip_forward=1")
+        exit_host.run(
+            "iptables", "-t", "nat", "-A", "PREROUTING", "-d", OUTSIDE, "-p", "tcp",
+            "--dport", str(port), "-j", "DNAT", "--to-destination", "172.30.0.2",
+        )
+        assert opens(site, inside, OUTSIDE, port)
+        exit_host.run("iptables", "-A", "FORWARD", "-d", "172.30.0.2", "-j", "DROP")
+        network.start_node(FAR)
+        client = network.client(1)
+        select(client)
+        until(lambda: client.host.ping(SITE), "public server")
+        assert not opens(site, inside, OUTSIDE, port)
+        assert not opens(client.host, inside, OUTSIDE, port)
+        assert opens(client.host, site, SITE, port)
 
 
 @pytest.mark.parametrize("links", ["wireguard", "wireguard-clear", "quic", "tcp"])

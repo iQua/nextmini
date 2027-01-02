@@ -152,6 +152,24 @@ impl Rules {
             "FORWARD",
             &["-i", tun, "-s", &clients, "!", "-o", tun, "-j", "ACCEPT"],
         )?;
+        // DNAT can turn a public address into a private service before FORWARD.
+        // Insert this rule last so it takes precedence over the client ACCEPT.
+        rules.add_rule(
+            "filter",
+            "FORWARD",
+            &[
+                "-i",
+                tun,
+                "-s",
+                &clients,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "DNAT",
+                "-j",
+                "DROP",
+            ],
+        )?;
         rules.add_rule(
             "nat",
             "POSTROUTING",
