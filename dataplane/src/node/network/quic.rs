@@ -228,7 +228,7 @@ impl QuicServer {
             let listener = Self(links, socket);
             match listener.bind(&address) {
                 Ok(server) => listener.serve(server).await,
-                Err(error) => startup_failed("QUIC", &address, error),
+                Err(error) => startup_failed(&listener.0.config, "QUIC", &address, error),
             }
         };
         // Beside WireGuard links, this socket carries transfers only.
@@ -238,7 +238,7 @@ impl QuicServer {
             home::on_socket(self.0.processors.homes(), listen).await
         };
         if let Err(error) = result {
-            startup_failed("QUIC", addr, error);
+            startup_failed(&self.0.config, "QUIC", addr, error);
         }
     }
 

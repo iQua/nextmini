@@ -162,7 +162,7 @@ impl Flows {
         let socks = async {
             match TcpListener::bind(tcp).await {
                 Ok(listener) => flows.clone().proxy(listener).await,
-                Err(error) => startup_failed("SOCKS5", &tcp.to_string(), error),
+                Err(error) => startup_failed(&flows.config, "SOCKS5", &tcp.to_string(), error),
             }
         };
         let all = async {
@@ -172,13 +172,15 @@ impl Flows {
             // Only the node's own address, so that nobody outside Nextmini's network gets here.
             match TcpListener::bind((flows.config.local_address, 0)).await {
                 Ok(listener) => flows.clone().turned(listener, turns).await,
-                Err(error) => startup_failed("split TCP", "the TUN interface", error),
+                Err(error) => {
+                    startup_failed(&flows.config, "split TCP", "the TUN interface", error)
+                }
             }
         };
         tokio::select! {
             result = flows.clone().serve(udp) => {
                 if let Err(error) = result {
-                    startup_failed("QUIC flow", &udp.to_string(), error);
+                    startup_failed(&flows.config, "QUIC flow", &udp.to_string(), error);
                 }
             }
             _ = socks, if flows.config.split_tcp == SplitTcp::Proxy => {}
@@ -234,7 +236,9 @@ impl Flows {
     async fn turned(self: Arc<Self>, listener: TcpListener, mut turns: Turns) {
         match listener.local_addr() {
             Ok(addr) => drop(turns.commands.send(Command::Listen(addr.port()))),
-            Err(error) => return startup_failed("split TCP", "the TUN interface", error),
+            Err(error) => {
+                return startup_failed(&self.config, "split TCP", "the TUN interface", error);
+            }
         }
         let mut waiting = HashMap::<SocketAddr, oneshot::Sender<TcpStream>>::new();
         loop {

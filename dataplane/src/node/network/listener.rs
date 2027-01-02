@@ -26,11 +26,16 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `accept` fails at once while the process has no free file descriptor.
 pub(super) const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
-pub(super) fn startup_failed(protocol: &str, addr: &str, error: impl std::fmt::Display) {
+pub(super) fn startup_failed(
+    config: &LocalConfig,
+    protocol: &str,
+    addr: &str,
+    error: impl std::fmt::Display,
+) {
     error!("Failed to start {protocol} listener on {addr}: {error}");
-    // The standalone node's task tracker treats a returning conductor as success.
-    // The library is also embedded in Python and must never exit its host process.
-    if option_env!("CARGO_BIN_NAME") == Some("nextmini") {
+    // An exit must unwind the conductor to restore forwarding. The embedded
+    // library must never exit the host process.
+    if !config.allow_exit && option_env!("CARGO_BIN_NAME") == Some("nextmini") {
         std::process::exit(1);
     }
 }

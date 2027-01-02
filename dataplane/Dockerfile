@@ -45,6 +45,7 @@ RUN apk update && \
     iputils-ping \
     iperf3 \
     openssl \
+    iptables \
     htop
 
 ENV RUST_LOG=info

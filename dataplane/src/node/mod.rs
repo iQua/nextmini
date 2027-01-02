@@ -3,6 +3,8 @@ pub mod config;
 pub mod connector;
 pub mod controller;
 pub mod flow;
+#[cfg(target_os = "linux")]
+mod forwarding;
 pub(crate) mod header;
 mod home;
 #[cfg(feature = "python-extension")]

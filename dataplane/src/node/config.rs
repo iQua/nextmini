@@ -485,6 +485,42 @@ impl LocalConfig {
         }
     }
 
+    pub(crate) fn check_exit(&self) -> Result<(), String> {
+        if !self.allow_exit {
+            return Ok(());
+        }
+        if !cfg!(target_os = "linux") {
+            return Err("An exit needs Linux. Run it on Linux or remove allow_exit.".into());
+        }
+        if !self.enable_local_interface || self.num_tun_queues == 0 {
+            return Err(
+                "An exit needs enable_local_interface = true and at least one TUN queue.".into(),
+            );
+        }
+        // Linux can expand %d, and a trailing + matches several interfaces in iptables.
+        let name = &self.tun_interface_name;
+        if !(1..=15).contains(&name.len())
+            || matches!(name.as_str(), "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(
+                "Set tun_interface_name to a fixed name of up to 15 characters, such as nm0."
+                    .into(),
+            );
+        }
+        // Rules for a live interface may belong to another running exit.
+        let devices =
+            NetworkInterface::show().map_err(|e| format!("Cannot list interfaces: {e}"))?;
+        if devices.iter().any(|dev| dev.name == *name) {
+            return Err(format!(
+                "Interface {name} is in use. Choose a free tun_interface_name."
+            ));
+        }
+        Ok(())
+    }
+
     /// Beside WireGuard links, only transfers and split TCP use QUIC.
     pub(crate) fn uses_quic(&self) -> bool {
         match self.protocol {
@@ -1191,6 +1227,42 @@ mod tests {
     use clap_serde_derive::ClapSerde;
     use serde::Deserialize;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn an_exit_requires_linux_and_a_single_named_tun_device() {
+        let mut config = LocalConfig::default();
+        config.check_exit().unwrap();
+        config.allow_exit = true;
+        if cfg!(target_os = "linux") {
+            config.check_exit().unwrap();
+            for name in [
+                "",
+                "nm+",
+                "nm%d",
+                "nm0 nm1",
+                "more_than_fifteen_bytes",
+                "lo",
+            ] {
+                config.tun_interface_name = name.into();
+                assert!(
+                    config
+                        .check_exit()
+                        .unwrap_err()
+                        .contains("tun_interface_name")
+                );
+            }
+            config.tun_interface_name = "nm0".into();
+            config.enable_local_interface = false;
+            assert!(
+                config
+                    .check_exit()
+                    .unwrap_err()
+                    .contains("enable_local_interface")
+            );
+        } else {
+            assert!(config.check_exit().unwrap_err().contains("Linux"));
+        }
+    }
 
     #[test]
     fn a_node_can_opt_in_to_forwarding_exit_traffic() {

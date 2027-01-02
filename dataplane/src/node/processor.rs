@@ -175,7 +175,6 @@ impl ProcessorHandle {
         (handle, packet_receiver)
     }
 
-    #[cfg(feature = "python-extension")]
     pub(super) fn config(&self) -> &LocalConfig {
         &self.config
     }

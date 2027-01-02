@@ -33,7 +33,7 @@ impl TcpServer {
     pub async fn start_listening(&mut self, addr: &str) {
         let listener = match TcpListener::bind(addr).await {
             Ok(listener) => listener,
-            Err(error) => return startup_failed("TCP", addr, error),
+            Err(error) => return startup_failed(&self.0.config, "TCP", addr, error),
         };
 
         self.serve(listener).await;
