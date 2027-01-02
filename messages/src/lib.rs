@@ -710,16 +710,29 @@ impl ExitRoutes {
         self.dns.as_ref().map_or(&[], |dns| &dns.names)
     }
 
+    fn matching_name(&self, name: &str) -> Option<&(String, Option<usize>)> {
+        self.names().iter().find(|(suffix, _)| {
+            name.strip_suffix(suffix.as_str())
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        })
+    }
+
     pub fn named_choice(&self, ip: Ipv4Addr, name: &str) -> Option<usize> {
         if Destination::INTERNET.contains(ip)
-            && let Some((_, node)) = self.names().iter().find(|(suffix, _)| {
-                name.strip_suffix(suffix.as_str())
-                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
-            })
+            && let Some((_, node)) = self.matching_name(name)
         {
             return *node;
         }
         self.choice(ip)
+    }
+
+    pub fn resolver_choice(&self, name: &str) -> Option<usize> {
+        let resolver = self.dns.as_ref()?.resolver;
+        match self.matching_name(name) {
+            Some((_, None)) => None,
+            Some((_, node)) if !resolver.is_private() => *node,
+            _ => self.choice(resolver),
+        }
     }
 
     pub fn permits(&self, ip: Ipv4Addr) -> bool {

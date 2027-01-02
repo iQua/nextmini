@@ -98,8 +98,9 @@ impl Connections {
             (address(ip, 12), from, address(ip, 16), to)
         };
         if matches!(kind, Kind::Fragment) {
-            return exits
-                .choice(server)
+            return self
+                .dns
+                .choice(exits, client, server)
                 .filter(|&id| source.is_none_or(|s| s == id));
         }
         if matches!(kind, Kind::IcmpError) {
@@ -131,7 +132,11 @@ impl Connections {
             }
             self.oldest.remove(&pin.order);
         }
-        let Some(node) = exits.choice(server).filter(|_| source.is_none()) else {
+        let Some(node) = self
+            .dns
+            .choice(exits, client, server)
+            .filter(|_| source.is_none())
+        else {
             if let Entry::Occupied(entry) = slot {
                 entry.remove();
             }

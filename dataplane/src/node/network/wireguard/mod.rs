@@ -666,6 +666,10 @@ impl Peers {
                         (id, TunnResult::WriteToTunnel(ip), Envelope::Exit(exit))
                     }
                     Some(dns::Action::Reply) => (id, self.reply(id, ip), Envelope::Local),
+                    Some(dns::Action::Reset) => {
+                        let reply = exits::reset(&ip);
+                        (id, self.refuse(id, ip, reply), Envelope::Local)
+                    }
                     _ => {
                         filter::record(&mut self.denied, &ip);
                         (id, TunnResult::Done, Envelope::Local)

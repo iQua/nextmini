@@ -200,28 +200,36 @@ struct Question {
 pub(super) struct Dns {
     pending: Memory<(u16, u16), Question>,
     names: Memory<Ipv4Addr, (u64, String)>,
+    truncated: Memory<(), ()>,
+    tcp: Memory<u16, NodeId>,
 }
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Action {
     Forward(NodeId),
     Reply,
+    Reset,
 }
 
 pub(super) fn is_query(ip: &[u8]) -> bool {
-    ip.get(9) == Some(&17) && word(ip, usize::from(ip[0] & 15) * 4 + 2) == Some(53)
+    matches!(ip.get(9), Some(6 | 17)) && word(ip, usize::from(ip[0] & 15) * 4 + 2) == Some(53)
 }
 
-fn udp(ip: &[u8]) -> Option<usize> {
+fn transport(ip: &[u8]) -> Option<usize> {
     let start = usize::from(ip.first()? & 15) * 4;
-    (ip[0] >> 4 == 4
-        && start >= 20
-        && ip.len() == usize::from(word(ip, 2)?)
-        && word(ip, 6)? & 0x3fff == 0
-        && *ip.get(9)? == 17
-        && ip.len() >= start + 8
-        && usize::from(word(ip, start + 4)?) == ip.len() - start)
-        .then_some(start)
+    if ip[0] >> 4 != 4
+        || start < 20
+        || ip.len() != usize::from(word(ip, 2)?)
+        || word(ip, 6)? & 0x3fff != 0
+    {
+        return None;
+    }
+    let body = ip.get(start..)?;
+    match ip[9] {
+        17 if body.len() >= 8 && usize::from(word(body, 4)?) == body.len() => Some(start),
+        6 if (20..=body.len()).contains(&(usize::from(body.get(12)? >> 4) * 4)) => Some(start),
+        _ => None,
+    }
 }
 
 /// Called only on a complete datagram. The pseudo-header excludes IPv4 options.
@@ -234,26 +242,57 @@ pub(super) fn rewrite(ip: &mut [u8], offset: usize, address: Ipv4Addr) {
     let pseudo = u32::from(!u16::from_be_bytes(checksum(0, &ip[12..20])))
         + u32::from(ip[9])
         + (ip.len() - start) as u32;
-    let field = start + 6;
+    let field = start + if ip[9] == 17 { 6 } else { 16 };
     ip[field..field + 2].fill(0);
     let sum = checksum(pseudo, &ip[start..]);
-    ip[field..field + 2].copy_from_slice(if sum == [0, 0] { &[255, 255] } else { &sum });
+    let zero_udp = ip[9] == 17 && sum == [0, 0];
+    ip[field..field + 2].copy_from_slice(if zero_udp { &[255, 255] } else { &sum });
 }
 
 impl Dns {
+    pub fn choice(&self, exits: &ExitRoutes, client: Ipv4Addr, server: Ipv4Addr) -> Option<NodeId> {
+        match self.names.get(client, server) {
+            Some(record) => exits.named_choice(server, &record.value.1),
+            None => exits.choice(server),
+        }
+    }
+
     pub fn forget(&mut self, client: Ipv4Addr) {
         self.pending.forget(client);
         self.names.forget(client);
+        self.truncated.remove(client, ());
+        self.tcp.forget(client);
     }
 
     pub fn query(&mut self, exits: &ExitRoutes, ip: &mut [u8]) -> Option<Action> {
         let resolver = exits.dns.as_ref()?.resolver;
-        let start = udp(ip)?;
+        let start = transport(ip)?;
         let client = address(ip, 12);
-        let key = (word(ip, start)?, word(ip, start + 8)?);
+        let port = word(ip, start)?;
+        if ip[9] == 6 {
+            // The app retries SERVFAIL over TCP too. Only a recent truncated
+            // answer permits a retry through the resolver's own exit.
+            if ip[start + 13] & 0x12 == 2 {
+                self.tcp.remove(client, port);
+                if self.truncated.get(client, ()).is_some()
+                    && let Some(node) = exits.choice(resolver)
+                {
+                    self.tcp.insert(client, port, node, 120);
+                }
+            }
+            let Some(pin) = self.tcp.get(client, port) else {
+                return Some(Action::Reset);
+            };
+            if exits.connected.binary_search(&pin.value).is_err() {
+                return Some(Action::Reset);
+            }
+            rewrite(ip, 16, resolver);
+            return Some(Action::Forward(pin.value));
+        }
+        let key = (port, word(ip, start + 8)?);
         let (name, kind) = read_query(&mut ip[start + 8..])?;
         if kind != 28
-            && let Some(exit) = exits.named_choice(resolver, &name)
+            && let Some(exit) = exits.resolver_choice(&name)
         {
             self.pending
                 .insert(client, key, Question { name, kind, exit }, 30);
@@ -261,6 +300,9 @@ impl Dns {
             return Some(Action::Forward(exit));
         }
         self.pending.remove(client, key);
+        if kind != 28 {
+            self.truncated.remove(client, ());
+        }
         let entry = address(ip, 16);
         ip[16..20].copy_from_slice(&client.octets());
         ip[start..start + 4].rotate_left(2);
@@ -271,8 +313,16 @@ impl Dns {
     }
 
     pub fn answer(&mut self, source: NodeId, ip: &[u8]) -> bool {
-        let Some(start) = udp(ip) else { return false };
+        let Some(start) = transport(ip) else {
+            return false;
+        };
         let client = address(ip, 16);
+        if ip[9] == 6 {
+            return ip[start + 13] & 0x12 != 2
+                && word(ip, start + 2)
+                    .and_then(|port| self.tcp.get(client, port))
+                    .is_some_and(|pin| pin.value == source);
+        }
         let Some(key) = word(ip, start + 2).zip(word(ip, start + 8)) else {
             return false;
         };
@@ -285,6 +335,9 @@ impl Dns {
         let Some(records) = answers(&ip[start + 8..], &q.value.name, q.value.kind) else {
             return false;
         };
+        if ip[start + 10] & 2 != 0 {
+            self.truncated.insert(client, (), (), 5);
+        }
         for (ip, ttl) in records {
             if Destination::INTERNET.contains(ip)
                 && self
@@ -649,6 +702,11 @@ mod tests {
         );
         dns.forget(CLIENT);
         assert!(dns.names.map.is_empty());
+
+        exits.dns.as_mut().unwrap().names[0].1 = None;
+        let mut q = datagram(CLIENT, &query(8, Q, 1));
+        assert_eq!(dns.query(&exits, &mut q), Some(Action::Reply));
+        assert_eq!(q[31] & 15, 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -701,5 +759,126 @@ mod tests {
         assert_eq!(dns.names.map.len(), 65_536);
         assert_eq!(dns.names.oldest.len(), 65_536);
         assert!(dns.pending.oldest.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_new_connection_uses_the_latest_name_and_exit_for_its_laptop() {
+        use super::super::{exits::Connections, filter::Kind};
+
+        let mut exits = routes();
+        let mut flows = Connections::default();
+        let connect = |flows: &mut Connections, exits: &ExitRoutes, client, port, kind| {
+            let mut ip = datagram(client, &query(1, ALT, 1));
+            ip[9] = 6;
+            ip[16..20].copy_from_slice(&SITE.octets());
+            flows.route(exits, &ip, (kind, port, 443), None)
+        };
+        let learn = |flows: &mut Connections, name, node| {
+            let mut q = datagram(CLIENT, &query(7, name, 1));
+            let action = flows.dns.query(&routes(), &mut q);
+            assert_eq!(action, Some(Action::Forward(node)));
+            assert!(
+                flows
+                    .dns
+                    .answer(node, &datagram(CLIENT, &reply(7, name, 1)))
+            );
+        };
+
+        assert_eq!(
+            connect(&mut flows, &exits, CLIENT, 1, Kind::Connect),
+            Some(4)
+        );
+        learn(&mut flows, Q, 5);
+        assert_eq!(connect(&mut flows, &exits, CLIENT, 1, Kind::Rest), Some(4));
+        assert_eq!(
+            connect(&mut flows, &exits, CLIENT, 2, Kind::Connect),
+            Some(5)
+        );
+        assert_eq!(
+            connect(&mut flows, &exits, OTHER, 2, Kind::Connect),
+            Some(4)
+        );
+        exits.dns.as_mut().unwrap().names[0].1 = Some(4);
+        flows.update(&exits);
+        assert_eq!(connect(&mut flows, &exits, CLIENT, 2, Kind::Rest), Some(5));
+        assert_eq!(
+            connect(&mut flows, &exits, CLIENT, 3, Kind::Connect),
+            Some(4)
+        );
+        exits.dns.as_mut().unwrap().names[0].1 = None;
+        assert_eq!(connect(&mut flows, &exits, CLIENT, 4, Kind::Connect), None);
+        assert_eq!(connect(&mut flows, &exits, CLIENT, 4, Kind::Fragment), None);
+        learn(&mut flows, ALT, 4);
+        assert_eq!(
+            connect(&mut flows, &exits, CLIENT, 4, Kind::Connect),
+            Some(4)
+        );
+        learn(&mut flows, Q, 5);
+        assert_eq!(
+            connect(&mut flows, &routes(), CLIENT, 4, Kind::Connect),
+            Some(5)
+        );
+        advance(Duration::from_secs(300)).await;
+        assert_eq!(
+            connect(&mut flows, &routes(), CLIENT, 4, Kind::Rest),
+            Some(5)
+        );
+        assert_eq!(
+            connect(&mut flows, &routes(), CLIENT, 4, Kind::Connect),
+            Some(4)
+        );
+    }
+
+    fn tcp(client: Ipv4Addr, flags: u8, answer: bool) -> Vec<u8> {
+        let mut ip = datagram(
+            client,
+            &if answer {
+                reply(1, Q, 0)
+            } else {
+                query(1, Q, 1)
+            },
+        );
+        ip[9] = 6;
+        ip[24..40].fill(0);
+        ip[32] = 0x50;
+        ip[33] = flags;
+        ip
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_after_truncation_stays_with_the_resolvers_exit_and_ignores_the_payload() {
+        let mut dns = Dns::default();
+        let mut exits = routes();
+        let mut q = datagram(CLIENT, &query(7, Q, 1));
+        assert_eq!(dns.query(&exits, &mut q), Some(Action::Forward(5)));
+        let mut msg = reply(7, Q, 60);
+        msg[2] |= 2;
+        assert!(dns.answer(5, &datagram(CLIENT, &msg)));
+
+        let mut syn = tcp(CLIENT, 2, false);
+        assert!(is_query(&syn));
+        assert_eq!(dns.query(&exits, &mut syn), Some(Action::Forward(4)));
+        assert_eq!(address(&syn, 16), RESOLVER);
+        checksums(&syn);
+        let mut response = tcp(CLIENT, 0x12, true);
+        assert!(!dns.answer(5, &response));
+        assert!(!dns.answer(4, &tcp(OTHER, 0x12, true)));
+        assert!(dns.answer(4, &response));
+        rewrite(&mut response, 12, ENTRY);
+        checksums(&response);
+
+        exits.choices[0].1 = Some(5);
+        advance(Duration::from_secs(10)).await;
+        let mut next = tcp(CLIENT, 0x18, false);
+        let data = next[40..].to_vec();
+        assert_eq!(dns.query(&exits, &mut next), Some(Action::Forward(4)));
+        assert_eq!(&next[40..], data);
+        checksums(&next);
+        assert!(!matches!(
+            dns.query(&exits, &mut tcp(CLIENT, 2, false)),
+            Some(Action::Forward(_))
+        ));
+        dns.forget(CLIENT);
+        assert!(!dns.answer(4, &tcp(CLIENT, 0x10, true)));
     }
 }
