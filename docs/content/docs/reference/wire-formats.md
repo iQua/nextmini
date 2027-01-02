@@ -212,20 +212,26 @@ Each node has one WebSocket connection to the controller. Each binary frame is o
 | `TopologyReady` | All expected nodes are ready. |
 | `GroupCreated`, `GroupRefused` | The answer to a call about a group |
 | `InstallGroupDirectory`, `InstallGroupRoutes` | The addresses of all groups, and the trees of one |
-| `SetExits` | Only to the [entry](/docs/tailscale/reach-nodes), only with an exit. A list of pairs of node number and destinations, for example `[[4, ["internet"]]]`. |
+| `SetExits` | The current destinations and available nodes for the [entry](/docs/tailscale/reach-nodes), and the private ranges assigned to the receiving exit. |
 | `SetRelay` | Only to the entry, with `relays`. The servers of [the relay](/docs/tailscale/reach-nodes#what-you-should-know), each with its name, address, port and certificate pin. |
 | `SetClients` | Only to the entry. All Tailscale clients that it lets in, followed by `access` if the controller uses `policy`. |
 | `ProbeLink` | Measure the link to a neighbor. |
 
 The first frame must be a `StartUp` of at most 4,096 bytes and arrive within 30 seconds. If the controller refuses a node, it closes the connection with the reason.
 
-On each connection to the entry, the controller sends `SetExits` and `SetRelay`, if needed, in that order before the first `SetClients`. The entry applies the exit and the rules together with that list of clients. If no `SetExits` came on this connection, the first list clears any earlier exit.
+`SetExits` carries a complete list. It can arrive independently of `SetClients`, on joining or when the list changes. The entry keeps its previous choices until the controller sends a replacement. In compact MessagePack, `exits` is `[choices, connected, private]` with the final field omitted when empty.
 
-Without `access`, all listed clients may reach all nodes and use the exit if there is one. Otherwise `access` lists groups of clients. Each group carries the client numbers, then their node grants, then an optional list of Internet services called `internet`. Each service is `[IP protocol, first port, last port]`. The controller omits `internet` when the group has no Internet access.
+- `choices` lists `[destination, node]` pairs in decreasing prefix length. A destination is `[network, mask]`, each an array of four IPv4 octets. Two all-zero addresses mean `internet`. A `nil` node means the destination is unavailable and prevents a match on a wider range.
+- `connected` lists the numbers of connected nodes with `allow_exit` in ascending order. A node can still carry old connections after its row disappears.
+- `private` lists the private destinations this node may forward, including those for which it is a substitute. A separate exit gets empty `choices` and `connected`.
+
+Without `access` in `SetClients`, all listed clients may reach all nodes and use all configured destinations. Otherwise each group is `[clients, nodes, internet, private]`. The first two fields list the client numbers and their node grants. Each node grant is `[first node, last node, services]`. Each service is `[IP protocol, first port, last port]`.
+
+`internet` lists services on public addresses. `private` lists `[destination, services]` pairs. Empty trailing fields are omitted. A group with private access alone has an empty `internet` array before `private`. A missing grant gives no access.
 
 ## What the controller sends to the app
 
-For users who may use the exit, the controller puts the entry's `Addresses` plus `0.0.0.0/0` and `::/0` in its `AllowedIPs`. Only these users get the [resolver](/docs/reference/controller#internet-access) in `DNSConfig.FallbackResolvers`.
+For users who may use any public or private destination through an exit, the controller puts the entry's `Addresses` plus `0.0.0.0/0` and `::/0` in its `AllowedIPs`. Only these users get the [resolver](/docs/reference/controller#internet-access) in `DNSConfig.FallbackResolvers`.
 
 The app needs a Tailscale address to select a peer. If the entry's IPv4 address falls outside `100.64.0.0/10` or in the reserved `100.115.92.0/23`, the controller also gives it `fd7a:115c:a1e0::1/128` for selection. The entry's name still gives its IPv4 address.
 

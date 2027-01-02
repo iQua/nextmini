@@ -624,6 +624,7 @@ mod tests {
             entry: 2,
             user: Some("alice".into()),
             resolver: None,
+            private: vec![],
             base_addr: [100, 96, 0, 0].into(),
             net_mask: [255, 255, 0, 0].into(),
             port: None,
@@ -729,22 +730,24 @@ mod tests {
     }
 
     #[test]
-    fn only_internet_users_get_default_routes_fallback_dns_and_exit_services() {
+    fn only_users_with_public_or_private_exit_access_get_the_defaults_and_resolver() {
         for entry_user in [true, false] {
             let network = Network {
                 user: entry_user.then(|| "alice".into()),
                 resolver: Some([203, 0, 113, 53].into()),
+                private: vec!["10.20.0.0/16".parse().unwrap()],
                 ..network()
             };
             let grants = json!({"grants":[
                 {"src":["alice"], "dst":["autogroup:internet"], "ip":["tcp:443", "udp:50-53"]},
                 {"src":["bob"], "dst":["*"], "ip":["*"]},
+                {"src":["carol"], "dst":["10.20.1.0/24"], "ip":["tcp:8080"]},
             ]});
             let policy =
                 (!entry_user).then(|| Policy::parse(&grants.to_string(), Some(&network)).unwrap());
             let (registry, entry) = channels(network, vec![]);
             let mut maps = Maps::new(
-                vec![device(1, "alice"), device(2, "bob")],
+                vec![device(1, "alice"), device(2, "bob"), device(3, "carol")],
                 DerpMap::default(),
                 policy,
             );
@@ -784,12 +787,20 @@ mod tests {
             } else {
                 assert!(alice["DNSConfig"]["ExtraRecords"].is_null());
                 assert!(entry(&bob).get("AllowedIPs").is_none());
+                let carol = fetch(3);
+                assert_eq!(entry(&carol)["AllowedIPs"], entry(&alice)["AllowedIPs"]);
+                assert_eq!(
+                    carol["DNSConfig"]["FallbackResolvers"],
+                    alice["DNSConfig"]["FallbackResolvers"]
+                );
                 let list = registry.list.borrow();
                 let rules = list.access.as_ref().unwrap();
                 assert_eq!(rules[0].clients, [32769]);
                 assert!(rules[0].nodes.is_empty());
                 assert_eq!(rules[0].internet, Some(vec![(6, 443, 443), (17, 50, 53)]));
                 assert!(rules[1].internet.is_none());
+                assert_eq!(rules[2].clients, [32771]);
+                assert_eq!(rules[2].private[0].services, [(6, 8080, 8080)]);
             }
         }
     }
@@ -828,11 +839,13 @@ mod tests {
             Access {
                 clients: vec![32_769, 32_772],
                 internet: None,
+                private: vec![],
                 nodes: vec![nodes(3, 3, &[(6, 443, 443)])],
             },
             Access {
                 clients: vec![32_770],
                 internet: None,
+                private: vec![],
                 nodes: vec![nodes(1, 1, &[]), nodes(2, 3, &[])],
             },
         ];

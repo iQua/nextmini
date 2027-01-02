@@ -738,6 +738,7 @@ mod tests {
                 entry: 1,
                 user: Some("alice".into()),
                 resolver: None,
+                private: vec![],
                 base_addr: [100, 96, 0, 0].into(),
                 net_mask: [255, 255, 255, 240].into(),
                 port: None,

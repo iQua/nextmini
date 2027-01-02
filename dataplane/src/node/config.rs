@@ -198,7 +198,7 @@ pub struct LocalConfig {
     #[serde(skip)]
     pub entry_port: Option<u16>,
 
-    /// The owner of this node agrees to forward client traffic to the Internet.
+    /// Forward public traffic and the private ranges assigned by the controller.
     #[default(false)]
     #[arg(skip)]
     pub allow_exit: bool,
@@ -615,8 +615,8 @@ impl LocalConfig {
         }
     }
 
-    pub(crate) fn is_internet(&self, ip: Ipv4Addr) -> bool {
-        nextmini_messages::is_internet(
+    pub(crate) fn is_outside(&self, ip: Ipv4Addr) -> bool {
+        nextmini_messages::is_outside(
             ip,
             self.local_netmask,
             [
@@ -627,8 +627,8 @@ impl LocalConfig {
         )
     }
 
-    pub(crate) fn to_internet(&self, id: FlowId) -> bool {
-        self.allow_exit && self.client(id.src_ip()).is_some() && self.is_internet(id.dst_ip())
+    pub(crate) fn to_exit(&self, id: FlowId) -> bool {
+        self.allow_exit && self.client(id.src_ip()).is_some() && self.is_outside(id.dst_ip())
     }
 
     /// At an exit, the same two nodes belong in the path and in the flow report.
@@ -640,9 +640,9 @@ impl LocalConfig {
 
         if src_node_id != INVALID && dst_node_id != INVALID {
             Some((src_node_id, dst_node_id))
-        } else if self.to_internet(flow_id) {
+        } else if self.to_exit(flow_id) {
             Some((src_node_id, self.node_id))
-        } else if self.allow_exit && self.client(dst_ip).is_some() && self.is_internet(src_ip) {
+        } else if self.allow_exit && self.client(dst_ip).is_some() && self.is_outside(src_ip) {
             Some((self.node_id, dst_node_id))
         } else {
             None

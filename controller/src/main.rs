@@ -76,15 +76,11 @@ impl ConnectionContext {
     ) -> Self {
         let nodes = Nodes::start(db_pool.clone(), &config, clients);
         let (events, receiver) = mpsc::channel(256);
-        spawn_db_sync(
-            db_pool.clone(),
-            nodes.clone(),
-            receiver,
-            config.flow_transport,
-        );
+        let config = Arc::new(config);
+        spawn_db_sync(db_pool.clone(), nodes.clone(), receiver, config.clone());
         Self {
             db_pool,
-            config: Arc::new(config),
+            config,
             signer: signer.map(Arc::new),
             nodes,
             events,
@@ -180,6 +176,8 @@ async fn run(args: Vec<std::ffi::OsString>) -> AnyResult<()> {
 
     let context = ConnectionContext::new(db_pool.clone(), config, signer, clients);
     setup_notifications(&db_pool, context.events.clone()).await;
+    // Read after LISTEN, on the same queue as later changes.
+    context.events.send(DbEvent::ExitsChanged).await?;
 
     loop {
         let (stream, _) = match listener.accept().await {

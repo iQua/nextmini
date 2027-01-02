@@ -11,7 +11,7 @@ use gotatun_noise::errors::WireGuardError;
 use gotatun_noise::handshake::parse_handshake_anon;
 use gotatun_noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter};
 use gotatun_packet::{Decoder, Ipv4, Ipv4Decoder, Ipv4Options, Packet, WgKind};
-use nextmini_messages::{Access, Exit, TailnetClient, first_client};
+use nextmini_messages::{Access, ExitRoutes, TailnetClient, first_client};
 use tokio::time::Instant;
 use tracing::warn;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -20,6 +20,7 @@ use crate::node::header::WIREGUARD;
 use crate::node::packet::{Envelope, Packet as IpPacket};
 use crate::node::{NodeId, config::LocalConfig};
 
+mod exits;
 mod filter;
 mod ipv6;
 pub(crate) mod owner;
@@ -64,6 +65,17 @@ fn ipv4(packet: &[u8]) -> Option<&Ipv4<Ipv4Options>> {
     decoder.decode_ref(packet).ok()
 }
 
+/// Internet checksum of a header with an even number of bytes.
+fn checksum(mut sum: u32, bytes: &[u8]) -> [u8; 2] {
+    for &word in bytes.as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(word));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    (!(sum as u16)).to_be_bytes()
+}
+
 /// Whether the type, the zero bytes and the length belong to a WireGuard message.
 fn well_formed(message: &[u8], mtu: usize) -> bool {
     match (message, message.len()) {
@@ -80,6 +92,8 @@ struct Peer {
     /// A node on links without encryption. Nobody proves its address, so only the one that the
     /// controller gave counts, and it has no session.
     plain: bool,
+    /// Only connected, willing exits can carry replies to the entry.
+    exit: bool,
     hint: Option<Endpoint>,
     learned: Option<Endpoint>,
     tunnel: Option<Box<Tunn>>,
@@ -93,8 +107,12 @@ struct Peer {
     /// A Tailscale client. It may be off for days, so only packets start a handshake with it.
     client: bool,
     disco_key: Option<String>,
-    /// The client has restarted and lost its keys.
-    renew: bool,
+    /// The app reports its new disco key before its map includes the entry.
+    renew: Option<Instant>,
+    /// Try UDP only if the relay hasn't brought an answer by then.
+    fallback: Option<(Instant, Packet)>,
+    /// A silent client may have moved without changing its list of addresses.
+    probe: bool,
     /// A valid message has come over UDP since the last tick, and the tick that last saw one.
     /// Both are empty if the latest message came over the relay.
     heard: bool,
@@ -106,6 +124,12 @@ struct Peer {
 }
 
 impl Peer {
+    fn renew_after_map(&mut self) {
+        if self.client && self.tunnel.is_some() {
+            self.renew = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+
     fn endpoint(&self) -> Option<Endpoint> {
         self.learned.or(self.hint)
     }
@@ -139,7 +163,9 @@ struct Peers {
     local_budget: u8,
     expired: usize, // packets that lost their place in `waiting`
     relay: bool,    // whether it is connected
-    exit: Option<NodeId>,
+    exits: ExitRoutes,
+    connections: exits::Connections,
+    denied: crate::node::network::framing::Drops,
 }
 
 impl Peers {
@@ -167,7 +193,9 @@ impl Peers {
             local_budget: 1,
             expired: 0,
             relay: false,
-            exit: None,
+            exits: ExitRoutes::default(),
+            connections: Default::default(),
+            denied: Default::default(),
         }
     }
 
@@ -184,6 +212,11 @@ impl Peers {
     fn remove(&mut self, id: NodeId) {
         self.learn(id, None);
         let old = self.peers.remove(&id);
+        if let Some(peer) = old.as_ref().filter(|p| p.client) {
+            for &client in &peer.allowed {
+                self.connections.forget(client);
+            }
+        }
         self.expired += old.map_or(0, |p| p.waiting.len());
         self.order.retain(|peer| *peer != id);
         self.indices.retain(|_, (owner, _)| *owner != id);
@@ -254,6 +287,7 @@ impl Peers {
             self.indices.retain(|_, (owner, _)| *owner != id);
         }
         peer.hint = hint;
+        peer.exit = self.exits.connected.binary_search(&id).is_ok();
         peer.allowed = allowed;
         peer.retry = None;
         fresh
@@ -283,7 +317,9 @@ impl Peers {
         for (id, (key, client)) in clients {
             let hint = client.endpoint.and_then(|e| Some((0, e.parse().ok()?)));
             if let Some(peer) = self.peers.get_mut(&id).filter(|p| p.client) {
-                peer.renew |= peer.disco_key != client.disco_key && peer.tunnel.is_some();
+                if peer.disco_key != client.disco_key {
+                    peer.renew_after_map();
+                }
                 peer.disco_key = client.disco_key;
                 // An address that differs from the reported one belongs to a NAT, and may last.
                 let direct = peer.learned.map(|e| e.1) == peer.hint.map(|e| e.1);
@@ -322,49 +358,31 @@ impl Peers {
         }
     }
 
-    fn set_exits(&mut self, exits: &[Exit]) {
-        self.exit = match exits {
-            [exit] if exit.to == ["internet"] && self.config.is_entry() => Some(exit.node),
-            _ => None,
-        };
+    fn renew_clients(&mut self) {
         // The first client list after a controller restart brings us here even
         // without an exit. The app can lose its session while the entry is off
         // the map, and a download alone won't reopen it.
-        for peer in self
-            .peers
-            .values_mut()
-            .filter(|p| p.client && p.tunnel.is_some())
-        {
-            peer.renew = true;
+        for peer in self.peers.values_mut() {
+            peer.renew_after_map();
         }
     }
 
-    /// A node can speak for clients only at the entry, and for Internet
-    /// addresses only at the chosen exit.
-    fn permits(&self, id: NodeId, from: Ipv4Addr, to: Ipv4Addr) -> Option<Envelope> {
-        let (config, peer) = (&self.config, &self.peers[&id]);
-        if peer.client {
-            if !peer.allowed.contains(&from) {
-                return None;
-            }
-            let number = to
-                .to_bits()
-                .wrapping_sub(config.virtual_base_addr.to_bits());
-            if (1..first_client(config.local_netmask)).contains(&(number as usize)) {
-                return Some(Envelope::Local);
-            }
-            let exit = self.exit?;
-            return (config.is_internet(to) && (exit != config.node_id || config.allow_exit))
-                .then_some(Envelope::Exit(exit));
-        }
+    /// Only the entry can speak for a client. The final check of a reply's source
+    /// happens on the way to the client, including for TCP and QUIC links.
+    fn permits(&self, id: NodeId, peer: &Peer, from: Ipv4Addr, to: Ipv4Addr) -> Option<Envelope> {
+        let config = &self.config;
         let through = |entry, ip| config.entry == Some(entry) && config.client(ip).is_some();
         if (peer.allowed.contains(&from) || through(id, from))
             && (self.local.contains(&to) || through(config.node_id, to))
         {
             Some(Envelope::Local)
-        } else if config.allow_exit && through(id, from) && config.is_internet(to) {
+        } else if config.allow_exit
+            && through(id, from)
+            && config.is_outside(to)
+            && self.exits.permits(to)
+        {
             Some(Envelope::Exit(config.node_id))
-        } else if self.exit == Some(id) && through(config.node_id, to) && config.is_internet(from) {
+        } else if through(config.node_id, to) && config.is_outside(from) && peer.exit {
             Some(Envelope::Exit(id))
         } else {
             None
@@ -395,7 +413,7 @@ impl Peers {
         self.local_budget = 1;
     }
 
-    fn tick(&mut self, mut send: impl FnMut(NodeId, Packet)) -> Instant {
+    fn tick(&mut self, mut send: impl FnMut(NodeId, Packet, Option<Endpoint>)) -> Instant {
         let now = Instant::now();
         self.limiter.try_reset_count();
         let mut left = self.order.len();
@@ -407,6 +425,16 @@ impl Peers {
                 p.direct = Some(now);
             } else if p.direct.is_some_and(|t| now - t >= SILENCE) {
                 p.direct = None;
+            }
+            // One copy per tick lets the client answer from a new address, even
+            // if the app is still reporting the old one first.
+            p.probe = self.relay
+                && p.client
+                && p.direct.is_some_and(|t| now - t >= Duration::from_secs(1));
+            if let Some((_, init)) = p.fallback.take_if(|(due, _)| *due <= now)
+                && let Some(to) = p.endpoint()
+            {
+                send(id, init, Some(to));
             }
             let idle = p.plain
                 || (p.client || p.hint.is_none()) && p.tunnel.is_none()
@@ -420,7 +448,7 @@ impl Peers {
                 continue;
             }
             p.retry = None;
-            let renew = reachable && std::mem::take(&mut p.renew);
+            let renew = reachable && p.renew.take_if(|due| *due <= now).is_some();
             // The answers to crossed requests may all get lost. Then nobody has a session to use.
             let limit = Duration::from_secs(if p.confirmed { 165 } else { 5 });
             let tunnel = self.tunnel(id);
@@ -437,9 +465,9 @@ impl Peers {
                 Ok(Some(WgKind::HandshakeInit(init))) => {
                     self.local_budget -= 1;
                     self.indices.insert(init.sender_idx.get(), (id, true));
-                    send(id, init.into());
+                    send(id, init.into(), None);
                 }
-                Ok(Some(packet)) if p.confirmed => send(id, packet.into()),
+                Ok(Some(packet)) if p.confirmed => send(id, packet.into(), None),
                 Err(WireGuardError::ConnectionExpired) => {
                     self.expired += p.waiting.drain(..).count();
                     if p.hint.is_some() && !p.client {
@@ -468,6 +496,23 @@ impl Peers {
         let len = ip.len().next_multiple_of(16).min(self.mtu);
         ip.buf_mut().resize(len, 0);
         self.tunnel(id).encapsulate_with_session(ip).map(Into::into)
+    }
+
+    fn refuse<const N: usize>(
+        &mut self,
+        id: NodeId,
+        mut ip: Packet,
+        reply: Option<[u8; N]>,
+    ) -> TunnResult {
+        if let Some(reply) = reply {
+            ip.buf_mut().clear();
+            ip.buf_mut().extend_from_slice(&reply);
+            ip.buf_mut().resize(N.next_multiple_of(16), 0);
+            if let Ok(sealed) = self.tunnel(id).encapsulate_with_session(ip) {
+                return TunnResult::WriteToNetwork(sealed.into());
+            }
+        }
+        TunnResult::Done
     }
 
     fn receive(
@@ -543,6 +588,10 @@ impl Peers {
                     self.indices.insert(index, (id, false));
                 }
                 if peer.session == index {
+                    if kind == 2 || peer.unconfirmed_answers > 0 {
+                        peer.renew = None;
+                        peer.fallback = None;
+                    }
                     peer.unconfirmed_answers = 0;
                 }
                 peer.confirmed |= peer.unconfirmed_answers <= MAX_UNCONFIRMED;
@@ -563,27 +612,48 @@ impl Peers {
         if ip.is_empty() {
             return Some((id, TunnResult::Done, Envelope::Local));
         }
-        if ip[0] >> 4 == 6 && self.peers[&id].client {
-            let mut result = TunnResult::Done;
-            if self.exit.is_some()
-                && let Some(reply) = ipv6::reset(&ip)
-            {
-                ip.buf_mut().clear();
-                ip.buf_mut().extend_from_slice(&reply);
-                ip.buf_mut().resize(64, 0);
-                if let Ok(data) = self.tunnel(id).encapsulate_with_session(ip) {
-                    result = TunnResult::WriteToNetwork(data.into());
-                }
-            }
-            return Some((id, result, Envelope::Local));
+        let peer = &self.peers[&id];
+        if ip[0] >> 4 == 6 && peer.client {
+            // The app keeps both default routes even when the last exit disappears.
+            let reply = ipv6::reset(&ip);
+            return Some((id, self.refuse(id, ip, reply), Envelope::Local));
         }
         let plain = ipv4(&ip)?;
         let len = usize::from(plain.header.total_len.get());
         if ip.len() > len + 15 {
             return None;
         }
-        let envelope = self.permits(id, plain.header.source(), plain.header.destination())?;
+        let (src, dst) = (plain.header.source(), plain.header.destination());
         ip.truncate(len);
+        if !peer.client {
+            let envelope = self.permits(id, peer, src, dst)?;
+            return Some((id, TunnResult::WriteToTunnel(ip), envelope));
+        }
+        if !peer.allowed.contains(&src) {
+            return None;
+        }
+        let config = &self.config;
+        let number = dst
+            .to_bits()
+            .wrapping_sub(config.virtual_base_addr.to_bits());
+        if (1..first_client(config.local_netmask)).contains(&(number as usize)) {
+            return Some((id, TunnResult::WriteToTunnel(ip), Envelope::Local));
+        }
+        if !config.is_entry() || !config.is_outside(dst) {
+            return None;
+        }
+        let Some(segment) = filter::exit_packet(peer.rules.as_ref(), &ip, false) else {
+            filter::record(&mut self.denied, &ip);
+            return Some((id, TunnResult::Done, Envelope::Local));
+        };
+        let Some(exit) = self.connections.route(&self.exits, &ip, segment, None) else {
+            let reply = exits::reset(&ip);
+            return Some((id, self.refuse(id, ip, reply), Envelope::Local));
+        };
+        if exit == config.node_id && !config.allow_exit {
+            return None;
+        }
+        let envelope = Envelope::Exit(exit);
         Some((id, TunnResult::WriteToTunnel(ip), envelope))
     }
 }

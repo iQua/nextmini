@@ -36,12 +36,30 @@ async fn initialize(pool: &PgPool, config: &Config, reset: bool) -> Result<()> {
     if reset {
         reset_db(&mut tx).await?;
     }
+    // Older databases have routes but no exits table. An existing empty table is deliberate.
+    let seed_exits: bool = sqlx::query_scalar("SELECT to_regclass('exits') IS NULL")
+        .fetch_one(&mut *tx)
+        .await?;
     apply_schema(&mut tx).await?;
     if config.protocol != nextmini_messages::Protocol::Tcp {
         refuse_probes(&mut tx).await?;
     }
-    if config.tailnet.is_some() {
+    if let Some(tailnet) = &config.tailnet {
         controller::tailnet::store::create_tables(&mut *tx).await?;
+        if seed_exits {
+            for (index, exit) in tailnet.exits.iter().enumerate() {
+                sqlx::query("INSERT INTO exits (node_id, destination, priority) SELECT $1, unnest($2::text[]), $3")
+                    .bind(i32::try_from(exit.node)?)
+                    .bind(&exit.to)
+                    .bind(i32::try_from(index + 1)?)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        } else if !tailnet.exits.is_empty() {
+            warn!(
+                "Configured exits were not applied. The exits table determines which nodes to use. Add rows with INSERT INTO exits."
+            );
+        }
     }
 
     // Identical flow specifications and multiple paths for one pair are intentional.
@@ -112,6 +130,85 @@ async fn seed_custom_flows(conn: &mut PgConnection, config: &Config) -> Result<(
 #[cfg(all(test, feature = "postgres-tests"))]
 mod tests {
     use super::*;
+
+    fn exit_config() -> Config {
+        toml::from_str(
+            r#"
+            [tailnet]
+            listen = "127.0.0.1:0"
+            server_url = "http://localhost"
+            key_file = "tailnet.key"
+            entry = 1
+            entry_user = "alice"
+            resolver = "9.9.9.9"
+            [[tailnet.exits]]
+            node = 4
+            to = ["internet", "10.20.0.0/16"]
+            [[tailnet.exits]]
+            node = 2
+            to = ["internet"]
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn an_upgrade_imports_exits_alongside_existing_routes(pool: PgPool) -> Result<()> {
+        let config = exit_config();
+        initialize(&pool, &config, false).await?;
+        // Recreate the schema of an experiment from before the exits table.
+        sqlx::query("DROP TABLE exits").execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO routes (src_node_id, dst_node_id, edges) VALUES (1, 4, '[[1,4]]')",
+        )
+        .execute(&pool)
+        .await?;
+        initialize(&pool, &config, false).await?;
+        let nodes: Vec<i32> = sqlx::query_scalar(
+            "SELECT node_id FROM exits WHERE destination = 'internet' ORDER BY priority",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(nodes, [4, 2]);
+        let routes: i64 = sqlx::query_scalar("SELECT count(*) FROM routes")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(routes, 1);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn an_existing_exits_table_wins_even_when_empty(pool: PgPool) -> Result<()> {
+        let config = exit_config();
+        let rows = || {
+            sqlx::query_as::<_, (i32, String, i32)>(
+                "SELECT node_id, destination, priority FROM exits ORDER BY priority, destination",
+            )
+            .fetch_all(&pool)
+        };
+        // No routes or flows can tell us whether the database is new.
+        initialize(&pool, &config, false).await?;
+        let original = rows().await?;
+        assert_eq!(
+            original,
+            [
+                (4, "10.20.0.0/16".into(), 1),
+                (4, "internet".into(), 1),
+                (2, "internet".into(), 2),
+            ]
+        );
+        sqlx::query("UPDATE exits SET node_id = 3 WHERE priority = 2")
+            .execute(&pool)
+            .await?;
+        initialize(&pool, &config, false).await?;
+        assert_eq!(rows().await?[2].0, 3);
+        sqlx::query("DELETE FROM exits").execute(&pool).await?;
+        initialize(&pool, &config, false).await?;
+        assert!(rows().await?.is_empty());
+        initialize(&pool, &config, true).await?;
+        assert_eq!(rows().await?, original);
+        Ok(())
+    }
 
     #[sqlx::test]
     async fn tailnet_tables_are_optional_persistent_and_reset_together(pool: PgPool) -> Result<()> {

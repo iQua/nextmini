@@ -10,7 +10,7 @@ FROM rust:1.100.1-trixie
 ENV CARGO_HOME=/target/cargo CARGO_TARGET_DIR=/target CARGO_BUILD_JOBS=4 \
     TZ=UTC PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ethtool iperf3 iproute2 iptables iputils-ping openssl postgresql-17 \
+        ethtool inetutils-traceroute iperf3 iproute2 iptables iputils-ping openssl postgresql-17 \
         procps python3 python3-pytest wireguard-tools \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/

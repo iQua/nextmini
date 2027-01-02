@@ -41,7 +41,7 @@ A run removes only what it created. It never changes or deletes an interface or 
 
 ```bash
 ip -brief link | grep "^nm" || echo "No Nextmini devices are left."
-{ sudo iptables -S; sudo iptables -t nat -S; } | grep "nextmini:" || echo "No Nextmini rules are left."
+{ sudo iptables -S; sudo iptables -t nat -S; sudo iptables -t mangle -S; } | grep "nextmini:" || echo "No Nextmini rules are left."
 ```
 
 The controller and the database are not part of this. Stop the controller with `Ctrl+C`. The database keeps your results until you remove its container:
@@ -61,11 +61,11 @@ The nodes die with the supervisor, and the kernel removes their namespaces and v
 - processes that your own program started
 - the folder `nextmini-` plus 12 random characters in the temporary directory, which can hold your invite
 
-Rules carry the comment `nextmini:<PID>` with the launcher's PID, and the bridge names contain the same PID in hexadecimal. So look at what is there first:
+The launcher's rules carry the comment `nextmini:<PID>`, and the bridge names contain the same PID in hexadecimal. Check all three tables. A killed exit can leave a rule in `mangle` too.
 
 ```bash
 ip -brief link | grep "^nm"
-{ sudo iptables -S; sudo iptables -t nat -S; } | grep "nextmini:"
+{ sudo iptables -S; sudo iptables -t nat -S; sudo iptables -t mangle -S; } | grep "nextmini:"
 ```
 
 ```text
@@ -77,12 +77,14 @@ nm28d0-br0       DOWN           02:00:00:00:00:13 <NO-CARRIER,BROADCAST,MULTICAS
 
 This run had the PID 10448, which is `28d0` in hexadecimal. The bridge has no cable any more, and three rules are left.
 
-For the PID 42, remove them as follows. Write your number in the first line.
+An [exit](/docs/reference/node#forwarding-for-tailscale-clients) uses a different comment, such as `nextmini:exit:utun:0`. It gives the TUN name and the old value of IPv4 forwarding. In the same network namespace, start that exit again with the same TUN name, `allow_exit = true` and an entry. It removes its old rules at startup. Stop it normally to clean up.
+
+For the **launcher's** rules and bridge, check that the run has ended and put its PID in the first line. This example uses 42.
 
 ```bash
 pid=42
 sudo ip link del "nm$(printf %x $pid)-br0"
-for table in filter nat; do
+for table in filter nat mangle; do
   sudo iptables -t $table -S | grep "\"nextmini:$pid\"" | sed 's/^-A/-D/' |
     sudo xargs -r -L 1 iptables -t $table
 done

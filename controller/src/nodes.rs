@@ -3,11 +3,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use nextmini_messages::{
-    ControllerToDataplane, Exit, Protocol, TokenBucketSpec, TunnelPeer, first_client,
+    ControllerToDataplane, Destination, ExitRoutes, Protocol, TokenBucketSpec, TunnelPeer,
+    first_client,
 };
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
@@ -23,6 +25,10 @@ use crate::tailnet::entry::{ClientList, Clients, EntryNode};
 use crate::tailnet::keys::NodeKey;
 
 const NODE_QUEUE_CAPACITY: usize = 1024;
+const REJOIN: Duration = Duration::from_secs(10);
+
+/// For each destination, nodes in database priority order.
+pub type ExitTable = BTreeMap<Destination, Vec<usize>>;
 
 #[derive(Clone)]
 pub struct Nodes(mpsc::Sender<Command>);
@@ -55,6 +61,7 @@ enum Command {
     Ready(Key),
     Send(usize, Message),
     Broadcast(Message),
+    Exits(ExitTable),
     Ids(oneshot::Sender<Vec<usize>>),
 }
 
@@ -115,6 +122,11 @@ impl Nodes {
         Ok(())
     }
 
+    pub async fn exits(&self, exits: ExitTable) -> Result<()> {
+        self.0.send(Command::Exits(exits)).await?;
+        Ok(())
+    }
+
     pub async fn ids(&self) -> Result<Vec<usize>> {
         let (reply, ids) = oneshot::channel();
         self.0.send(Command::Ids(reply)).await?;
@@ -125,6 +137,7 @@ impl Nodes {
 struct Peer {
     node: Node,
     ready: bool,
+    advertised: Option<ExitRoutes>,
     queue: mpsc::Sender<Message>,
 }
 
@@ -158,8 +171,9 @@ struct Registry {
     rates: Vec<LinkRate>,
     topology_ready: bool,
     clients: Option<Clients>,
-    exits: Vec<Exit>,
-    exit_warned: bool,
+    exits: Option<ExitTable>,
+    exit_warned: HashSet<usize>,
+    rejoin_until: Option<Instant>,
 }
 
 impl Registry {
@@ -185,12 +199,9 @@ impl Registry {
             rates: config.link_rates.clone(),
             topology_ready: false,
             clients: None,
-            exits: config
-                .tailnet
-                .as_ref()
-                .map(|t| t.exits.clone())
-                .unwrap_or_default(),
-            exit_warned: false,
+            exits: None,
+            exit_warned: HashSet::new(),
+            rejoin_until: None,
         }
     }
 
@@ -199,9 +210,25 @@ impl Registry {
         // delay unrelated deliveries, leaves or duplicate-ID refusals.
         let mut pending = HashMap::new();
         let mut saves = FuturesUnordered::new();
+        let mut changed = true;
         loop {
+            let count = self.active.len();
+            if changed && let Err(error) = self.sync_exits() {
+                warn!(%error, "Failed to send the exit list");
+            }
+            if self.active.len() != count {
+                continue; // An exit did not take its update.
+            }
+            changed = false;
             self.publish_entry();
             tokio::select! {
+                Some(()) = async {
+                    tokio::time::sleep_until(self.rejoin_until?).await;
+                    Some(())
+                } => {
+                    self.rejoin_until = None;
+                    changed = true;
+                }
                 Some(()) = async { self.clients.as_mut()?.list.changed().await.ok() } => if let Err(error) = self.send_clients() {
                     warn!(%error, "Failed to encode the list of Tailscale clients");
                 },
@@ -211,6 +238,7 @@ impl Registry {
                         continue;
                     }
                     let result: Result<()> = result;
+                    changed = true;
                     let joined = result.and_then(|()| self.register(node).map(Ok));
                     if let Err(Ok(Ok(session))) = reply.send(joined) {
                         self.leave(&session.key);
@@ -228,6 +256,10 @@ impl Registry {
                             saves.push(save_address(&pool, join));
                         }
                     }
+                    Some(Command::Exits(exits)) => {
+                        self.exits = Some(exits);
+                        changed = true;
+                    }
                     Some(Command::Send(id, message)) => self.send(id, message),
                     Some(Command::Broadcast(message)) => self.broadcast(message),
                     Some(Command::Ids(reply)) => {
@@ -241,7 +273,79 @@ impl Registry {
                     }
                 }
             }
+            changed |= self.active.len() != count;
         }
+    }
+
+    fn sync_exits(&mut self) -> Result<()> {
+        let (Some(table), Some(link)) = (&self.exits, &self.clients) else {
+            return Ok(());
+        };
+        // Keep the entry's last choices until the listed exits have rejoined.
+        if self.rejoin_until.is_some()
+            && table
+                .values()
+                .flatten()
+                .all(|id| self.active.contains_key(id))
+        {
+            self.rejoin_until = None;
+        }
+        let connected: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|(&id, p)| p.node.allow_exit.then_some(id))
+            .collect();
+        let mut evicted = Vec::new();
+        for (&id, peer) in &mut self.active {
+            let mut exits = ExitRoutes::default();
+            if peer.node.allow_exit {
+                exits.private = table
+                    .iter()
+                    .filter_map(|(&range, ids)| {
+                        (range.network.is_private() && ids.contains(&id)).then_some(range)
+                    })
+                    .collect();
+            } else if !self.exit_warned.contains(&id) && table.values().any(|ids| ids.contains(&id))
+            {
+                warn!("Set allow_exit = true on node {id} to let it forward exit traffic.");
+                self.exit_warned.insert(id);
+            }
+            if id == link.entry {
+                if self.rejoin_until.is_some() {
+                    continue;
+                }
+                exits.connected.clone_from(&connected);
+                exits.choices = table
+                    .iter()
+                    .map(|(&range, ids)| {
+                        (
+                            range,
+                            ids.iter()
+                                .copied()
+                                .find(|id| connected.binary_search(id).is_ok()),
+                        )
+                    })
+                    .collect();
+                exits
+                    .choices
+                    .sort_by_key(|(range, _)| std::cmp::Reverse(range.mask));
+            } else if !peer.node.allow_exit {
+                continue;
+            }
+            if peer.advertised.as_ref() != Some(&exits) {
+                let update = encode(&ControllerToDataplane::SetExits {
+                    exits: exits.clone(),
+                })?;
+                if !peer.send(update) {
+                    evicted.push(id);
+                }
+                peer.advertised = Some(exits);
+            }
+        }
+        for id in evicted {
+            self.active.remove(&id);
+        }
+        Ok(())
     }
 
     /// Every list is complete, so a node that was away misses nothing.
@@ -364,10 +468,6 @@ impl Registry {
 
     fn register(&mut self, node: Node) -> Result<Session> {
         let id = node.id as usize;
-        if !node.allow_exit && !self.exit_warned && self.exits.iter().any(|exit| exit.node == id) {
-            warn!("Set allow_exit = true on node {id} to let it forward traffic to the Internet.");
-            self.exit_warned = true;
-        }
         let (sender, queue) = mpsc::channel(NODE_QUEUE_CAPACITY);
         let key = Key {
             id,
@@ -411,6 +511,7 @@ impl Registry {
             Peer {
                 node,
                 ready: false,
+                advertised: None,
                 queue: sender,
             },
         );
@@ -420,12 +521,8 @@ impl Registry {
             "Registered node"
         );
         if let Some(link) = self.clients.as_ref().filter(|link| link.entry == id) {
+            self.rejoin_until = Some(Instant::now() + REJOIN);
             let peer = &self.active[&id];
-            if !self.exits.is_empty() {
-                peer.send(encode(&ControllerToDataplane::SetExits {
-                    exits: self.exits.clone(),
-                })?);
-            }
             let servers = link.relay.clone();
             let direct = entry_node(&peer.node, None).is_some_and(|node| node.endpoint.is_some());
             let reachable = direct || !servers.is_empty();
@@ -753,6 +850,7 @@ mod tests {
                 entry: 1,
                 user: None,
                 resolver: None,
+                private: vec![],
                 base_addr: config.base_addr,
                 net_mask: config.net_mask,
                 port: None,
@@ -883,21 +981,24 @@ mod tests {
         let mut registry = Registry::new(&config);
         let (clients, _entry) = channels(config.entry().unwrap(), vec![]);
         registry.clients = Some(clients);
+        registry.exits = Some(BTreeMap::from([(Destination::INTERNET, vec![2])]));
         let mut entry = registry.register(keyed(1, 1)).unwrap();
-        let exits = config.tailnet.unwrap().exits;
-        assert_eq!(
-            queued(&mut entry),
-            ControllerToDataplane::SetExits { exits }
-        );
+        registry.sync_exits().unwrap();
+        // Only the client list may be replaced before the exit has had a chance to rejoin.
         assert!(matches!(
             queued(&mut entry),
             ControllerToDataplane::SetClients { .. }
         ));
         for _ in 0..2 {
             let mut exit = registry.register(keyed(2, 2)).unwrap();
+            registry.sync_exits().unwrap();
             assert!(exit.queue.try_recv().is_err());
             registry.leave(&exit.key);
         }
+        assert_eq!(
+            snapshot(&mut entry).unwrap().choices,
+            [(Destination::INTERNET, None)]
+        );
         drop(guard);
         let log = std::io::read_to_string(reader).unwrap();
         assert_eq!(
@@ -905,6 +1006,170 @@ mod tests {
             1,
             "{log}"
         );
+    }
+
+    fn exit(id: i32) -> Node {
+        Node {
+            allow_exit: true,
+            ..node(id)
+        }
+    }
+
+    fn with_exits() -> Registry {
+        let mut nodes = registry();
+        nodes.clients = Some(
+            channels(
+                Network {
+                    entry: 1,
+                    user: Some("alice".into()),
+                    resolver: Some([8, 8, 8, 8].into()),
+                    base_addr: nodes.bases[0],
+                    net_mask: nodes.net_mask,
+                    port: None,
+                    others: vec![2, 3],
+                    private: vec![],
+                },
+                vec![],
+            )
+            .0,
+        );
+        nodes.exits = Some(BTreeMap::from([
+            (Destination::INTERNET, vec![3, 2]),
+            ("10.20.0.0/16".parse().unwrap(), vec![3]),
+            ("203.0.113.4".parse().unwrap(), vec![2]),
+            ("203.0.113.0/24".parse().unwrap(), vec![3]),
+        ]));
+        nodes
+    }
+
+    fn snapshot(node: &mut Session) -> Option<ExitRoutes> {
+        while let Ok(msg) = node.queue.try_recv() {
+            if let ControllerToDataplane::SetExits { exits } =
+                rmp_serde::from_slice(&msg.into_data()).unwrap()
+            {
+                return Some(exits);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_late_exit_keeps_priority_and_only_its_own_private_ranges() {
+        let mut nodes = with_exits();
+        let mut entry = nodes.register(node(1)).unwrap();
+        let mut secondary = nodes.register(exit(2)).unwrap();
+        nodes.sync_exits().unwrap();
+        assert!(
+            snapshot(&mut entry).is_none(),
+            "keep the previous list while node 3 reconnects"
+        );
+        assert!(snapshot(&mut secondary).unwrap().private.is_empty());
+        let mut primary = nodes.register(exit(3)).unwrap();
+        nodes.sync_exits().unwrap();
+        let first = snapshot(&mut entry).unwrap();
+        assert_eq!(first.connected, [2, 3]);
+        assert_eq!(
+            first.choices,
+            [
+                ("203.0.113.4".parse().unwrap(), Some(2)),
+                ("203.0.113.0/24".parse().unwrap(), Some(3)),
+                ("10.20.0.0/16".parse().unwrap(), Some(3)),
+                (Destination::INTERNET, Some(3)),
+            ]
+        );
+        assert_eq!(
+            snapshot(&mut primary).unwrap(),
+            ExitRoutes {
+                private: vec!["10.20.0.0/16".parse().unwrap()],
+                ..Default::default()
+            }
+        );
+        nodes.sync_exits().unwrap();
+        assert!(snapshot(&mut entry).is_none());
+        nodes.leave(&primary.key);
+        nodes.sync_exits().unwrap();
+        let next = snapshot(&mut entry).unwrap();
+        assert_eq!(next.connected, [2]);
+        assert_eq!(next.choices[1].1, None);
+        assert_eq!(next.choices[3].1, Some(2));
+        let mut back = nodes.register(exit(3)).unwrap();
+        nodes.leave(&primary.key); // old session cannot evict its replacement
+        nodes.sync_exits().unwrap();
+        assert_eq!(snapshot(&mut entry).unwrap(), first);
+        assert_eq!(snapshot(&mut back).unwrap().private.len(), 1);
+        nodes.exits.as_mut().unwrap().clear();
+        nodes.sync_exits().unwrap();
+        assert_eq!(snapshot(&mut back).unwrap(), ExitRoutes::default());
+        let empty = snapshot(&mut entry).unwrap();
+        assert!(empty.choices.is_empty());
+        assert_eq!(
+            empty.connected,
+            [2, 3],
+            "old connections still have their exits"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_returning_entry_waits_only_for_missing_exits_in_the_table() {
+        let mut nodes = with_exits();
+        let mut entry = nodes.register(node(1)).unwrap();
+        let primary = nodes.register(exit(3)).unwrap();
+        let secondary = nodes.register(exit(2)).unwrap();
+        nodes.sync_exits().unwrap();
+        assert_eq!(snapshot(&mut entry).unwrap().connected, [2, 3]);
+
+        // The control network goes away. The same registry sees the entry return first.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for session in [entry, primary, secondary] {
+            nodes.leave(&session.key);
+        }
+        let mut entry = nodes.register(node(1)).unwrap();
+        let secondary = nodes.register(exit(2)).unwrap();
+        nodes.sync_exits().unwrap();
+        assert!(snapshot(&mut entry).is_none());
+
+        // Removing node 3 ends the wait. A later loss counts immediately.
+        nodes.exits = Some(BTreeMap::from([(Destination::INTERNET, vec![2])]));
+        nodes.sync_exits().unwrap();
+        assert_eq!(snapshot(&mut entry).unwrap().connected, [2]);
+        nodes.leave(&secondary.key);
+        nodes.sync_exits().unwrap();
+        assert_eq!(
+            snapshot(&mut entry).unwrap().choices,
+            [(Destination::INTERNET, None)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_substitute_takes_over_when_its_primary_never_starts() {
+        let mut nodes = with_exits();
+        let table = nodes.exits.take().unwrap();
+        let start = Instant::now();
+        let mut entry = nodes.register(node(1)).unwrap();
+        let _secondary = nodes.register(exit(2)).unwrap();
+        let pool = Arc::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/unused")
+                .unwrap(),
+        );
+        let (tx, rx) = mpsc::channel(1);
+        let task = tokio::spawn(nodes.run(pool, rx));
+        // A late initial table does not restart the entry's ten seconds.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(tx.send(Command::Exits(table)).await.is_ok());
+        loop {
+            if let ControllerToDataplane::SetExits { exits } =
+                rmp_serde::from_slice(&entry.queue.recv().await.unwrap().into_data()).unwrap()
+            {
+                assert_eq!(
+                    exits.choices.last(),
+                    Some(&(Destination::INTERNET, Some(2)))
+                );
+                assert_eq!(start.elapsed(), REJOIN);
+                break;
+            }
+        }
+        task.abort();
     }
 
     #[test]

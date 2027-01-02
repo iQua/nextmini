@@ -1,6 +1,7 @@
 #[derive(Debug, Clone)]
 pub enum DbEvent {
     RoutesChanged,
+    ExitsChanged,
     FlowInserted {
         flow_id: i32,
     },

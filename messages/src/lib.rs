@@ -7,7 +7,10 @@ use clap::ValueEnum;
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 
+mod destination;
 mod ip_ser;
+
+pub use destination::Destination;
 
 /// The first number that belongs to a Tailscale client on a network with an entry node.
 /// It lies in the middle of the subnet. The nodes have the numbers below it.
@@ -18,12 +21,12 @@ pub fn first_client(net_mask: Ipv4Addr) -> usize {
 /// The controller, entry and exit use the same boundary. Documentation addresses
 /// are useful for an isolated experiment, so they count as Internet addresses.
 pub fn is_internet(ip: Ipv4Addr, mask: Ipv4Addr, bases: [Ipv4Addr; 3]) -> bool {
-    !matches!(
-        ip.octets(),
-        [0 | 224.., ..] | [100, 64..=127, ..] | [168, 63, 129, 16] | [192, 0, 0, _]
-    ) && !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
+    !ip.is_private() && is_outside(ip, mask, bases)
+}
+
+/// An address eligible for exit traffic. Private addresses still require explicit permission.
+pub fn is_outside(ip: Ipv4Addr, mask: Ipv4Addr, bases: [Ipv4Addr; 3]) -> bool {
+    (ip.is_private() || Destination::INTERNET.contains(ip))
         && !bases.iter().any(|base| ip & mask == *base & mask)
 }
 
@@ -630,9 +633,9 @@ pub enum ControllerToDataplane {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         access: Option<Vec<Access>>,
     },
-    /// Only the entry chooses an exit for a client's traffic.
+    /// The current choices for the entry and the private ranges of the receiving exit.
     SetExits {
-        exits: Vec<Exit>,
+        exits: ExitRoutes,
     },
     /// The servers of the relay through which Tailscale clients without a direct way reach the
     /// entry node. They are tried in this order.
@@ -653,6 +656,26 @@ pub enum ControllerToDataplane {
 pub struct Exit {
     pub node: usize,
     pub to: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+pub struct ExitRoutes {
+    /// Most specific first. A missing node blocks fallback to a wider prefix.
+    pub choices: Vec<(Destination, Option<usize>)>,
+    /// Includes exits still carrying older connections after a table edit.
+    pub connected: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private: Vec<Destination>,
+}
+
+impl ExitRoutes {
+    pub fn choice(&self, ip: Ipv4Addr) -> Option<usize> {
+        self.choices.iter().find(|(range, _)| range.contains(ip))?.1
+    }
+
+    pub fn permits(&self, ip: Ipv4Addr) -> bool {
+        !ip.is_private() || self.private.iter().any(|d| d.contains(ip))
+    }
 }
 
 /// A Tailscale client as the entry node sees it.
@@ -685,6 +708,14 @@ pub struct Access {
     /// Services these clients may open on the Internet. None grants no access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internet: Option<Vec<(u8, u16, u16)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private: Vec<PrivateAccess>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
+pub struct PrivateAccess {
+    pub range: Destination,
+    pub services: Vec<(u8, u16, u16)>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
@@ -775,7 +806,13 @@ mod tests {
     fn the_entry_receives_a_list_of_exits_with_their_destinations() {
         let expected = serde_json::json!({
             "type": "SetExits",
-            "exits": [{"node": 4, "to": ["internet"]}]
+            "exits": {
+                "choices": [
+                    [{"network":[10,20,0,0], "mask":[255,255,0,0]}, null],
+                    [{"network":[0,0,0,0], "mask":[0,0,0,0]}, 4]
+                ],
+                "connected": [4, 6]
+            }
         });
         let message: ControllerToDataplane = serde_json::from_value(expected.clone()).unwrap();
         let bytes = rmp_serde::to_vec(&message).unwrap();
@@ -798,6 +835,20 @@ mod tests {
         let new = rmp_serde::to_vec(&(&[32769], &grants, services)).unwrap();
         let decoded: Access = rmp_serde::from_slice(&new).unwrap();
         assert_eq!(rmp_serde::to_vec(&decoded).unwrap(), new);
+    }
+
+    #[test]
+    fn a_grant_for_only_a_private_service_retains_its_range_and_ports() {
+        let range: super::Destination = "10.20.0.0/16".parse().unwrap();
+        let old = rmp_serde::to_vec(&(
+            &[32769],
+            &[] as &[super::NodeAccess],
+            &[] as &[(u8, u16, u16)],
+            [(range, [(6, 443, 443)])],
+        ))
+        .unwrap();
+        let decoded: super::Access = rmp_serde::from_slice(&old).unwrap();
+        assert_eq!(rmp_serde::to_vec(&decoded).unwrap(), old);
     }
 
     #[test]
@@ -877,6 +928,7 @@ mod tests {
         assert_eq!(decode(&old), list(None));
 
         let rules = list(Some(vec![Access {
+            private: vec![],
             internet: None,
             clients: vec![32_769],
             nodes: vec![NodeAccess {

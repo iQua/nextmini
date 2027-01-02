@@ -433,7 +433,7 @@ impl RoutingTable {
         matches!(path.key, RouteKey::Unicast(_, dst) if dst == self.local_id)
             && self.config.is_entry()
             && self.config.client(flow_id.dst_ip()).is_some()
-            && self.config.is_internet(flow_id.src_ip())
+            && self.config.is_outside(flow_id.src_ip())
     }
 
     fn select(

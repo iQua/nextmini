@@ -9,8 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{info, warn};
 
 use nextmini_messages::{
-    FlowLen, FlowSpec, FlowTransport, NodeSpec, OperatingMode, Protocol, SchedulingDiscipline,
-    SplitTcp, config_diagnostic, first_client, is_internet,
+    Destination, FlowLen, FlowSpec, FlowTransport, NodeSpec, OperatingMode, Protocol,
+    SchedulingDiscipline, SplitTcp, config_diagnostic, first_client, is_internet,
 };
 
 use crate::route_ser::deserialize_route_edges;
@@ -439,40 +439,27 @@ fn check_entry(config: &Config) -> Result<()> {
         edges.is_empty() || edges.iter().any(|&(a, b)| a == entry || b == entry),
         "tailnet.entry: node {entry} is not in the topology."
     );
-    if let Some(exit) = tailnet.exits.first() {
-        ensure!(
-            tailnet.exits.len() == 1,
-            "Set only one exit in tailnet.exits."
-        );
-        ensure!(
-            exit.to == ["internet"],
-            "Set to = [\"internet\"] in tailnet.exits."
-        );
+    if !tailnet.exits.is_empty() {
         let resolver = tailnet
             .resolver
-            .context("tailnet.exits needs tailnet.resolver. Set it to a public IPv4 address.")?;
-        let bases = [
-            config.base_addr,
-            config.user_space_base_addr,
-            config.external_base_addr,
-        ];
+            .context("tailnet.exits needs tailnet.resolver.")?;
+        let mut covered = false;
+        for exit in &tailnet.exits {
+            ensure!(
+                !exit.to.is_empty(),
+                "tailnet.exits: give node {} at least one destination in to.",
+                exit.node
+            );
+            for text in &exit.to {
+                let dest = config.exit_destination(&network, exit.node, text)?;
+                covered |= dest.contains(resolver);
+            }
+        }
         ensure!(
-            is_internet(resolver, config.net_mask, bases),
-            "Set tailnet.resolver to a public IPv4 address outside Nextmini's networks."
-        );
-        let node = exit.node;
-        // A single node has no edges. The node count doesn't tell us the IDs of other nodes.
-        ensure!(
-            config.topology.n_nodes.is_some()
-                && (node == network.entry || network.others.contains(&node)),
-            "tailnet.exits: node {node} is not in the topology."
-        );
-        ensure!(
-            config
-                .nodes
-                .iter()
-                .all(|n| n.node_id != node || n.operating_mode == OperatingMode::Normal),
-            "Node {node} cannot be an exit with operating_mode = \"max\". Choose another exit or change its mode."
+            covered
+                && (resolver.is_private()
+                    || is_internet(resolver, config.net_mask, config.bases())),
+            "Set tailnet.resolver to an IPv4 address covered by tailnet.exits and outside Nextmini's networks."
         );
     }
     let edges = edges
@@ -491,6 +478,47 @@ fn check_entry(config: &Config) -> Result<()> {
 }
 
 impl Config {
+    fn bases(&self) -> [Ipv4Addr; 3] {
+        [
+            self.base_addr,
+            self.user_space_base_addr,
+            self.external_base_addr,
+        ]
+    }
+
+    /// File and table rows must meet the same conditions.
+    pub fn exit_destination(
+        &self,
+        network: &Network,
+        node: usize,
+        text: &str,
+    ) -> Result<Destination> {
+        // A single node has no edges. The node count doesn't tell us the IDs of other nodes.
+        ensure!(
+            self.topology.n_nodes.is_some()
+                && (node == network.entry || network.others.contains(&node)),
+            "tailnet.exits: node {node} is not in the topology."
+        );
+        ensure!(
+            self.nodes
+                .iter()
+                .all(|n| n.node_id != node || n.operating_mode == OperatingMode::Normal),
+            "Node {node} cannot be an exit with operating_mode = \"max\". Choose another exit or change its mode."
+        );
+        let dest = text
+            .parse::<Destination>()
+            .map_err(|e| anyhow!("tailnet.exits: node {node}: {e}"))?;
+        ensure!(
+            dest == Destination::INTERNET
+                || !self
+                    .bases()
+                    .iter()
+                    .any(|&base| dest.overlaps(base, self.net_mask)),
+            "tailnet.exits: {text} overlaps a Nextmini network."
+        );
+        Ok(dest)
+    }
+
     /// The network that Tailscale clients enter through one node.
     pub fn entry(&self) -> Option<Network> {
         let tailnet = self.tailnet.as_ref()?;
@@ -504,6 +532,13 @@ impl Config {
             entry,
             user: tailnet.entry_user.clone(),
             resolver: tailnet.resolver,
+            private: tailnet
+                .exits
+                .iter()
+                .flat_map(|exit| &exit.to)
+                .filter_map(|text| text.parse::<Destination>().ok())
+                .filter(|range| range.network.is_private())
+                .collect(),
             port: tailnet.entry_port.map(NonZeroU16::get),
             base_addr: self.base_addr,
             net_mask: self.net_mask,
@@ -738,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn an_internet_exit_needs_an_entry_a_public_resolver_and_a_node_in_the_topology() {
+    fn every_exit_needs_an_entry_a_covered_resolver_and_a_node_in_the_topology() {
         const ENTRY: &str = "entry = 1\nentry_user = 'alice'";
         const RESOLVER: &str = "resolver = '203.0.113.53'";
         const EXIT: &str = "[[tailnet.exits]]\nnode = 4\nto = ['internet']";
@@ -774,9 +809,9 @@ mod tests {
             (
                 ENTRY,
                 RESOLVER,
-                &format!("{EXIT}\n{EXIT}"),
+                &format!("{EXIT}\n{}", EXIT.replace("node = 4", "node = 9")),
                 LINE,
-                "one exit",
+                "node 9 is not in the topology",
             ),
             (ENTRY, RESOLVER, &own, "", "not in the topology"),
             (
@@ -804,15 +839,10 @@ mod tests {
             let error = read("", entry, resolver, exits, rest).unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
-        for to in [
-            "[]",
-            "['*']",
-            "['internet', 'internet']",
-            "['203.0.113.0/24']",
-        ] {
+        for to in ["[]", "['*']", "['youtube.com']", "['203.0.112.0/24']"] {
             let exits = EXIT.replace("['internet']", to);
             let error = read("", ENTRY, RESOLVER, &exits, LINE).unwrap_err();
-            assert!(error.contains("to = [\"internet\"]"), "{error}");
+            assert!(error.contains("tailnet."), "{error}");
         }
         for ip in [
             "::1",
@@ -823,13 +853,29 @@ mod tests {
         ] {
             let resolver = format!("resolver = '{ip}'");
             let error = read("", ENTRY, &resolver, EXIT, LINE).unwrap_err();
-            assert!(error.contains("public IPv4 address"), "{error}");
+            assert!(error.contains("tailnet.resolver"), "{error}");
         }
         for key in ["base_addr", "user_space_base_addr", "external_base_addr"] {
             let top = format!("{key} = '203.0.0.0'");
             let error = read(&top, ENTRY, RESOLVER, EXIT, LINE).unwrap_err();
-            assert!(error.contains("public IPv4 address"), "{error}");
+            assert!(error.contains("tailnet.resolver"), "{error}");
+            for range in ["203.0.0.1", "203.0.0.0/15"] {
+                let exits = EXIT.replace("['internet']", &format!("['internet', '{range}']"));
+                let error = read(&top, ENTRY, "resolver = '9.9.9.9'", &exits, LINE).unwrap_err();
+                assert!(error.contains(range), "{error}");
+            }
         }
+        let second = "[[tailnet.exits]]\nnode = 7\nto = ['203.0.113.0/24','10.20.0.0/16']";
+        let list = format!("{EXIT}\n{second}\n{own}");
+        for ip in ["203.0.113.53", "10.20.0.1", "9.9.9.9"] {
+            read("", ENTRY, &format!("resolver = '{ip}'"), &list, LINE).unwrap();
+        }
+        read("", ENTRY, RESOLVER, second, LINE).unwrap();
+        let one = EXIT.replace("internet", "203.0.113.53");
+        read("", ENTRY, RESOLVER, &one, LINE).unwrap();
+        let wrong = second.replace("113.0/24", "113.123/24");
+        let error = read("", ENTRY, RESOLVER, &wrong, LINE).unwrap_err();
+        assert!(error.contains("203.0.113.0/24"), "{error}");
     }
 
     #[test]

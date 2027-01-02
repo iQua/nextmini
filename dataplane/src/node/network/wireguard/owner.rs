@@ -1,6 +1,7 @@
 //! The task that owns the node's secret key, its peers, their sessions and the sockets.
 use std::collections::VecDeque;
 use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
+use std::time::Duration;
 
 use blake2::Blake2sMac;
 use blake2::digest::{KeyInit, Mac, consts::U16};
@@ -9,7 +10,7 @@ use futures_util::FutureExt;
 use gotatun_noise::TunnResult;
 use gotatun_packet::Packet;
 use nextmini_messages::{
-    Access, Exit, FIRST_TREE_PATH, Protocol, RelayServer, RoutingTableEntry, TailnetClient,
+    Access, ExitRoutes, FIRST_TREE_PATH, Protocol, RelayServer, RoutingTableEntry, TailnetClient,
     TunnelPeer,
 };
 use tokio::runtime::Handle;
@@ -54,7 +55,8 @@ pub(crate) enum Update {
         neighbour: Option<SocketAddr>,
     },
     Routes(Vec<RoutingTableEntry>),
-    Clients(Vec<TailnetClient>, Option<Vec<Access>>, Option<Vec<Exit>>),
+    Clients(Vec<TailnetClient>, Option<Vec<Access>>, bool),
+    Exits(ExitRoutes),
     /// The servers of the relay through which clients without a direct way reach the entry.
     Relay(Vec<RelayServer>),
 }
@@ -354,9 +356,15 @@ impl Owner {
             }
             if self.next_tick <= Instant::now() {
                 let mut messages = Vec::new();
-                self.next_tick = self.peers.tick(|id, message| messages.push((id, message)));
-                for (id, message) in messages {
-                    self.control(id, message);
+                self.next_tick = self
+                    .peers
+                    .tick(|id, message, to| messages.push((id, message, to)));
+                for (id, message, to) in messages {
+                    if let Some(to) = to {
+                        let _ = self.emit(id, to, message, None);
+                    } else {
+                        self.control(id, message);
+                    }
                 }
             }
             let expired = std::mem::take(&mut self.peers.expired);
@@ -390,14 +398,36 @@ impl Owner {
                 }
                 return;
             }
-            Update::Clients(clients, access, exits) => {
+            Update::Exits(exits) => {
+                let previous = &self.peers.exits.choices;
+                for &(range, node) in &exits.choices {
+                    if !previous.contains(&(range, node)) {
+                        match node {
+                            Some(id) => info!("Selected exit {id} for {range}"),
+                            None => warn!("No connected exit for {range}"),
+                        }
+                    }
+                }
+                for (range, _) in previous {
+                    if !exits.choices.iter().any(|(d, _)| d == range) {
+                        warn!("Removed exit destination {range}");
+                    }
+                }
+                for (id, peer) in &mut self.peers.peers {
+                    peer.exit = exits.connected.binary_search(id).is_ok();
+                }
+                self.peers.connections.update(&exits);
+                self.peers.exits = exits;
+                return;
+            }
+            Update::Clients(clients, access, renew) => {
                 let keys = clients
                     .iter()
                     .filter_map(|client| public_key(client.disco_key.as_deref()?, "discokey:"));
                 self.disco.set_clients(keys.collect());
                 self.peers.set_clients(clients, access);
-                if let Some(exits) = exits {
-                    self.peers.set_exits(&exits);
+                if renew {
+                    self.peers.renew_clients();
                 }
                 self.next_tick = Instant::now();
                 return;
@@ -583,13 +613,11 @@ impl Owner {
         };
         if let Some(mut ip) = arrived {
             let base = self.config.virtual_base_addr;
-            let allowed = if peer.client && matches!(envelope, Envelope::Exit(_)) {
-                filter::internet(peer.rules.as_ref(), &ip, false)
-            } else {
-                peer.rules
+            let allowed = matches!(envelope, Envelope::Exit(_))
+                || peer
+                    .rules
                     .as_ref()
-                    .is_none_or(|rules| rules.client_sends(base, &ip))
-            };
+                    .is_none_or(|rules| rules.client_sends(base, &ip));
             if !allowed {
                 filter::record(&mut self.drops, &ip);
             } else {
@@ -647,15 +675,24 @@ impl Owner {
         }
         let to = header.destination as NodeId;
         let peer = self.peers.peers.get_mut(&to).ok_or("unknown destination")?;
-        let allowed = if peer.client && self.config.is_internet(packet.flow_id.src_ip()) {
-            self.peers.exit == Some(header.source as NodeId)
-                && filter::internet(peer.rules.as_ref(), packet.bytes(), true)
-        } else {
-            peer.rules
-                .as_mut()
-                .is_none_or(|rules| rules.node_sends(self.config.virtual_base_addr, packet.bytes()))
-        };
-        if !allowed {
+        if peer.client && self.config.is_outside(packet.flow_id.src_ip()) {
+            let Some(segment) = filter::exit_packet(peer.rules.as_ref(), packet.bytes(), true)
+            else {
+                filter::record(&mut self.drops, packet.bytes());
+                return Ok(());
+            };
+            self.peers
+                .connections
+                .route(
+                    &self.peers.exits,
+                    packet.bytes(),
+                    segment,
+                    Some(header.source as NodeId),
+                )
+                .ok_or("no matching connection for exit reply")?;
+        } else if let Some(rules) = &mut peer.rules
+            && !rules.node_sends(self.config.virtual_base_addr, packet.bytes())
+        {
             filter::record(&mut self.drops, packet.bytes());
             return Ok(());
         }
@@ -670,6 +707,7 @@ impl Owner {
             }
             return Ok(());
         }
+        let probe = peer.client && std::mem::take(&mut peer.probe) && !peer.heard;
         let outer = (hop != to).then(|| Header {
             kind: WIREGUARD,
             label: self.label(packet.flow_id),
@@ -677,6 +715,9 @@ impl Owner {
         });
         let plain = Packet::from_bytes(packet.into_buffer());
         let sealed = self.peers.seal(to, plain).map_err(|_| "session used up")?;
+        if probe && let Some(relay) = &self.relay {
+            let _ = relay.send(self.peers.peers[&to].key, Packet::copy_from(&sealed[..]));
+        }
         self.post(hop, outer, sealed, account)
     }
 
@@ -729,7 +770,15 @@ impl Owner {
         if to.0 == RELAY
             && let Some(known) = self.peers.copy_way(hop)
         {
-            self.emit(hop, known, Packet::copy_from(&message), None)?;
+            let copy = Packet::copy_from(&message[..]);
+            // Tailscale 1.104.7 can answer simultaneous copies of a handshake
+            // with different sessions and discard the one we just accepted.
+            if message[0] == 1 {
+                let due = Instant::now() + Duration::from_millis(100);
+                self.peers.peers.get_mut(&hop).unwrap().fallback = Some((due, copy));
+            } else {
+                self.emit(hop, known, copy, None)?;
+            }
         }
         self.emit(hop, to, message, account)
     }

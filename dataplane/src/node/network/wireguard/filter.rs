@@ -21,12 +21,14 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(super) enum Kind {
     Connect,
     Udp,
     Ping,
-    /// A packet of an open TCP connection, an answer to a ping or an error.
+    PingReply,
+    /// A packet of an open TCP connection.
     Rest,
+    IcmpError,
     Fragment,
     Other,
 }
@@ -49,10 +51,16 @@ fn parse(ip: &[u8]) -> Option<(Kind, u16, u16)> {
         (TCP, 20..) if body[13] & 0x12 == 2 => Kind::Connect, // SYN without ACK
         (TCP, 20..) => Kind::Rest,
         (UDP, 8..) => Kind::Udp,
-        (1, 8..) if matches!(a, 0 | 3 | 11 | 12) => Kind::Rest,
+        (1, 8..) if matches!(a, 3 | 11 | 12) => return Some((Kind::IcmpError, 0, 0)),
+        (1, 8..) if a == 0 => Kind::PingReply,
         (1, 8..) => Kind::Ping,
         _ => return None,
     };
+    if ip[9] == 1 {
+        // Request and reply share the identifier, not their type, checksum or sequence.
+        let id = u16::from_be_bytes([body[4], body[5]]);
+        return Some((kind, id, id));
+    }
     let port = |bytes| u16::from_be_bytes(bytes);
     Some((kind, port([a, b]), port([c, d])))
 }
@@ -68,31 +76,41 @@ fn granted(services: &[(u8, u16, u16)], protocol: u8, port: u16) -> bool {
     services.any(|&(p, first, last)| p == protocol && (first..=last).contains(&port))
 }
 
-/// The owner has checked the addresses and the exit. The service port is always
-/// on the Internet side, including after the TCP handshake.
-pub(super) fn internet(rules: Option<&Rules>, ip: &[u8], reply: bool) -> bool {
+/// Check the service before creating or refreshing a connection. The service port is
+/// always on the far side, including after the TCP handshake.
+pub(super) fn exit_packet(
+    rules: Option<&Rules>,
+    ip: &[u8],
+    reply: bool,
+) -> Option<(Kind, u16, u16)> {
     if !matches!(ip, [0x45..=0x4f, ..]) || ip.len() <= usize::from(ip[0] & 15) * 4 {
-        return false;
+        return None;
     }
-    let Some((kind, from, to)) = parse(ip) else {
-        return false;
-    };
+    let packet @ (kind, from, to) = parse(ip)?;
     if reply && matches!(kind, Kind::Connect) {
-        return false;
+        return None;
     }
     let Some(rules) = rules else {
-        return true;
+        return Some(packet);
     };
-    let Some(services) = rules.access.internet.as_deref() else {
-        return false;
-    };
-    match ip[9] {
+    let allowed = |services: &[(u8, u16, u16)]| match ip[9] {
         1 => !services.is_empty(),
         // Only the first fragment has ports.
         TCP | UDP if matches!(kind, Kind::Fragment) => services.iter().any(|&(p, ..)| p == ip[9]),
         TCP | UDP => granted(services, ip[9], if reply { from } else { to }),
         _ => false,
+    };
+    let remote = address(ip, if reply { 12 } else { 16 });
+    if remote.is_private() {
+        rules
+            .access
+            .private
+            .iter()
+            .any(|grant| grant.range.contains(remote) && allowed(&grant.services))
+    } else {
+        rules.access.internet.as_deref().is_some_and(allowed)
     }
+    .then_some(packet)
 }
 
 /// The rules of one client.
@@ -125,7 +143,7 @@ impl Rules {
                 granted(services, UDP, to) || self.asked.iter().any(|set| set.contains(&flow))
             }
             Kind::Ping => !services.is_empty(),
-            Kind::Rest | Kind::Fragment => true,
+            Kind::Rest | Kind::PingReply | Kind::IcmpError | Kind::Fragment => true,
             Kind::Other => false,
         }
     }
@@ -150,7 +168,7 @@ impl Rules {
     }
 }
 
-fn address(ip: &[u8], at: usize) -> Ipv4Addr {
+pub(super) fn address(ip: &[u8], at: usize) -> Ipv4Addr {
     let bytes = ip.get(at..).and_then(|bytes| bytes.first_chunk::<4>());
     bytes.map_or(Ipv4Addr::UNSPECIFIED, |bytes| (*bytes).into())
 }
@@ -229,16 +247,22 @@ mod tests {
         Rules::new(Arc::new(Access {
             clients: vec![],
             nodes: nodes.to_vec(),
+            private: vec![],
             internet: None,
         }))
     }
 
     const SITE: u32 = Ipv4Addr::new(203, 0, 113, 1).to_bits() - BASE.to_bits();
 
+    fn internet(rules: Option<&Rules>, ip: &[u8], reply: bool) -> bool {
+        exit_packet(rules, ip, reply).is_some()
+    }
+
     fn internet_rules(services: Vec<(u8, u16, u16)>) -> Rules {
         Rules::new(Arc::new(Access {
             clients: vec![],
             nodes: vec![],
+            private: vec![],
             internet: Some(services),
         }))
     }
@@ -265,6 +289,35 @@ mod tests {
                 assert!(!internet(rules, &tcp_reply(443, SYN)[..n], true));
             }
         }
+    }
+
+    #[test]
+    fn private_grants_do_not_extend_an_internet_grant_or_an_adjacent_range() {
+        let site = [10, 20, 0, 6];
+        let mut sent = tcp(SITE, 443, SYN);
+        let mut answer = tcp_reply(443, ACK);
+        sent[16..20].copy_from_slice(&site);
+        answer[12..16].copy_from_slice(&site);
+        let public = internet_rules(vec![(TCP, 443, 443)]);
+        let private = Rules::new(Arc::new(Access {
+            internet: Some(vec![]),
+            private: [("10.20.0.0/24", 80), ("10.20.0.4/30", 443)]
+                .map(|(range, port)| nextmini_messages::PrivateAccess {
+                    range: range.parse().unwrap(),
+                    services: vec![(TCP, port, port)],
+                })
+                .into(),
+            ..Default::default()
+        }));
+        assert!(!internet(Some(&public), &sent, false));
+        assert!(!internet(Some(&public), &answer, true));
+        assert!(internet(Some(&private), &sent, false));
+        assert!(internet(Some(&private), &answer, true));
+        assert!(!internet(Some(&private), &tcp(SITE, 443, SYN), false));
+        sent[19] = 3;
+        assert!(!internet(Some(&private), &sent, false));
+        sent[22..24].copy_from_slice(&80_u16.to_be_bytes());
+        assert!(internet(Some(&private), &sent, false));
     }
 
     #[test]

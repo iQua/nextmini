@@ -11,8 +11,8 @@ use tokio::time::{Duration, timeout};
 use tracing::{debug, error, warn};
 
 use nextmini_messages::{
-    GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, OperatingMode, RoutingTableEntry,
-    TokenBucketSpec,
+    Destination, GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, OperatingMode,
+    RoutingTableEntry, TokenBucketSpec,
 };
 
 use crate::node::config::LocalConfig;
@@ -57,6 +57,7 @@ pub enum SendOutcome {
 #[derive(Debug, Clone)]
 pub enum ProcessorMessage {
     UpdateRoutingTable(Vec<RoutingTableEntry>),
+    ExitRanges(Vec<Destination>),
     UpdateGroupDirectory(Vec<GroupDirectoryEntry>),
     UpdateGroupRoutes {
         group_id: GroupId,
@@ -264,6 +265,10 @@ impl ProcessorHandle {
     /// This is needed when a user-space TCP flow finishes.
     pub fn disconnect_user_space_sender(&self, flow_id: FlowId) {
         self.tell_workers(ProcessorMessage::DisconnectUserSpaceSender(flow_id));
+    }
+
+    pub fn set_exit_ranges(&self, ranges: Vec<Destination>) {
+        self.tell_workers(ProcessorMessage::ExitRanges(ranges));
     }
 
     pub async fn update_routing_table(&self, routes: Vec<RoutingTableEntry>) {
@@ -603,6 +608,7 @@ impl FanoutDispatcher {
 // Processes packets and forwards them to the next hop.
 struct Processor {
     config: LocalConfig,
+    private: Vec<Destination>,
 
     // receives packets from the network interface, local interface, or user-space TCP flows
     packet_receiver: mpsc::Receiver<ProcessorPacket>,
@@ -653,6 +659,7 @@ impl Processor {
             user_space_senders: AHashMap::new(),
             server: None,
             routing_table: RoutingTable::new(config.clone()),
+            private: Vec::new(),
             drops: Drops::default(),
             flowstats_reporter: None,
             schedulers: AHashMap::new(),
@@ -730,6 +737,7 @@ impl Processor {
 
     async fn handle_message(&mut self, msg: ProcessorMessage) {
         match msg {
+            ProcessorMessage::ExitRanges(ranges) => self.private = ranges,
             ProcessorMessage::UpdateRoutingTable(routes) => {
                 self.routing_table.install_routes(routes);
             }
@@ -854,6 +862,13 @@ impl Processor {
         }
     }
 
+    /// The last check before the TUN covers clear links as well as encrypted ones.
+    fn to_exit(&self, id: FlowId) -> bool {
+        self.config.to_exit(id)
+            && (!id.dst_ip().is_private()
+                || self.private.iter().any(|range| range.contains(id.dst_ip())))
+    }
+
     /// Keep a run together on its way to one link or to the TUN interface.
     async fn process_run(&mut self, mut run: Run) {
         let count = run.count();
@@ -862,8 +877,7 @@ impl Processor {
         };
         if let [next_hop_id] = hops[..] {
             if next_hop_id == self.routing_table.local_id {
-                if (run.flow_id.dst_ip() == self.config.local_address
-                    || self.config.to_internet(run.flow_id))
+                if (run.flow_id.dst_ip() == self.config.local_address || self.to_exit(run.flow_id))
                     && let Some(local_interface) = &mut self.local_interface
                 {
                     if let Some(header) = run.envelope.header()
@@ -941,8 +955,7 @@ impl Processor {
             }
             // local TUN delivery: use the destination IP address to distinguish between the TUN interface
             // and user-space TCP clients or servers
-            if packet.flow_id.dst_ip() == self.config.local_address
-                || self.config.to_internet(packet.flow_id)
+            if packet.flow_id.dst_ip() == self.config.local_address || self.to_exit(packet.flow_id)
             {
                 if let Some(ref mut local_interface) = self.local_interface {
                     local_interface.write_packet(packet);
@@ -2269,6 +2282,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_assigned_private_ranges_may_leave_the_tunnel() {
+        let mut exit = worker(2, vec![]);
+        exit.config.entry = Some(1);
+        exit.config.virtual_base_addr = [10, 0, 0, 0].into();
+        exit.config.local_netmask = [255, 255, 0, 0].into();
+        exit.config.allow_exit = true;
+        let flow =
+            |ip| Packet::build_ipv4_tcp_packet([10, 0, 128, 9].into(), 5000, ip, 80, b"").flow_id;
+        let site = flow([10, 20, 0, 6].into());
+        assert!(!exit.to_exit(site));
+        exit.handle_message(ProcessorMessage::ExitRanges(vec![
+            "10.20.0.4/30".parse().unwrap(),
+        ]))
+        .await;
+        assert!(exit.to_exit(site));
+        assert!(!exit.to_exit(flow([10, 20, 0, 3].into())));
+        exit.handle_message(ProcessorMessage::ExitRanges(vec![]))
+            .await;
+        assert!(!exit.to_exit(site));
+        assert!(exit.to_exit(flow([203, 0, 113, 2].into())));
+    }
+
+    #[tokio::test]
     async fn the_entry_keeps_the_return_path_source_for_the_client_filter() {
         let mut entry = worker(1, vec![]);
         entry.config.entry = Some(1);
@@ -2292,8 +2328,12 @@ mod tests {
             });
             packet
         };
-        entry.process_packet(reply([172, 16, 0, 1].into())).await;
+        entry.process_packet(reply([169, 254, 0, 1].into())).await;
         assert!(clients.is_empty());
+        entry.process_packet(reply([172, 16, 0, 1].into())).await;
+        assert!(clients.is_empty()); // The node's external address network.
+        entry.process_packet(reply([10, 20, 0, 6].into())).await;
+        assert_eq!(take(&mut clients).envelope.header().unwrap().source, 2);
         entry.process_packet(reply([203, 0, 113, 4].into())).await;
         let header = take(&mut clients).envelope.header().unwrap();
         assert_eq!(

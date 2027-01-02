@@ -211,15 +211,15 @@ The section `[tailnet]` turns on a second listener, for [Tailscale clients](/doc
 | `login` | `"off"` | `"operator"` lets people ask to join with [a link](/docs/tailscale/join#a-link-in-place-of-a-key). Needs HTTPS. |
 | `node_key_days` | none | Days until [the key of a machine expires](/docs/tailscale/leave#keys-that-end), 1 to 3650 |
 | `entry` | none | The node through which machines [reach the nodes](/docs/tailscale/reach-nodes) and the [Internet](#internet-access). Set exactly one of `entry_user` and `policy`. |
-| `entry_user` | none | The user whose machines reach all nodes and may use the exit, if there is one. With `policy`, [rules](/docs/tailscale/node-rules) decide instead. |
+| `entry_user` | none | The user whose machines reach all nodes and may use every destination on the exit list. With `policy`, [rules](/docs/tailscale/node-rules) decide instead. |
 | `entry_port` | the port of the links | UDP port of the entry for clients. [Required with QUIC links](/docs/tailscale/reach-nodes#other-kinds-of-links), refused with WireGuard links. |
-| `resolver` | none | Public IPv4 address of the DNS server that the app asks for ordinary names while the exit is on. Required with an exit and refused without one. |
+| `resolver` | none | IPv4 address of the DNS server the app asks for ordinary names while the exit is on. Required with exits and refused without them. The list must cover it. |
 
 Without an entry, clients reach only each other.
 
 ### Internet access
 
-To [use the Internet through your network](/docs/tailscale/internet), put `resolver` at the end of `[tailnet]`, after the settings for the entry. Then add one exit.
+To [use the Internet through your network](/docs/tailscale/internet), put `resolver` in `[tailnet]` after the settings for the entry. Add one or more exits. The app always selects the entry. The entry [chooses an exit by IPv4 address](/docs/tailscale/choose-exit) for each new connection.
 
 ```toml
 resolver = "9.9.9.9"
@@ -227,17 +227,44 @@ resolver = "9.9.9.9"
 [[tailnet.exits]]
 node = 4
 to = ["internet"]
+
+[[tailnet.exits]]
+node = 5
+to = ["203.0.113.0/24", "10.20.0.0/16"]
+
+[[tailnet.exits]]
+node = 6
+to = ["internet"]
 ```
 
-- `node` must belong to the [topology](#topology-configuration). The entry and exit must both run in normal mode. They can be the same node, even with `n_nodes = 1`. Two different nodes need routes in both directions.
-- Set [`allow_exit = true`](/docs/reference/node#forwarding-for-tailscale-clients) on the exit. It needs a way to the Internet and to the resolver. If it registers without this setting, the controller warns once and the exit can't forward the packets.
-- With `policy`, put `autogroup:internet` in `dst` and only user names or `autogroup:member` in `src`. A destination of `"*"` leaves the Internet out. Allow the ports that the app needs for DNS too.
+Node 5 gets both of its ranges. Node 4 gets all other public addresses, including the resolver. If node 4 goes away, node 6 takes its place for new connections. If node 5 goes away, neither of the other nodes gets its traffic.
+
+- `node` must belong to the [topology](#topology-configuration). The entry and all exits must run in normal mode. The entry can itself be an exit, even with `n_nodes = 1`. Two different nodes need routes in both directions.
+- `to` lists one or more destinations. Use `"internet"`, a single IPv4 address or a range with its first address and prefix length. For example, `"203.0.113.8"` means `"203.0.113.8/32"` and `"203.0.113.0/24"` covers 256 addresses.
+- The smallest matching range wins. `"internet"` comes last. For the **same** destination, the first connected node in file order that allows forwarding wins. The controller copies the list when it creates the [`exits` table](/docs/reference/database#exits), including on an upgrade. From then on the table decides the order.
+- `"internet"` leaves out private addresses. A range that touches `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16` must fit entirely within one of them. Addresses reserved for examples, such as `203.0.113.2`, count as public.
+- No destination may include [Nextmini's three networks](#network-address-configuration), `0.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, Azure's `168.63.129.16`, `169.254.0.0/16`, `192.0.0.0/24` or `224.0.0.0/3`. The entry excludes them from `"internet"` too.
+- A private `resolver` needs a matching private range. The controller warns if you later remove coverage in the table. Allow the app to reach the resolver on UDP and TCP port 53.
+
+#### When the choice changes
+
+The entry remembers the client and destination addresses, the protocol and both ports. A TCP SYN without ACK always starts a new connection. For ping the entry uses the identifier. For both UDP and ping, the entry forgets the choice after two minutes without a packet in either direction. Fragments without ports follow the current choice.
+
+A change of priority leaves an open connection on its original exit. Only that exit may answer. The entry remembers up to 65,536 connections. It forgets the oldest first and chooses again when the client next sends a packet for a forgotten connection. Taking away a private range at an exit also stops existing traffic there.
+
+When an exit disconnects, the controller sends the entry a new choice. A silent connection to the controller expires after 30 seconds. After a [controller restart](/docs/tailscale/restarts) or a lost connection to the controller, the entry keeps its previous list until all nodes in the `exits` table are connected or 10 seconds have passed since the entry registered again.
+
+Without a matching exit, the entry resets new TCP connections immediately and drops other packets. An existing connection stays with its missing exit. If that exit returns before the client sends again, the connection can continue. Otherwise the next TCP packet from the client gets a reset.
+
+#### Who can use an exit
+
+- Set [`allow_exit = true`](/docs/reference/node#forwarding-for-tailscale-clients) on each exit. This lets the controller send clients to public addresses and assign private ranges on that machine. The controller warns once about a listed node that registers without consent and skips it.
+- With `policy`, grant `autogroup:internet` for public addresses. Give [private ranges](/docs/tailscale/node-rules#private-ranges) their own grants. `"*"` grants neither. Use user names or `autogroup:member` in `src`.
+- With a public resolver, users limited to private ranges need a second grant with their names in `src` and `{"dst": ["autogroup:internet"], "ip": ["udp:53", "tcp:53"]}`, or names won't resolve while the exit is on.
 - To restrict ports, use a grant at the entry. The exit puts its rule above your own forwarding rules, so those rules don't limit the connections clients open on the Internet.
 - Other machines see the exit's address. A firewall that opens a port to that address also admits every client whose grant allows the port. This applies to the controller's `port` and the link ports of other nodes with public addresses. Set [`require_invite = true`](#node-invites) before the first section of the controller's file and use [QUIC or encrypted WireGuard](#protocol-settings).
 - Reserve TCP links and WireGuard links with `wireguard_encryption = false` for networks where only your own machines can reach the link ports of any node. These links don't check who sends, and each node forwards packets along their path. Anyone who reaches such a port can send packets to the Internet from the exit's address. A modified node can also make packets look like replies from a website. QUIC checks each neighbor but still requires trust in every node in the network.
-- The exit protects only addresses in its own network namespace. In a container or in [namespace mode](/docs/run/namespace-mode#an-internet-exit), clients can reach the host at its public address like any other Internet server. Set the host firewall to refuse connections from the container network or the bridge to private services.
-
-The only value for `to` is `["internet"]`. This covers IPv4 except for [Nextmini's three networks](#network-address-configuration), `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, Azure's `168.63.129.16`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `224.0.0.0/4` and `240.0.0.0/4`. The same limits apply to `resolver`. Addresses reserved for examples, such as `203.0.113.2`, count as Internet addresses.
+- The exit protects only addresses in its own network namespace. In a container or in [namespace mode](/docs/run/namespace-mode#an-internet-exit), clients can also reach the host at a public address or an address in an allowed private range. Set the host firewall to refuse connections from the container network or the bridge to private services.
 
 ## Database configuration
 
@@ -255,12 +282,13 @@ The log shows each report about a flow at `INFO`, and a report that can't be sto
 
 ### Restarts and new experiments
 
-**The controller keeps an experiment.** It takes the routes and flows from the file only if the tables `routes` and `flows` are both empty. Otherwise it continues with the stored ones and warns about this once. It always reads the links, the number of nodes and the Tailscale settings from the file. [Why the old results are still there](/docs/run/results#why-the-old-results-are-still-there) shows it.
+**The controller keeps an experiment.** It takes the routes and flows from the file only if the tables `routes` and `flows` are both empty. Otherwise it continues with the stored ones and warns about this once. The [`exits` table](/docs/reference/database#exits) keeps even an empty list. The controller still reads the links, the number of nodes and the other Tailscale settings from the file. [Why the old results are still there](/docs/run/results#why-the-old-results-are-still-there) shows it.
 
 | You want to | Do this |
 | --- | --- |
 | continue after a crash or a pause | Start the controller again with the same file and database. |
-| change only the exit, resolver or access rules | Restart the controller. The entry keeps the old exit and rules until it reconnects. Restart a node if you changed its `allow_exit`. |
+| change which exit serves a destination | Edit the [`exits` table](/docs/reference/database#exits) while the network runs. |
+| change the resolver or access rules | Restart the controller. Restart a node if you changed its `allow_exit`. |
 | change the topology, the entry or another startup setting | Restart the controller and all nodes. |
 | start a new experiment | Stop all nodes. Use an empty database or run `controller --reset-db` once. Start the nodes again. |
 | install another version | Update the controller and all nodes together. |

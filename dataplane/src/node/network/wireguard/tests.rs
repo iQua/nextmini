@@ -41,7 +41,7 @@ fn take(result: Option<(NodeId, TunnResult, Envelope)>) -> Packet {
 fn tick(peers: &mut Peers) -> Vec<Packet> {
     let mut out = vec![];
     peers.start_turn();
-    peers.tick(|_, p| out.push(p));
+    peers.tick(|_, p, _| out.push(p));
     out
 }
 
@@ -160,7 +160,7 @@ async fn forged_requests_cannot_block_local_handshakes_or_expiry() {
     };
     let mut sent = vec![];
     flood(&mut a);
-    assert!(a.tick(|_, p| sent.push(p)) > Instant::now());
+    assert!(a.tick(|_, p, _| sent.push(p)) > Instant::now());
     let reply = take(b.receive(addr(0), None, sent.pop().unwrap()));
     flood(&mut a);
     let confirm = take(a.receive(addr(0), None, reply));
@@ -168,7 +168,7 @@ async fn forged_requests_cannot_block_local_handshakes_or_expiry() {
     assert!(a.peers[&1].confirmed);
     MockClock::advance(Duration::from_secs(181));
     flood(&mut a);
-    assert!(a.tick(|_, p| sent.push(p)) > Instant::now());
+    assert!(a.tick(|_, p, _| sent.push(p)) > Instant::now());
     assert!(!a.peers[&1].confirmed);
     assert_eq!(sent[0][0], 1);
 }
@@ -191,7 +191,7 @@ async fn forged_replies_cannot_block_local_handshakes_or_expiry() {
             assert!(a.receive(addr(2), None, forged).is_none());
         }
         let mut sent = vec![];
-        let next = a.tick(|id, p| sent.push((id, p)));
+        let next = a.tick(|id, p, _| sent.push((id, p)));
         assert!(next > Instant::now() || !sent.is_empty(), "spinning");
         // b stays silent, so a asks for a new session before the old one ends.
         if let Some((_, init)) = sent.into_iter().find(|(id, p)| *id == 1 && p[0] == 1) {
@@ -215,7 +215,7 @@ fn neighbours_that_start_together_all_connect_in_one_turn() {
     let mut answers = vec![];
     for _ in 0..15 {
         hub.start_turn();
-        hub.tick(|id, p| answers.push((id, answer(&mut others[id], p))));
+        hub.tick(|id, p, _| answers.push((id, answer(&mut others[id], p))));
     }
     hub.start_turn();
     for (id, reply) in answers {
@@ -657,7 +657,7 @@ async fn random_exchange(seed: u64) {
         side.start_turn();
         out.extend(rng.random_bool(0.2).then(|| side.initiate(1)).flatten());
         if rng.random_bool(0.8) {
-            let next = side.tick(|_, p| out.push(p));
+            let next = side.tick(|_, p, _| out.push(p));
             // Deferred work and a peer waiting to retry leave the library's clock alone.
             if next > Instant::now() && side.peers[&1].retry.is_none() {
                 ticked[me] = Instant::now();
@@ -819,6 +819,39 @@ fn a_client_sends_only_as_itself_and_only_to_nodes() {
     assert!(arrives(&mut stock, message));
 }
 
+fn internet_exit(node: Option<usize>) -> ExitRoutes {
+    ExitRoutes {
+        choices: node
+            .map(|id| (nextmini_messages::Destination::INTERNET, Some(id)))
+            .into_iter()
+            .collect(),
+        connected: node.into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_exit_accepts_only_the_private_destinations_it_receives_from_the_controller() {
+    let mut here = Peers::new(StaticSecret::random(), vec![number(4)], 1280, 100);
+    on_network(&mut here, 4);
+    here.install(
+        1,
+        PublicKey::from(&StaticSecret::random()),
+        Some(addr(0)),
+        vec![number(1)],
+    );
+    let packet =
+        |here: &Peers, ip| here.permits(1, &here.peers[&1], number(CLIENT), Ipv4Addr::from(ip));
+    let site = [10, 20, 1, 6];
+    here.config.allow_exit = true;
+    assert!(packet(&here, site).is_none());
+    here.exits.private = vec!["10.20.1.4/30".parse().unwrap()];
+    assert_eq!(packet(&here, site), Some(Envelope::Exit(4)));
+    assert!(packet(&here, [10, 20, 1, 3]).is_none());
+    here.exits.private.clear();
+    assert!(packet(&here, site).is_none());
+}
+
 #[test]
 fn a_client_reaches_public_addresses_as_itself_only_with_an_exit() {
     let (mut entry, mut stock) = entry();
@@ -834,7 +867,7 @@ fn a_client_reaches_public_addresses_as_itself_only_with_an_exit() {
         (Some(1), true),
         (None, true),
     ] {
-        entry.exit = exit;
+        entry.exits = internet_exit(exit);
         entry.config.allow_exit = allow_exit;
         for (from, to, allowed) in [
             (
@@ -847,7 +880,10 @@ fn a_client_reaches_public_addresses_as_itself_only_with_an_exit() {
             (number(CLIENT + 1), server, false),
             (LOCAL, server, false),
         ] {
-            let message = stock.seal(1, plain(from, to)).unwrap();
+            // Each case opens a new connection even when it reuses the same ports.
+            let mut syn = plain(from, to);
+            syn.buf_mut()[33] = 2;
+            let message = stock.seal(1, syn).unwrap();
             assert_eq!(arrives(&mut entry, message), allowed, "{from} to {to}");
         }
     }
@@ -869,7 +905,7 @@ fn only_the_entry_and_its_selected_exit_exchange_internet_packets() {
         let mut there = Peers::new(StaticSecret::random(), vec![number(other)], 1280, 100);
         on_network(&mut here, node);
         here.config.allow_exit = allow;
-        here.exit = (node == 1).then_some(5);
+        here.exits = internet_exit((node == 1).then_some(5));
         here.install(other, there.public, Some(addr(0)), vec![number(other)]);
         there.install(node, here.public, Some(addr(0)), vec![number(node)]);
         let init = tick(&mut there).pop().unwrap();
@@ -972,6 +1008,7 @@ fn new_rules_replace_the_old_ones_and_leave_sessions_and_unchanged_clients_alone
         };
         Access {
             clients: vec![client],
+            private: vec![],
             internet: None,
             nodes: vec![node],
         }
@@ -1000,8 +1037,8 @@ fn new_rules_replace_the_old_ones_and_leave_sessions_and_unchanged_clients_alone
     assert!(entry.peers[&CLIENT].rules.is_none());
 }
 
-#[test]
-fn an_unused_client_gets_no_handshake_and_a_restarted_one_gets_it_at_once() {
+#[tokio::test(start_paused = true)]
+async fn a_restarted_client_has_time_to_learn_the_entry_before_its_first_handshake() {
     let (mut entry, mut stock) = entry();
     assert!(tick(&mut entry).is_empty());
     let init = tick(&mut stock).pop().unwrap();
@@ -1013,9 +1050,11 @@ fn an_unused_client_gets_no_handshake_and_a_restarted_one_gets_it_at_once() {
     again.install(1, entry.public, Some(addr(0)), vec![REMOTE]);
     // It reports its new disco key before it knows its addresses.
     entry.set_clients(vec![client(&again, "b", None)], None);
-    MockClock::advance(Duration::from_millis(100));
+    advance(100).await;
     assert!(tick(&mut entry).is_empty());
     entry.set_clients(vec![client(&again, "b", Some(addr(0)))], None);
+    assert!(tick(&mut entry).is_empty());
+    advance(900).await;
     let init = tick(&mut entry).pop().expect("no handshake");
     assert!(entry.peers[&CLIENT].confirmed);
     let confirm = confirmation(&mut entry, &mut again, init);
@@ -1032,16 +1071,13 @@ fn an_unused_client_gets_no_handshake_and_a_restarted_one_gets_it_at_once() {
     assert!(tick(&mut entry).is_empty());
 }
 
-#[test]
-fn a_controller_restart_restores_a_download_with_or_without_an_exit() {
-    let exits = [nextmini_messages::Exit {
-        node: 3,
-        to: vec!["internet".into()],
-    }];
+#[tokio::test(start_paused = true)]
+async fn a_controller_restart_restores_a_download_with_or_without_an_exit() {
     let site = Ipv4Addr::new(203, 0, 113, 10);
-    for (list, server) in [(exits.as_slice(), site), (&[], LOCAL)] {
+    for (exit, server) in [(Some(3), site), (None, LOCAL)] {
         let (mut entry, mut stock) = entry();
-        entry.set_exits(list);
+        entry.exits = internet_exit(exit);
+        entry.renew_clients();
         assert!(tick(&mut entry).is_empty());
         let init = tick(&mut stock).pop().unwrap();
         let confirm = confirmation(&mut stock, &mut entry, init);
@@ -1053,16 +1089,21 @@ fn a_controller_restart_restores_a_download_with_or_without_an_exit() {
         assert!(tick(&mut entry).is_empty());
         let mut again = Peers::new(stock.secret.clone(), vec![number(CLIENT)], 1280, 100);
         again.install(1, entry.public, Some(addr(0)), vec![server]);
-        entry.set_exits(list);
-        assert_eq!(entry.exit, list.first().map(|exit| exit.node));
+        entry.renew_clients();
+        assert_eq!(entry.exits, internet_exit(exit));
+        assert!(tick(&mut entry).is_empty());
+        advance(1000).await;
         let init = tick(&mut entry).pop().expect("no new handshake");
         let confirm = confirmation(&mut entry, &mut again, init);
         again.receive(addr(1), None, confirm).unwrap();
         let message = entry.seal(CLIENT, plain(server, number(CLIENT))).unwrap();
         assert!(arrives(&mut again, message));
         assert!(tick(&mut entry).is_empty());
-        entry.set_exits(&[]);
-        assert!(entry.exit.is_none());
+        entry.exits = ExitRoutes::default();
+        assert!(!arrives(
+            &mut entry,
+            again.seal(1, plain(number(CLIENT), site)).unwrap()
+        ));
     }
 }
 

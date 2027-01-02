@@ -15,6 +15,7 @@ async fn subscribe(pool: &PgPool) -> sqlx::Result<PgListener> {
     listener
         .listen_all([
             "auto_sync_routes",
+            "auto_sync_exits",
             "sync_routes",
             "sync_group_routes",
             "auto_sync_flows",
@@ -42,9 +43,12 @@ pub async fn setup_notifications(pool: &PgPool, sender: mpsc::Sender<DbEvent>) {
                 }
             }
             listener = subscribe(&pool).await;
-            // Only routes can be refreshed without a payload. Flow, group and
+            // Routes and exits can be refreshed without a payload. Flow, group and
             // probe notifications sent during the gap are lost.
-            if listener.is_ok() && sender.send(DbEvent::RoutesChanged).await.is_err() {
+            if listener.is_ok()
+                && (sender.send(DbEvent::RoutesChanged).await.is_err()
+                    || sender.send(DbEvent::ExitsChanged).await.is_err())
+            {
                 return;
             }
         }
@@ -70,6 +74,9 @@ async fn forward(mut listener: PgListener, sender: &mpsc::Sender<DbEvent>) -> an
 }
 
 fn parse_event(channel: &str, payload: &str) -> Option<DbEvent> {
+    if channel == "auto_sync_exits" {
+        return Some(DbEvent::ExitsChanged);
+    }
     if matches!(channel, "auto_sync_routes" | "sync_routes") {
         return Some(DbEvent::RoutesChanged);
     }
@@ -103,6 +110,11 @@ fn parse_event(channel: &str, payload: &str) -> Option<DbEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_changes_have_no_payload() {
+        assert!(parse_event("auto_sync_exits", "").is_some());
+    }
 
     #[test]
     fn parse_group_sync_payload_accepts_legacy_payload_without_node_id() {
@@ -181,8 +193,14 @@ mod postgres_tests {
             Some(RoutesChanged)
         ));
 
+        assert!(matches!(
+            timeout(WAIT, rx.recv()).await?,
+            Some(ExitsChanged)
+        ));
+
         pool.execute(r#"
             NOTIFY auto_sync_routes;
+            NOTIFY auto_sync_exits;
             NOTIFY auto_sync_flows, '{"newly_inserted_id":"7"}';
             NOTIFY auto_sync_flows, 'malformed';
             NOTIFY auto_sync_flows, '{"newly_inserted_id":"3"}';
@@ -191,7 +209,7 @@ mod postgres_tests {
             NOTIFY sync_routes;
         "#).await?;
         let mut events = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..7 {
             events.push(timeout(WAIT, rx.recv()).await?.unwrap());
         }
         assert!(
@@ -199,6 +217,7 @@ mod postgres_tests {
                 events.as_slice(),
                 [
                     RoutesChanged,
+                    ExitsChanged,
                     FlowInserted { flow_id: 7 },
                     FlowInserted { flow_id: 3 },
                     GroupRoutesSync {
