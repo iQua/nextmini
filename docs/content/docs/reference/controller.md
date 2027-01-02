@@ -249,7 +249,7 @@ Node 5 gets both ranges and the public addresses the laptop looks up under `yout
 
 #### How the entry uses DNS
 
-Leave DNS on in the app. While the exit is on, the app sends ordinary questions to the entry. With exits in the list, the entry reserves port 53 on its own address for these questions, so a DNS server you run on that node needs another address or port. The entry immediately returns an empty `NOERROR` reply for IPv6 address (AAAA) and HTTPS (type 65) questions.
+Leave DNS on in the app. While the exit is on, the app sends ordinary questions to the entry. With exits in the list, the entry reserves port 53 on its own address for these questions, so a DNS server you run on that node needs another address or port. The entry always returns an empty `NOERROR` reply for IPv6 address (AAAA) questions. It does the same for HTTPS (type 65) questions only when the list includes names. Otherwise it forwards them to `resolver`.
 
 The entry forwards other questions to `resolver` through the exit for the name. Unlisted names use the exit for the resolver's address. If the resolver is private, all forwarded questions go through its range. A name whose exits are all unavailable gets `SERVFAIL` at once.
 
@@ -257,7 +257,7 @@ The entry remembers each public IPv4 address in the answer under the name the la
 
 A cut-off UDP answer can still teach the entry addresses. The entry passes DNS over TCP through the resolver's own exit without reading the answers. With only address ranges in the list, a lookup can start over TCP.
 
-With names in the list, the entry accepts a new DNS connection over TCP only within five seconds of a cut-off UDP answer to that laptop. Otherwise it sends a reset to keep the next connection from silently bypassing the name rule. Outside that window, `dig +tcp` fails. If a UDP packet is lost, the program has to ask again. The entry leaves direct queries to other DNS servers alone.
+With names in the list, the entry accepts a new DNS connection over TCP only within five seconds of a cut-off UDP answer to that laptop. Otherwise it sends a reset to keep the next connection from silently bypassing the name rule. Outside that window, `dig +tcp` through the app still works for ordinary questions because the app also asks over UDP, but answers too long for UDP stay cut off and the entry refuses `dig +tcp` sent directly to its address. If a UDP packet is lost, the program has to ask again. The entry leaves direct queries to other DNS servers alone.
 
 #### When the choice changes
 

@@ -292,7 +292,7 @@ impl Dns {
         }
         let key = (port, word(ip, start + 8)?);
         let (name, kind) = read_query(&mut ip[start + 8..])?;
-        let rcode = if matches!(kind, 28 | 65) {
+        let rcode = if kind == 28 || (kind == 65 && !exits.names().is_empty()) {
             // Empty AAAA and HTTPS replies keep browsers on the A records we learn.
             0 // NOERROR
         } else if let Some(exit) = exits.resolver_choice(&name) {
@@ -855,14 +855,15 @@ mod tests {
     }
 
     #[test]
-    fn tcp_dns_can_start_without_a_udp_question_when_no_names_are_listed() {
+    fn tcp_dns_and_https_questions_use_the_resolvers_exit_when_no_names_are_listed() {
         let mut dns = Dns::default();
         let mut exits = routes();
         exits.dns.as_mut().unwrap().names.clear();
-        let mut syn = tcp(CLIENT, 2, false);
-        assert_eq!(dns.query(&exits, &mut syn), Some(Action::Forward(4)));
-        assert_eq!(address(&syn, 16), RESOLVER);
-        checksums(&syn);
+        for mut ip in [tcp(CLIENT, 2, false), datagram(CLIENT, &query(7, Q, 65))] {
+            assert_eq!(dns.query(&exits, &mut ip), Some(Action::Forward(4)));
+            assert_eq!(address(&ip, 16), RESOLVER);
+            checksums(&ip);
+        }
     }
 
     #[test]
