@@ -694,12 +694,46 @@ async fn until_a_client_answers_over_the_relay_its_known_address_gets_a_copy() {
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let known = tailnet_client(CLIENT, client.key(), udp.local_addr().ok());
     ControllerInterfaceHandle::receive(entry.updates.clone(), clients(vec![known])).await;
+    let start = tokio::time::Instant::now();
     entry.send(connect(1, CLIENT, 9)).await;
     let relayed = client.read().await;
     let mut copy = [0; 200];
     let len = timeout(Duration::from_secs(5), udp.recv(&mut copy)).await;
     let len = len.expect("no copy").unwrap();
     assert_eq!((copy[0], &copy[..len]), (1, &relayed[..]));
+    // Concurrent copies can give a stock client two different pending sessions.
+    assert!(start.elapsed() >= Duration::from_millis(100));
+}
+
+#[tokio::test]
+async fn a_silent_direct_client_gets_a_probe_over_the_relay_when_it_moves_without_a_report() {
+    let (mut entry, _relay, mut client) = relayed_client(vec![]).await;
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.handshake().await;
+    let request = connect(CLIENT, 1, 443);
+    client.send_ip(&request).await;
+    assert_eq!(entry.next().await, request.bytes());
+    let sealed = client
+        .peers
+        .seal(1, Packet::copy_from(request.bytes()))
+        .unwrap();
+    udp.send_to(&sealed, entry.socket).await.unwrap();
+    assert_eq!(entry.next().await, request.bytes());
+
+    // The last good address no longer works. The set of reported addresses hasn't changed.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(250)).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(1250)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    entry.send(connect(1, CLIENT, 9)).await;
+    let direct = datagram(&udp).await.0;
+    assert_eq!(direct[0], 4);
+    let backup = timeout(Duration::from_secs(1), client.read())
+        .await
+        .unwrap();
+    assert_eq!(direct, &backup[..]);
 }
 
 #[tokio::test]

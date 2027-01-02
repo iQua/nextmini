@@ -246,11 +246,10 @@ def test_a_restarted_node_answers_and_reaches_the_client_again(network, client):
 
 def test_a_restarted_or_moved_client_is_reached_without_sending_first(network, client):
     machine, far = client.host, network.hosts[FAR]
-    with silence(machine, node_ip(FAR), limit=3):
+    with silence(machine, node_ip(FAR), limit=2):
         client.restart()
-    # The entry learns of the restart from the new disco key. Otherwise this takes 15 s. Its
-    # first handshake can arrive before the client knows the entry. The next one follows after 5 s.
-    with silence(far, client_ip(client), limit=8):
+    # The entry must renew the session after the app learns its peers, before the 5 s retry.
+    with silence(far, client_ip(client), limit=2):
         client.restart()
 
     def move(old, new):
@@ -258,14 +257,14 @@ def test_a_restarted_or_moved_client_is_reached_without_sending_first(network, c
         machine.run("ip", "addr", "add", f"192.0.2.{new}/24", "dev", "eth0")
         machine.run("ip", "addr", "del", f"192.0.2.{old}/24", "dev", "eth0")
 
-    with silence(machine, node_ip(FAR), limit=3):
+    with silence(machine, node_ip(FAR), limit=2):
         move(1, 51)
-    with silence(far, client_ip(client), limit=3):
+    with silence(far, client_ip(client), limit=2):
         move(51, 1)
 
 
 def test_connections_survive_a_controller_restart(network, client):
-    with silence(client.host, node_ip(FAR), limit=8):
+    with silence(client.host, node_ip(FAR), limit=3):
         network.restart_controller()
 
 

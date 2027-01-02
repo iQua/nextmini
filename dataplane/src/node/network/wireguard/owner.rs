@@ -1,6 +1,7 @@
 //! The task that owns the node's secret key, its peers, their sessions and the sockets.
 use std::collections::VecDeque;
 use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
+use std::time::Duration;
 
 use blake2::Blake2sMac;
 use blake2::digest::{KeyInit, Mac, consts::U16};
@@ -354,9 +355,15 @@ impl Owner {
             }
             if self.next_tick <= Instant::now() {
                 let mut messages = Vec::new();
-                self.next_tick = self.peers.tick(|id, message| messages.push((id, message)));
-                for (id, message) in messages {
-                    self.control(id, message);
+                self.next_tick = self
+                    .peers
+                    .tick(|id, message, to| messages.push((id, message, to)));
+                for (id, message, to) in messages {
+                    if let Some(to) = to {
+                        let _ = self.emit(id, to, message, None);
+                    } else {
+                        self.control(id, message);
+                    }
                 }
             }
             let expired = std::mem::take(&mut self.peers.expired);
@@ -670,6 +677,7 @@ impl Owner {
             }
             return Ok(());
         }
+        let probe = peer.client && std::mem::take(&mut peer.probe) && !peer.heard;
         let outer = (hop != to).then(|| Header {
             kind: WIREGUARD,
             label: self.label(packet.flow_id),
@@ -677,6 +685,9 @@ impl Owner {
         });
         let plain = Packet::from_bytes(packet.into_buffer());
         let sealed = self.peers.seal(to, plain).map_err(|_| "session used up")?;
+        if probe && let Some(relay) = &self.relay {
+            let _ = relay.send(self.peers.peers[&to].key, Packet::copy_from(&sealed[..]));
+        }
         self.post(hop, outer, sealed, account)
     }
 
@@ -729,7 +740,15 @@ impl Owner {
         if to.0 == RELAY
             && let Some(known) = self.peers.copy_way(hop)
         {
-            self.emit(hop, known, Packet::copy_from(&message), None)?;
+            let copy = Packet::copy_from(&message[..]);
+            // Tailscale 1.104.7 can answer simultaneous copies of a handshake
+            // with different sessions and discard the one we just accepted.
+            if message[0] == 1 {
+                let due = Instant::now() + Duration::from_millis(100);
+                self.peers.peers.get_mut(&hop).unwrap().fallback = Some((due, copy));
+            } else {
+                self.emit(hop, known, copy, None)?;
+            }
         }
         self.emit(hop, to, message, account)
     }
