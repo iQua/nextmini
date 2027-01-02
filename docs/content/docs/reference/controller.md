@@ -7,7 +7,7 @@ The controller reads `config.toml` in the folder where it starts. Many examples 
 
 A mistake stops the controller before it opens the database: invalid TOML, an unknown name, a wrong type or a value out of range. The message names the file, the line and the setting. **Settings without a section must stand at the top of the file, before the first `[section]`.**
 
-Nodes learn these settings when they connect. After a change, [restart the nodes too](#restarts-and-new-experiments).
+Nodes learn their settings when they connect. [What to restart](#restarts-and-new-experiments) depends on what you changed.
 
 ## Server settings
 
@@ -210,11 +210,30 @@ The section `[tailnet]` turns on a second listener, for [Tailscale clients](/doc
 | `policy` | none | JSON file with [access rules](/docs/tailscale/access-rules) |
 | `login` | `"off"` | `"operator"` lets people ask to join with [a link](/docs/tailscale/join#a-link-in-place-of-a-key). Needs HTTPS. |
 | `node_key_days` | none | Days until [the key of a machine expires](/docs/tailscale/leave#keys-that-end), 1 to 3650 |
-| `entry` | none | The node through which machines [reach the nodes](/docs/tailscale/reach-nodes). It needs `entry_user` or `policy`, not both. |
-| `entry_user` | none | The user whose machines reach all nodes. With `policy`, [rules](/docs/tailscale/node-rules) decide instead. |
+| `entry` | none | The node through which machines [reach the nodes](/docs/tailscale/reach-nodes) and the [Internet](#internet-access). Set exactly one of `entry_user` and `policy`. |
+| `entry_user` | none | The user whose machines reach all nodes and may use the exit, if there is one. With `policy`, [rules](/docs/tailscale/node-rules) decide instead. |
 | `entry_port` | the port of the links | UDP port of the entry for clients. [Required with QUIC links](/docs/tailscale/reach-nodes#other-kinds-of-links), refused with WireGuard links. |
+| `resolver` | none | Public IPv4 address of the DNS server that the app asks for ordinary names while the exit is on. Required with an exit and refused without one. |
 
 Without an entry, clients reach only each other.
+
+### Internet access
+
+To [use the Internet through your network](/docs/tailscale/internet), put `resolver` at the end of `[tailnet]`, after the settings for the entry. Then add one exit.
+
+```toml
+resolver = "9.9.9.9"
+
+[[tailnet.exits]]
+node = 4
+to = ["internet"]
+```
+
+- `node` must belong to the [topology](#topology-configuration). The entry and exit must both run in normal mode. They can be the same node, even with `n_nodes = 1`. Two different nodes need routes in both directions.
+- Set [`allow_exit = true`](/docs/reference/node#forwarding-for-tailscale-clients) on the exit. It needs a way to the Internet and to the resolver. If it registers without this setting, the controller warns once and the exit can't forward the packets.
+- With `policy`, put `autogroup:internet` in `dst` and only user names or `autogroup:member` in `src`. A destination of `"*"` leaves the Internet out. Allow the ports that the app needs for DNS too.
+
+The only value for `to` is `["internet"]`. This covers IPv4 except for [Nextmini's three networks](#network-address-configuration), `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `224.0.0.0/4` and `240.0.0.0/4`. The same limits apply to `resolver`. Addresses reserved for examples, such as `203.0.113.2`, count as Internet addresses.
 
 ## Database configuration
 
@@ -232,12 +251,13 @@ The log shows each report about a flow at `INFO`, and a report that can't be sto
 
 ### Restarts and new experiments
 
-**The controller keeps an experiment.** It takes the routes and flows from the file only if the tables `routes` and `flows` are both empty. Otherwise it continues with the stored ones, warns about this once, and uses only the links and the number of nodes from the file. [Why the old results are still there](/docs/run/results#why-the-old-results-are-still-there) shows it.
+**The controller keeps an experiment.** It takes the routes and flows from the file only if the tables `routes` and `flows` are both empty. Otherwise it continues with the stored ones and warns about this once. It always reads the links, the number of nodes and the Tailscale settings from the file. [Why the old results are still there](/docs/run/results#why-the-old-results-are-still-there) shows it.
 
 | You want to | Do this |
 | --- | --- |
 | continue after a crash or a pause | Start the controller again with the same file and database. |
-| change the topology or another setting | Restart the controller and all nodes. |
+| change only the exit, resolver or access rules | Restart the controller. The entry keeps the old exit and rules until it reconnects. Restart a node if you changed its `allow_exit`. |
+| change the topology, the entry or another startup setting | Restart the controller and all nodes. |
 | start a new experiment | Stop all nodes. Use an empty database or run `controller --reset-db` once. Start the nodes again. |
 | install another version | Update the controller and all nodes together. |
 

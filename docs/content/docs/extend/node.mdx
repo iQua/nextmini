@@ -31,7 +31,7 @@ A node consists of many small programs that run side by side, the **tasks**. Eac
 | Home, one for a node with QUIC links on Linux | `home.rs` | Which QUIC socket is the newest. Processors and TUN tasks run on [its thread](/docs/performance/threads#one-thread-for-each-quic-socket). |
 | Link queue, one for each TCP or QUIC link | `scheduler/link.rs` | The waiting packets, the rate and the weights |
 | Link reader, one for each TCP or QUIC link | `network/tcp.rs`, `network/quic.rs` | A half-finished packet |
-| WireGuard, one for the node | `network/wireguard/owner.rs` | The secret key, all sessions and all sockets |
+| WireGuard, one for the node | `network/wireguard/owner.rs` | The secret key, all sessions and all sockets. At the entry, also the client rules and the choice of exit. |
 | Connector | `connector.rs` | A routing table, the flows in max mode, the openings of transfers |
 | TCP servers | `Servers` in `flow/mod.rs` | The flows of the controller that arrive here |
 | Statistics | `controller/flowstats.rs`, `controller/reporter.rs` | Starts, ends and byte counts that haven't been reported |
@@ -53,7 +53,7 @@ Why so strict, what does it cost, and when is a new task not worth it? [Every pi
 
 1. It connects to the controller and waits for the first answer, `StartUp`. Only then does the node know its links, its scheduler and its addresses. Another message first, and the node stops with an error.
 2. It starts the processors and the statistics with these settings.
-3. It opens the TUN interface and connects it to the processors.
+3. With `allow_exit = true` and an entry in the network, it sets up Linux forwarding in `forwarding.rs`. Then it opens the TUN interface and connects it to the processors.
 4. `Conductor::start` listens for the neighbors. All ports are open on `0.0.0.0`, except for split TCP: its SOCKS5 proxy on `127.0.0.1`, and its listener for `"all"` on the node's own address. If the private and the public port are equal, it listens once, otherwise twice. With `max_server_port` or `transfer_port` at 0, that listener is missing.
 5. The controller names the neighbors, and the node dials those that [joined before it](/docs/extend/controller#a-node-joins). With WireGuard, both ends do.
 
@@ -102,7 +102,7 @@ One read from the TUN interface can bring 40 packets of one flow. Passing each t
 
 `RoutingTable` in `route.rs` knows numbers, not names. A path has a [number](/docs/reference/wire-formats#path-numbers), two ends, and at each node the next hops.
 
-**At the source**, `choose_path` takes all paths between the two nodes and picks one by **rendezvous hashing**: it mixes the flow with the number of each path and takes the highest result. This needs no memory shared between nodes, it always gives the same answer, and when a path disappears, only its own flows move. The source remembers the choice. It writes the number, the ends and a label into the header. The label is a 64-bit hash of the flow.
+**At the source**, `choose_path` takes all paths between the two nodes and picks one by **rendezvous hashing**. It mixes the flow with the number of each path and takes the highest result. This needs no memory shared between nodes, it always gives the same answer, and when a path disappears, only its own flows move. The source remembers the choice for flows between nodes. It writes the number, the ends and a label into the header. The label is a 64-bit hash of the flow.
 
 **At a relay**, `follow` looks up the number, compares both ends and takes one step off the hop counter. It never chooses, even if it would have taken another path. If the path branches for a single receiver, the label decides: label modulo number of next hops. If it has several receivers, each next hop gets a copy.
 
@@ -114,6 +114,17 @@ One read from the TUN interface can bring 40 packets of one flow. Passing each t
 - A new table replaces the old one and clears the remembered choices. The same table again changes nothing.
 - If a route gets a new number while packets are on their way, nodes without the old number drop them. Open streams keep their next hops.
 - The controller can [fix the path](/docs/reference/database#flow_routes) of a flow. `PinRouteForFlow` writes it into the memory of the source, and relays follow the number as always.
+
+### From a Tailscale machine to a website
+
+Suppose a laptop at `100.96.128.1` visits `203.0.113.2` through [an Internet exit](/docs/tailscale/internet). These two addresses stay in the IP packet. The path across the experiment runs from the entry, node 1, to the exit, node 4.
+
+1. **At the entry**, the WireGuard task checks the laptop's address and the destination. With a policy, `network/wireguard/filter.rs` checks the user's Internet grant. The task passes `Envelope::Exit(4)` with the packet to a processor. For an IPv6 TCP SYN without extension headers it sends a reset straight back. It drops other IPv6 packets.
+2. **Across the network**, `choose_exit_path` uses the ordinary paths from 1 to 4. For flows to or from a Tailscale machine, the processor repeats the same choice on each packet. It has no way to know when to forget such a flow, so it neither saves nor reports that choice.
+3. **At the exit**, the packet must come from the entry and pass the Internet address check again. Only a node with `allow_exit = true` writes it to its TUN interface. Linux replaces the laptop's address with the outgoing interface's address (NAT). Its firewall lets only replies and related traffic back through. Linux restores the laptop's address on the answer, and the processor chooses a path from 4 to 1.
+4. **Back at the entry**, the processor keeps the source node of the path. Before sending to the laptop, the WireGuard task checks that the answer came from the chosen exit and applies the same access rules to the website's port. It refuses a new TCP connection from the website (SYN without ACK).
+
+If the entry is also the exit, the packets go between its WireGuard task and its own TUN interface through a processor. They need no link. In either case, `app_flows` keeps the laptop and website addresses in the flow ID and uses the entry and exit for the node numbers.
 
 ## The queue of a link [#packet-runs-and-queue-limits]
 
@@ -130,7 +141,7 @@ The queue itself is in `scheduler/queue.rs`, and [your first change](/docs/exten
 
 Who gets a packet that ends here? `Processor::send_packet` asks in this order:
 
-1. **The TUN interface**, if the packet is for the address of the node. The program behind it gets the packet from the kernel.
+1. **The TUN interface**, if the packet is for the address of the node or goes out to the Internet at this exit. The kernel delivers the first to a local program and forwards the second.
 2. **A Tailscale machine**, if this node is the [entry](/docs/tailscale/reach-nodes) and the address belongs to one.
 3. **A Python program**, if it has registered for the flow and has room in its queue.
 4. **A TCP flow of the controller** that is already running here.
@@ -157,7 +168,7 @@ With TCP links, and on macOS always, all tasks run on the common threads of Toki
 
 One task owns all keys, sessions and sockets of a node, however many neighbors it has. On Linux, it has a thread of its own, together with the queues of the neighbors. In each turn it reads every socket that has something, sends up to five batches from the queues, and looks at its timers. So neither direction can hold up the other.
 
-Packets for a neighbor wait in its queue until the session is ready. Packets for a node behind a relay wait in another place, so they don't block others that leave through the same neighbor. A relay passes on a message only if it comes from the known address of a neighbor and belongs to a path. It can't open it. The last node opens it with the session of the source, and checks that the address inside belongs to that node.
+Packets for a neighbor wait in its queue until the session is ready. Packets for a node behind a relay wait in another place, so they don't block others that leave through the same neighbor. A relay passes on a message only if it comes from the known address of a neighbor and belongs to a path. It can't open it. The last node opens it with the session of the source and checks which addresses that node may send from. Only the entry may send from a client's address, and only the chosen exit may answer from an Internet address.
 
 Without encryption, the same task sends the packets with their header and makes no sessions. The processors then check path and ends, as on other links.
 

@@ -1,0 +1,232 @@
+---
+title: "Use the Internet through your network"
+description: "Send a request from Alice's laptop through two nodes of an experiment and see which address the website gets."
+---
+
+Alice can [reach node 4](/docs/tailscale/reach-nodes) from her laptop. Now she would like to visit a website through it. Which address will the website see?
+
+The laptop sends the request to node 1, the **entry**. The request crosses the experiment to node 4, the **exit**. Node 4 sends it on under its own address. The Tailscale app calls **node 1** its “exit node” because that is the machine it hands the request to. So Alice will choose `nextmini-1` and the website will see node 4.
+
+## Start with three machines
+
+You need [Docker and the code](/docs/install#before-you-start) and `openssl`. Finish [cleaning up the previous network](/docs/tailscale/node-rules#clean-up) first. Start in a fresh folder on a computer of your own. As on [the first page with containers](/docs/tailscale/first-network), the database has no password. The output below shows the lines to look for. Your ping times will differ.
+
+```bash
+cd ~/nextmini/examples
+cp -r private-network my-internet
+cd my-internet
+./start.sh
+```
+
+```text
+laptop has joined as a machine of alice.
+desktop has joined as a machine of alice.
+bobs-laptop has joined as a machine of bob.
+```
+
+## Give node 4 a small Internet
+
+You can try this without sending a packet to a real website. Make a second network inside Docker. Just two computers have an address on it.
+
+| Computer | Address | Job |
+| --- | --- | --- |
+| `node4` | `203.0.113.4` | Pass requests on to the website. |
+| `site` | `203.0.113.8` | Answer questions about the name `visit.example.org` and show each visitor its address. |
+
+These addresses are set aside for examples. Nextmini treats them like public addresses. Here is the whole website. Its web server puts the visitor's address in `REMOTE_ADDR`.
+
+```bash
+mkdir -p site/cgi-bin
+echo 'visit.example.org 203.0.113.8' > site/dns
+cat > site/cgi-bin/visitor <<'SH'
+#!/bin/sh
+printf 'Content-Type: text/plain\r\n\r\nI see %s\n' "$REMOTE_ADDR"
+SH
+chmod +x site/cgi-bin/visitor
+```
+
+A node forwards traffic to the Internet only if its owner agrees. Give **only node 4** a file with `allow_exit = true`. Docker reads the second file together with `docker-compose.yml`. It connects node 4 to both networks and lets Linux forward packets inside that container.
+
+```bash
+echo 'allow_exit = true' > exit.toml
+
+cat > docker-compose.override.yml <<'YAML'
+services:
+  node4:
+    networks:
+      default: {}
+      outside:
+        ipv4_address: 203.0.113.4
+    volumes:
+      - ./exit.toml:/var/nextmini/config.toml:ro
+    sysctls:
+      net.ipv4.ip_forward: "1"
+  site:
+    image: busybox:1.37
+    networks:
+      outside:
+        ipv4_address: 203.0.113.8
+    volumes:
+      - ./site:/www:ro
+    command: ["sh", "-ec", "dnsd -d -c /www/dns && exec httpd -f -p 0.0.0.0:80 -h /www"]
+networks:
+  outside:
+    internal: true
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24
+YAML
+```
+
+## Tell the controller
+
+Keep the controller's file and add the settings for the experiment. Put the kind of link and the base address first. The old file ends with the section `[tailnet]`, so the three lines for the entry, the user and the resolver go just after it.
+
+```bash
+cat > five.toml <<'TOML'
+protocol = "wireguard"
+base_addr = "100.96.0.0"
+TOML
+cat config.toml >> five.toml
+cat >> five.toml <<'TOML'
+entry = 1
+entry_user = "alice"
+resolver = "203.0.113.8"
+
+[[tailnet.exits]]
+node = 4
+to = ["internet"]
+
+[topology]
+edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
+
+[routing]
+protocol = "shortest_path"
+TOML
+mv five.toml config.toml
+docker compose restart controller
+docker compose --profile nodes up --build --detach --wait --wait-timeout 90 --no-deps node1 node2 node3 node4 node5 site
+docker compose exec -T node4 cat config.toml
+docker compose exec -T node4 ping -c 1 203.0.113.8
+```
+
+```text
+allow_exit = true
+PING 203.0.113.8 (203.0.113.8) 56(84) bytes of data.
+64 bytes from 203.0.113.8: icmp_seq=1 ttl=64 time=0.042 ms
+```
+
+- `entry_user = "alice"` gives Alice's machines access to all nodes and to the Internet. Bob gets neither. For different rules, [name the users and ports](/docs/tailscale/node-rules#a-rule-for-the-internet) in a policy instead.
+- `resolver` is the address of the computer that answers questions about ordinary names while Alice uses the exit. Leave the app's DNS setting on.
+- `node = 4` and `to = ["internet"]` send requests for public IPv4 addresses to node 4. The experiment chooses the path, just as it does for other traffic between the two nodes.
+
+## Look before switching on
+
+Wait for the laptop to see the entry. Try the node by name and the website by address.
+
+```bash
+docker compose exec -T laptop timeout 30 sh -c '
+  until tailscale exit-node list 2>/dev/null | grep -q nextmini-1; do sleep 1; done'
+docker compose exec -T laptop tailscale exit-node list
+docker compose exec -T laptop ping -c 1 nextmini-4
+docker compose exec -T laptop curl -4 --max-time 3 -sS http://203.0.113.8/cgi-bin/visitor || true
+```
+
+```text
+ IP             HOSTNAME                        COUNTRY     CITY      STATUS
+ 100.96.0.1     nextmini-1.tailnet.internal     -           -         -
+PING nextmini-4.tailnet.internal (100.96.0.4) 56(84) bytes of data.
+64 bytes from nextmini-4.tailnet.internal (100.96.0.4): icmp_seq=1 ttl=64 time=1.78 ms
+curl: (7) Failed to connect to 203.0.113.8 port 80 after 0 ms: Could not connect to server
+```
+
+The laptop reaches node 4 at `100.96.0.4`. It has no way to the website yet. The failure of `curl` is expected.
+
+## Switch on
+
+```bash
+docker compose exec -T laptop tailscale set --exit-node=nextmini-1
+docker compose exec -T laptop curl -4 --retry 3 --retry-all-errors --max-time 8 -fsS http://visit.example.org/cgi-bin/visitor
+docker compose exec -T laptop ping -c 1 nextmini-4
+docker compose exec -T laptop tailscale exit-node list
+```
+
+```text
+I see 203.0.113.4
+PING nextmini-4.tailnet.internal (100.96.0.4) 56(84) bytes of data.
+64 bytes from nextmini-4.tailnet.internal (100.96.0.4): icmp_seq=1 ttl=64 time=0.444 ms
+ IP             HOSTNAME                        COUNTRY     CITY      STATUS
+ 100.96.0.1     nextmini-1.tailnet.internal     -           -         selected
+```
+
+The laptop has learned the address of `visit.example.org` from the resolver. The website sees `203.0.113.4`, the address of node 4 on the second network. The nodes still have their usual names and addresses.
+
+## Switch off
+
+Leave the value after the equals sign empty.
+
+```bash
+docker compose exec -T laptop tailscale set --exit-node=
+docker compose exec -T laptop tailscale exit-node list
+docker compose exec -T laptop curl -4 --max-time 3 -sS http://203.0.113.8/cgi-bin/visitor || true
+```
+
+```text
+ IP             HOSTNAME                        COUNTRY     CITY      STATUS
+ 100.96.0.1     nextmini-1.tailnet.internal     -           -         -
+curl: (7) Failed to connect to 203.0.113.8 port 80 after 0 ms: Could not connect to server
+```
+
+The laptop uses its own way to the Internet and its usual resolver again. In this example, that leaves the website out of reach.
+
+## Who sees what
+
+- The laptop and the entry use WireGuard. If they need a Tailscale relay, it can see who uses it, when and how much they send. The packets stay locked.
+- The entry and the exit can read the addresses and anything the program sends in the clear. Here that includes the name and the web page. HTTPS protects the contents of a real page. The resolver learns the names you ask it about.
+- Between nodes 1 and 4, WireGuard protects the contents even from the node in the middle. [Other links give different protection](/docs/tailscale/reach-nodes#other-kinds-of-links).
+- A website sees the address that the exit uses to reach it. Whoever runs the exit is responsible for the traffic.
+
+**Tell everyone who uses the exit that the experiment records the addresses they visit.** The controller stores them in [`metrics`](/docs/reference/database#metrics) with byte counts and in [`app_flows`](/docs/reference/database#app_flows) for TCP connections.
+
+Wait for node 4 to report the answer from the website. The first four bytes of its [flow number](/docs/reference/wire-formats#flow-numbers-in-the-database) give the sender's address.
+
+```bash
+docker compose exec -T postgres timeout 20 sh -c '
+  until psql -U pgusr -d nextmini -Atc "SELECT 1 FROM app_flows
+    WHERE src_node_id = 4 AND dst_node_id = 1 LIMIT 1" | grep -q 1; do sleep 1; done'
+docker compose exec -T postgres psql -U pgusr -d nextmini -c "
+  SELECT DISTINCT src_node_id, dst_node_id,
+         concat_ws('.', get_byte(flow_id, 0), get_byte(flow_id, 1),
+                        get_byte(flow_id, 2), get_byte(flow_id, 3)) AS website
+  FROM app_flows WHERE src_node_id = 4 AND dst_node_id = 1;"
+```
+
+```text
+ src_node_id | dst_node_id |   website
+-------------+-------------+-------------
+           4 |           1 | 203.0.113.8
+(1 row)
+```
+
+Node 4 sent the answer to node 1. The address of the website is still there after Alice switched the exit off.
+
+## On your own machines
+
+Use a [Linux node](/docs/reference/node#forwarding-for-tailscale-clients) with a TUN interface, `iptables` and a way to the Internet. Set `allow_exit = true` in its file. Give the controller the public IPv4 address of a resolver that this node can reach, for example `resolver = "9.9.9.9"`. You can use the same node as entry and exit, even in a network with just one node.
+
+There is [one exit for the whole Internet](/docs/reference/controller#internet-access). It won't take you into a private network behind it or to a service on its own outside address. You can still reach the nodes under their own rules.
+
+The app sends IPv6 into the tunnel too. The entry immediately resets an ordinary IPv6 TCP connection so programs can try IPv4. It drops other IPv6 packets.
+
+## Clean up
+
+```bash
+docker compose --profile nodes down --volumes
+cd ..
+rm -rf my-internet
+```
+
+## What to remember
+
+- Choose the entry in the app. The controller says where traffic leaves the experiment.
+- The website sees the exit's address. The experiment records the website's address.

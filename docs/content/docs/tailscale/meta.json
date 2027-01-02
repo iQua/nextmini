@@ -8,6 +8,7 @@
     "access-rules",
     "reach-nodes",
     "node-rules",
+    "internet",
     "rex",
     "own-machines",
     "restarts"
