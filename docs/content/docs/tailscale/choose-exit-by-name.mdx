@@ -1,0 +1,124 @@
+---
+title: "Choose the exit by name"
+description: "Have the resolver and two websites show which exit visited them. Move one name to another exit without looking it up again."
+---
+
+Alice wants node 5 to visit sites under `example.org`. She wants one exception, `video.example.org`, to go through node 4. She can tell the entry the names even if the addresses change.
+
+Continue from [Choose the exit by destination](/docs/tailscale/choose-exit) just before cleanup. Alice still has `nextmini-1` selected and node 4 is stopped. Keep using the shell where you defined `exit_sql`.
+
+## Give both websites a name
+
+The first website at `203.0.113.8` also answers DNS questions. Replace its small DNS server with [CoreDNS](https://coredns.io/plugins/hosts/) so we can [log who asked](https://coredns.io/plugins/log/). The two programs share the address of `site`. The web server stays on port 80 and the resolver takes port 53.
+
+```bash
+cd ~/nextmini/examples
+cd my-internet
+cat > Corefile <<'DNS'
+example.org {
+    log . "{remote} asked for {name} ({type})"
+    hosts {
+        203.0.113.8   visit.example.org
+        203.0.113.130 video.example.org
+    }
+}
+DNS
+sed -i.bak 's|dnsd -d -c /www/dns && exec ||' docker-compose.override.yml
+cat >> docker-compose.override.yml <<'YAML'
+  resolver:
+    image: coredns/coredns:1.15.0
+    network_mode: service:site
+    volumes:
+      - ./Corefile:/Corefile:ro
+    command: ["-conf", "/Corefile"]
+YAML
+docker compose --profile nodes up --detach --wait --wait-timeout 90 --no-deps node4 site resolver
+```
+
+## Put the names in the table
+
+With node 4 back, both addresses go through it. Add the two names to [`exits`](/docs/reference/database#exits).
+
+```bash
+exit_sql "INSERT INTO exits (node_id, destination, priority)
+          VALUES (5, 'Example.ORG.', 5), (4, 'video.example.org', 6);"
+exit_sql "SELECT node_id, destination, priority FROM exits ORDER BY priority;"
+```
+
+```text
+INSERT 0 2
+4|internet|1
+4|203.0.113.128/25|3
+5|203.0.113.128/25|4
+5|example.org|5
+4|video.example.org|6
+```
+
+The table stores `example.org` in lower case without the final dot. It covers `visit.example.org` and `video.example.org`, but `video.example.org` has a longer match of its own. For a public address, the longest matching name wins before any range. Priority decides between exits for the same destination.
+
+If node 5 stops, only another row for `example.org` can take its place. Without one, a lookup of `visit.example.org` fails immediately, even while node 4 can reach the site.
+
+On a fresh network you can put names and ranges together in [`to`](/docs/reference/controller#internet-access). For example, `to = ["youtube.com", "googlevideo.com", "203.0.113.0/24"]`.
+
+## Compare the visitors
+
+Ask each website once, then read the resolver's log.
+
+```bash
+for name in visit.example.org video.example.org; do
+  printf '%s  ' "$name"
+  docker compose exec -T laptop curl -4 --max-time 5 -fsS "http://$name/cgi-bin/visitor"
+done
+docker compose logs --no-color --no-log-prefix resolver | grep ' asked for '
+```
+
+```text
+visit.example.org  I see 203.0.113.5
+video.example.org  I see 203.0.113.4
+[INFO] 203.0.113.5 asked for visit.example.org. (A)
+[INFO] 203.0.113.4 asked for video.example.org. (A)
+```
+
+The laptop asks the entry for each address. The entry asks the resolver through the exit for that name. Then the website sees the same visitor as the resolver. This matters for sites that give different answers depending on where you ask.
+
+## Move the video site
+
+Give `video.example.org` to node 5. Use `--resolve` to tell `curl` the address it already knows. This time it opens a connection without asking for the address again.
+
+```bash
+exit_sql "UPDATE exits SET node_id = 5 WHERE destination = 'video.example.org';"
+docker compose exec -T laptop curl -4 --max-time 5 -fsS \
+  --resolve video.example.org:80:203.0.113.130 http://video.example.org/cgi-bin/visitor
+docker compose logs --no-color --no-log-prefix resolver | grep -c ' asked for '
+```
+
+```text
+UPDATE 1
+I see 203.0.113.5
+2
+```
+
+The entry remembered the name for Alice's laptop. It consulted the changed table for the new connection. A download already running through node 4 stays there. The resolver still saw only the original two questions.
+
+## When a name is enough
+
+- Large websites often load video, pictures and scripts from other names. Open your browser's developer tools, choose **Network** and reload the page. Look at the host in each request URL as you play a video or open a picture. Add the names you want to send through the same exit.
+- Two sites can share an address. Once the laptop connects, the entry sees only the address. The last name that laptop asked for decides, even if the name has no rule. Another laptop has its own choices. For an exact choice by address, use [ranges](/docs/tailscale/choose-exit) and leave out competing names.
+- The entry keeps a name for the lifetime of the answer, at least five minutes. If the laptop looked it up before switching on the exit, or before the entry restarted, the address ranges apply until the laptop looks it up again.
+- A name can choose an exit only for a public address. A [private address](/docs/tailscale/node-rules#private-ranges) still needs its own range and permission.
+
+## Let the entry see the questions
+
+Keep the app's DNS setting on. A browser that encrypts its own DNS questions hides the names from the entry. A service that carries the browser's traffic for you can also hide the website's address. For the experiment, record your settings and restore them afterwards.
+
+- [Chrome](https://support.google.com/chrome/answer/10468685?co=GENIE.Platform%3DDesktop&hl=en) — Open **Settings → Privacy and security → Security**. Under **Advanced**, turn off **Use secure DNS**.
+- [Firefox](https://support.mozilla.org/en-US/kb/dns-over-https) — Open **Settings → Privacy & Security → DNS over HTTPS**. Open **Advanced settings** if shown and choose **Off**.
+- [Safari on a Mac with iCloud Private Relay](https://support.apple.com/guide/mac-help/use-icloud-private-relay-mchlecadabe0/mac) — In **System Settings → Network**, choose **Wi-Fi → Details** beside your network, or your Ethernet connection and **Advanced**. Turn off **Limit IP address tracking**. This affects [your other devices using Private Relay on that network](https://support.apple.com/en-us/102022) too.
+
+## Clean up
+
+```bash
+docker compose --profile nodes down --volumes
+cd ..
+rm -rf my-internet
+```

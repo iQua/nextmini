@@ -219,11 +219,12 @@ Each node has one WebSocket connection to the controller. Each binary frame is o
 
 The first frame must be a `StartUp` of at most 4,096 bytes and arrive within 30 seconds. If the controller refuses a node, it closes the connection with the reason.
 
-`SetExits` carries a complete list. It can arrive independently of `SetClients`, on joining or when the list changes. The entry keeps its previous choices until the controller sends a replacement. In compact MessagePack, `exits` is `[choices, connected, private]` with the final field omitted when empty.
+`SetExits` carries a complete list. It can arrive independently of `SetClients`, on joining or when the list changes. The entry keeps its previous choices until the controller sends a replacement. In compact MessagePack, `exits` is `[choices, connected, private, dns]`. An absent `dns` is omitted. Only then can an empty `private` also be omitted. An older list without `dns` decodes with no resolver or names.
 
 - `choices` lists `[destination, node]` pairs in decreasing prefix length. A destination is `[network, mask]`, each an array of four IPv4 octets. Two all-zero addresses mean `internet`. A `nil` node means the destination is unavailable and prevents a match on a wider range.
 - `connected` lists the numbers of connected nodes with `allow_exit` in ascending order. A node can still carry old connections after its row disappears.
 - `private` lists the private destinations this node may forward, including those for which it is a substitute. A separate exit gets empty `choices` and `connected`.
+- Only the entry gets `dns`, a pair `[resolver, names]`. The resolver is an array of four IPv4 octets. Each item in `names` is `[name, node]`, longest names first, lower case without the final dot. A `nil` node prevents fallback to a shorter name or a range.
 
 Without `access` in `SetClients`, all listed clients may reach all nodes and use all configured destinations. Otherwise each group is `[clients, nodes, internet, private]`. The first two fields list the client numbers and their node grants. Each node grant is `[first node, last node, services]`. Each service is `[IP protocol, first port, last port]`.
 
@@ -231,7 +232,9 @@ Without `access` in `SetClients`, all listed clients may reach all nodes and use
 
 ## What the controller sends to the app
 
-For users who may use any public or private destination through an exit, the controller puts the entry's `Addresses` plus `0.0.0.0/0` and `::/0` in its `AllowedIPs`. Only these users get the [resolver](/docs/reference/controller#internet-access) in `DNSConfig.FallbackResolvers`.
+For users who may use any public or private destination through an exit, the controller puts the entry's `Addresses` plus `0.0.0.0/0` and `::/0` in its `AllowedIPs`. Only these users get the entry's own IPv4 address in `DNSConfig.FallbackResolvers`. The app uses it while the exit is selected.
+
+For UDP questions sent to the entry's own IPv4 address on port 53, the entry replaces that address with the [configured resolver's address](/docs/reference/controller#how-the-entry-uses-dns). It caps the EDNS UDP payload size at 1,232 bytes. It matches each answer by client, port and DNS ID, checks the exit, name and question type, and restores the entry's address. It reads A records only in the answer section. TCP retries after truncation go through the resolver's exit without inspection.
 
 The app needs a Tailscale address to select a peer. If the entry's IPv4 address falls outside `100.64.0.0/10` or in the reserved `100.115.92.0/23`, the controller also gives it `fd7a:115c:a1e0::1/128` for selection. The entry's name still gives its IPv4 address.
 

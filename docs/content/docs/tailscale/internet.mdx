@@ -113,7 +113,7 @@ PING 203.0.113.8 (203.0.113.8) 56(84) bytes of data.
 ```
 
 - `entry_user = "alice"` gives Alice's machines access to all nodes and to the Internet. Bob gets neither. For different rules, [name the users and ports](/docs/tailscale/node-rules#a-rule-for-the-internet) in a policy instead.
-- `resolver` is the address of the computer that answers questions about ordinary names while Alice uses the exit. Leave the app's DNS setting on.
+- `resolver` is the IPv4 address of the DNS server the entry asks about ordinary names. Leave the app's DNS setting on. While the exit is on, the app sends those questions to the entry. The entry forwards them through the exit.
 - `node = 4` and `to = ["internet"]` send requests for public IPv4 addresses to node 4. The experiment chooses the path, just as it does for other traffic between the two nodes.
 
 **If your controller has already created an empty `exits` table**, restart it with the settings above and run `INSERT INTO exits (node_id, destination, priority) VALUES (4, 'internet', 1);` in its database. This keeps the machines registered, and the fresh network on this page already has the row.
@@ -157,7 +157,7 @@ PING nextmini-4.tailnet.internal (100.96.0.4) 56(84) bytes of data.
  100.96.0.1     nextmini-1.tailnet.internal     -           -         selected
 ```
 
-The laptop has learned the address of `visit.example.org` from the resolver. The website sees `203.0.113.4`, the address of node 4 on the second network. The nodes still have their usual names and addresses.
+Node 1 asked the resolver for `visit.example.org` through node 4 and passed the address back to the laptop. The website sees `203.0.113.4`, the address of node 4 on the second network. The nodes still have their usual names and addresses.
 
 ## Switch off
 
@@ -212,7 +212,7 @@ Node 4 sent the answer to node 1. The address of the website is still there afte
 
 Use a [Linux node](/docs/reference/node#forwarding-for-tailscale-clients) with a TUN interface, `iptables` and a way to the Internet. Set `allow_exit = true` in its file. Give the controller the public IPv4 address of a resolver that this node can reach, for example `resolver = "9.9.9.9"`. You can use the same node as entry and exit, even in a network with just one node.
 
-Here, node 4 covers every public IPv4 address. You can also [choose different exits by destination](/docs/tailscale/choose-exit). With `allow_exit = true`, you trust the controller to name private ranges this node may reach for clients. The setting `to = ["internet"]` alone opens none of them. The nodes keep their own rules.
+Here, node 4 covers every public IPv4 address. You can also choose different exits [by address range](/docs/tailscale/choose-exit) or [by name](/docs/tailscale/choose-exit-by-name). With `allow_exit = true`, you trust the controller to name private ranges this node may reach for clients. The setting `to = ["internet"]` alone opens none of them. The nodes keep their own rules.
 
 - **Protect the host.** The exit protects only the outside addresses in its own network namespace. In a container or in [namespace mode](/docs/run/namespace-mode#an-internet-exit), clients can reach the host at its public address or through a private range you have opened. Use the host's firewall to refuse connections from the container network or the bridge to services you want to keep private.
 - **Check who trusts the exit.** Other machines see Alice's requests coming from the exit's address. If a firewall opens a port to that address, every client whose grant allows that port can reach it. This includes the controller's port and the link ports of other nodes with public addresses. In that case, set [`require_invite = true`](/docs/run/invites) at the top of the controller's file and use links that check the other end.

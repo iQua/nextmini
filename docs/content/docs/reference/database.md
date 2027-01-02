@@ -51,10 +51,12 @@ One row for each combination of exit and destination. When it creates this table
 | Column | Type | Meaning |
 | --- | --- | --- |
 | `node_id` | `integer` | Node in the topology that may forward the packets |
-| `destination` | `text` | `internet`, an IPv4 address or a range such as `203.0.113.128/25` |
+| `destination` | `text` | A [name](/docs/tailscale/choose-exit-by-name), `internet`, an IPv4 address or a range such as `203.0.113.128/25` |
 | `priority` | `integer` | Position of the `[[tailnet.exits]]` section in the file, starting at 1 |
 
-The most specific matching destination wins. For that destination, the controller chooses the available node with the smallest `priority`, then the smallest `node_id`. A node must be connected and have [`allow_exit = true`](/docs/reference/node#forwarding-for-tailscale-clients).
+On `INSERT` or a change of `destination`, the table stores names in lower case and removes the final dot. For example, `Example.ORG.` becomes `example.org`. To move it, run `UPDATE exits SET node_id = 5 WHERE destination = 'example.org';`. New connections use the change even if the laptop already looked up the name.
+
+For public addresses, the longest matching name wins before any address range. Then the smallest matching range wins before `internet`. Private addresses use ranges alone. For the same destination, the controller chooses the available node with the smallest `priority`, then the smallest `node_id`. A node must be connected and have [`allow_exit = true`](/docs/reference/node#forwarding-for-tailscale-clients).
 
 **An existing `exits` table wins even when empty.** On startup with exits in the file, the controller warns once that “Configured exits were not applied”. For example, to add node 4 as your first exit without disturbing any registered machines, run this in the controller's database.
 
@@ -198,7 +200,7 @@ Triggers in the database send notifications. You need their names only if you [c
 | Table | Channel | The controller then |
 | --- | --- | --- |
 | `routes` | `auto_sync_routes` | sends all nodes their routes. `NOTIFY sync_routes` does the same by hand. |
-| `exits` | `auto_sync_exits` | reads the choices and private ranges again. |
+| `exits` | `auto_sync_exits` | reads the names and ranges again. |
 | `flows`, only new rows | `auto_sync_flows` | sends the flow to its two nodes. |
 | `group_members` | `sync_group_routes` | computes the routes of the group again. |
 | `probe_requests`, only new rows | `probe_requested` | asks the node to measure. |

@@ -37,6 +37,7 @@ Normally, Tailscale the company runs the control server and the relays. **With N
 | allow only some ports | A rule names users and ports. It can't name groups, tags or a single machine of a user. |
 | reach the nodes of an experiment | The way leads through [one node](/docs/tailscale/reach-nodes), the entry. |
 | reach the Internet through the experiment | Select the [entry](/docs/tailscale/internet) in the app. It can [choose a different Linux exit](/docs/tailscale/choose-exit) for each IPv4 range. |
+| choose the exit by website name | The entry learns [which names your laptop looked up](/docs/tailscale/choose-exit-by-name) and uses them for new connections to public IPv4 addresses. |
 | reach private IPv4 addresses through an exit | [Name the ranges and the users](/docs/tailscale/node-rules#private-ranges) who may reach them. |
 
 ## What doesn't work
@@ -45,7 +46,8 @@ Normally, Tailscale the company runs the control server and the relays. **With N
 | --- | --- |
 | Signing in with an account at Google, GitHub or elsewhere | There is no connection to such services. A new machine needs [a key or your approval](/docs/tailscale/join). |
 | Reaching a private network with the exit switched off | The controller offers no subnet routers. |
-| Choosing an exit by website name or using an exit over IPv6 | The entry chooses by the destination's IPv4 address. |
+| Telling sites at one address apart with certainty | The last name the laptop asked for wins. An encrypted lookup in a browser hides the name. |
+| Using an exit over IPv6 | The entry forwards only IPv4. |
 | Tailscale's older rules (`acls`), rules for SSH, and tests of rules | Only [grants](/docs/tailscale/access-rules) are read. A file with anything else is refused. |
 | Renewing the key of a machine before it ends | Nobody is warned either. [Note the date, or switch the end off](/docs/tailscale/leave#keys-that-end). |
 | Certificates for the names of your machines | The controller issues none. The data is locked anyway. |
