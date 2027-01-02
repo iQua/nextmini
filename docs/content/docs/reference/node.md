@@ -37,7 +37,7 @@ nextmini --node-id 4 192.168.1.10:3000
 - The reports about flows wait for a confirmation and are repeated. Metrics aren't: a break can cost about 30 seconds of them, and more if the queue is full. They keep their time. When the node is back, its log says how long it was away and how much it kept and dropped.
 - New connections to known neighbors still work without the controller. A link that breaks can stay down if the neighbor restarts at the same address meanwhile.
 - A number that is in use stops a node that starts. A node that comes back tries again until the controller has closed the old connection.
-- A running node keeps the settings from its first `StartUp`. The entry gets the exit and the access rules again when it reconnects. See [what to restart](/docs/reference/controller#restarts-and-new-experiments).
+- A running node keeps the settings from its first `StartUp`. The entry gets the current exit choices and access rules again when it reconnects. See [what to restart](/docs/reference/controller#restarts-and-new-experiments).
 
 Remove `restart_on_disconnect` from old files. It is no longer needed.
 
@@ -66,14 +66,16 @@ Remove `restart_on_disconnect` from old files. It is no longer needed.
 | `public_network_port` | `"8080"` | |
 | `enable_local_interface` | `true` | `false` runs the node without a TUN interface. Python programs always do. |
 | `tun_interface_name` | `"utun"` | Name of the TUN interface |
-| `allow_exit` | `false` | Let this node [forward packets to the Internet](#forwarding-for-tailscale-clients) for Tailscale clients. Linux only. File only. |
+| `allow_exit` | `false` | Let this node [forward client packets](#forwarding-for-tailscale-clients) to public addresses and assigned private ranges. Linux only. File only. |
 | `mtu` | `1400`, with WireGuard links `1280` | Largest packet of a program in bytes, 68 to 65,535. With WireGuard links and on macOS, at most 9,000. All nodes need the same value. |
 
 [Several machines](/docs/run/several-machines) uses both kinds of addresses. The packets on the cable are larger than `mtu`. For WireGuard, [the exact sizes](/docs/reference/transport#wireguard-links) matter.
 
 ### Forwarding for Tailscale clients
 
-Set `allow_exit = true` only on a node that may serve as the [exit](/docs/reference/controller#internet-access). It needs `enable_local_interface = true`, at least one TUN queue and a free, fixed interface name of 1 to 15 characters. Use ASCII letters, digits, `-`, `_` or `.`. The names `.` and `..` are refused.
+With `allow_exit = true`, **you let the controller send Tailscale clients through this machine to public IPv4 addresses and to private ranges it assigns to this node**. The exit checks the private destination of each packet against its own assignments. A range assigned only to another exit stays closed. The setting `to = ["internet"]` alone includes no private addresses.
+
+Several nodes can serve as [exits](/docs/reference/controller#internet-access). Restart a node after changing `allow_exit`. Each exit needs `enable_local_interface = true`, at least one TUN queue and a free, fixed interface name of 1 to 15 characters. Use ASCII letters, digits, `-`, `_` or `.`. The names `.` and `..` are refused.
 
 When the controller names an entry, **every node with `allow_exit = true`** prepares to forward packets at startup. It needs `iptables` and `CAP_NET_ADMIN`. If forwarding is off, it also needs permission to write `/proc/sys/net/ipv4/ip_forward`. If setup fails, the node stops.
 
@@ -81,9 +83,9 @@ When the controller names an entry, **every node with `allow_exit = true`** prep
 - It forwards only answers and related packets (`ESTABLISHED`, `RELATED`) back to the clients. It drops client packets for its own addresses outside the TUN network. It also drops client packets when Linux at the exit changes their destination to another machine or container (`DNAT`), as Docker does for published ports.
 - At a normal stop it removes its own rules and restores the old value of `ip_forward`. After a crash, start it again with the same TUN name, `allow_exit = true` and an entry. It first removes the old rules. Their comments, such as `nextmini:exit:utun:0`, give the interface and the old value of `ip_forward`.
 
-**The rules protect only addresses in the exit's network namespace.** In [namespace mode](/docs/run/namespace-mode#an-internet-exit) or a container, clients can reach the host at its public address like any other Internet server. The host's firewall must refuse connections from the bridge or the container network to private services.
+**The rules protect only addresses in the exit's network namespace.** In [namespace mode](/docs/run/namespace-mode#an-internet-exit) or a container, clients can reach the host at a public address or at a private address in an allowed range. The host's firewall must refuse connections from the bridge or the container network to private services.
 
-The exit puts its `ACCEPT` rule above your existing `FORWARD` rules. Those rules can't limit what clients open on the Internet.
+The exit puts its `ACCEPT` rule above your existing `FORWARD` rules. Use [grants](/docs/tailscale/node-rules#private-ranges) at the entry to limit which addresses and ports clients can reach.
 
 Other machines see the exit's address. Where a firewall trusts that address, it also lets in every client with a grant for the port. This applies to the controller's port and other nodes' link ports on public addresses. Set [`require_invite = true`](/docs/reference/controller#node-invites) on the controller and use QUIC or encrypted WireGuard for the links.
 

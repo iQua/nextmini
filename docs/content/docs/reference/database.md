@@ -3,7 +3,7 @@ title: "Tables in the database"
 description: "Every table of the controller: what a row is, who writes it, and what happens when you change it."
 ---
 
-The controller keeps an experiment in PostgreSQL: its routes, its flows and all results. [Read the results](/docs/run/results) shows how to ask questions. This page lists the tables. [`[db]`](/docs/reference/controller#database-configuration) says where the database is.
+The controller keeps an experiment in PostgreSQL: its routes, exits, flows and results. [Read the results](/docs/run/results) shows how to ask questions. This page lists the tables. [`[db]`](/docs/reference/controller#database-configuration) says where the database is.
 
 | You want to know | Table |
 | --- | --- |
@@ -11,13 +11,14 @@ The controller keeps an experiment in PostgreSQL: its routes, its flows and all 
 | how many bytes crossed a link | [`metrics`](#metrics) |
 | which TCP connections your programs opened | [`app_flows`](#app_flows) |
 | which paths exist | [`routes`](#routes) |
+| which exits can serve each destination | [`exits`](#exits) |
 | how fast a link is | [`probe_requests` and `probe_results`](#probe_requests-and-probe_results) |
 
 Three rules hold for all of them:
 
 - **Time.** Columns that end in `_time` or `_at` and have the type `bigint` are milliseconds since 1970, except for `time_read`, `created_at` of the probes and the tables of Tailscale, which are `timestamptz`.
 - **Changes count at once.** The controller listens to PostgreSQL. A new row in `flows` starts a flow, and a change in `routes` reaches all nodes. The sections below say what each change does.
-- **Rows stay.** A restart of the controller keeps them. Only `controller --reset-db` [removes them](/docs/reference/controller#restarts-and-new-experiments). If the connection to PostgreSQL breaks, the controller opens it again and reads the routes again. Other changes made meanwhile are lost.
+- **Rows stay.** A restart of the controller keeps them. Only `controller --reset-db` [removes them](/docs/reference/controller#restarts-and-new-experiments). If the connection to PostgreSQL breaks, the controller opens it again and reads both `routes` and `exits` again. Other changes made meanwhile are lost.
 
 ## nodes
 
@@ -42,6 +43,28 @@ One row for each path. The controller fills it at the first start from `[[routes
 | `edges` | `jsonb` | The links as pairs, for example `[[1, 2], [2, 4]]` |
 
 **If you insert, change or delete a row**, the controller reads the whole table again and sends each node its routes. [Change routes while the network runs](/docs/network/routes#change-routes-while-the-network-runs) shows it.
+
+## exits
+
+One row for each combination of exit and destination. When it creates this table, the controller writes a row for each item in [`to`](/docs/reference/controller#internet-access). This includes an upgrade from a version without the table, even if `routes` already exists. All three columns are required.
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `node_id` | `integer` | Node in the topology that may forward the packets |
+| `destination` | `text` | `internet`, an IPv4 address or a range such as `203.0.113.128/25` |
+| `priority` | `integer` | Position of the `[[tailnet.exits]]` section in the file, starting at 1 |
+
+The most specific matching destination wins. For that destination, the controller chooses the available node with the smallest `priority`, then the smallest `node_id`. A node must be connected and have [`allow_exit = true`](/docs/reference/node#forwarding-for-tailscale-clients).
+
+**An existing `exits` table wins even when empty.** On startup with exits in the file, the controller warns once that “Configured exits were not applied”. For example, to add node 4 as your first exit without disturbing any registered machines, run this in the controller's database.
+
+```sql
+INSERT INTO exits (node_id, destination, priority) VALUES (4, 'internet', 1);
+```
+
+The controller still checks the file at startup. Keep the entry, resolver and list in it. Private grants must fit within that list. The table determines which nodes actually get the private ranges.
+
+[Insert, update or delete rows](/docs/tailscale/choose-exit) while the network runs. The controller reads the table again after commit, reports each unusable row in the log and uses the remaining rows. Make several changes in one transaction to send one update. `TRUNCATE exits` removes all choices.
 
 ## flows
 
@@ -175,6 +198,7 @@ Triggers in the database send notifications. You need their names only if you [c
 | Table | Channel | The controller then |
 | --- | --- | --- |
 | `routes` | `auto_sync_routes` | sends all nodes their routes. `NOTIFY sync_routes` does the same by hand. |
+| `exits` | `auto_sync_exits` | reads the choices and private ranges again. |
 | `flows`, only new rows | `auto_sync_flows` | sends the flow to its two nodes. |
 | `group_members` | `sync_group_routes` | computes the routes of the group again. |
 | `probe_requests`, only new rows | `probe_requested` | asks the node to measure. |

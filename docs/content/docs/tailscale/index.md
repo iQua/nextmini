@@ -16,8 +16,9 @@ Yes. The controller can be the control server for these apps, beside its work fo
 7. [Reach the nodes of your experiment](/docs/tailscale/reach-nodes): the five nodes of this book, from the laptop.
 8. [Rules for nodes](/docs/tailscale/node-rules): two people use one experiment.
 9. [Use the Internet through your network](/docs/tailscale/internet) and see which address a website gets.
-10. [A program between machines: Rex](/docs/tailscale/rex): terminals of another machine, without a password.
-11. [On your own machines](/docs/tailscale/own-machines): without containers, with a name and a certificate.
-12. [When something restarts](/docs/tailscale/restarts): what your machines notice, and how many fit.
+10. [Choose the exit by destination](/docs/tailscale/choose-exit) and change it while the network runs.
+11. [A program between machines: Rex](/docs/tailscale/rex) connects terminals on different machines.
+12. [On your own machines](/docs/tailscale/own-machines) uses a name and a certificate.
+13. [When something restarts](/docs/tailscale/restarts) explains what your machines notice and how many fit.
 
-If you are in a hurry, read pages 1 and 2, then page 11. Pages 3 to 10 and 12 each begin with the network of page 2, which one command builds again.
+If you are in a hurry, read pages 1 and 2, then page 12. Pages 3 to 9, 11 and 13 each begin with the network of page 2, which one command builds again. Page 10 continues where page 9 left off. Keep the containers running between those two pages.

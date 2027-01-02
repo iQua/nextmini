@@ -9,6 +9,7 @@
     "reach-nodes",
     "node-rules",
     "internet",
+    "choose-exit",
     "rex",
     "own-machines",
     "restarts"

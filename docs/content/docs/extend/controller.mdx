@@ -65,6 +65,7 @@ PostgreSQL itself reports changes. A trigger in `db/schema.rs` sends a notificat
 
 Take a route. The controller doesn't look at which row has changed. It reads all routes and sends each node its complete table. When the last row is gone, it sends an empty one. This is simple, and it can't drift apart.
 
+- **An exit change** makes the controller read the [`exits` table](/docs/reference/database#exits) again. The registry in `nodes.rs` picks the first connected, willing node for each destination. It sends changes to the entry and sends each exit its own private ranges. Joins and departures can change the choices too.
 - **A flow** goes to its two nodes.
 - **A member of a group** changes the trees. The controller reads them, works out the next hops for each node and sends them, also to the member that has just left.
 - **A probe** for a node that isn't there is logged and dropped.

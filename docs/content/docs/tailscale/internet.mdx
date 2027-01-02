@@ -7,7 +7,7 @@ Alice can [reach node 4](/docs/tailscale/reach-nodes) from her laptop. Now she w
 
 The laptop sends the request to node 1, the **entry**. The request crosses the experiment to node 4, the **exit**. Node 4 sends it on under its own address. The Tailscale app calls **node 1** its “exit node” because that is the machine it hands the request to. So Alice will choose `nextmini-1` and the website will see node 4.
 
-## Start with three machines
+## Prepare a fresh network
 
 You need [Docker and the code](/docs/install#before-you-start) and `openssl`. Finish [cleaning up the previous network](/docs/tailscale/node-rules#clean-up) first. Start in a fresh folder on a computer of your own. As on [the first page with containers](/docs/tailscale/first-network), the database has no password. The output below shows the lines to look for. Your ping times will differ.
 
@@ -15,13 +15,6 @@ You need [Docker and the code](/docs/install#before-you-start) and `openssl`. Fi
 cd ~/nextmini/examples
 cp -r private-network my-internet
 cd my-internet
-./start.sh
-```
-
-```text
-laptop has joined as a machine of alice.
-desktop has joined as a machine of alice.
-bobs-laptop has joined as a machine of bob.
 ```
 
 ## Give node 4 a small Internet
@@ -51,6 +44,12 @@ A node forwards traffic to the Internet only if its owner agrees. Give **only no
 echo 'allow_exit = true' > exit.toml
 
 cat > docker-compose.override.yml <<'YAML'
+networks:
+  outside:
+    internal: true
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24
 services:
   node4:
     networks:
@@ -69,18 +68,12 @@ services:
     volumes:
       - ./site:/www:ro
     command: ["sh", "-ec", "dnsd -d -c /www/dns && exec httpd -f -p 0.0.0.0:80 -h /www"]
-networks:
-  outside:
-    internal: true
-    ipam:
-      config:
-        - subnet: 203.0.113.0/24
 YAML
 ```
 
 ## Tell the controller
 
-Keep the controller's file and add the settings for the experiment. Put the kind of link and the base address first. The old file ends with the section `[tailnet]`, so the three lines for the entry, the user and the resolver go just after it.
+Add the settings before starting the controller. It fills the [table of exits](/docs/reference/database#exits) from the file when it creates the table. That also works when you upgrade from a version without this table. Put the kind of link and the base address first. The old file ends with the section `[tailnet]`, so the three lines for the entry, the user and the resolver go just after it.
 
 ```bash
 cat > five.toml <<'TOML'
@@ -104,21 +97,26 @@ edges = [[1, 2], [1, 3], [2, 4], [2, 5], [3, 4], [3, 5]]
 protocol = "shortest_path"
 TOML
 mv five.toml config.toml
-docker compose restart controller
+./start.sh
 docker compose --profile nodes up --build --detach --wait --wait-timeout 90 --no-deps node1 node2 node3 node4 node5 site
 docker compose exec -T node4 cat config.toml
 docker compose exec -T node4 ping -c 1 203.0.113.8
 ```
 
 ```text
+laptop has joined as a machine of alice.
+desktop has joined as a machine of alice.
+bobs-laptop has joined as a machine of bob.
 allow_exit = true
 PING 203.0.113.8 (203.0.113.8) 56(84) bytes of data.
-64 bytes from 203.0.113.8: icmp_seq=1 ttl=64 time=0.042 ms
+64 bytes from 203.0.113.8: icmp_seq=1 ttl=64 time=0.040 ms
 ```
 
 - `entry_user = "alice"` gives Alice's machines access to all nodes and to the Internet. Bob gets neither. For different rules, [name the users and ports](/docs/tailscale/node-rules#a-rule-for-the-internet) in a policy instead.
 - `resolver` is the address of the computer that answers questions about ordinary names while Alice uses the exit. Leave the app's DNS setting on.
 - `node = 4` and `to = ["internet"]` send requests for public IPv4 addresses to node 4. The experiment chooses the path, just as it does for other traffic between the two nodes.
+
+**If your controller has already created an empty `exits` table**, restart it with the settings above and run `INSERT INTO exits (node_id, destination, priority) VALUES (4, 'internet', 1);` in its database. This keeps the machines registered, and the fresh network on this page already has the row.
 
 ## Look before switching on
 
@@ -136,7 +134,7 @@ docker compose exec -T laptop curl -4 --max-time 3 -sS http://203.0.113.8/cgi-bi
  IP             HOSTNAME                        COUNTRY     CITY      STATUS
  100.96.0.1     nextmini-1.tailnet.internal     -           -         -
 PING nextmini-4.tailnet.internal (100.96.0.4) 56(84) bytes of data.
-64 bytes from nextmini-4.tailnet.internal (100.96.0.4): icmp_seq=1 ttl=64 time=1.78 ms
+64 bytes from nextmini-4.tailnet.internal (100.96.0.4): icmp_seq=1 ttl=64 time=2.34 ms
 curl: (7) Failed to connect to 203.0.113.8 port 80 after 0 ms: Could not connect to server
 ```
 
@@ -154,7 +152,7 @@ docker compose exec -T laptop tailscale exit-node list
 ```text
 I see 203.0.113.4
 PING nextmini-4.tailnet.internal (100.96.0.4) 56(84) bytes of data.
-64 bytes from nextmini-4.tailnet.internal (100.96.0.4): icmp_seq=1 ttl=64 time=0.444 ms
+64 bytes from nextmini-4.tailnet.internal (100.96.0.4): icmp_seq=1 ttl=64 time=0.751 ms
  IP             HOSTNAME                        COUNTRY     CITY      STATUS
  100.96.0.1     nextmini-1.tailnet.internal     -           -         selected
 ```
@@ -214,9 +212,9 @@ Node 4 sent the answer to node 1. The address of the website is still there afte
 
 Use a [Linux node](/docs/reference/node#forwarding-for-tailscale-clients) with a TUN interface, `iptables` and a way to the Internet. Set `allow_exit = true` in its file. Give the controller the public IPv4 address of a resolver that this node can reach, for example `resolver = "9.9.9.9"`. You can use the same node as entry and exit, even in a network with just one node.
 
-There is [one exit for the whole Internet](/docs/reference/controller#internet-access). It refuses packets for private addresses. You can still reach the nodes under their own rules.
+Here, node 4 covers every public IPv4 address. You can also [choose different exits by destination](/docs/tailscale/choose-exit). With `allow_exit = true`, you trust the controller to name private ranges this node may reach for clients. The setting `to = ["internet"]` alone opens none of them. The nodes keep their own rules.
 
-- **Protect the host.** The exit protects only the outside addresses in its own network namespace. In a container or in [namespace mode](/docs/run/namespace-mode#an-internet-exit), clients can reach the host at its public address like any other Internet server. Use the host's firewall to refuse connections from the container network or the bridge to services you want to keep private.
+- **Protect the host.** The exit protects only the outside addresses in its own network namespace. In a container or in [namespace mode](/docs/run/namespace-mode#an-internet-exit), clients can reach the host at its public address or through a private range you have opened. Use the host's firewall to refuse connections from the container network or the bridge to services you want to keep private.
 - **Check who trusts the exit.** Other machines see Alice's requests coming from the exit's address. If a firewall opens a port to that address, every client whose grant allows that port can reach it. This includes the controller's port and the link ports of other nodes with public addresses. In that case, set [`require_invite = true`](/docs/run/invites) at the top of the controller's file and use links that check the other end.
 - **Use QUIC or encrypted WireGuard** unless only your own machines can reach the link ports of any node. TCP links and WireGuard links with `wireguard_encryption = false` don't check who sends, and each node forwards packets along their path. Anyone who reaches such a port can send packets to the Internet from your exit's address. A modified node can also pass off its own packets as answers from a website. QUIC checks each neighbor, so you still have to trust every node in the network. Encrypted WireGuard checks the exit itself.
 - **Limit access at the entry.** The exit puts its rule ahead of your own forwarding rules, so they don't limit which connections clients can open on the Internet. Use [grants](/docs/tailscale/node-rules#a-rule-for-the-internet) to choose the users and ports.
@@ -224,6 +222,8 @@ There is [one exit for the whole Internet](/docs/reference/controller#internet-a
 The app sends IPv6 into the tunnel too. The entry immediately resets an ordinary IPv6 TCP connection so programs can try IPv4. It drops other IPv6 packets.
 
 ## Clean up
+
+To [add a second exit and a second website](/docs/tailscale/choose-exit), leave these containers running and go to the next page. Otherwise, remove this example.
 
 ```bash
 docker compose --profile nodes down --volumes

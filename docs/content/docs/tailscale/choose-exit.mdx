@@ -1,0 +1,141 @@
+---
+title: "Choose the exit by destination"
+description: "Let two websites see different visitors. Change the choice in PostgreSQL and see what happens when an exit stops."
+---
+
+Alice wants one website to see her requests come from node 4 and another to see them come from node 5. She still chooses just `nextmini-1` in the app.
+
+Continue from [the previous page](/docs/tailscale/internet) just before cleanup. The containers are still running and Alice switched the exit off. If you removed them, follow that page again up to [Clean up](/docs/tailscale/internet#clean-up).
+
+On an existing network with the [same settings](/docs/tailscale/internet#tell-the-controller) and an empty `exits` table, add the first exit in PostgreSQL with `INSERT INTO exits (node_id, destination, priority) VALUES (4, 'internet', 1);`. The example from the previous page already has this row.
+
+## Give node 5 a way out
+
+The first website has the address `203.0.113.8`. Give another copy of the same program the address `203.0.113.130`. Both websites will be within reach of both exits.
+
+Append these two services to the file you wrote for Docker. Node 5 already belongs to the experiment. Docker replaces its container so it can join the outside network and read the same `allow_exit = true` as node 4.
+
+```bash
+cd ~/nextmini/examples
+cd my-internet
+cat >> docker-compose.override.yml <<'YAML'
+  node5:
+    networks:
+      default: {}
+      outside:
+        ipv4_address: 203.0.113.5
+    volumes:
+      - ./exit.toml:/var/nextmini/config.toml:ro
+    sysctls:
+      net.ipv4.ip_forward: "1"
+  second:
+    image: busybox:1.37
+    networks:
+      outside:
+        ipv4_address: 203.0.113.130
+    volumes:
+      - ./site:/www:ro
+    command: ["httpd", "-f", "-p", "0.0.0.0:80", "-h", "/www"]
+YAML
+docker compose --profile nodes up --detach --wait --wait-timeout 90 --no-deps node5 second
+docker compose exec -T node5 cat config.toml
+docker compose exec -T node5 ping -c 1 203.0.113.130
+```
+
+```text
+allow_exit = true
+PING 203.0.113.130 (203.0.113.130) 56(84) bytes of data.
+64 bytes from 203.0.113.130: icmp_seq=1 ttl=64 time=0.044 ms
+```
+
+## Ask both websites
+
+Switch the exit on again. Keep this shell open for the rest of the page. The function starts a new connection for each visit.
+
+```bash
+docker compose exec -T laptop tailscale set --exit-node=nextmini-1
+visit_both_sites() {
+  for address in 203.0.113.8 203.0.113.130; do
+    printf '%s  ' "$address"
+    docker compose exec -T laptop curl -4 --retry 3 --retry-all-errors --max-time 5 -fsS \
+      "http://$address/cgi-bin/visitor"
+  done
+}
+visit_both_sites
+```
+
+```text
+203.0.113.8  I see 203.0.113.4
+203.0.113.130  I see 203.0.113.4
+```
+
+Both websites see node 4. It is still the only exit in the controller's [table](/docs/reference/database#exits).
+
+## Give the second website its own exit
+
+The range `203.0.113.128/25` runs from `203.0.113.128` through `203.0.113.255`. Only the second website lies in it. Give that range to node 5 first and node 4 as its substitute. The smaller priority number comes first **among rows for the same destination**.
+
+```bash
+exit_sql() {
+  docker compose exec -T postgres psql -U pgusr -d nextmini -X -v ON_ERROR_STOP=1 -At -c "$1"
+}
+exit_sql "INSERT INTO exits (node_id, destination, priority)
+          VALUES (5, '203.0.113.128/25', 2), (4, '203.0.113.128/25', 3);"
+exit_sql "SELECT node_id, destination, priority FROM exits ORDER BY priority;"
+visit_both_sites
+```
+
+```text
+INSERT 0 2
+4|internet|1
+5|203.0.113.128/25|2
+4|203.0.113.128/25|3
+203.0.113.8  I see 203.0.113.4
+203.0.113.130  I see 203.0.113.5
+```
+
+The smaller range wins, even though `internet` has priority 1. The app still sends both requests to node 1. That entry chooses an exit for each new connection from the website's IPv4 address.
+
+## Change the order while the network runs
+
+Put node 5 last for the smaller range. Wait for the transaction to commit before visiting again.
+
+```bash
+exit_sql "UPDATE exits SET priority = 4 WHERE node_id = 5;"
+visit_both_sites
+```
+
+```text
+UPDATE 1
+203.0.113.8  I see 203.0.113.4
+203.0.113.130  I see 203.0.113.4
+```
+
+A download that began through node 5 would continue there. The second website now sees node 4 because `curl` opened a new connection. A restart of the controller keeps the table, even when you have removed all its rows.
+
+## Stop node 4
+
+Node 5 can reach both sites. Which one will still work?
+
+```bash
+docker compose --profile nodes stop node4
+docker compose exec -T laptop curl -4 --max-time 3 -sS http://203.0.113.8/cgi-bin/visitor || true
+docker compose exec -T laptop curl -4 --max-time 3 -fsS http://203.0.113.130/cgi-bin/visitor
+```
+
+```text
+curl: (7) Failed to connect to 203.0.113.8 port 80 after 0 ms: Could not connect to server
+I see 203.0.113.5
+```
+
+The first connection fails at once. Only node 4 had `internet`. For the second site, the controller has another row for the same range, so node 5 takes over. A wider range can never substitute for a smaller one.
+
+You can also give an exit a [private range](/docs/tailscale/node-rules#private-ranges). With `allow_exit = true` you trust the controller to choose which private networks this machine may open to clients.
+
+## Clean up
+
+```bash
+docker compose --profile nodes down --volumes
+cd ..
+rm -rf my-internet
+```
