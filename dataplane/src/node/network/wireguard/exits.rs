@@ -4,26 +4,45 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use ahash::AHashMap;
+use bytes::BytesMut;
 use nextmini_messages::ExitRoutes;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::filter::{Kind, address};
-use crate::node::packet::Packet;
+use super::dns;
+use super::filter::{Kind, Rules, address, exit_packet};
+use crate::node::network::flow_stream::{DENIED, REFUSED};
+use crate::node::packet::{Envelope, Packet, PacketBuf};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 const LIMIT: usize = 65_536;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(crate) struct Website {
+    pub id: FlowId,
+    pub exit: NodeId,
+    pub port: u16,
+    pub order: u64,
+    pub cancel: Option<oneshot::Receiver<()>>,
+}
+
+struct Split {
+    port: u16,
+    syn: Option<BytesMut>,
+    stop: Option<oneshot::Sender<()>>,
+}
 
 struct Pin {
     node: NodeId,
     connected: bool,
     last_active: Option<Instant>,
     order: u64,
+    split: Option<Box<Split>>,
 }
 
 impl Pin {
     fn accepts(&self, source: Option<NodeId>) -> bool {
-        self.connected && source.is_none_or(|id| id == self.node)
+        self.connected && source.is_none_or(|id| id == self.node && self.split.is_none())
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -67,6 +86,9 @@ pub(super) struct Connections {
     // Only a new connection touches the age index. A new SYN can reuse any tuple.
     oldest: BTreeMap<u64, FlowId>,
     next: u64,
+    listener: Option<(u16, mpsc::Sender<Website>)>,
+    // Linux sees one listener instead of many sites. Give each connection its own peer.
+    sockets: AHashMap<(Ipv4Addr, u16), FlowId>,
 }
 
 impl Connections {
@@ -74,6 +96,12 @@ impl Connections {
         for (key, pin) in &mut self.pins {
             pin.connected = exits.connected.binary_search(&pin.node).is_ok()
                 && (!key.dst_ip().is_private() || exits.choice(key.dst_ip()).is_some());
+            if !pin.connected
+                && let Some(split) = &mut pin.split
+            {
+                // Leave the return address for the reset from Linux.
+                split.stop.take();
+            }
         }
     }
 
@@ -82,6 +110,7 @@ impl Connections {
         self.dns.forget(client);
         self.pins.retain(|key, _| key.src_ip() != client);
         self.oldest.retain(|_, key| key.src_ip() != client);
+        self.sockets.retain(|(ip, _), _| *ip != client);
     }
 
     /// Only client packets create pins. A reply must come from exactly the saved exit.
@@ -130,6 +159,9 @@ impl Connections {
                 pin.last_active = now;
                 return Some(pin.node);
             }
+            if let Some(split) = &pin.split {
+                self.sockets.remove(&(client, split.port));
+            }
             self.oldest.remove(&pin.order);
         }
         let Some(node) = self
@@ -149,14 +181,129 @@ impl Connections {
             connected: true,
             last_active: now,
             order: self.next,
+            split: None,
         });
         if self.oldest.len() > LIMIT
             && let Some((_, old)) = self.oldest.pop_first()
+            && let Some(pin) = self.pins.remove(&old)
+            && let Some(split) = pin.split
         {
-            self.pins.remove(&old);
+            self.sockets.remove(&(old.src_ip(), split.port));
         }
         Some(node)
     }
+
+    pub fn listen(&mut self, port: u16, requests: mpsc::Sender<Website>) {
+        self.listener = Some((port, requests));
+    }
+
+    pub fn listener(&self, port: u16) -> bool {
+        self.listener.as_ref().is_some_and(|(p, _)| *p == port)
+    }
+
+    /// None keeps the packet here. Otherwise it goes to the listener or to the chosen exit.
+    pub fn split(
+        &mut self,
+        ip: &mut gotatun_packet::Packet,
+        own: Ipv4Addr,
+        exit: NodeId,
+        (kind, from, to): (Kind, u16, u16),
+    ) -> Option<()> {
+        let Some((listener, requests)) = &self.listener else {
+            return Some(());
+        };
+        let client = address(ip, 12);
+        let id = Packet::flow_id_from_parts(client, from, address(ip, 16), to);
+        let key = id | 6;
+        let Some(pin) = self.pins.get_mut(&key) else {
+            return Some(());
+        };
+        if let Some(split) = &pin.split {
+            if split.syn.is_some() {
+                return None;
+            }
+            return rewrite_tcp(ip.buf_mut(), 16, own, split.port, *listener);
+        }
+        if !matches!(kind, Kind::Connect) || dns::transport(ip).is_none() {
+            return Some(());
+        }
+        let order = pin.order;
+        let port = (order as u16).max(1);
+        if self.sockets.contains_key(&(client, port)) {
+            return Some(());
+        }
+        let (stop, cancel) = oneshot::channel();
+        let open = Website {
+            id,
+            exit,
+            port,
+            order,
+            cancel: Some(cancel),
+        };
+        if requests.try_send(open).is_err() {
+            return Some(());
+        }
+        self.sockets.insert((client, port), id);
+        pin.split = Some(Box::new(Split {
+            port,
+            syn: Some(std::mem::take(ip.buf_mut())),
+            stop: Some(stop),
+        }));
+        None
+    }
+
+    /// A later SYN may already have replaced this opening, even with the same addresses and ports.
+    pub fn answer(
+        &mut self,
+        id: FlowId,
+        order: u64,
+        code: u8,
+        own: Ipv4Addr,
+        rules: Option<&Rules>,
+    ) -> Option<Packet> {
+        let pin = self.pins.get_mut(&(id | 6))?;
+        if pin.order != order || !pin.connected {
+            return None;
+        }
+        let split = pin.split.as_mut()?;
+        let mut syn = split.syn.take()?;
+        // The client's rules may have changed while the SYN waited.
+        let allowed = exit_packet(rules, &syn, false).is_some();
+        if code == 0 && allowed {
+            rewrite_tcp(&mut syn, 16, own, split.port, self.listener.as_ref()?.0)?;
+        } else {
+            self.sockets.remove(&(id.src_ip(), split.port));
+            pin.split = None;
+            if !allowed {
+                return None;
+            }
+            if matches!(code, DENIED | REFUSED) {
+                syn = BytesMut::from(&reset(&syn)?[..]);
+            }
+        }
+        let mut packet = Packet::new(syn.len(), PacketBuf::from_bytes_mut(syn));
+        packet.envelope = Envelope::Exit(pin.node);
+        Some(packet)
+    }
+
+    pub fn restore(&self, packet: Packet) -> Option<Packet> {
+        let peer = packet.flow_id;
+        let id = self.sockets.get(&(peer.dst_ip(), peer.dst_port()))?;
+        let envelope = packet.envelope;
+        let mut bytes = packet.into_buffer();
+        rewrite_tcp(&mut bytes, 12, id.dst_ip(), id.dst_port(), id.src_port())?;
+        let mut packet = Packet::new(bytes.len(), PacketBuf::from_bytes_mut(bytes));
+        packet.envelope = envelope;
+        Some(packet)
+    }
+}
+
+fn rewrite_tcp(ip: &mut [u8], offset: usize, addr: Ipv4Addr, from: u16, to: u16) -> Option<()> {
+    let start = dns::transport(ip)?;
+    ip[start..start + 2].copy_from_slice(&from.to_be_bytes());
+    ip[start + 2..start + 4].copy_from_slice(&to.to_be_bytes());
+    dns::rewrite(ip, offset, addr);
+    Some(())
 }
 
 /// Answer a TCP segment in the client's authenticated session. Never answer a reset.

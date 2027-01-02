@@ -178,7 +178,7 @@ impl Conductor {
                 metrics: self.reporter.clone(),
                 reader: turns.as_ref().map(|turns| turns.commands.clone()),
             }
-            .listen(turns)
+            .listen(turns, self.links.as_ref().map(|(tunnel, _)| tunnel.clone()))
             .await
         };
 

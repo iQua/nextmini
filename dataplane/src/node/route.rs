@@ -13,7 +13,7 @@ use crate::node::config::LocalConfig;
 use crate::node::controller::flowstats::FlowStatsReporterHandle;
 use crate::node::flow;
 use crate::node::header::{CONTROL, Header, IPV4, LOSSLESS, MAX_HOPS, WIREGUARD};
-use crate::node::packet::Packet;
+use crate::node::packet::{Envelope, Packet};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -537,13 +537,13 @@ impl RoutingTable {
     pub(crate) fn opening(
         &mut self,
         flow_id: FlowId,
-        incoming: Option<Header>,
+        origin: Envelope,
         flowstats_reporter: Option<&FlowStatsReporterHandle>,
     ) -> Result<(Header, NodeId), String> {
-        let (mut header, hops) = if let Some(h) = incoming {
-            (h, self.lookup(h)?.for_label(h.path as usize, h.label)?)
-        } else {
-            self.choose_path(flow_id, None, flowstats_reporter)?
+        let (mut header, hops) = match origin {
+            Envelope::Link(h) => (h, self.lookup(h)?.for_label(h.path as usize, h.label)?),
+            Envelope::Exit(exit) => self.choose_exit_path(flow_id, exit)?,
+            Envelope::Local => self.choose_path(flow_id, None, flowstats_reporter)?,
         };
         if hops.is_empty() {
             return Err("No next hop(s) available.".into());
@@ -889,7 +889,7 @@ mod tests {
         let mut counts = [0; 3];
         let mut choices = Vec::new();
         for flow in (4000..5000).map(unicast_flow) {
-            let (opening, hop) = table.opening(flow, None, None).unwrap();
+            let (opening, hop) = table.opening(flow, Envelope::Local, None).unwrap();
             let (header, hops) = table.choose_path(flow, None, None).unwrap();
             assert_eq!(opening.path, header.path);
             assert_eq!(opening.label, header.label);
@@ -909,7 +909,7 @@ mod tests {
         routes.reverse();
         table.install_routes(routes);
         for (flow, hop) in choices {
-            assert_eq!(table.opening(flow, None, None).unwrap().1, hop);
+            assert_eq!(table.opening(flow, Envelope::Local, None).unwrap().1, hop);
         }
     }
 
@@ -1035,14 +1035,14 @@ mod tests {
         transit.install_routes(vec![unicast_route(13, vec![3]), unicast_route(14, vec![4])]);
         let mut used = [false; 2];
         for flow in (4000..5000).map(unicast_flow) {
-            let (header, next) = source.opening(flow, None, None).unwrap();
+            let (header, next) = source.opening(flow, Envelope::Local, None).unwrap();
             if next == 6 {
-                let (_, hop) = transit.opening(flow, None, None).unwrap();
+                let (_, hop) = transit.opening(flow, Envelope::Local, None).unwrap();
                 assert_eq!(source.cache[&flow].number, hop + 10);
                 assert_eq!(header.path as usize, hop + 10);
                 let other = if hop == 3 { 14 } else { 13 };
                 transit.pin_route_for_flow(flow, other).unwrap();
-                let relayed = transit.opening(flow, Some(header), None).unwrap();
+                let relayed = transit.opening(flow, Envelope::Link(header), None).unwrap();
                 assert_eq!(relayed, (header, hop));
                 used[hop - 3] = true;
             }
@@ -1527,7 +1527,7 @@ mod tests {
                 config.user_space_server_port,
             );
 
-            let (_, hop) = table.opening(flow_id, None, None).unwrap();
+            let (_, hop) = table.opening(flow_id, Envelope::Local, None).unwrap();
 
             // Should pick one of the three
             assert!([10, 11, 12].contains(&hop));
@@ -1580,7 +1580,10 @@ mod tests {
                 let flow = unicast_flow(port);
                 let (header, hops) = table.choose_path(flow, None, None).unwrap();
                 let expected = hops[(header.label % 3) as usize];
-                assert_eq!(table.opening(flow, None, None).unwrap().1, expected);
+                assert_eq!(
+                    table.opening(flow, Envelope::Local, None).unwrap().1,
+                    expected
+                );
             }
         }
     }

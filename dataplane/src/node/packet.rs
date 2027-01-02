@@ -61,7 +61,7 @@ impl Deref for PacketBuf {
 /// Only a link brings a header. The WireGuard owner can name an exit before
 /// the processor chooses a path, or identify it after opening a reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Envelope {
+pub enum Envelope {
     Local,
     Exit(NodeId),
     Link(Header),

@@ -140,7 +140,13 @@ impl ReadBatch {
         let mut packets = Vec::with_capacity(self.count);
         for packet in packets_from_read(&self.buffers, &self.sizes[..self.count]) {
             if packet.flow_id != flow::INVALID_FLOW_ID {
-                self.reports.report(&self.reporter, &packet, read_at);
+                if !self
+                    .turner
+                    .as_ref()
+                    .is_some_and(|turner| turner.website_reply(&packet))
+                {
+                    self.reports.report(&self.reporter, &packet, read_at);
+                }
                 packets.push(packet);
             }
         }

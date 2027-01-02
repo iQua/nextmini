@@ -183,6 +183,25 @@ impl FlowStatsReporterHandle {
             return;
         };
 
+        self.report_between(flow_id, src_node_id, dst_node_id, app_message);
+    }
+
+    pub(crate) fn report_exit_flow(&self, flow_id: FlowId, exit: NodeId) {
+        self.report_between(
+            flow_id,
+            self.config.node_id,
+            exit,
+            FlowStatsMessage::AppFlowStart,
+        );
+    }
+
+    fn report_between(
+        &self,
+        flow_id: FlowId,
+        src_node_id: NodeId,
+        dst_node_id: NodeId,
+        app_message: fn(AppFlowStart) -> FlowStatsMessage,
+    ) {
         let start_time = current_time_millis();
 
         if let Err(e) = self

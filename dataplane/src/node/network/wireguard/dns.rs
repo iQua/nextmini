@@ -215,7 +215,7 @@ pub(super) fn is_query(ip: &[u8]) -> bool {
     matches!(ip.get(9), Some(6 | 17)) && word(ip, usize::from(ip[0] & 15) * 4 + 2) == Some(53)
 }
 
-fn transport(ip: &[u8]) -> Option<usize> {
+pub(super) fn transport(ip: &[u8]) -> Option<usize> {
     let start = usize::from(ip.first()? & 15) * 4;
     if ip[0] >> 4 != 4
         || start < 20

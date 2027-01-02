@@ -28,7 +28,7 @@ use crate::node::network::framing::Drops;
 use crate::node::network::interface::NetworkStream;
 use crate::node::network::socks5;
 use crate::node::network::tcp_max::{CONNECT_TIMEOUT, PACKETS, STREAM, TcpMaxClient};
-use crate::node::packet::Packet;
+use crate::node::packet::{Envelope, Packet};
 use crate::node::processor::ProcessorPacket;
 use crate::node::route::{HopBuffer, RoutingTable};
 use crate::node::transfer::{self, Limiter, Link, Opening, Options, Peer, Route, actor::Actor};
@@ -64,7 +64,7 @@ pub enum ConnectorMessage {
     ),
     RouteFlow(
         FlowId,
-        Option<Header>,
+        Envelope,
         oneshot::Sender<(FlowRoute, Option<NodeId>)>,
     ),
     SetFlowStatsReporter(Box<FlowStatsReporterHandle>, ControllerReporterHandle),
@@ -289,8 +289,8 @@ impl Connector {
                 });
             }
             ConnectorMessage::SplitExit(exits) => self.exits = exits,
-            ConnectorMessage::RouteFlow(flow_id, header, reply) => {
-                let _ = reply.send(self.route_flow(flow_id, header));
+            ConnectorMessage::RouteFlow(flow_id, origin, reply) => {
+                let _ = reply.send(self.route_flow(flow_id, origin));
             }
             ConnectorMessage::LimitRate(peer, spec) => {
                 let limit = self
@@ -382,11 +382,7 @@ impl Connector {
             .collect()
     }
 
-    fn next_hop(
-        &mut self,
-        id: FlowId,
-        incoming: Option<Header>,
-    ) -> Result<(Header, NodeId), String> {
+    fn next_hop(&mut self, id: FlowId, incoming: Envelope) -> Result<(Header, NodeId), String> {
         let table = &mut self.routing_table;
         let (mut header, next) = table.opening(id, incoming, self.flowstats_reporter.as_ref())?;
         if next == table.local_id {
@@ -394,7 +390,7 @@ impl Connector {
                 return Err("flow outside path".into());
             }
         } else if self.node_addresses.contains_key(&next) {
-            if incoming.is_some() && !header.advance() {
+            if incoming.header().is_some() && !header.advance() {
                 return Err("opening hop limit reached".into());
             }
         } else if !table.external_server(header, id, next) {
@@ -403,11 +399,7 @@ impl Connector {
         Ok((header, next))
     }
 
-    fn route_flow(
-        &mut self,
-        flow_id: FlowId,
-        incoming: Option<Header>,
-    ) -> (FlowRoute, Option<NodeId>) {
+    fn route_flow(&mut self, flow_id: FlowId, incoming: Envelope) -> (FlowRoute, Option<NodeId>) {
         let Ok((header, next)) = self.next_hop(flow_id, incoming) else {
             return (FlowRoute::None, None);
         };
@@ -421,7 +413,11 @@ impl Connector {
         // Replies use the incoming stream. Look up their route for reporting only.
         let previous = self
             .routing_table
-            .opening(flow_id.reverse(), None, self.flowstats_reporter.as_ref())
+            .opening(
+                flow_id.reverse(),
+                Envelope::Local,
+                self.flowstats_reporter.as_ref(),
+            )
             .ok()
             .map(|(_, id)| id)
             .filter(|&id| id != self.routing_table.local_id);
@@ -445,7 +441,7 @@ impl Connector {
             return;
         };
 
-        let (header, next_hop_id) = match self.next_hop(flow_id, None) {
+        let (header, next_hop_id) = match self.next_hop(flow_id, Envelope::Local) {
             Ok(next) => next,
             Err(reason) => {
                 self.drops.add(1, &reason, None, Some(flow_id));
@@ -526,7 +522,10 @@ impl Connector {
         stream: TcpStream,
     ) {
         let form = opening.map_or(STREAM, |(_, form)| form);
-        let target = match self.next_hop(id, opening.map(|(header, _)| header)) {
+        let target = match self.next_hop(
+            id,
+            opening.map_or(Envelope::Local, |(header, _)| Envelope::Link(header)),
+        ) {
             Ok((_, next)) if next == self.routing_table.local_id => {
                 if form == PACKETS {
                     let connected = std::future::ready(Ok(stream));
@@ -728,7 +727,7 @@ mod tests {
         /// Hands over a connection that a peer opened for this flow, and returns the peer's end.
         async fn inbound(&mut self, flow_id: FlowId) -> TcpStream {
             let (peer, stream) = connected().await;
-            let (header, _) = self.source.opening(flow_id, None, None).unwrap();
+            let (header, _) = self.source.opening(flow_id, Envelope::Local, None).unwrap();
             let opening = Some((header, PACKETS));
             let msg = ConnectorMessage::InboundMaxRequest(flow_id, opening, stream);
             self.messages.send(msg).await.unwrap();
@@ -1056,7 +1055,10 @@ mod tests {
             let add = ConnectorMessage::AddNodeAddress(2, address.clone(), address.clone());
             node.handle_message(add);
             let (src, dst) = ([10, 0, 0, 1].into(), [10, 0, 0, 2].into());
-            node.route_flow(Packet::flow_id_from_parts(src, 1000, dst, 80), None);
+            node.route_flow(
+                Packet::flow_id_from_parts(src, 1000, dst, 80),
+                Envelope::Local,
+            );
             node.transfer_hops([2].into_iter().collect());
             for (kind, links) in [
                 ("split TCP", &node.flow_links),
@@ -1081,7 +1083,7 @@ mod tests {
             let (reply, mut result) = oneshot::channel();
             let flow_id =
                 Packet::flow_id_from_parts([10, 0, 0, 1].into(), port, [10, 0, 0, 2].into(), 80);
-            connector.handle_message(ConnectorMessage::RouteFlow(flow_id, None, reply));
+            connector.handle_message(ConnectorMessage::RouteFlow(flow_id, Envelope::Local, reply));
             let (FlowRoute::Next(2, _, link), _) =
                 result.try_recv().expect("connector waited for a dial")
             else {
@@ -1106,7 +1108,7 @@ mod tests {
         let mut ask = |src, dst| {
             let flow_id = packet(src, dst, ACK, b"").flow_id;
             let (reply, mut result) = oneshot::channel();
-            connector.handle_message(ConnectorMessage::RouteFlow(flow_id, None, reply));
+            connector.handle_message(ConnectorMessage::RouteFlow(flow_id, Envelope::Local, reply));
             result.try_recv().unwrap().0
         };
         assert!(matches!(ask(2, 1), FlowRoute::Here));
@@ -1133,7 +1135,10 @@ mod tests {
             ..crate::node::header::TEST_HEADER
         };
         let permitted = |exit: &mut Connector, id| {
-            matches!(exit.route_flow(id, Some(header)).0, FlowRoute::Here)
+            matches!(
+                exit.route_flow(id, Envelope::Link(header)).0,
+                FlowRoute::Here
+            )
         };
         assert!(!permitted(&mut exit, id));
         let mut grant = ExitRoutes {
@@ -1159,11 +1164,11 @@ mod tests {
     async fn the_last_node_rejects_openings_with_inner_addresses_outside_the_path() {
         let mut connector = flow_connector();
         let id = packet(2, 1, ACK, b"").flow_id;
-        let (header, _) = connector.next_hop(id, None).unwrap();
-        assert_eq!(connector.next_hop(id, Some(header)).unwrap().1, 1);
+        let (header, _) = connector.next_hop(id, Envelope::Local).unwrap();
+        assert_eq!(connector.next_hop(id, Envelope::Link(header)).unwrap().1, 1);
         for (src, dst) in [(3, 1), (2, 3)] {
             let other = packet(src, dst, ACK, b"").flow_id;
-            assert!(connector.next_hop(other, Some(header)).is_err());
+            assert!(connector.next_hop(other, Envelope::Link(header)).is_err());
         }
     }
 

@@ -550,12 +550,12 @@ impl ProcessorHandle {
     pub(super) async fn route_flow(
         &self,
         flow_id: FlowId,
-        header: Option<Header>,
+        origin: Envelope,
     ) -> (super::connector::FlowRoute, Option<NodeId>) {
         let (reply, route) = tokio::sync::oneshot::channel();
         let _ = self
             .connector_message_sender()
-            .send(ConnectorMessage::RouteFlow(flow_id, header, reply))
+            .send(ConnectorMessage::RouteFlow(flow_id, origin, reply))
             .await;
         route
             .await

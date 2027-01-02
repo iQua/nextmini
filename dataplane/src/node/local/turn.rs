@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 
+use crate::node::FlowIdExt;
 use crate::node::config::LocalConfig;
+use crate::node::packet::Packet;
 
 /// The virtio header in front of each packet of a TUN interface with offloads.
 const VNET: usize = 10;
@@ -125,6 +127,14 @@ fn be32(bytes: &[u8], at: usize) -> u32 {
 }
 
 impl Turner {
+    /// The split stream already reports this connection under the website's address.
+    pub(super) fn website_reply(&self, packet: &Packet) -> bool {
+        self.listener == Some(packet.flow_id.src_port())
+            && self.config.is_entry()
+            && self.config.client(packet.flow_id.dst_ip()).is_some()
+            && packet.tcp_flags().is_some()
+    }
+
     pub(crate) fn new(config: &LocalConfig) -> (Self, Turns) {
         let (asks, asked) = mpsc::channel(1024);
         let (tasks, commands) = mpsc::unbounded_channel();

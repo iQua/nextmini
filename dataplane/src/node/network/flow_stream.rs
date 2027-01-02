@@ -23,6 +23,10 @@ use tracing::{debug, error, warn};
 use super::listener::{ACCEPT_ERROR_PAUSE, serve_tcp, startup_failed};
 use super::quic::{self, StartResult};
 use super::tcp_max::STREAM;
+use super::wireguard::{
+    Website,
+    owner::{Tunnel, Update},
+};
 use super::{socks5, tcp_max};
 use crate::node::config::{CongestionControl, LocalConfig, QuicIdentity};
 use crate::node::connector::FlowRoute;
@@ -31,7 +35,7 @@ use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
 use crate::node::header::Header;
 use crate::node::home::{self, Home};
 use crate::node::local::turn::{Command, Turned, Turns};
-use crate::node::packet::Packet;
+use crate::node::packet::{Envelope, Packet};
 use crate::node::processor::ProcessorHandle;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
@@ -154,7 +158,7 @@ pub(crate) struct Flows {
 }
 
 impl Flows {
-    pub(crate) async fn listen(self, turns: Option<Turns>) {
+    pub(crate) async fn listen(self, turns: Option<Turns>, tunnel: Option<Tunnel>) {
         let port = self.config.max_server_port;
         let flows = Arc::new(self);
         let udp = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
@@ -171,7 +175,7 @@ impl Flows {
             };
             // Only the node's own address, so that nobody outside Nextmini's network gets here.
             match TcpListener::bind((flows.config.local_address, 0)).await {
-                Ok(listener) => flows.clone().turned(listener, turns).await,
+                Ok(listener) => flows.clone().turned(listener, turns, tunnel).await,
                 Err(error) => {
                     startup_failed(&flows.config, "split TCP", "the TUN interface", error)
                 }
@@ -233,16 +237,35 @@ impl Flows {
 
     /// Opens a split path for each SYN that the TUN reader holds, and hands the connection that the
     /// reader then turns to the listener to its task. All others have no business here.
-    async fn turned(self: Arc<Self>, listener: TcpListener, mut turns: Turns) {
-        match listener.local_addr() {
-            Ok(addr) => drop(turns.commands.send(Command::Listen(addr.port()))),
+    async fn turned(
+        self: Arc<Self>,
+        listener: TcpListener,
+        mut turns: Turns,
+        tunnel: Option<Tunnel>,
+    ) {
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
             Err(error) => {
                 return startup_failed(&self.config, "split TCP", "the TUN interface", error);
             }
+        };
+        let _ = turns.commands.send(Command::Listen(port));
+        let (send, mut requests) = mpsc::channel(MAX_FLOWS as usize);
+        if let Some(owner) = tunnel.as_ref().filter(|_| self.config.is_entry()) {
+            owner.update(Update::Listen(port, send)).await;
         }
         let mut waiting = HashMap::<SocketAddr, oneshot::Sender<TcpStream>>::new();
         loop {
             tokio::select! {
+                Some(open) = requests.recv() => {
+                    let id = open.id;
+                    let (accepted, socket) = oneshot::channel();
+                    waiting.retain(|_, accepted| !accepted.is_closed());
+                    waiting.insert((id.src_ip(), open.port).into(), accepted);
+                    let owner = tunnel.as_ref().unwrap().clone();
+                    let client = Side(Some(Socket::Website(Box::new(open), owner, socket)), None);
+                    tokio::spawn(self.clone().route(id, None, client));
+                }
                 Some(turned) = turns.asks.recv() => {
                     let (source, peer, target) = turned.key;
                     let own = self.config.local_address;
@@ -293,19 +316,24 @@ impl Flows {
             _ => OPEN_TIMEOUT,
         };
         let deadline = Instant::now() + patience;
-        let website = header.is_some_and(|h| {
-            self.config.entry == Some(h.source as NodeId)
-                && h.source != h.destination
-                && self.config.client(id.src_ip()).is_some()
-                && self.config.is_outside(id.dst_ip())
-        });
+        let origin = match &incoming.0 {
+            Some(Socket::Website(open, ..)) => Envelope::Exit(open.exit),
+            _ => header.map_or(Envelope::Local, Envelope::Link),
+        };
+        let website = matches!(origin, Envelope::Exit(_))
+            || header.is_some_and(|h| {
+                self.config.entry == Some(h.source as NodeId)
+                    && h.source != h.destination
+                    && self.config.client(id.src_ip()).is_some()
+                    && self.config.is_outside(id.dst_ip())
+            });
         if id.dst_port() == 0
             || !website && (!self.virtual_ip(id.dst_ip()) || !self.virtual_ip(id.src_ip()))
         {
             self.run(id, incoming, Err(DENIED), None, deadline).await;
             return;
         }
-        match timeout_at(deadline, self.processors.route_flow(id, header)).await {
+        match timeout_at(deadline, self.processors.route_flow(id, origin)).await {
             Ok((route, previous)) => self.dispatch(id, incoming, route, previous, deadline).await,
             Err(_) => self.run(id, incoming, Err(FAILED), None, deadline).await,
         }
@@ -314,7 +342,7 @@ impl Flows {
     async fn dispatch(
         self: Arc<Self>,
         id: FlowId,
-        incoming: Side,
+        mut incoming: Side,
         mut route: FlowRoute,
         previous: Option<NodeId>,
         deadline: Instant,
@@ -336,8 +364,20 @@ impl Flows {
             Ok(Some((_, _, link))) if !incoming.is_quic() => Some(link.home.clone()),
             _ => None,
         };
+        let cancel = match &mut incoming.0 {
+            Some(Socket::Website(open, ..)) => open.cancel.take(),
+            _ => None,
+        };
         let flow = async move {
-            self.run(id, incoming, next, previous, deadline).await;
+            let run = self.run(id, incoming, next, previous, deadline);
+            if let Some(cancel) = cancel {
+                tokio::select! {
+                    _ = cancel => {}
+                    () = run => {}
+                }
+            } else {
+                run.await;
+            }
             // The dial stays subscribed until the last stream has finished.
             drop(route);
         };
@@ -389,11 +429,20 @@ impl Flows {
                 return;
             }
         };
+        let exit = match &a.0 {
+            Some(Socket::Website(open, ..)) => Some(open.exit),
+            _ => None,
+        };
         if a.answer(0).await.is_err() {
             return;
         }
         report.down.peer = previous;
-        report.start(!a.is_quic(), !b.is_quic());
+        if let Some(exit) = exit {
+            self.stats.report_exit_flow(id, exit);
+            report.up.started = true;
+        } else {
+            report.start(!a.is_quic(), !b.is_quic());
+        }
         let (ar, aw) = a.split();
         let (br, bw) = b.split();
         match tokio::try_join!(copy(ar, bw, &mut report.up), copy(br, aw, &mut report.down)) {
@@ -417,15 +466,11 @@ impl Flows {
         let own = self.config.local_address;
         let website = id.dst_ip() != own;
         if website {
-            // Ask Linux which source it would use, without sending anything. A TCP dial to
-            // our own address could reach a locally published port through OUTPUT DNAT.
-            let probe =
-                std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| DENIED)?;
-            probe
-                .connect((id.dst_ip(), id.dst_port()))
-                .map_err(|_| DENIED)?;
-            if probe.local_addr().map_err(|_| DENIED)?.ip() == id.dst_ip() {
-                return Err(DENIED);
+            // A route to a secondary local address can name the primary one as its source.
+            // Test the address itself before a TCP dial could reach a published port.
+            match std::net::UdpSocket::bind((id.dst_ip(), 0)) {
+                Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {}
+                _ => return Err(DENIED),
             }
         }
         let connect = async {
@@ -507,6 +552,7 @@ impl FlowLink {
 
 enum Socket {
     Tcp(TcpStream),
+    Website(Box<Website>, Tunnel, oneshot::Receiver<TcpStream>),
     /// A program's SYN that the TUN reader holds. The connection comes after the turn.
     Held(oneshot::Receiver<TcpStream>),
     Quic(Box<Stream>),
@@ -579,20 +625,32 @@ impl Side {
         }
     }
 
+    async fn accept(socket: &mut oneshot::Receiver<TcpStream>) -> io::Result<Option<Socket>> {
+        let tcp = timeout(TURN_TIMEOUT, socket).await?;
+        let tcp = tcp.map_err(|_| io::ErrorKind::ConnectionAborted)?;
+        // From here on, the task's own runtime drives the socket.
+        Ok(Side::tcp(TcpStream::from_std(tcp.into_std()?)?)?.0.take())
+    }
+
     async fn answer(&mut self, code: u8) -> io::Result<()> {
         match self.0.as_mut().unwrap() {
             Socket::Tcp(tcp) => socks5::reply(tcp, code).await?,
+            Socket::Website(open, owner, socket) => {
+                owner
+                    .update(Update::Answer(open.id, open.order, code))
+                    .await;
+                if code == 0 {
+                    self.0 = Self::accept(socket).await?;
+                }
+            }
             Socket::Held(socket) => {
                 let turned = self.1.as_mut().unwrap();
                 // The server's own refusal arrives through the tunnel.
                 turned.failed = code != REFUSED;
                 if code == 0 {
                     turned.turn();
-                    let tcp = timeout(TURN_TIMEOUT, socket).await?;
-                    let tcp = tcp.map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                    self.0 = Self::accept(socket).await?;
                     turned.failed = false;
-                    // From here on, the task's own runtime drives the socket.
-                    self.0 = Side::tcp(TcpStream::from_std(tcp.into_std()?)?)?.0.take();
                 }
             }
             Socket::Quic(stream) => {
@@ -615,7 +673,7 @@ impl Side {
                 let (read, write) = tcp.split();
                 (Reader::Tcp(read), Writer::Tcp(write))
             }
-            Socket::Held(_) => unreachable!("The answer comes first"),
+            Socket::Held(_) | Socket::Website(..) => unreachable!("The answer comes first"),
             Socket::Quic(stream) => (
                 Reader::Quic(&mut stream.read),
                 Writer::Quic(&mut stream.write),
@@ -1284,7 +1342,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let flow_id = id(listener.local_addr().unwrap().port());
         // Select the installed route, then use the connection with the test certificate.
-        let _ = entry.processors.route_flow(flow_id, None).await;
+        let _ = entry.processors.route_flow(flow_id, Envelope::Local).await;
         entry
             .dispatch(
                 flow_id,

@@ -11,7 +11,7 @@ use gotatun_noise::errors::WireGuardError;
 use gotatun_noise::handshake::parse_handshake_anon;
 use gotatun_noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter};
 use gotatun_packet::{Decoder, Ipv4, Ipv4Decoder, Ipv4Options, Packet, WgKind};
-use nextmini_messages::{Access, ExitRoutes, TailnetClient, first_client};
+use nextmini_messages::{Access, ExitRoutes, SplitTcp, TailnetClient, first_client};
 use tokio::time::Instant;
 use tracing::warn;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -19,6 +19,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::node::header::WIREGUARD;
 use crate::node::packet::{Envelope, Packet as IpPacket};
 use crate::node::{NodeId, config::LocalConfig};
+
+pub(crate) use exits::Website;
 
 mod dns;
 mod exits;
@@ -654,6 +656,20 @@ impl Peers {
             .to_bits()
             .wrapping_sub(config.virtual_base_addr.to_bits());
         if (1..first_client(config.local_netmask)).contains(&(number as usize)) {
+            // A direct connection must not be mistaken for a held SYN from the same client.
+            if config.split_tcp == SplitTcp::All
+                && dst == config.local_address
+                && ip[9] == 6
+                && ip[6] & 0x1f == 0
+                && ip[7] == 0
+                && let Some(port) = ip
+                    .get(usize::from(ip[0] & 15) * 4 + 2..)
+                    .and_then(<[u8]>::first_chunk)
+                && self.connections.listener(u16::from_be_bytes(*port))
+            {
+                let reply = exits::reset(&ip);
+                return Some((id, self.refuse(id, ip, reply), Envelope::Local));
+            }
             if dst == config.local_address && self.exits.dns.is_some() && dns::is_query(&ip) {
                 let action = peer
                     .may_resolve()
@@ -691,6 +707,16 @@ impl Peers {
         };
         if exit == config.node_id && !config.allow_exit {
             return None;
+        }
+        if config.split_tcp == SplitTcp::All
+            && ip[9] == 6
+            && exit != config.node_id
+            && self
+                .connections
+                .split(&mut ip, config.local_address, exit, segment)
+                .is_none()
+        {
+            return Some((id, TunnResult::Done, Envelope::Local));
         }
         let envelope = Envelope::Exit(exit);
         Some((id, TunnResult::WriteToTunnel(ip), envelope))

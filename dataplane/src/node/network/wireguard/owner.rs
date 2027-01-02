@@ -21,8 +21,8 @@ use tracing::{debug, error, info, warn};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::{
-    Endpoint, Peers, RELAY, charge, dns, filter, ipv4, node_key, public_key, socket::Socket,
-    well_formed,
+    Endpoint, Peers, RELAY, Website, charge, dns, filter, ipv4, node_key, public_key,
+    socket::Socket, well_formed,
 };
 use crate::node::config::{LocalConfig, WIREGUARD_QUEUE};
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
@@ -58,6 +58,8 @@ pub(crate) enum Update {
     Routes(Vec<RoutingTableEntry>),
     Clients(Vec<TailnetClient>, Option<Vec<Access>>, bool),
     Exits(ExitRoutes),
+    Listen(u16, mpsc::Sender<Website>),
+    Answer(FlowId, u64, u8),
     /// The servers of the relay through which clients without a direct way reach the entry.
     Relay(Vec<RelayServer>),
 }
@@ -418,6 +420,25 @@ impl Owner {
                 }
                 return;
             }
+            Update::Listen(port, requests) => {
+                self.peers.connections.listen(port, requests);
+                return;
+            }
+            Update::Answer(id, order, code) => {
+                if let Some(client) = self.config.client(id.src_ip())
+                    && let Some(peer) = self.peers.peers.get(&client)
+                    && let Some(packet) = self.peers.connections.answer(
+                        id,
+                        order,
+                        code,
+                        self.config.local_address,
+                        peer.rules.as_ref(),
+                    )
+                {
+                    self.arrived.push(packet);
+                }
+                return;
+            }
             Update::Exits(exits) => {
                 log_choices(&self.peers.exits.choices, &exits.choices);
                 log_choices(self.peers.exits.names(), exits.names());
@@ -659,7 +680,7 @@ impl Owner {
         }
     }
 
-    fn send(&mut self, hop: NodeId, packet: IpPacket) -> Result<(), &'static str> {
+    fn send(&mut self, hop: NodeId, mut packet: IpPacket) -> Result<(), &'static str> {
         let header = packet.envelope.header().ok_or("packet without a path")?;
         let bytes = charge(&packet);
         if header.kind == WIREGUARD {
@@ -675,16 +696,34 @@ impl Owner {
         if bytes > self.peers.mtu {
             return Err("packet larger than the MTU");
         }
-        let account = Some((packet.flow_id, hop, bytes));
         // Only packets for clients have path 0.
         if !self.config.wireguard_encryption && header.path != 0 {
+            let account = Some((packet.flow_id, hop, bytes));
             let message = Packet::from_bytes(packet.into_buffer());
             return self.post(hop, Some(header), message, account);
         }
         let to = header.destination as NodeId;
         let peer = self.peers.peers.get_mut(&to).ok_or("unknown destination")?;
         let mut answer = false;
-        if peer.client && self.config.is_outside(packet.flow_id.src_ip()) {
+        if self.config.split_tcp == nextmini_messages::SplitTcp::All
+            && peer.client
+            && header.source as NodeId == self.config.node_id
+            && packet.flow_id.src_ip() == self.config.local_address
+            && self.peers.connections.listener(packet.flow_id.src_port())
+            && packet.tcp_flags().is_some()
+        {
+            // Queue an unconfirmed client's packet unchanged. We check it again on delivery.
+            if peer.confirmed {
+                let Some(reply) = self.peers.connections.restore(packet) else {
+                    return Ok(());
+                };
+                packet = reply;
+                if filter::exit_packet(peer.rules.as_ref(), packet.bytes(), true).is_none() {
+                    filter::record(&mut self.drops, packet.bytes());
+                    return Ok(());
+                }
+            }
+        } else if peer.client && self.config.is_outside(packet.flow_id.src_ip()) {
             let source = header.source as NodeId;
             let exits = &self.peers.exits;
             answer = packet.flow_id.src_port() == 53
@@ -724,6 +763,7 @@ impl Owner {
             return Ok(());
         }
         let probe = peer.client && std::mem::take(&mut peer.probe) && !peer.heard;
+        let account = Some((packet.flow_id, hop, bytes));
         let outer = (hop != to).then(|| Header {
             kind: WIREGUARD,
             label: self.label(packet.flow_id),

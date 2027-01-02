@@ -1288,3 +1288,153 @@ fn a_node_is_neither_heard_nor_reached_over_the_relay() {
     assert_eq!(b.way(1), Some(addr(0)));
     assert!(b.peers[&1].tunnel.is_none());
 }
+
+#[tokio::test]
+async fn a_website_syn_waits_for_its_exit_and_only_the_matching_socket_gets_the_reply() {
+    use crate::node::FlowIdExt;
+    let (mut entry, mut stock) = entry();
+    let init = tick(&mut stock).pop().unwrap();
+    let confirm = confirmation(&mut stock, &mut entry, init);
+    entry.receive(addr(1), None, confirm).unwrap();
+    let own = number(CLIENT);
+    let server = [203, 0, 113, 17].into();
+    entry.exits = internet_exit(Some(5));
+    entry.config.split_tcp = nextmini_messages::SplitTcp::All;
+    entry.config.local_address = REMOTE;
+    let (send, mut requests) = tokio::sync::mpsc::channel(2);
+    entry.connections.listen(12345, send);
+    let mut send = |to, flags| {
+        let mut packet = plain(own, to);
+        packet.buf_mut()[33] = flags;
+        stock.seal(1, packet).unwrap()
+    };
+    let syn = send(server, 2);
+    assert!(matches!(
+        entry.receive(addr(1), None, syn),
+        Some((_, TunnResult::Done, _))
+    ));
+    let mut request = requests.try_recv().unwrap();
+    assert_eq!(
+        (request.id.src_ip(), request.id.dst_ip(), request.exit),
+        (own, server, 5)
+    );
+    let opening = entry
+        .connections
+        .answer(request.id, request.order, 0, REMOTE, None)
+        .unwrap();
+    let peer = opening.flow_id;
+    assert_eq!(
+        (peer.src_ip(), peer.dst_ip(), peer.dst_port()),
+        (own, REMOTE, 12345)
+    );
+    assert_eq!(peer.src_port(), request.port);
+    assert_eq!(checksum(0, &opening.bytes()[..20]), [0; 2]);
+    assert_eq!(checksum(6 + 21, &opening.bytes()[12..]), [0; 2]);
+
+    // The opening isn't affected by the next choice, and another exit can't send an answer.
+    entry.exits.choices[0].1 = Some(4);
+    entry.exits.connected.push(4);
+    entry.exits.connected.sort_unstable();
+    entry.connections.update(&entry.exits);
+    let reply = IpPacket::build_ipv4_tcp_packet(REMOTE, 12345, own, request.port, b"answer");
+    let wrong =
+        IpPacket::build_ipv4_tcp_packet(REMOTE, 12345, number(CLIENT + 1), request.port, b"wrong");
+    assert!(entry.connections.restore(wrong).is_none());
+    let reply = entry.connections.restore(reply).unwrap();
+    assert_eq!(reply.flow_id, request.id.reverse());
+    assert_eq!(reply.tcp_payload(), Some(&b"answer"[..]));
+    assert_eq!(checksum(0, &reply.bytes()[..20]), [0; 2]);
+    assert_eq!(checksum(6 + 26, &reply.bytes()[12..]), [0; 2]);
+    let segment = filter::exit_packet(None, reply.bytes(), true).unwrap();
+    for source in [4, 5] {
+        assert_eq!(
+            entry
+                .connections
+                .route(&entry.exits, reply.bytes(), segment, Some(source)),
+            None
+        );
+    }
+    let (_, TunnResult::WriteToTunnel(data), _) =
+        entry.receive(addr(1), None, send(server, 16)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(&data[16..20], &REMOTE.octets());
+    assert_eq!(&data[20..22], &request.port.to_be_bytes());
+    assert_eq!(&data[22..24], &12345u16.to_be_bytes());
+    // Even an exact match for a pending socket cannot be reached directly from the laptop.
+    let stranger = IpPacket::build_ipv4_tcp_packet(own, request.port, REMOTE, 12345, b"x");
+    let spoof = stock.seal(1, Packet::copy_from(stranger.bytes())).unwrap();
+    let reply = take(entry.receive(addr(1), None, spoof));
+    let (_, TunnResult::WriteToTunnel(reply), _) = stock.receive(addr(1), None, reply).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(reply[33], 4);
+    assert!(requests.try_recv().is_err());
+    assert!(matches!(
+        request.cancel.as_mut().unwrap().try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    entry.connections.update(&internet_exit(Some(4)));
+    assert!(matches!(
+        request.cancel.as_mut().unwrap().try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+}
+
+#[test]
+fn a_late_split_answer_cannot_take_over_a_reused_client_connection() {
+    let mut flows = exits::Connections::default();
+    let (send, mut requests) = tokio::sync::mpsc::channel(2);
+    flows.listen(12345, send);
+    let mut start = |sequence, exit| {
+        let mut syn = plain(number(CLIENT), [203, 0, 113, 17].into());
+        syn.buf_mut()[33] = 2;
+        syn.buf_mut()[27] = sequence;
+        let segment = filter::exit_packet(None, &syn, false).unwrap();
+        let node = flows
+            .route(&internet_exit(Some(exit)), &syn, segment, None)
+            .unwrap();
+        assert_eq!(node, exit);
+        assert!(flows.split(&mut syn, REMOTE, node, segment).is_none());
+        requests.try_recv().unwrap()
+    };
+    let mut old = start(1, 5);
+    let new = start(2, 4);
+    assert_ne!(old.port, new.port);
+    assert!(matches!(
+        old.cancel.as_mut().unwrap().try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+    assert!(flows.answer(old.id, old.order, 0, REMOTE, None).is_none());
+    let packet = flows.answer(new.id, new.order, 0, REMOTE, None).unwrap();
+    assert_eq!(&packet.bytes()[20..22], &new.port.to_be_bytes());
+    flows.forget(number(CLIENT));
+    let reply = IpPacket::build_ipv4_tcp_packet(REMOTE, 12345, number(CLIENT), new.port, b"old");
+    assert!(flows.restore(reply).is_none());
+}
+
+#[test]
+fn a_revoked_grant_stops_a_held_syn_even_when_the_stream_fails() {
+    use crate::node::network::flow_stream::FAILED;
+    let rules = filter::Rules::new(Arc::new(Access::default()));
+    let mut flows = exits::Connections::default();
+    let (send, mut requests) = tokio::sync::mpsc::channel(2);
+    flows.listen(12345, send);
+    for code in [0, FAILED] {
+        let mut syn = plain(number(CLIENT), [203, 0, 113, 17].into());
+        syn.buf_mut()[33] = 2;
+        let segment = filter::exit_packet(None, &syn, false).unwrap();
+        let exit = flows
+            .route(&internet_exit(Some(5)), &syn, segment, None)
+            .unwrap();
+        assert!(flows.split(&mut syn, REMOTE, exit, segment).is_none());
+        let open = requests.try_recv().unwrap();
+        assert!(
+            flows
+                .answer(open.id, open.order, code, REMOTE, Some(&rules))
+                .is_none()
+        );
+    }
+}
