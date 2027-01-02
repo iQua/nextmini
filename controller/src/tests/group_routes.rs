@@ -113,6 +113,7 @@ async fn keyed(context: &ConnectionContext, id: usize, reads_refusals: bool) -> 
         invite: None,
         node_key: Some(format!("nodekey:{}", format!("4{id}").repeat(32))),
         reads_refusals,
+        allow_exit: false,
     };
     report(&mut node, startup).await.unwrap();
     node

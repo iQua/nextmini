@@ -9,7 +9,8 @@ use futures_util::FutureExt;
 use gotatun_noise::TunnResult;
 use gotatun_packet::Packet;
 use nextmini_messages::{
-    Access, FIRST_TREE_PATH, Protocol, RelayServer, RoutingTableEntry, TailnetClient, TunnelPeer,
+    Access, Exit, FIRST_TREE_PATH, Protocol, RelayServer, RoutingTableEntry, TailnetClient,
+    TunnelPeer,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
@@ -33,7 +34,7 @@ use crate::node::packet::{Envelope, Packet as IpPacket, PacketBuf};
 use crate::node::processor::ProcessorHandle;
 use crate::node::route::RoutingTable;
 use crate::node::scheduler::wireguard::{Batch, Hops};
-use crate::node::{FlowId, MAX_MTU, NodeId};
+use crate::node::{FlowId, FlowIdExt, MAX_MTU, NodeId};
 
 /// Messages that a port may hold before its next hops have to wait in their own queues.
 const OUTGOING: usize = 256;
@@ -53,7 +54,7 @@ pub(crate) enum Update {
         neighbour: Option<SocketAddr>,
     },
     Routes(Vec<RoutingTableEntry>),
-    Clients(Vec<TailnetClient>, Option<Vec<Access>>),
+    Clients(Vec<TailnetClient>, Option<Vec<Access>>, Option<Vec<Exit>>),
     /// The servers of the relay through which clients without a direct way reach the entry.
     Relay(Vec<RelayServer>),
 }
@@ -389,12 +390,15 @@ impl Owner {
                 }
                 return;
             }
-            Update::Clients(clients, access) => {
+            Update::Clients(clients, access, exits) => {
                 let keys = clients
                     .iter()
                     .filter_map(|client| public_key(client.disco_key.as_deref()?, "discokey:"));
                 self.disco.set_clients(keys.collect());
                 self.peers.set_clients(clients, access);
+                if let Some(exits) = exits {
+                    self.peers.set_exits(&exits);
+                }
                 self.next_tick = Instant::now();
                 return;
             }
@@ -540,9 +544,8 @@ impl Owner {
             }
             if header.destination as NodeId != self.config.node_id {
                 let flow_id = self.routes.sealed_flow_id(header)?;
-                let header = Some(header);
                 let bytes = std::mem::take(message.buf_mut()).freeze();
-                let packet = IpPacket::of_flow(flow_id, Envelope { header }, bytes);
+                let packet = IpPacket::of_flow(flow_id, Envelope::Link(header), bytes);
                 self.arrived.push(packet);
                 return Ok(());
             }
@@ -562,7 +565,7 @@ impl Owner {
     }
 
     fn open(&mut self, (from, source, message): Received) -> Result<(), &'static str> {
-        let (id, result) = self
+        let (id, result, envelope) = self
             .peers
             .receive(from, source, message)
             .ok_or("WireGuard message refused")?;
@@ -580,13 +583,20 @@ impl Owner {
         };
         if let Some(mut ip) = arrived {
             let base = self.config.virtual_base_addr;
-            if let Some(rules) = &peer.rules
-                && !rules.client_sends(base, &ip)
-            {
+            let allowed = if peer.client && matches!(envelope, Envelope::Exit(_)) {
+                filter::internet(peer.rules.as_ref(), &ip, false)
+            } else {
+                peer.rules
+                    .as_ref()
+                    .is_none_or(|rules| rules.client_sends(base, &ip))
+            };
+            if !allowed {
                 filter::record(&mut self.drops, &ip);
             } else {
                 let bytes = PacketBuf::from_bytes_mut(std::mem::take(ip.buf_mut()));
-                self.arrived.push(IpPacket::new(bytes.len(), bytes));
+                let mut packet = IpPacket::new(bytes.len(), bytes);
+                packet.envelope = envelope;
+                self.arrived.push(packet);
             }
         }
         if peer.confirmed {
@@ -604,7 +614,7 @@ impl Owner {
             return self.drops.add(packets.len(), reason, None, None);
         }
         for packet in packets {
-            let (flow_id, header) = (packet.flow_id, packet.envelope.header);
+            let (flow_id, header) = (packet.flow_id, packet.envelope.header());
             let client = header.filter(|_| clients).map(|h| h.destination as NodeId);
             let hop = client.unwrap_or(hop);
             if let Err(reason) = self.send(hop, packet) {
@@ -614,7 +624,7 @@ impl Owner {
     }
 
     fn send(&mut self, hop: NodeId, packet: IpPacket) -> Result<(), &'static str> {
-        let header = packet.envelope.header.ok_or("packet without a path")?;
+        let header = packet.envelope.header().ok_or("packet without a path")?;
         let bytes = charge(&packet);
         if header.kind == WIREGUARD {
             // The lower half of the flow ID is the label. The relay cannot know the ports.
@@ -637,9 +647,15 @@ impl Owner {
         }
         let to = header.destination as NodeId;
         let peer = self.peers.peers.get_mut(&to).ok_or("unknown destination")?;
-        if let Some(rules) = &mut peer.rules
-            && !rules.node_sends(self.config.virtual_base_addr, packet.bytes())
-        {
+        let allowed = if peer.client && self.config.is_internet(packet.flow_id.src_ip()) {
+            self.peers.exit == Some(header.source as NodeId)
+                && filter::internet(peer.rules.as_ref(), packet.bytes(), true)
+        } else {
+            peer.rules
+                .as_mut()
+                .is_none_or(|rules| rules.node_sends(self.config.virtual_base_addr, packet.bytes()))
+        };
+        if !allowed {
             filter::record(&mut self.drops, packet.bytes());
             return Ok(());
         }

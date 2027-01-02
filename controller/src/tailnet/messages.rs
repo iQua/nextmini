@@ -203,6 +203,8 @@ pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disco_key: Option<DiscoKey>,
     pub addresses: Vec<String>,
+    #[serde(rename = "AllowedIPs", skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ips: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<SocketAddr>,
     #[serde(rename = "HomeDERP", skip_serializing_if = "no_relay")]
@@ -391,11 +393,19 @@ pub struct UserProfile {
 #[serde(rename_all = "PascalCase")]
 pub struct DnsConfig {
     pub proxied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_resolvers: Option<[Resolver; 1]>,
     pub domains: Vec<String>,
     // An empty resolver list keeps reverse lookups inside the client.
     pub routes: BTreeMap<String, [(); 0]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_records: Vec<DnsRecord>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Resolver {
+    pub addr: Ipv4Addr,
 }
 
 #[derive(Serialize)]

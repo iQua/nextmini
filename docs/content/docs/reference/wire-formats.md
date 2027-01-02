@@ -50,6 +50,8 @@ For example, tree 2 of group 1 has the number 8,388,608 + 256 + 2 = 8,388,866.
 
 **The hops** go down by one at each relay. A relay forwards only if at least two are left. Local delivery still works with one or zero.
 
+For [Internet traffic](/docs/tailscale/internet) the header names the entry and the exit. Inside, the IPv4 packet carries the client's address in Nextmini and the address of the site. Answers travel with both pairs reversed. If the entry is the exit, no link is needed.
+
 ## Link hello
 
 A TCP or QUIC link between two neighbors begins with eight bytes in each direction.
@@ -179,6 +181,8 @@ Each node trusts the next one to report its receivers correctly. The key is easy
 
 For a transfer, the addresses are those of the user-space network, even if the sender used others, and all hops report the same number. The IP fragments of two addresses are one flow without ports.
 
+For Internet traffic, the source of a path records the site's address in `metrics`. A [relay on encrypted WireGuard links](/docs/reference/transport#what-a-relay-sees) sees only the two nodes. In `app_flows`, `flow_id` keeps the site's address and the node numbers are those of the entry and the exit.
+
 ## Messages between controller and nodes
 
 Each node has one WebSocket connection to the controller. Each binary frame is one message in MessagePack. Structures are encoded as arrays, so the order of the fields counts. `messages/src/lib.rs` defines all of them.
@@ -187,7 +191,7 @@ Each node has one WebSocket connection to the controller. Each binary frame is o
 
 | Message | Meaning |
 | --- | --- |
-| `StartUp` | The first message. Number, network name and addresses of the node, its public TLS key, the proof of its [invite](/docs/run/invites), its public WireGuard key, and whether it understands `GroupRefused` |
+| `StartUp` | The first message. Private network name, private and public addresses, node number, public TLS key and proof of the [invite](/docs/run/invites). The node may append its public WireGuard key, `reads_refusals` for `GroupRefused` and `allow_exit`, in that order without gaps. It omits false flags. |
 | `NodeTopologyReady` | The node has its routes, and its links are open. |
 | `Metrics` | Bytes given to each neighbor |
 | `UserFlowStart`, `FlowFinished` | Start and end of a flow |
@@ -200,7 +204,7 @@ Each node has one WebSocket connection to the controller. Each binary frame is o
 
 | Message | Meaning |
 | --- | --- |
-| `StartUp` | The answer. Number, base addresses, kind of links, scheduler, [ports](/docs/reference/controller#server-settings), settings of this node and QUIC certificates |
+| `StartUp` | The answer. Node number, network mask, three base addresses, [`max_server_port`](/docs/reference/controller#server-settings), kind of links, scheduler, settings of this node and QUIC certificates. The controller may append `transfer_port`, `wireguard_encryption`, `entry` and `entry_port`, in that order without gaps. |
 | `AddNode`, `AddNodeAddress` | A neighbor to dial, or the address of a node that needn't be dialed now. Both can carry its WireGuard key. |
 | `InstallRoutes` | All routes that this node needs. An empty list removes them. |
 | `SetLinkRate` | The rate of one outgoing link |
@@ -208,8 +212,21 @@ Each node has one WebSocket connection to the controller. Each binary frame is o
 | `TopologyReady` | All expected nodes are ready. |
 | `GroupCreated`, `GroupRefused` | The answer to a call about a group |
 | `InstallGroupDirectory`, `InstallGroupRoutes` | The addresses of all groups, and the trees of one |
-| `SetClients` | To the [entry node](/docs/tailscale/reach-nodes): the Tailscale clients that it lets in, and with `policy` what each may reach |
-| `SetRelay` | To the entry node, before the first `SetClients`, if the controller has `relays`: the servers of [the relay](/docs/tailscale/reach-nodes#what-you-should-know), each with its name, address, port and certificate pin |
+| `SetExits` | Only to the [entry](/docs/tailscale/reach-nodes), only with an exit. A list of pairs of node number and destinations, for example `[[4, ["internet"]]]`. |
+| `SetRelay` | Only to the entry, with `relays`. The servers of [the relay](/docs/tailscale/reach-nodes#what-you-should-know), each with its name, address, port and certificate pin. |
+| `SetClients` | Only to the entry. All Tailscale clients that it lets in, followed by `access` if the controller uses `policy`. |
 | `ProbeLink` | Measure the link to a neighbor. |
 
 The first frame must be a `StartUp` of at most 4,096 bytes and arrive within 30 seconds. If the controller refuses a node, it closes the connection with the reason.
+
+On each connection to the entry, the controller sends `SetExits` and `SetRelay`, if needed, in that order before the first `SetClients`. The entry applies the exit and the rules together with that list of clients. If no `SetExits` came on this connection, the first list clears any earlier exit.
+
+Without `access`, all listed clients may reach all nodes and use the exit if there is one. Otherwise `access` lists groups of clients. Each group carries the client numbers, then their node grants, then an optional list of Internet services called `internet`. Each service is `[IP protocol, first port, last port]`. The controller omits `internet` when the group has no Internet access.
+
+## What the controller sends to the app
+
+For users who may use the exit, the controller puts the entry's `Addresses` plus `0.0.0.0/0` and `::/0` in its `AllowedIPs`. Only these users get the [resolver](/docs/reference/controller#internet-access) in `DNSConfig.FallbackResolvers`.
+
+The app needs a Tailscale address to select a peer. If the entry's IPv4 address falls outside `100.64.0.0/10` or in the reserved `100.115.92.0/23`, the controller also gives it `fd7a:115c:a1e0::1/128` for selection. The entry's name still gives its IPv4 address.
+
+The app needs both routes to offer the exit. The entry forwards only IPv4. An IPv6 TCP SYN gets a reset unless it has extension headers. The entry drops all other IPv6 packets.

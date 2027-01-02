@@ -19,12 +19,12 @@ Tailscale is an app for this. Each machine that runs it gets an address of its o
 </Figure>
 
 1. **The app** runs on each machine. It makes a pair of keys at the start: one stays secret, the other may be known to everybody. What it sends to another machine is locked with WireGuard, so that only this machine can open it.
-2. **The control server** knows who belongs together. Each app tells it its public key and the addresses where it can be reached. In return, it gets those of the machines that it may talk to. No data goes over this server.
+2. **The control server** knows who belongs together. Each app tells it its public key and the addresses where it can be reached. In return, it gets those of the machines that it may talk to. The packets between them never go over this server.
 3. **The relay** helps when two machines can't reach each other directly, for example because both are behind a router. It passes on locked packets, and it can't read them. Its second job comes before that: a machine asks it "under which address do you see me?", because behind a router no machine knows that itself. This question has a name, STUN.
 
 Normally, Tailscale the company runs the control server and the relays. **With Nextmini, the controller is the control server.** It does this beside its work for your experiments, and you need no account with anybody. The app and the relay program stay Tailscale's own, unchanged.
 
-**What the control server could do.** It can't read your data. But it decides which public keys your machines trust. Somebody who takes it over can add a machine of their own to your network. So protect the computer that it runs on as you would protect your machines themselves.
+**What the control server could do.** It can't read the packets between your machines. But it decides which public keys your machines trust. Somebody who takes it over can add a machine of their own to your network. So protect the computer that it runs on as you would protect your machines themselves.
 
 ## What works
 
@@ -36,13 +36,15 @@ Normally, Tailscale the company runs the control server and the relays. **With N
 | give several people machines in one network | They see only their own, until you [allow more](/docs/tailscale/access-rules). |
 | allow only some ports | A rule names users and ports. It can't name groups, tags or a single machine of a user. |
 | reach the nodes of an experiment | The way leads through [one node](/docs/tailscale/reach-nodes), the entry. |
+| reach the Internet through the experiment | Choose [one Linux node as the exit](/docs/tailscale/internet) for IPv4. |
 
 ## What doesn't work
 
 | Missing | Why, or what to do instead |
 | --- | --- |
 | Signing in with an account at Google, GitHub or elsewhere | There is no connection to such services. A new machine needs [a key or your approval](/docs/tailscale/join). |
-| Reaching a whole home network through one machine, or using one as the way to the Internet | The controller offers no subnet routers and no exit nodes. A machine can use only its own addresses. |
+| Reaching a whole home network through one machine | The controller offers no subnet routers. The exit refuses private addresses. |
+| Reaching the Internet over IPv6 or choosing different exits for different sites | One exit serves all public IPv4 addresses. |
 | Tailscale's older rules (`acls`), rules for SSH, and tests of rules | Only [grants](/docs/tailscale/access-rules) are read. A file with anything else is refused. |
 | Renewing the key of a machine before it ends | Nobody is warned either. [Note the date, or switch the end off](/docs/tailscale/leave#keys-that-end). |
 | Certificates for the names of your machines | The controller issues none. The data is locked anyway. |
@@ -57,5 +59,5 @@ The controller accepts apps that speak version 148 or later of Tailscale's proto
 ## What to remember
 
 - The app locks and sends, the control server introduces, the relay helps when there is no direct way.
-- Nextmini's controller replaces the control server. Your data never goes over it.
+- Nextmini's controller replaces the control server. If you use the exit, the experiment records the addresses you visit.
 - Whoever controls the control server decides who belongs to the network.

@@ -170,7 +170,7 @@ impl NetworkInterfaceHandle {
         let mut aggregates: AHashMap<FlowId, usize> = AHashMap::default();
 
         packets.retain(|packet| {
-            let Some(header) = packet.envelope.header else {
+            let Some(header) = packet.envelope.header() else {
                 self.drops.record("unchosen path", None);
                 return false;
             };

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use anyhow::{Context, Result, ensure};
-use nextmini_messages::{NodeAccess, first_client};
+use nextmini_messages::{Access, NodeAccess, first_client};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -36,6 +36,7 @@ struct Rule {
     from: Vec<Nodes>,
     users: Vec<String>,
     to: Vec<Nodes>,
+    internet: bool,
     services: Vec<Service>,
 }
 
@@ -100,6 +101,20 @@ impl Service {
     }
 }
 
+/// Ping follows any grant. Only TCP and UDP have ports for the entry to check.
+fn ports<'a>(services: impl Iterator<Item = &'a Service>) -> Vec<(u8, u16, u16)> {
+    services
+        .flat_map(|s| {
+            s.protocols
+                .iter()
+                .map(|&p| (p, s.ports.first, s.ports.last))
+        })
+        .filter(|(p, ..)| matches!(p, 6 | 17))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 impl Policy {
     /// Only with the network of an entry node can grants name nodes.
     pub fn parse(text: &str, network: Option<&Network>) -> Result<Self> {
@@ -121,6 +136,17 @@ impl Policy {
             );
             let Grant { src, dst, ip } =
                 serde_json::from_str(raw.get()).with_context(|| format!("grants[{i}]"))?;
+            let internet = dst.iter().any(|s| s == "autogroup:internet");
+            if internet {
+                ensure!(
+                    network.is_some_and(|n| n.resolver.is_some()),
+                    "grants[{i}]: autogroup:internet needs tailnet.exits"
+                );
+                ensure!(
+                    src.iter().all(|s| s != "*" && !is_address(s)),
+                    "grants[{i}].src: use only users or autogroup:member with autogroup:internet"
+                );
+            }
             for (field, selectors) in [("src", &src), ("dst", &dst)] {
                 ensure!(!selectors.is_empty(), "empty grants[{i}].{field}");
                 for (j, name) in selectors.iter().enumerate() {
@@ -135,7 +161,7 @@ impl Policy {
                     let valid = match name.as_str() {
                         "*" => true,
                         "autogroup:member" => field == "src",
-                        "autogroup:self" => field == "dst",
+                        "autogroup:self" | "autogroup:internet" => field == "dst",
                         _ => {
                             !name.contains([':', '*'])
                                 && !is_address(name)
@@ -168,7 +194,9 @@ impl Policy {
                     _ => network.and_then(|n| n.numbers(s)),
                 };
                 let nodes: Vec<_> = selectors.iter().filter_map(numbers).collect();
-                let users = selectors.into_iter().filter(|s| !is_address(s));
+                let users = selectors
+                    .into_iter()
+                    .filter(|s| !is_address(s) && s != "autogroup:internet");
                 (nodes, users.collect::<Vec<_>>())
             };
             let ((from, src), (to, users)) = (split(src), split(dst));
@@ -186,6 +214,7 @@ impl Policy {
                 from,
                 users,
                 to,
+                internet,
                 services,
             });
         }
@@ -207,9 +236,8 @@ impl Policy {
             .flat_map(|rule| &rule.services)
     }
 
-    /// The nodes that share a grant with the machines of this user, and what the user may open
-    /// on them.
-    pub fn access(&self, user: &str) -> Vec<NodeAccess> {
+    /// The nodes that share a grant with this user and the services the user may open.
+    pub fn access(&self, user: &str) -> Access {
         let mut parts: Vec<(Nodes, &[Service])> = Vec::new();
         for rule in self.granted(user) {
             parts.extend(rule.to.iter().map(|&nodes| (nodes, &rule.services[..])));
@@ -227,23 +255,23 @@ impl Policy {
             if !parts.iter().any(|part| holds(&part)) {
                 continue;
             }
-            // Ping needs no entry of its own. It passes if any port is granted.
             let services = parts.iter().filter(holds).flat_map(|(_, list)| *list);
-            let services: BTreeSet<_> = services
-                .flat_map(|s| {
-                    s.protocols
-                        .iter()
-                        .map(|&p| (p, s.ports.first, s.ports.last))
-                })
-                .filter(|(protocol, ..)| matches!(protocol, 6 | 17))
-                .collect();
             access.push(NodeAccess {
                 first,
                 last,
-                services: services.into_iter().collect(),
+                services: ports(services),
             });
         }
-        access
+        let internet = ports(
+            self.granted(user)
+                .filter(|r| r.internet)
+                .flat_map(|r| &r.services),
+        );
+        Access {
+            clients: Vec::new(),
+            nodes: access,
+            internet: (!internet.is_empty()).then_some(internet),
+        }
     }
 
     pub fn allows(&self, src: &str, dst: &str) -> bool {
@@ -344,20 +372,45 @@ mod tests {
 
     use super::*;
 
-    fn parse(grants: Value) -> Result<Policy> {
-        let network = Network {
+    fn network() -> Network {
+        Network {
             entry: 1,
             user: None,
+            resolver: None,
             port: None,
             base_addr: [100, 96, 0, 0].into(),
             net_mask: [255, 255, 0, 0].into(),
             others: vec![],
-        };
-        Policy::parse(&json!({"grants":grants}).to_string(), Some(&network))
+        }
+    }
+
+    fn parse(grants: Value) -> Result<Policy> {
+        Policy::parse(&json!({"grants":grants}).to_string(), Some(&network()))
     }
 
     fn grant(src: &str, dst: &str, ip: &str) -> Value {
         json!({"src":[src], "dst":[dst], "ip":[ip]})
+    }
+
+    #[test]
+    fn an_internet_grant_needs_an_exit_and_only_user_sources() {
+        let dest = "autogroup:internet";
+        let grants = json!([grant("alice", dest, "*")]);
+        let error = parse(grants).err().unwrap().to_string();
+        assert!(error.contains("tailnet.exits"), "{error}");
+        let network = Network {
+            resolver: Some([9, 9, 9, 9].into()),
+            ..network()
+        };
+        let read = |rule| Policy::parse(&json!({"grants":[rule]}).to_string(), Some(&network));
+        for src in ["*", "100.96.0.3", "100.96.0.4/30"] {
+            let error = read(grant(src, dest, "*")).err().unwrap().to_string();
+            assert!(error.contains("only users"), "{error}");
+        }
+        assert!(read(grant(dest, "alice", "*")).is_err());
+        let policy = read(grant("autogroup:member", dest, "tcp:443")).unwrap();
+        assert_eq!(policy.access("alice").internet, Some(vec![(6, 443, 443)]));
+        assert!(!policy.allows("alice", "bob"));
     }
 
     #[test]
@@ -421,7 +474,7 @@ mod tests {
                 ],
             ),
         ] {
-            let access = parse(grants.clone()).unwrap().access(user);
+            let access = parse(grants.clone()).unwrap().access(user).nodes;
             let access: Vec<_> = access
                 .into_iter()
                 .map(|n| (n.first, n.last, n.services))

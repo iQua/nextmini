@@ -197,7 +197,7 @@ mod tests {
     fn packet(flow: FlowId, id: u8) -> Packet {
         let mut packet = Packet::from_vec(vec![id; 20]);
         packet.flow_id = flow;
-        packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+        packet.envelope = crate::node::packet::Envelope::Link(crate::node::header::TEST_HEADER);
         packet
     }
 
@@ -408,7 +408,8 @@ mod tests {
             for id in 0..=255 {
                 // Together the packets are larger than the socket buffers.
                 let mut large = Packet::from_vec(vec![id; 60_000]);
-                large.envelope.header = Some(crate::node::header::TEST_HEADER);
+                large.envelope =
+                    crate::node::packet::Envelope::Link(crate::node::header::TEST_HEADER);
                 let message = SchedulerMessage::InboundPacket(large);
                 sender.send(message).await.unwrap();
             }

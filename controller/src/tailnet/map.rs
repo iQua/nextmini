@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use nextmini_messages::{Access, NodeAccess, TailnetClient};
+use nextmini_messages::{Access, TailnetClient};
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, sleep_until};
@@ -13,7 +13,7 @@ use super::address::user_id;
 use super::entry::{ClientList, Entry, Network};
 use super::keys::{DiscoKey, MachineKey, NodeKey};
 use super::messages::{
-    DerpMap, DnsConfig, DnsRecord, FilterRule, MapDebug, MapResponse, Node, UserProfile,
+    DerpMap, DnsConfig, DnsRecord, FilterRule, MapDebug, MapResponse, Node, Resolver, UserProfile,
 };
 use super::policy::Policy;
 use super::state::Tailnet;
@@ -109,8 +109,8 @@ pub(super) struct Maps {
     /// The relay region of the entry node.
     home: Option<i64>,
     policy: Option<Policy>,
-    /// The nodes that the grants of each user name. Empty without a policy.
-    access: HashMap<String, Vec<NodeAccess>>,
+    /// Grants by user, before filling in the current machines. Empty without a policy.
+    access: HashMap<String, Access>,
     pub key_days: Option<i32>,
     pub entry: Option<Entry>,
 }
@@ -163,8 +163,20 @@ impl Maps {
     fn may_enter(&self, user: &str, network: &Network) -> bool {
         match &network.user {
             Some(name) => name == user,
-            None => self.access.get(user).is_some_and(|nodes| !nodes.is_empty()),
+            None => self
+                .access
+                .get(user)
+                .is_some_and(|a| !a.nodes.is_empty() || a.internet.is_some()),
         }
+    }
+
+    fn resolver(&self, user: &str, network: &Network) -> Option<Resolver> {
+        let addr = network.resolver?;
+        let allowed = match &network.user {
+            Some(name) => name == user,
+            None => self.access.get(user)?.internet.is_some(),
+        };
+        allowed.then_some(Resolver { addr })
     }
 
     fn publish_clients(&self) {
@@ -199,7 +211,7 @@ impl Maps {
         }
         let rules = users.into_iter().map(|(user, clients)| Access {
             clients,
-            nodes: self.access[user].clone(),
+            ..self.access[user].clone()
         });
         let new = ClientList {
             clients: list.into_values().collect(),
@@ -219,7 +231,22 @@ impl Maps {
             .borrow()
             .clone()
             .filter(|_| self.may_enter(&me.user_name, network))?;
-        let entry = format!("{}/32", network.address(network.entry));
+        let entry = network.address(network.entry);
+        let mut addresses = vec![format!("{entry}/32"), network.nodes()];
+        let mut allowed_ips = Vec::new();
+        if self.resolver(&me.user_name, network).is_some() {
+            // The CLI needs a Tailscale IP to list and select an exit. Outside
+            // its range (including its ChromeOS reservation), give it a ULA
+            // for selection so MagicDNS still gives out the real IPv4 address.
+            if !matches!(entry.octets(), [100, 64..=127, ..])
+                || matches!(entry.octets(), [100, 115, 92 | 93, _])
+            {
+                addresses.push("fd7a:115c:a1e0::1/128".into());
+            }
+            allowed_ips.clone_from(&addresses);
+            // The app offers an exit only if both default routes are present.
+            allowed_ips.extend(["0.0.0.0/0".into(), "::/0".into()]);
+        }
         Some(Node {
             id: ENTRY,
             stable_id: format!("n{ENTRY}"),
@@ -228,7 +255,8 @@ impl Maps {
             key: node.key,
             machine: MachineKey(node.key.0),
             // Clients take routes only if they are told to, but every address of a peer.
-            addresses: vec![entry, network.nodes()],
+            addresses,
+            allowed_ips,
             endpoints: node.endpoint.into_iter().collect(),
             online: Some(node.online),
             machine_authorized: true,
@@ -515,7 +543,7 @@ impl Maps {
                 .collect();
             routes.insert("0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa".into(), []);
             let network = self.entry.as_ref().map(|entry| &entry.network);
-            let granted = self.access.get(&me.user_name);
+            let granted = self.access.get(&me.user_name).map(|a| &a.nodes);
             let network = network.filter(|n| self.may_enter(&me.user_name, n));
             let records = network.map(|network| {
                 let named = |node: &&usize| {
@@ -531,6 +559,9 @@ impl Maps {
             });
             map.dns_config = Some(DnsConfig {
                 proxied: true,
+                fallback_resolvers: network
+                    .and_then(|n| self.resolver(&me.user_name, n))
+                    .map(|r| [r]),
                 domains: vec![DOMAIN.into()],
                 routes,
                 extra_records: records.unwrap_or_default(),
@@ -562,6 +593,7 @@ impl Default for Maps {
 
 #[cfg(test)]
 mod tests {
+    use nextmini_messages::NodeAccess;
     use serde_json::json;
 
     use super::super::entry::{EntryNode, Network, channels};
@@ -591,6 +623,7 @@ mod tests {
         Network {
             entry: 2,
             user: Some("alice".into()),
+            resolver: None,
             base_addr: [100, 96, 0, 0].into(),
             net_mask: [255, 255, 0, 0].into(),
             port: None,
@@ -627,6 +660,7 @@ mod tests {
             {"Name":"nextmini-3.tailnet.internal", "Value":"100.96.0.3"},
         ]);
         assert_eq!(alice["DNSConfig"]["ExtraRecords"], records);
+        assert!(alice["DNSConfig"].get("FallbackResolvers").is_none());
         assert!(bob["DNSConfig"]["ExtraRecords"].is_null());
 
         let mut node = EntryNode {
@@ -639,6 +673,7 @@ mod tests {
         let [alice, bob] = fetch(&mut maps);
         assert_eq!(bob, json!({}));
         let peer = &alice["PeersChanged"][0];
+        assert!(peer.get("AllowedIPs").is_none());
         assert_eq!(peer["Name"], "nextmini-2.tailnet.internal.");
         assert_eq!(peer["Addresses"], json!(["100.96.0.2/32", "100.96.0.0/17"]));
         assert_eq!(peer["Endpoints"], json!(["192.0.2.2:7"]));
@@ -694,6 +729,72 @@ mod tests {
     }
 
     #[test]
+    fn only_internet_users_get_default_routes_fallback_dns_and_exit_services() {
+        for entry_user in [true, false] {
+            let network = Network {
+                user: entry_user.then(|| "alice".into()),
+                resolver: Some([203, 0, 113, 53].into()),
+                ..network()
+            };
+            let grants = json!({"grants":[
+                {"src":["alice"], "dst":["autogroup:internet"], "ip":["tcp:443", "udp:50-53"]},
+                {"src":["bob"], "dst":["*"], "ip":["*"]},
+            ]});
+            let policy =
+                (!entry_user).then(|| Policy::parse(&grants.to_string(), Some(&network)).unwrap());
+            let (registry, entry) = channels(network, vec![]);
+            let mut maps = Maps::new(
+                vec![device(1, "alice"), device(2, "bob")],
+                DerpMap::default(),
+                policy,
+            );
+            registry.node.send_replace(Some(EntryNode {
+                key: NodeKey([9; 32]),
+                endpoint: "192.0.2.2:7".parse().ok(),
+                online: true,
+            }));
+            maps.connect(entry);
+            let mut fetch = |id| {
+                let stream = maps.open(id, oneshot::channel().0);
+                let (_, map) = maps.changes(stream.key, None).unwrap();
+                json!(map)
+            };
+            let alice = fetch(1);
+            let bob = fetch(2);
+            let entry = |map: &serde_json::Value| {
+                map["Peers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|peer| peer["Name"] == "nextmini-2.tailnet.internal.")
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(
+                entry(&alice)["AllowedIPs"],
+                json!(["100.96.0.2/32", "100.96.0.0/17", "0.0.0.0/0", "::/0"])
+            );
+            assert_eq!(
+                alice["DNSConfig"]["FallbackResolvers"],
+                json!([{"Addr":"203.0.113.53"}])
+            );
+            assert!(bob["DNSConfig"].get("FallbackResolvers").is_none());
+            if entry_user {
+                assert!(bob["Peers"].is_null());
+            } else {
+                assert!(alice["DNSConfig"]["ExtraRecords"].is_null());
+                assert!(entry(&bob).get("AllowedIPs").is_none());
+                let list = registry.list.borrow();
+                let rules = list.access.as_ref().unwrap();
+                assert_eq!(rules[0].clients, [32769]);
+                assert!(rules[0].nodes.is_empty());
+                assert_eq!(rules[0].internet, Some(vec![(6, 443, 443), (17, 50, 53)]));
+                assert!(rules[1].internet.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn with_a_policy_each_user_sees_and_reaches_only_the_nodes_of_their_grants() {
         let network = Network {
             user: None,
@@ -726,10 +827,12 @@ mod tests {
         let expected = [
             Access {
                 clients: vec![32_769, 32_772],
+                internet: None,
                 nodes: vec![nodes(3, 3, &[(6, 443, 443)])],
             },
             Access {
                 clients: vec![32_770],
+                internet: None,
                 nodes: vec![nodes(1, 1, &[]), nodes(2, 3, &[])],
             },
         ];

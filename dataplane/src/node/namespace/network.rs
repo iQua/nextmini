@@ -13,6 +13,8 @@ use tokio::time::timeout;
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error, info, warn};
 
+use crate::node::forwarding::{FORWARDING, Rules};
+
 #[derive(Debug)]
 pub enum NetworkError {
     ConnectionError(rtnetlink::Error),
@@ -113,12 +115,10 @@ struct OwnedLink {
 
 pub(super) struct RunNetwork {
     handle: Handle,
-    tag: String,
+    rules: Rules,
     group: u32,
     links: Vec<OwnedLink>,
-    delete_rules: Vec<Vec<String>>,
     forwarding_lock: Option<fs::File>,
-    restore_forwarding: bool,
 }
 
 impl RunNetwork {
@@ -127,12 +127,10 @@ impl RunNetwork {
         tokio::spawn(connection);
         Ok(Self {
             handle,
-            tag: format!("nextmini:{launcher}"),
+            rules: Rules::new(format!("nextmini:{launcher}")),
             group: rand::random_range(1..=i32::MAX as u32),
             links: Vec::new(),
-            delete_rules: Vec::new(),
             forwarding_lock: None,
-            restore_forwarding: false,
         })
     }
 
@@ -174,7 +172,11 @@ impl RunNetwork {
         self.links.last_mut().unwrap().index = Some(index);
         self.handle
             .link()
-            .set(LinkUnspec::new_with_index(index).alias(&self.tag).build())
+            .set(
+                LinkUnspec::new_with_index(index)
+                    .alias(&self.rules.tag)
+                    .build(),
+            )
             .execute()
             .await?;
         Ok(index)
@@ -288,16 +290,13 @@ impl RunNetwork {
     }
 
     pub(super) fn enable_forwarding(&mut self) -> Result<(), NetworkError> {
-        const PATH: &str = "/proc/sys/net/ipv4/ip_forward";
+        const PATH: &str = FORWARDING;
         // A second opt-in run must not depend on a setting we will undo on exit.
         let lock = fs::File::open(PATH)?;
         lock.try_lock()
             .map_err(|e| NetworkError::OperationError(format!("Cannot reserve {PATH}: {e}")))?;
         self.forwarding_lock = Some(lock);
-        if fs::read_to_string(PATH)?.trim() == "0" {
-            fs::write(PATH, "1")?;
-            self.restore_forwarding = true;
-        }
+        self.rules.enable_forwarding()?;
         Ok(())
     }
 
@@ -311,28 +310,12 @@ impl RunNetwork {
         if status.success() {
             return Ok(());
         }
-        let action = if table == "nat" { "-A" } else { "-I" };
-        let mut rule = vec![
-            "-w",
-            "2",
-            "-t",
-            table,
-            action,
-            chain,
-            "-m",
-            "comment",
-            "--comment",
-            &self.tag,
-        ];
-        rule.extend_from_slice(args);
-        if status.code() != Some(1) || !Command::new("iptables").args(&rule).status()?.success() {
+        if status.code() != Some(1) {
             return Err(NetworkError::OperationError(format!(
-                "Could not install {table} {chain} rule"
+                "Could not check {table} {chain} rule"
             )));
         }
-        rule[4] = "-D";
-        self.delete_rules
-            .push(rule.into_iter().map(String::from).collect());
+        self.rules.add_rule(table, chain, args)?;
         Ok(())
     }
 
@@ -403,21 +386,8 @@ impl RunNetwork {
         )
     }
 
-    pub(super) async fn cleanup(&self) {
-        for rule in self.delete_rules.iter().rev() {
-            if !Command::new("iptables")
-                .args(rule)
-                .status()
-                .is_ok_and(|s| s.success())
-            {
-                error!(?rule, "Failed to remove namespace rule");
-            }
-        }
-        if self.restore_forwarding
-            && let Err(e) = fs::write("/proc/sys/net/ipv4/ip_forward", "0")
-        {
-            error!("Failed to restore IPv4 forwarding: {e}");
-        }
+    pub(super) async fn cleanup(&mut self) {
+        self.rules.clear();
         for link in self.links.iter().rev() {
             if let Err(e) = self.remove_link(link).await {
                 error!("Failed to remove namespace link '{}': {e}", link.name);

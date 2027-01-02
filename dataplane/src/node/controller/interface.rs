@@ -9,7 +9,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, warn};
 
 use nextmini_messages::{
-    ControllerToDataplane, DataplaneToController, Flow, FlowTransport, GroupDirectoryEntry,
+    ControllerToDataplane, DataplaneToController, Exit, Flow, FlowTransport, GroupDirectoryEntry,
     GroupRoutingTableEntry, Protocol, RoutingTableEntry, TunnelPeer,
 };
 
@@ -164,6 +164,8 @@ struct ControllerToDataplaneReceiver {
     /// The task with the WireGuard links, and on the entry with the Tailscale clients. Other
     /// links are dialed from here.
     tunnel: Option<Tunnel>,
+    /// The controller sends exits before its first client list, and omits an empty list.
+    pending_exits: Option<Vec<Exit>>,
     /// One task for each neighbor that this node has to dial.
     links: HashMap<usize, AbortOnDropHandle<()>>,
     /// Flows start once every node is ready, so the report and the start wait for these links.
@@ -218,6 +220,7 @@ impl ControllerToDataplaneReceiver {
             replayed_groups: HashSet::new(),
             neighbor_addrs: HashMap::new(),
             tunnel: None,
+            pending_exits: None,
             links: HashMap::new(),
             first_links: FuturesUnordered::new(),
             first_links_deadline: Instant::now(),
@@ -278,6 +281,7 @@ impl ControllerToDataplaneReceiver {
     }
 
     fn new_connection(&mut self) {
+        self.pending_exits = Some(Vec::new());
         self.routes_installed = false;
         self.group_directory_installed = false;
         self.local_topology_ready_sent = false;
@@ -316,9 +320,15 @@ impl ControllerToDataplaneReceiver {
             },
 
             ControllerToDataplane::SetClients { clients, access } => match &self.tunnel {
-                Some(tunnel) => tunnel.update(Update::Clients(clients, access)).await,
+                Some(tunnel) => {
+                    tunnel
+                        .update(Update::Clients(clients, access, self.pending_exits.take()))
+                        .await
+                }
                 None => error!("Ignored Tailscale clients, because this node is not the entry"),
             },
+
+            ControllerToDataplane::SetExits { exits } => self.pending_exits = Some(exits),
 
             ControllerToDataplane::SetRelay { servers } => match &self.tunnel {
                 Some(tunnel) => tunnel.update(Update::Relay(servers)).await,
@@ -718,7 +728,7 @@ impl ControllerToDataplaneReceiver {
             payload[2..10].copy_from_slice(&probe_id.to_be_bytes());
             payload[10..18].copy_from_slice(&(sender_id as u64).to_be_bytes());
             let mut packet = Packet::from_vec(payload);
-            packet.envelope.header = Some(header);
+            packet.envelope = crate::node::packet::Envelope::Link(header);
             packets.push(packet);
         }
 
@@ -882,6 +892,7 @@ fn controller_msg_name(msg: &ControllerToDataplane) -> &'static str {
         ControllerToDataplane::AddNode { .. } => "AddNode",
         ControllerToDataplane::AddNodeAddress { .. } => "AddNodeAddress",
         ControllerToDataplane::SetClients { .. } => "SetClients",
+        ControllerToDataplane::SetExits { .. } => "SetExits",
         ControllerToDataplane::SetRelay { .. } => "SetRelay",
         ControllerToDataplane::SetLinkRate { .. } => "SetLinkRate",
         ControllerToDataplane::InstallRoutes { .. } => "InstallRoutes",
@@ -965,6 +976,23 @@ mod tests {
         };
         let processors = ProcessorHandle::new(config.clone());
         test_receiver(config, processors)
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_controller_may_omit_an_exit_it_used_to_advertise() {
+        let mut receiver = state();
+        let exits = vec![nextmini_messages::Exit {
+            node: 5,
+            to: vec!["internet".to_owned()],
+        }];
+        receiver
+            .process_control_msg(ControllerToDataplane::SetExits {
+                exits: exits.clone(),
+            })
+            .await;
+        assert_eq!(receiver.pending_exits, Some(exits));
+        receiver.new_connection();
+        assert_eq!(receiver.pending_exits, Some(vec![]));
     }
 
     #[tokio::test]

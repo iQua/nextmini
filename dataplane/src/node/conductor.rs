@@ -25,6 +25,8 @@ use crate::node::python::interface::PythonInterfaceHandle;
 
 pub struct Conductor {
     config: LocalConfig,
+    #[cfg(target_os = "linux")]
+    _exit: Option<super::forwarding::Rules>,
 
     /// the local interface readers and writers
     local_interface: LocalInterfaceHandle,
@@ -65,26 +67,39 @@ impl Conductor {
         let node_id = config.node_id;
         let mut task = tokio::spawn(async move {
             Self::new(config).await?.run().await;
-            Ok::<_, String>(())
+            Err::<(), String>("A Nextmini listener stopped.".into())
         });
         tokio::select! {
             result = &mut task => result?.map_err(|e| format!("Failed to start Nextmini: {e}"))?,
             signal = interrupt => {
-                signal?;
                 info!(node_id, "Received a stop signal, stopping Nextmini");
                 task.abort();
+                // Wait for the exit to restore its forwarding rules before the runtime stops.
+                let _ = task.await;
+                signal?;
             }
         }
         Ok(())
     }
 
     pub async fn new(config: LocalConfig) -> Result<Self, String> {
+        config.check_exit()?;
         // connects the processors with its downstream local interface writers to send packets out
         let (controller_interface, reporter, flowstats_reporter, links) =
             ControllerInterfaceHandle::new(config.clone()).await?;
 
         let config = controller_interface.config.clone();
         let processors = controller_interface.processors.clone();
+
+        #[cfg(target_os = "linux")]
+        let exit = if config.allow_exit && config.entry.is_some() {
+            Some(super::forwarding::Rules::exit(&config).map_err(|e| format!(
+                "Cannot set up the exit on {}: {e}. Install iptables and give the node CAP_NET_ADMIN and write access to /proc/sys/net/ipv4/ip_forward.",
+                config.tun_interface_name
+            ))?)
+        } else {
+            None
+        };
 
         let all = config.split_tcp == SplitTcp::All;
         let (turner, turns) = all.then(|| Turner::new(&config)).unzip();
@@ -107,6 +122,8 @@ impl Conductor {
 
         Ok(Conductor {
             config,
+            #[cfg(target_os = "linux")]
+            _exit: exit,
             local_interface,
             processors,
             reporter,

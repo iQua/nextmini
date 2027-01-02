@@ -5,7 +5,7 @@ use byteorder::{BigEndian, ByteOrder};
 use bytes::{Bytes, BytesMut};
 
 use crate::node::header::Header;
-use crate::node::{FlowId, flow};
+use crate::node::{FlowId, NodeId, flow};
 
 /// Maximum serialized IPv4 packet size supported by the packet envelope.
 pub(crate) const MAX_FRAMED_PACKET_SIZE: usize = u16::MAX as usize;
@@ -58,11 +58,22 @@ impl Deref for PacketBuf {
     }
 }
 
-/// Only a locally produced packet may have no header. Even path zero on a
-/// link is a chosen path (a control record).
+/// Only a link brings a header. The WireGuard owner can name an exit before
+/// the processor chooses a path, or identify it after opening a reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Envelope {
-    pub header: Option<Header>,
+pub(crate) enum Envelope {
+    Local,
+    Exit(NodeId),
+    Link(Header),
+}
+
+impl Envelope {
+    pub fn header(self) -> Option<Header> {
+        match self {
+            Self::Link(header) => Some(header),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,7 +107,7 @@ impl Packet {
         let actual_size = buffer.len().min(packet_size);
         Self {
             flow_id: Self::get_flow_id_from_buf(&buffer),
-            envelope: Envelope { header: None },
+            envelope: Envelope::Local,
             packet_size: actual_size,
             buffer: PacketData::Buffer(buffer),
         }
@@ -114,9 +125,7 @@ impl Packet {
     }
 
     pub(crate) fn link_metadata(header: Header, bytes: &[u8]) -> (FlowId, Envelope) {
-        let envelope = Envelope {
-            header: Some(header),
-        };
+        let envelope = Envelope::Link(header);
         (Self::get_flow_id_from_buf(bytes), envelope)
     }
 
@@ -619,7 +628,7 @@ mod tests {
     fn cloning_preserves_an_assigned_flow_id() {
         let mut packet = Packet::from_vec(vec![0; 40]);
         packet.flow_id = 123;
-        packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+        packet.envelope = Envelope::Link(crate::node::header::TEST_HEADER);
         let copy = packet.clone();
         assert_eq!(copy.flow_id, 123);
         assert_eq!(copy.envelope, packet.envelope);

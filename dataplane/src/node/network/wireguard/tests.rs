@@ -31,8 +31,8 @@ fn pair() -> (Peers, Peers) {
     (a, b)
 }
 
-fn take(result: Option<(NodeId, TunnResult)>) -> Packet {
-    let (_, TunnResult::WriteToNetwork(packet)) = result.unwrap() else {
+fn take(result: Option<(NodeId, TunnResult, Envelope)>) -> Packet {
+    let (_, TunnResult::WriteToNetwork(packet), _) = result.unwrap() else {
         panic!()
     };
     packet.into()
@@ -72,7 +72,8 @@ fn only_confirmed_sessions_send_and_only_fresh_direct_packets_roam() {
     let data = b.seal(1, packet).unwrap();
     assert_eq!(data.len(), 64);
     assert!(a.receive(addr(2), Some(2), data.clone()).is_none());
-    let (_, TunnResult::WriteToTunnel(plain)) = a.receive(addr(2), Some(1), data.clone()).unwrap()
+    let (_, TunnResult::WriteToTunnel(plain), _) =
+        a.receive(addr(2), Some(1), data.clone()).unwrap()
     else {
         panic!()
     };
@@ -240,7 +241,7 @@ fn crossed_requests_with_lost_answers_leave_the_link_down_for_seconds_only() {
                     requests += usize::from(packet[0] == 1);
                     let peers = if to == 0 { &mut a } else { &mut b };
                     peers.start_turn();
-                    if let Some((_, TunnResult::WriteToNetwork(reply))) =
+                    if let Some((_, TunnResult::WriteToNetwork(reply), _)) =
                         peers.receive(addr(1), None, packet)
                     {
                         wire[1 - to].push(reply.into());
@@ -433,12 +434,12 @@ async fn kernel_wireguard() -> std::io::Result<()> {
                     }
                     peers.start_turn();
                     match peers.receive((0, from), None, packet) {
-                        Some((_, TunnResult::WriteToNetwork(p))) => {
+                        Some((_, TunnResult::WriteToNetwork(p), _)) => {
                             let reply = Packet::from(p);
                             controls.push(reply[0]);
                             wire.send_to(&reply, from).await?;
                         }
-                        Some((_, TunnResult::WriteToTunnel(mut ip))) if !ip.is_empty() => {
+                        Some((_, TunnResult::WriteToTunnel(mut ip), _)) if !ip.is_empty() => {
                             assert_eq!(ip[28..], [phase]);
                             // Both UDP ports match. Swapping IPs preserves both checksums.
                             ip[12..20].rotate_left(4);
@@ -682,7 +683,7 @@ async fn random_exchange(seed: u64) {
             side.start_turn();
             let source = side.peers[&1].hint.is_none().then_some(1);
             match side.receive(addr(1), source, packet) {
-                Some((_, TunnResult::WriteToNetwork(answer))) => {
+                Some((_, TunnResult::WriteToNetwork(answer), _)) => {
                     let answer = Packet::from(answer);
                     if answer[0] == 2 {
                         own = word(&answer, 4);
@@ -786,7 +787,7 @@ fn plain(from: Ipv4Addr, to: Ipv4Addr) -> Packet {
 
 fn arrives(to: &mut Peers, message: Packet) -> bool {
     to.start_turn();
-    matches!(to.receive(addr(1), None, message), Some((_, TunnResult::WriteToTunnel(ip))) if !ip.is_empty())
+    matches!(to.receive(addr(1), None, message), Some((_, TunnResult::WriteToTunnel(ip), _)) if !ip.is_empty())
 }
 
 #[test]
@@ -816,6 +817,80 @@ fn a_client_sends_only_as_itself_and_only_to_nodes() {
     assert!(entry.neighbours.is_empty());
     let message = entry.seal(CLIENT, plain(LOCAL, own)).unwrap();
     assert!(arrives(&mut stock, message));
+}
+
+#[test]
+fn a_client_reaches_public_addresses_as_itself_only_with_an_exit() {
+    let (mut entry, mut stock) = entry();
+    let init = tick(&mut stock).pop().unwrap();
+    let confirm = confirmation(&mut stock, &mut entry, init);
+    entry.receive(addr(1), None, confirm).unwrap();
+    let own = number(CLIENT);
+    let server = Ipv4Addr::new(203, 0, 113, 17);
+    for (exit, allow_exit) in [
+        (None, false),
+        (Some(5), false),
+        (Some(1), false),
+        (Some(1), true),
+        (None, true),
+    ] {
+        entry.exit = exit;
+        entry.config.allow_exit = allow_exit;
+        for (from, to, allowed) in [
+            (
+                own,
+                server,
+                exit == Some(5) || exit == Some(1) && allow_exit,
+            ),
+            (own, [169, 254, 169, 254].into(), false),
+            (own, [172, 16, 0, 1].into(), false),
+            (number(CLIENT + 1), server, false),
+            (LOCAL, server, false),
+        ] {
+            let message = stock.seal(1, plain(from, to)).unwrap();
+            assert_eq!(arrives(&mut entry, message), allowed, "{from} to {to}");
+        }
+    }
+}
+
+#[test]
+fn only_the_entry_and_its_selected_exit_exchange_internet_packets() {
+    let client = number(CLIENT);
+    let server = [203, 0, 113, 5].into();
+    let local = [192, 168, 0, 7].into();
+    for (node, other, allow, forward, reply) in [
+        (1, 5, false, false, true),
+        (1, 4, false, false, false),
+        (5, 1, true, true, false),
+        (5, 1, false, false, false),
+        (5, 4, true, false, false),
+    ] {
+        let mut here = Peers::new(StaticSecret::random(), vec![number(node)], 1280, 100);
+        let mut there = Peers::new(StaticSecret::random(), vec![number(other)], 1280, 100);
+        on_network(&mut here, node);
+        here.config.allow_exit = allow;
+        here.exit = (node == 1).then_some(5);
+        here.install(other, there.public, Some(addr(0)), vec![number(other)]);
+        there.install(node, here.public, Some(addr(0)), vec![number(node)]);
+        let init = tick(&mut there).pop().unwrap();
+        let confirm = confirmation(&mut there, &mut here, init);
+        here.receive(addr(1), None, confirm).unwrap();
+        for (from, to, allowed) in [
+            (client, server, forward),
+            (server, client, reply),
+            (server, number(node), false),
+            (number(other), server, false),
+            (local, client, false),
+            (client, local, false),
+        ] {
+            let message = there.seal(node, plain(from, to)).unwrap();
+            assert_eq!(
+                arrives(&mut here, message),
+                allowed,
+                "{from} to {to} at {node} from {other}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -897,6 +972,7 @@ fn new_rules_replace_the_old_ones_and_leave_sessions_and_unchanged_clients_alone
         };
         Access {
             clients: vec![client],
+            internet: None,
             nodes: vec![node],
         }
     };
@@ -954,6 +1030,40 @@ fn an_unused_client_gets_no_handshake_and_a_restarted_one_gets_it_at_once() {
     }
     assert!(entry.peers[&CLIENT].tunnel.is_none());
     assert!(tick(&mut entry).is_empty());
+}
+
+#[test]
+fn a_controller_restart_restores_a_download_with_or_without_an_exit() {
+    let exits = [nextmini_messages::Exit {
+        node: 3,
+        to: vec!["internet".into()],
+    }];
+    let site = Ipv4Addr::new(203, 0, 113, 10);
+    for (list, server) in [(exits.as_slice(), site), (&[], LOCAL)] {
+        let (mut entry, mut stock) = entry();
+        entry.set_exits(list);
+        assert!(tick(&mut entry).is_empty());
+        let init = tick(&mut stock).pop().unwrap();
+        let confirm = confirmation(&mut stock, &mut entry, init);
+        entry.receive(addr(1), None, confirm).unwrap();
+
+        // Ordinary client updates leave this session alone. When the controller
+        // restarts, the app can lose the peer and add it back with the same key.
+        entry.set_clients(vec![client(&stock, "a", Some(addr(0)))], None);
+        assert!(tick(&mut entry).is_empty());
+        let mut again = Peers::new(stock.secret.clone(), vec![number(CLIENT)], 1280, 100);
+        again.install(1, entry.public, Some(addr(0)), vec![server]);
+        entry.set_exits(list);
+        assert_eq!(entry.exit, list.first().map(|exit| exit.node));
+        let init = tick(&mut entry).pop().expect("no new handshake");
+        let confirm = confirmation(&mut entry, &mut again, init);
+        again.receive(addr(1), None, confirm).unwrap();
+        let message = entry.seal(CLIENT, plain(server, number(CLIENT))).unwrap();
+        assert!(arrives(&mut again, message));
+        assert!(tick(&mut entry).is_empty());
+        entry.set_exits(&[]);
+        assert!(entry.exit.is_none());
+    }
 }
 
 #[test]

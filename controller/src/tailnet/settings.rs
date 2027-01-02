@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use hyper::Uri;
-use serde::{Deserialize, Serialize};
+use nextmini_messages::Exit;
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::ServerName;
 
@@ -38,9 +39,19 @@ pub struct TailnetConfig {
     pub entry_user: Option<String>,
     /// The entry's UDP port for these machines. Without one, it is the number of the link port.
     pub entry_port: Option<NonZeroU16>,
+    #[serde(default, deserialize_with = "resolver")]
+    pub resolver: Option<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exits: Vec<Exit>,
     node_key_days: Option<i32>,
     #[serde(default)]
     login: Login,
+}
+
+fn resolver<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Ipv4Addr>, D::Error> {
+    Ipv4Addr::deserialize(d)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("Set tailnet.resolver to a public IPv4 address."))
 }
 
 impl std::fmt::Debug for TailnetConfig {

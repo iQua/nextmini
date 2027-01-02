@@ -44,7 +44,7 @@ impl TcpMaxServer {
     pub async fn start_listening(&mut self, addr: &str) {
         let listener = match TcpListener::bind(addr).await {
             Ok(listener) => listener,
-            Err(error) => return startup_failed("TCP max", addr, error),
+            Err(error) => return startup_failed(self.processors.config(), "TCP max", addr, error),
         };
 
         self.serve(listener).await;

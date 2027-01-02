@@ -154,9 +154,29 @@ The [end-to-end tests](/docs/extend/testbed) run each of these in namespace mode
 | Lossless transfers over several trees | See the [lossless example](/docs/run/namespace-lossless), over TCP links. For other links, change `protocol` in `examples/ns-lossless/generate.py`, because each run writes the configuration files again. WireGuard links also need `transfer_port` below that line, and no `channel_backpressure` further down. |
 | Python programs | One [`nextmini_py`](/docs/reference/python-api) node per namespace, also for lossless transfers, over TCP or QUIC links, or WireGuard links with `transfer_port`. |
 | [Tailscale clients](/docs/tailscale/reach-nodes#other-kinds-of-links) | Set `entry` in the controller file. A client on another machine reaches the entry over a relay. This needs [a relay and settings for the nodes](/docs/tailscale/reach-nodes#what-you-should-know). |
+| [Internet access for Tailscale clients](/docs/tailscale/internet) | Choose one exit in the controller file and [turn on forwarding in both places](#an-internet-exit). |
 | Restarting the controller | The nodes reconnect, and traffic continues. |
 
 QUIC links use the same [socket threads](/docs/extend/node#quic-threads-on-linux) as on a node without namespace mode.
+
+### An Internet exit
+
+Set up the entry, the resolver and the exit as in [Use the Internet through your network](/docs/tailscale/internet). The host needs a default IPv4 route. Keep `auto_add_forward_rules = true` from the first run so the host firewall lets packets through. Add these lines to `~/ns/nodes.toml` before starting the nodes.
+
+```toml
+allow_exit = true
+auto_enable_ip_forward = true
+auto_add_nat = true
+```
+
+Linux changes the source address twice (NAT). Suppose node 4 is the exit.
+
+1. **Inside the namespace**, `allow_exit` turns on forwarding from the TUN interface. The packet leaves with the address of node 4 on the bridge, `172.16.8.5`. All nodes read the same file, so each sets up its own rules in its own namespace. The entry sends Internet traffic only to node 4.
+2. **On the host**, the supervisor turns on IPv4 forwarding and adds a rule for the network of the bridge. The packet leaves with the address of the host's outgoing interface. Linux undoes both changes on the way back.
+
+**Protect the host separately.** The exit protects only addresses in its own network namespace. A client can reach the host at its public address like any other Internet server. Use the host's firewall to refuse connections from the bridge to services you want to keep private. For an exit in a container, do the same for the container network.
+
+When you stop the run, the nodes and the supervisor each remove the rules they added and turn forwarding off only where they turned it on.
 
 ### Add a delay or a rate limit
 
@@ -203,7 +223,7 @@ docker run --rm --name ns-nodes --privileged --network container:ns-db \
   ./nextmini --config-path /nodes.toml --auto-add-forward-rules false
 ```
 
-The node image has no `iptables`, so the last option turns the rules off. They aren't needed in this network. In a second terminal, wait for the topology-ready line of the controller and run a command inside node 1.
+The image includes `iptables`. The last option skips the supervisor's forwarding rules for this example, where all five nodes use one bridge. In a second terminal, wait for the topology-ready line of the controller and run a command inside node 1.
 
 ```bash
 docker logs ns-controller

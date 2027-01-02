@@ -15,8 +15,9 @@ Yes. The controller can be the control server for these apps, beside its work fo
 6. [Who may reach whom](/docs/tailscale/access-rules): open one port for one person.
 7. [Reach the nodes of your experiment](/docs/tailscale/reach-nodes): the five nodes of this book, from the laptop.
 8. [Rules for nodes](/docs/tailscale/node-rules): two people use one experiment.
-9. [A program between machines: Rex](/docs/tailscale/rex): terminals of another machine, without a password.
-10. [On your own machines](/docs/tailscale/own-machines): without containers, with a name and a certificate.
-11. [When something restarts](/docs/tailscale/restarts): what your machines notice, and how many fit.
+9. [Use the Internet through your network](/docs/tailscale/internet) and see which address a website gets.
+10. [A program between machines: Rex](/docs/tailscale/rex): terminals of another machine, without a password.
+11. [On your own machines](/docs/tailscale/own-machines): without containers, with a name and a certificate.
+12. [When something restarts](/docs/tailscale/restarts): what your machines notice, and how many fit.
 
-If you are in a hurry, read pages 1 and 2, then page 10. Pages 3 to 9 and 11 each begin with the network of page 2, which one command builds again.
+If you are in a hurry, read pages 1 and 2, then page 11. Pages 3 to 10 and 12 each begin with the network of page 2, which one command builds again.

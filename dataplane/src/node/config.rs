@@ -198,6 +198,11 @@ pub struct LocalConfig {
     #[serde(skip)]
     pub entry_port: Option<u16>,
 
+    /// The owner of this node agrees to forward client traffic to the Internet.
+    #[default(false)]
+    #[arg(skip)]
+    pub allow_exit: bool,
+
     #[default(0)]
     #[arg(long)]
     pub node_id: NodeId,
@@ -480,6 +485,42 @@ impl LocalConfig {
         }
     }
 
+    pub(crate) fn check_exit(&self) -> Result<(), String> {
+        if !self.allow_exit {
+            return Ok(());
+        }
+        if !cfg!(target_os = "linux") {
+            return Err("An exit needs Linux. Run it on Linux or remove allow_exit.".into());
+        }
+        if !self.enable_local_interface || self.num_tun_queues == 0 {
+            return Err(
+                "An exit needs enable_local_interface = true and at least one TUN queue.".into(),
+            );
+        }
+        // Linux can expand %d, and a trailing + matches several interfaces in iptables.
+        let name = &self.tun_interface_name;
+        if !(1..=15).contains(&name.len())
+            || matches!(name.as_str(), "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(
+                "Set tun_interface_name to a fixed name of up to 15 characters, such as nm0."
+                    .into(),
+            );
+        }
+        // Rules for a live interface may belong to another running exit.
+        let devices =
+            NetworkInterface::show().map_err(|e| format!("Cannot list interfaces: {e}"))?;
+        if devices.iter().any(|dev| dev.name == *name) {
+            return Err(format!(
+                "Interface {name} is in use. Choose a free tun_interface_name."
+            ));
+        }
+        Ok(())
+    }
+
     /// Beside WireGuard links, only transfers and split TCP use QUIC.
     pub(crate) fn uses_quic(&self) -> bool {
         match self.protocol {
@@ -574,17 +615,37 @@ impl LocalConfig {
         }
     }
 
-    /// Attempts to extract node IDs, returning `None` when either IP is outside the configured subnets.
+    pub(crate) fn is_internet(&self, ip: Ipv4Addr) -> bool {
+        nextmini_messages::is_internet(
+            ip,
+            self.local_netmask,
+            [
+                self.virtual_base_addr,
+                self.user_space_base_addr,
+                self.external_base_addr,
+            ],
+        )
+    }
+
+    pub(crate) fn to_internet(&self, id: FlowId) -> bool {
+        self.allow_exit && self.client(id.src_ip()).is_some() && self.is_internet(id.dst_ip())
+    }
+
+    /// At an exit, the same two nodes belong in the path and in the flow report.
     pub fn try_extract_node_ids_from_flow(&self, flow_id: FlowId) -> Option<(NodeId, NodeId)> {
         let src_ip = flow_id.src_ip();
         let dst_ip = flow_id.dst_ip();
         let src_node_id = self.ip_to_node_id(src_ip);
         let dst_node_id = self.ip_to_node_id(dst_ip);
 
-        if src_node_id == INVALID || dst_node_id == INVALID {
-            None
-        } else {
+        if src_node_id != INVALID && dst_node_id != INVALID {
             Some((src_node_id, dst_node_id))
+        } else if self.to_internet(flow_id) {
+            Some((src_node_id, self.node_id))
+        } else if self.allow_exit && self.client(dst_ip).is_some() && self.is_internet(src_ip) {
+            Some((self.node_id, dst_node_id))
+        } else {
+            None
         }
     }
 
@@ -1166,6 +1227,53 @@ mod tests {
     use clap_serde_derive::ClapSerde;
     use serde::Deserialize;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn an_exit_requires_linux_and_a_single_named_tun_device() {
+        let mut config = LocalConfig::default();
+        config.check_exit().unwrap();
+        config.allow_exit = true;
+        if cfg!(target_os = "linux") {
+            config.check_exit().unwrap();
+            for name in [
+                "",
+                "nm+",
+                "nm%d",
+                "nm0 nm1",
+                "more_than_fifteen_bytes",
+                "lo",
+            ] {
+                config.tun_interface_name = name.into();
+                assert!(
+                    config
+                        .check_exit()
+                        .unwrap_err()
+                        .contains("tun_interface_name")
+                );
+            }
+            config.tun_interface_name = "nm0".into();
+            config.enable_local_interface = false;
+            assert!(
+                config
+                    .check_exit()
+                    .unwrap_err()
+                    .contains("enable_local_interface")
+            );
+        } else {
+            assert!(config.check_exit().unwrap_err().contains("Linux"));
+        }
+    }
+
+    #[test]
+    fn a_node_can_opt_in_to_forwarding_exit_traffic() {
+        assert!(!LocalConfig::parse_file("").unwrap().allow_exit);
+        assert!(
+            LocalConfig::parse_file("allow_exit = true")
+                .unwrap()
+                .allow_exit
+        );
+        assert!(LocalConfig::parse_file("allow_exit = 'yes'").is_err());
+    }
 
     fn start(
         protocol: super::Protocol,

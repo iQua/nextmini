@@ -1263,7 +1263,7 @@ async fn tcp_probes_and_data_share_one_header_history_across_writes() {
     peer.write_all(&hello::encode(3)).await.unwrap();
     let mut data =
         Packet::build_ipv4_tcp_packet([10, 0, 0, 1].into(), 1, [10, 0, 0, 3].into(), 2, b"a");
-    data.envelope.header = Some(TEST_HEADER);
+    data.envelope = crate::node::packet::Envelope::Link(TEST_HEADER);
     let mut payload = vec![0; 18];
     payload[0] = PROBE;
     let control = Header {
@@ -1285,7 +1285,7 @@ async fn tcp_probes_and_data_share_one_header_history_across_writes() {
             expected.extend((0x8000_0000 | packet.packet_size as u32).to_be_bytes());
         } else {
             expected.extend(((Header::LEN + packet.packet_size) as u32).to_be_bytes());
-            expected.extend(packet.envelope.header.unwrap().to_bytes());
+            expected.extend(packet.envelope.header().unwrap().to_bytes());
         }
         expected.extend(packet.bytes());
     }
@@ -1339,13 +1339,13 @@ async fn a_max_relay_forwards_on_the_packet_link_with_one_less_hop() {
     };
     let mut ip =
         Packet::build_ipv4_tcp_packet([10, 0, 0, 2].into(), 1, [10, 0, 0, 3].into(), 2, b"data");
-    ip.envelope.header = Some(header);
+    ip.envelope = crate::node::packet::Envelope::Link(header);
     relay.process_packet(ip.clone()).await;
     let mut reader = Default::default();
     let read = super::framing::read_record(&mut peer, &mut reader);
     let got = timeout(WAIT, read).await.unwrap().unwrap();
     assert_eq!(got.bytes(), ip.bytes());
-    assert_eq!(got.envelope.header, Some(Header { hops: 63, ..header }));
+    assert_eq!(got.envelope.header(), Some(Header { hops: 63, ..header }));
 }
 
 #[tokio::test]
@@ -1395,7 +1395,7 @@ async fn dialer_sends_at_once_and_accepts_a_hello_after_six_seconds() {
         5000,
         b"early",
     );
-    packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+    packet.envelope = crate::node::packet::Envelope::Link(crate::node::header::TEST_HEADER);
     link.send(vec![packet.clone()]).await.unwrap();
     let mut frame = vec![0; 32 + packet.packet_size];
     timeout(WAIT, peer.read_exact(&mut frame))
@@ -1457,7 +1457,7 @@ async fn link_writer_counts_and_discards_unrouted_packets() {
         Packet::build_ipv4_tcp_packet([10, 0, 0, 1].into(), 1, [10, 0, 0, 3].into(), 2, b"a");
     let mut batch = vec![packet.clone(); 4];
     let mut good = packet.clone();
-    good.envelope.header = Some(crate::node::header::TEST_HEADER);
+    good.envelope = crate::node::packet::Envelope::Link(crate::node::header::TEST_HEADER);
     batch.push(good);
     link.send(batch).await.unwrap();
     assert_eq!(link.drops.count, 4);
@@ -1468,7 +1468,7 @@ async fn link_writer_counts_and_discards_unrouted_packets() {
         .unwrap();
     assert_eq!(received.bytes(), packet.bytes());
     assert_eq!(
-        received.envelope.header,
+        received.envelope.header(),
         Some(crate::node::header::TEST_HEADER)
     );
     let log = read_log(&mut lines);
@@ -1505,7 +1505,7 @@ async fn an_old_lossless_packet_is_dropped_and_the_largest_ip_packet_after_it_ar
             Packet::build_ipv4_tcp_packet(b.address(), 1, a.address(), 2, &vec![42; 65_535 - 40]);
         // Its bytes are those of the good packet, so only the kind can tell them apart.
         let mut old = packet.clone();
-        old.envelope.header = Some(Header {
+        old.envelope = crate::node::packet::Envelope::Link(Header {
             kind: 0x88b5,
             path: 41,
             hops: MAX_HOPS,
@@ -1520,7 +1520,7 @@ async fn an_old_lossless_packet_is_dropped_and_the_largest_ip_packet_after_it_ar
         else {
             panic!("missing packet")
         };
-        assert_eq!(got.envelope.header.unwrap().kind, 0x0800);
+        assert_eq!(got.envelope.header().unwrap().kind, 0x0800);
         assert_eq!(got.bytes(), packet.bytes());
     }
 }

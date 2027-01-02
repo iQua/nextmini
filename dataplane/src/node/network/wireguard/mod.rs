@@ -11,15 +11,17 @@ use gotatun_noise::errors::WireGuardError;
 use gotatun_noise::handshake::parse_handshake_anon;
 use gotatun_noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter};
 use gotatun_packet::{Decoder, Ipv4, Ipv4Decoder, Ipv4Options, Packet, WgKind};
-use nextmini_messages::{Access, TailnetClient, first_client};
+use nextmini_messages::{Access, Exit, TailnetClient, first_client};
 use tokio::time::Instant;
 use tracing::warn;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::node::header::WIREGUARD;
-use crate::node::{NodeId, config::LocalConfig, packet::Packet as IpPacket};
+use crate::node::packet::{Envelope, Packet as IpPacket};
+use crate::node::{NodeId, config::LocalConfig};
 
 mod filter;
+mod ipv6;
 pub(crate) mod owner;
 #[cfg(test)]
 mod owner_tests;
@@ -46,7 +48,7 @@ const OVERHEAD: usize = 32;
 /// What a packet costs its link. A relay sees only the length of the padded packet, and
 /// handshakes and keepalives are free.
 pub(crate) fn charge(packet: &IpPacket) -> usize {
-    let sealed = matches!(packet.envelope.header, Some(h) if h.kind == WIREGUARD);
+    let sealed = matches!(packet.envelope.header(), Some(h) if h.kind == WIREGUARD);
     match packet.bytes() {
         _ if !sealed => packet.packet_size,
         [4, ..] => packet.packet_size - OVERHEAD,
@@ -137,6 +139,7 @@ struct Peers {
     local_budget: u8,
     expired: usize, // packets that lost their place in `waiting`
     relay: bool,    // whether it is connected
+    exit: Option<NodeId>,
 }
 
 impl Peers {
@@ -164,6 +167,7 @@ impl Peers {
             local_budget: 1,
             expired: 0,
             relay: false,
+            exit: None,
         }
     }
 
@@ -300,36 +304,71 @@ impl Peers {
             (peer.client, peer.disco_key) = (true, client.disco_key);
         }
         let rules = access.map(|groups| {
-            let mut rules = AHashMap::<_, Arc<[_]>>::new();
-            for Access { clients, nodes } in groups {
-                let nodes = Arc::from(nodes);
-                rules.extend(clients.into_iter().map(|id| (id, Arc::clone(&nodes))));
+            let mut rules = AHashMap::new();
+            for mut group in groups {
+                let clients = std::mem::take(&mut group.clients);
+                let group = Arc::new(group);
+                rules.extend(clients.into_iter().map(|id| (id, Arc::clone(&group))));
             }
             rules
         });
         for (id, peer) in self.peers.iter_mut().filter(|(_, p)| p.client) {
             let of_client = |rules: &AHashMap<_, _>| rules.get(id).cloned().unwrap_or_default();
-            let nodes = rules.as_ref().map(of_client);
+            let access = rules.as_ref().map(of_client);
             // The list comes with every change of any client. UDP flows outlast it.
-            if nodes.as_ref() != peer.rules.as_ref().map(|rules| &rules.nodes) {
-                peer.rules = nodes.map(filter::Rules::new);
+            if access.as_ref() != peer.rules.as_ref().map(|rules| &rules.access) {
+                peer.rules = access.map(filter::Rules::new);
             }
         }
     }
 
-    /// Clients reach nodes, but not each other, and nothing behind the entry node.
-    fn permits(&self, id: NodeId, from: Ipv4Addr, to: Ipv4Addr) -> bool {
+    fn set_exits(&mut self, exits: &[Exit]) {
+        self.exit = match exits {
+            [exit] if exit.to == ["internet"] && self.config.is_entry() => Some(exit.node),
+            _ => None,
+        };
+        // The first client list after a controller restart brings us here even
+        // without an exit. The app can lose its session while the entry is off
+        // the map, and a download alone won't reopen it.
+        for peer in self
+            .peers
+            .values_mut()
+            .filter(|p| p.client && p.tunnel.is_some())
+        {
+            peer.renew = true;
+        }
+    }
+
+    /// A node can speak for clients only at the entry, and for Internet
+    /// addresses only at the chosen exit.
+    fn permits(&self, id: NodeId, from: Ipv4Addr, to: Ipv4Addr) -> Option<Envelope> {
         let (config, peer) = (&self.config, &self.peers[&id]);
         if peer.client {
+            if !peer.allowed.contains(&from) {
+                return None;
+            }
             let number = to
                 .to_bits()
                 .wrapping_sub(config.virtual_base_addr.to_bits());
-            let node = (1..first_client(config.local_netmask)).contains(&(number as usize));
-            return node && peer.allowed.contains(&from);
+            if (1..first_client(config.local_netmask)).contains(&(number as usize)) {
+                return Some(Envelope::Local);
+            }
+            let exit = self.exit?;
+            return (config.is_internet(to) && (exit != config.node_id || config.allow_exit))
+                .then_some(Envelope::Exit(exit));
         }
         let through = |entry, ip| config.entry == Some(entry) && config.client(ip).is_some();
-        (peer.allowed.contains(&from) || through(id, from))
+        if (peer.allowed.contains(&from) || through(id, from))
             && (self.local.contains(&to) || through(config.node_id, to))
+        {
+            Some(Envelope::Local)
+        } else if config.allow_exit && through(id, from) && config.is_internet(to) {
+            Some(Envelope::Exit(config.node_id))
+        } else if self.exit == Some(id) && through(config.node_id, to) && config.is_internet(from) {
+            Some(Envelope::Exit(id))
+        } else {
+            None
+        }
     }
 
     fn tunnel(&mut self, id: NodeId) -> &mut Tunn {
@@ -436,7 +475,7 @@ impl Peers {
         from: Endpoint,
         source: Option<NodeId>,
         packet: Packet,
-    ) -> Option<(NodeId, TunnResult)> {
+    ) -> Option<(NodeId, TunnResult, Envelope)> {
         if !well_formed(&packet, self.mtu) {
             return None;
         }
@@ -479,14 +518,16 @@ impl Peers {
         }
         let verified = match self.limiter.verify_packet(from.1, packet) {
             Ok(wg) => wg,
-            Err(cookie @ TunnResult::WriteToNetwork(_)) => return Some((id, cookie)),
+            Err(cookie @ TunnResult::WriteToNetwork(_)) => {
+                return Some((id, cookie, Envelope::Local));
+            }
             Err(_) => return None,
         };
         if kind == 2 {
             // Forged replies must not use up the place of initiate and tick.
             self.reply_budget = self.reply_budget.checked_sub(1)?;
         }
-        let mut result = self.tunnel(id).handle_incoming_packet(verified);
+        let result = self.tunnel(id).handle_incoming_packet(verified);
         let peer = self.peers.get_mut(&id)?;
         match &result {
             TunnResult::WriteToNetwork(WgKind::HandshakeResp(reply)) => {
@@ -516,18 +557,33 @@ impl Peers {
             }
             _ => return None,
         }
-        if let TunnResult::WriteToTunnel(ip) = &mut result
-            && !ip.is_empty()
-        {
-            let plain = ipv4(ip)?;
-            let len = usize::from(plain.header.total_len.get());
-            if ip.len() > len + 15
-                || !self.permits(id, plain.header.source(), plain.header.destination())
-            {
-                return None;
-            }
-            ip.truncate(len);
+        let TunnResult::WriteToTunnel(mut ip) = result else {
+            return Some((id, result, Envelope::Local));
+        };
+        if ip.is_empty() {
+            return Some((id, TunnResult::Done, Envelope::Local));
         }
-        Some((id, result))
+        if ip[0] >> 4 == 6 && self.peers[&id].client {
+            let mut result = TunnResult::Done;
+            if self.exit.is_some()
+                && let Some(reply) = ipv6::reset(&ip)
+            {
+                ip.buf_mut().clear();
+                ip.buf_mut().extend_from_slice(&reply);
+                ip.buf_mut().resize(64, 0);
+                if let Ok(data) = self.tunnel(id).encapsulate_with_session(ip) {
+                    result = TunnResult::WriteToNetwork(data.into());
+                }
+            }
+            return Some((id, result, Envelope::Local));
+        }
+        let plain = ipv4(&ip)?;
+        let len = usize::from(plain.header.total_len.get());
+        if ip.len() > len + 15 {
+            return None;
+        }
+        let envelope = self.permits(id, plain.header.source(), plain.header.destination())?;
+        ip.truncate(len);
+        Some((id, TunnResult::WriteToTunnel(ip), envelope))
     }
 }

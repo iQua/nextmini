@@ -1,12 +1,12 @@
-//! What the entry node lets a Tailscale client exchange with the nodes. The decisions are those
-//! of Tailscale's own packet filter. A TCP connection needs a rule only for its first packet, so
-//! nothing is stored for it.
+//! What the entry lets a Tailscale client exchange with nodes and the Internet.
+//! As in Tailscale's own packet filter, a TCP connection to a node needs a rule
+//! only for its first packet. Internet connections always start at the client.
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use ahash::AHashSet;
-use nextmini_messages::NodeAccess;
+use nextmini_messages::{Access, NodeAccess};
 use tracing::warn;
 
 use crate::node::network::framing::Drops;
@@ -25,8 +25,10 @@ enum Kind {
     Connect,
     Udp,
     Ping,
-    /// A packet of an open TCP connection, an answer to a ping, an error or a later fragment.
+    /// A packet of an open TCP connection, an answer to a ping or an error.
     Rest,
+    Fragment,
+    Other,
 }
 
 /// The kind of a packet with its two ports.
@@ -34,9 +36,12 @@ fn parse(ip: &[u8]) -> Option<(Kind, u16, u16)> {
     let header = usize::from(ip.first()? & 15) * 4;
     let offset = u16::from_be_bytes([*ip.get(6)?, *ip.get(7)?]) & 0x1fff;
     if offset > 0 {
-        return (offset >= FIRST_FRAGMENT).then_some((Kind::Rest, 0, 0));
+        return (offset >= FIRST_FRAGMENT).then_some((Kind::Fragment, 0, 0));
     }
     let body = ip.get(header.max(20)..)?;
+    if !matches!(ip[9], TCP | UDP | 1) {
+        return Some((Kind::Other, 0, 0));
+    }
     let &[a, b, c, d, ..] = body else {
         return None;
     };
@@ -63,18 +68,45 @@ fn granted(services: &[(u8, u16, u16)], protocol: u8, port: u16) -> bool {
     services.any(|&(p, first, last)| p == protocol && (first..=last).contains(&port))
 }
 
+/// The owner has checked the addresses and the exit. The service port is always
+/// on the Internet side, including after the TCP handshake.
+pub(super) fn internet(rules: Option<&Rules>, ip: &[u8], reply: bool) -> bool {
+    if !matches!(ip, [0x45..=0x4f, ..]) || ip.len() <= usize::from(ip[0] & 15) * 4 {
+        return false;
+    }
+    let Some((kind, from, to)) = parse(ip) else {
+        return false;
+    };
+    if reply && matches!(kind, Kind::Connect) {
+        return false;
+    }
+    let Some(rules) = rules else {
+        return true;
+    };
+    let Some(services) = rules.access.internet.as_deref() else {
+        return false;
+    };
+    match ip[9] {
+        1 => !services.is_empty(),
+        // Only the first fragment has ports.
+        TCP | UDP if matches!(kind, Kind::Fragment) => services.iter().any(|&(p, ..)| p == ip[9]),
+        TCP | UDP => granted(services, ip[9], if reply { from } else { to }),
+        _ => false,
+    }
+}
+
 /// The rules of one client.
 pub(super) struct Rules {
-    pub nodes: Arc<[NodeAccess]>,
+    pub access: Arc<Access>,
     /// UDP flows that a node has begun, with the node, its port and the client's port. The
     /// client may answer without a rule. A full first set replaces the second one.
     asked: [AHashSet<(u32, u16, u16)>; 2],
 }
 
 impl Rules {
-    pub fn new(nodes: Arc<[NodeAccess]>) -> Self {
+    pub fn new(access: Arc<Access>) -> Self {
         Self {
-            nodes,
+            access,
             asked: Default::default(),
         }
     }
@@ -82,7 +114,8 @@ impl Rules {
     /// Takes a packet to a node. Its addresses have been checked.
     pub fn client_sends(&self, base: Ipv4Addr, ip: &[u8]) -> bool {
         let node = number(base, ip, 16);
-        let Some((services, (kind, from, to))) = services(&self.nodes, node).zip(parse(ip)) else {
+        let Some((services, (kind, from, to))) = services(&self.access.nodes, node).zip(parse(ip))
+        else {
             return false;
         };
         match kind {
@@ -92,14 +125,15 @@ impl Rules {
                 granted(services, UDP, to) || self.asked.iter().any(|set| set.contains(&flow))
             }
             Kind::Ping => !services.is_empty(),
-            Kind::Rest => true,
+            Kind::Rest | Kind::Fragment => true,
+            Kind::Other => false,
         }
     }
 
     /// Takes a packet from a node. The client itself decides what nodes may open.
     pub fn node_sends(&mut self, base: Ipv4Addr, ip: &[u8]) -> bool {
         let node = number(base, ip, 12);
-        let Some(services) = services(&self.nodes, node) else {
+        let Some(services) = services(&self.access.nodes, node) else {
             return false;
         };
         if let Some((Kind::Udp, from, to)) = parse(ip)
@@ -192,7 +226,87 @@ mod tests {
         };
         let open = [(TCP, 443, 443), (UDP, 80, 81)];
         let nodes = [node(3, 3, &open), node(5, 5, &[]), node(8, 9, &open[..1])];
-        Rules::new(nodes.to_vec().into())
+        Rules::new(Arc::new(Access {
+            clients: vec![],
+            nodes: nodes.to_vec(),
+            internet: None,
+        }))
+    }
+
+    const SITE: u32 = Ipv4Addr::new(203, 0, 113, 1).to_bits() - BASE.to_bits();
+
+    fn internet_rules(services: Vec<(u8, u16, u16)>) -> Rules {
+        Rules::new(Arc::new(Access {
+            clients: vec![],
+            nodes: vec![],
+            internet: Some(services),
+        }))
+    }
+
+    fn tcp_reply(port: u16, flags: u8) -> Vec<u8> {
+        let mut body = with_ports(port, 5000, 20);
+        body[13] = flags;
+        packet(TCP, [SITE, CLIENT], &body)
+    }
+
+    #[test]
+    fn internet_access_is_separate_from_node_grants_and_never_allows_an_incoming_syn() {
+        for rules in [rules(), internet_rules(vec![])] {
+            assert!(!internet(Some(&rules), &tcp(SITE, 443, SYN), false));
+            assert!(!internet(Some(&rules), &tcp_reply(443, ACK), true));
+            assert!(!internet(Some(&rules), &icmp(SITE, 8), false));
+        }
+        let all = internet_rules(vec![(TCP, 0, u16::MAX), (UDP, 0, u16::MAX)]);
+        for rules in [None, Some(&all)] {
+            assert!(internet(rules, &tcp(SITE, 443, SYN), false));
+            assert!(internet(rules, &tcp_reply(443, SYN | ACK), true));
+            assert!(!internet(rules, &tcp_reply(443, SYN | 64), true));
+            for n in 0..40 {
+                assert!(!internet(rules, &tcp_reply(443, SYN)[..n], true));
+            }
+        }
+    }
+
+    #[test]
+    fn internet_checks_the_service_port_in_both_directions() {
+        let rules = internet_rules(vec![(TCP, 443, 443), (UDP, 80, 81)]);
+        let allowed = |ip: Vec<u8>, reply| internet(Some(&rules), &ip, reply);
+        for flags in [SYN, ACK] {
+            assert!(allowed(tcp(SITE, 443, flags), false));
+            assert!(!allowed(tcp(SITE, 80, flags), false));
+        }
+        assert!(allowed(tcp_reply(443, ACK), true));
+        assert!(!allowed(tcp_reply(80, SYN | ACK), true));
+        for port in [80, 81, 82, 443] {
+            assert_eq!(allowed(udp([CLIENT, SITE], 80, port), false), port <= 81);
+            assert_eq!(allowed(udp([SITE, CLIENT], port, 80), true), port <= 81);
+        }
+        assert!(allowed(icmp(SITE, 8), false));
+        for kind in [0, 3, 11, 12] {
+            assert!(allowed(packet(1, [SITE, CLIENT], &[kind; 8]), true));
+        }
+        assert!(!allowed(packet(47, [CLIENT, SITE], &[0; 8]), false));
+    }
+
+    #[test]
+    fn internet_fragments_cannot_replace_ports_or_tcp_flags() {
+        let rules = internet_rules(vec![(UDP, 80, 80)]);
+        assert!(!internet(Some(&rules), &fragment(SITE, 0x2000), false));
+        let mut later = fragment(SITE, 10);
+        later[9] = TCP;
+        assert!(!internet(Some(&rules), &later, false));
+        for rules in [None, Some(&rules)] {
+            assert!(!internet(rules, &fragment(SITE, 9), false));
+            assert!(internet(rules, &fragment(SITE, 10), false));
+        }
+    }
+
+    #[test]
+    fn internet_without_a_policy_accepts_protocols_without_ports() {
+        let rules = internet_rules(vec![(TCP, 0, u16::MAX), (UDP, 0, u16::MAX)]);
+        let ip = packet(253, [CLIENT, SITE], &[1]);
+        assert!(internet(None, &ip, false));
+        assert!(!internet(Some(&rules), &ip, false));
     }
 
     #[test]
