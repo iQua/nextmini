@@ -92,6 +92,8 @@ def test_routers_on_both_sides_let_a_direct_way_through_if_they_keep_their_ports
             client = network.client(number, nat=nat)
             # It has sent nothing to the entry when the node speaks first.
             until(lambda: network.hosts[FAR].ping(client_ip(client)), "a silent client")
+            # The first disco ping can arrive before the entry learns this laptop's key.
+            client.cli("ping", "--until-direct=false", "-c", "2", "--timeout=1s", node_ip(ENTRY))
             if nat is None or nat == entry == "easy":
                 until(lambda: "via 192.0.2.77:" in route(client), f"direct way, {nat}")
             else:
