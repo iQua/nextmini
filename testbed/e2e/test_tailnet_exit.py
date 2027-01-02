@@ -228,6 +228,29 @@ def test_only_the_exit_can_reach_the_internet(links):
             assert "skipping flow with unknown IP" not in network.nodes[FAR].log.read_text()
 
 
+def test_traceroute_shows_the_router_beyond_the_exit():
+    with Lab() as lab:
+        network = Internet(lab, "wireguard", WithExit)
+        router = internet(lab, network.hosts[FAR], site=lab.host("router", router=True))
+        remote = lab.segment("remote")
+        router.connect(remote, "198.51.100.1/24")
+        site = lab.host("site")
+        address = "198.51.100.7"
+        site.connect(remote, f"{address}/24")
+        site.run("ip", "route", "add", "default", "via", "198.51.100.1")
+        network.hosts[FAR].run("ip", "route", "add", address, "via", SITE)
+        client = network.client(1)
+        select(client)
+        until(lambda: client.host.ping(address), "site beyond the router")
+
+        # The router reports TTL expiry. The site reports an unreachable UDP port.
+        with site.bind(address, socket.SOCK_DGRAM) as target:
+            port = target.getsockname()[1]
+        trace = client.host.run("traceroute", "-m", "3", "-q", "1", "-w", "2", "-p", str(port), address)
+        assert re.search(rf"^\s*2\s+{re.escape(SITE)}\s", trace, re.MULTILINE), trace
+        assert re.search(rf"^\s*3\s+{re.escape(address)}\s", trace, re.MULTILINE), trace
+
+
 def test_a_relay_only_client_gets_an_immediate_ipv6_reset_and_can_use_ipv4():
     with Lab() as lab:
         network = Internet(lab, "wireguard", WithExit)

@@ -21,6 +21,44 @@ struct Pin {
     order: u64,
 }
 
+impl Pin {
+    fn accepts(&self, source: Option<NodeId>) -> bool {
+        self.connected && source.is_none_or(|id| id == self.node)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.last_udp.is_some_and(|last| now - last >= UDP_IDLE)
+    }
+}
+
+/// The router can be anywhere on the path. Only the quoted packet identifies the
+/// connection, and it may end just eight bytes beyond its IPv4 header.
+fn quoted_flow(ip: &[u8]) -> Option<FlowId> {
+    let outer = ip.first_chunk::<20>()?;
+    let start = usize::from(outer[0] & 15) * 4 + 8;
+    let end = usize::from(u16::from_be_bytes([outer[2], outer[3]]));
+    let quote = ip.get(start..end)?;
+    let header = quote.first_chunk::<20>()?;
+    if !matches!(header[0], 0x45..=0x4f) || header[6] & 0x1f != 0 || header[7] != 0 {
+        return None;
+    }
+    let offset = usize::from(header[0] & 15) * 4;
+    let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    let &[a, b, c, d, e, f, _, _] = quote.get(offset..len.min(quote.len()))?.first_chunk()?;
+    let (from, to) = match header[9] {
+        6 | 17 => (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])),
+        1 if matches!(a, 0 | 8) => {
+            let id = u16::from_be_bytes([e, f]);
+            (id, id)
+        }
+        _ => return None,
+    };
+    Some(
+        Packet::flow_id_from_parts(address(header, 12), from, address(header, 16), to)
+            | u128::from(header[9]),
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Connections {
     pins: AHashMap<FlowId, Pin>,
@@ -61,16 +99,28 @@ impl Connections {
                 .choice(server)
                 .filter(|&id| source.is_none_or(|s| s == id));
         }
+        if matches!(kind, Kind::IcmpError) {
+            let quoted = quoted_flow(ip)?;
+            // An error sent by the client quotes traffic in the opposite direction.
+            let key = if source.is_some() {
+                quoted
+            } else {
+                quoted.reverse()
+            };
+            if key.src_ip() != client || source.is_none() && key.dst_ip() != server {
+                return None;
+            }
+            let pin = self.pins.get(&key)?;
+            return (pin.accepts(source) && !pin.expired(Instant::now())).then_some(pin.node);
+        }
         let key = Packet::flow_id_from_parts(client, local, server, remote) | u128::from(ip[9]);
         let now = matches!(kind, Kind::Udp).then(Instant::now);
         let mut slot = self.pins.entry(key);
         if let Entry::Occupied(entry) = &mut slot {
             let pin = entry.get_mut();
-            let idle = now
-                .zip(pin.last_udp)
-                .is_some_and(|(now, last)| now - last >= UDP_IDLE);
+            let idle = now.is_some_and(|now| pin.expired(now));
             if !idle && !matches!(kind, Kind::Connect) {
-                if !pin.connected || source.is_some_and(|id| id != pin.node) {
+                if !pin.accepts(source) {
                     return None;
                 }
                 pin.last_udp = now;
@@ -181,6 +231,99 @@ mod tests {
     ) -> Option<usize> {
         let segment = filter::exit_packet(None, ip, source.is_some())?;
         flows.route(&routes(node), ip, segment, source)
+    }
+
+    fn icmp_error(kind: u8, quoted: &[u8], reply: bool) -> Vec<u8> {
+        let mut ip = packet(1, 0, reply)[..28].to_vec();
+        if reply {
+            ip[12..16].copy_from_slice(&[198, 51, 100, 1]); // A router before the server.
+        }
+        ip[20..28].fill(0);
+        ip[20] = kind;
+        ip.extend_from_slice(quoted);
+        ip[3] = ip.len() as u8;
+        ip
+    }
+
+    #[test]
+    fn icmp_errors_follow_the_quoted_connection_only_from_its_exit() {
+        let mut flows = Connections::default();
+        let udp = packet(17, 1234, false);
+        let tcp = packet(6, 1234, false);
+        let mut ping = packet(1, 0, false);
+        ping[20..28].copy_from_slice(&[8, 0, 0, 0, 1, 7, 0, 1]);
+        for (request, node) in [(udp, 4), (tcp, 5), (ping, 4)] {
+            assert_eq!(via(&mut flows, node, &request, None), Some(node));
+        }
+        // A router may quote just the IPv4 header and the first eight bytes.
+        for (kind, request, node) in [(3, udp, 4), (11, tcp, 5), (12, ping, 4)] {
+            let error = icmp_error(kind, &request[..28], true);
+            let other = if node == 4 { 5 } else { 4 };
+            assert_eq!(via(&mut flows, other, &error, Some(other)), None);
+            assert_eq!(via(&mut flows, other, &error, Some(node)), Some(node));
+        }
+        let mut lost = routes(5);
+        lost.connected = vec![5];
+        flows.update(&lost);
+        assert_eq!(
+            via(&mut flows, 5, &icmp_error(3, &udp, true), Some(4)),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn icmp_errors_neither_create_nor_extend_a_connection() {
+        let mut flows = Connections::default();
+        let udp = packet(17, 1234, false);
+        let inbound = icmp_error(11, &udp, true);
+        let outbound = icmp_error(3, &packet(17, 1234, true), false);
+        assert_eq!(via(&mut flows, 4, &outbound, None), None);
+        assert!(flows.pins.is_empty());
+        assert_eq!(via(&mut flows, 4, &udp, None), Some(4));
+        advance(Duration::from_secs(119)).await;
+        assert_eq!(via(&mut flows, 5, &outbound, None), Some(4));
+        assert_eq!(via(&mut flows, 5, &inbound, Some(4)), Some(4));
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(via(&mut flows, 5, &inbound, Some(4)), None);
+        assert_eq!(via(&mut flows, 5, &outbound, None), None);
+        assert_eq!(via(&mut flows, 5, &udp, None), Some(5));
+    }
+
+    #[test]
+    fn icmp_errors_require_a_complete_matching_quote_even_with_ip_options() {
+        let mut flows = Connections::default();
+        let udp = packet(17, 1234, false);
+        assert_eq!(via(&mut flows, 4, &udp, None), Some(4));
+        let mut quoted = udp[..28].to_vec();
+        quoted[0] = 0x46;
+        quoted.splice(20..20, [1; 4]);
+        for len in 0..quoted.len() {
+            let error = icmp_error(3, &quoted[..len], true);
+            assert_eq!(via(&mut flows, 4, &error, Some(4)), None);
+        }
+        let mut error = icmp_error(3, &quoted, true);
+        error[0] = 0x46;
+        error[3] += 4;
+        error.splice(20..20, [1; 4]);
+        assert_eq!(via(&mut flows, 4, &error, Some(4)), Some(4));
+        for (index, value) in [
+            (0, 0x66),
+            (0, 0x44),
+            (0, 0x4f),
+            (3, 31),
+            (6, 1),
+            (7, 1),
+            (15, 2),
+            (19, 3),
+            (25, 3),
+            (27, 1),
+        ] {
+            let mut bad = error.clone();
+            bad[32 + index] = value;
+            assert_eq!(via(&mut flows, 4, &bad, Some(4)), None, "byte {index}");
+        }
+        error[19] += 1; // An error addressed to a different client.
+        assert_eq!(via(&mut flows, 4, &error, Some(4)), None);
     }
 
     #[test]

@@ -25,8 +25,9 @@ pub(super) enum Kind {
     Connect,
     Udp,
     Ping,
-    /// A packet of an open TCP connection, an answer to a ping or an error.
+    /// A packet of an open TCP connection or an answer to a ping.
     Rest,
+    IcmpError,
     Fragment,
     Other,
 }
@@ -49,7 +50,8 @@ fn parse(ip: &[u8]) -> Option<(Kind, u16, u16)> {
         (TCP, 20..) if body[13] & 0x12 == 2 => Kind::Connect, // SYN without ACK
         (TCP, 20..) => Kind::Rest,
         (UDP, 8..) => Kind::Udp,
-        (1, 8..) if matches!(a, 0 | 3 | 11 | 12) => Kind::Rest,
+        (1, 8..) if matches!(a, 3 | 11 | 12) => return Some((Kind::IcmpError, 0, 0)),
+        (1, 8..) if a == 0 => Kind::Rest,
         (1, 8..) => Kind::Ping,
         _ => return None,
     };
@@ -140,7 +142,7 @@ impl Rules {
                 granted(services, UDP, to) || self.asked.iter().any(|set| set.contains(&flow))
             }
             Kind::Ping => !services.is_empty(),
-            Kind::Rest | Kind::Fragment => true,
+            Kind::Rest | Kind::IcmpError | Kind::Fragment => true,
             Kind::Other => false,
         }
     }
