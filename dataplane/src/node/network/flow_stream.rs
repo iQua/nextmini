@@ -293,7 +293,15 @@ impl Flows {
             _ => OPEN_TIMEOUT,
         };
         let deadline = Instant::now() + patience;
-        if !self.virtual_ip(id.dst_ip()) || !self.virtual_ip(id.src_ip()) || id.dst_port() == 0 {
+        let website = header.is_some_and(|h| {
+            self.config.entry == Some(h.source as NodeId)
+                && h.source != h.destination
+                && self.config.client(id.src_ip()).is_some()
+                && self.config.is_outside(id.dst_ip())
+        });
+        if id.dst_port() == 0
+            || !website && (!self.virtual_ip(id.dst_ip()) || !self.virtual_ip(id.src_ip()))
+        {
             self.run(id, incoming, Err(DENIED), None, deadline).await;
             return;
         }
@@ -313,6 +321,7 @@ impl Flows {
     ) {
         let next = match &mut route {
             FlowRoute::None => Err(UNREACHABLE),
+            FlowRoute::Denied => Err(DENIED),
             FlowRoute::Here => Ok(None),
             FlowRoute::Next(peer, header, link) => {
                 match timeout_at(deadline, link.wait_for(Option::is_some)).await {
@@ -357,7 +366,7 @@ impl Flows {
         let outgoing = async {
             match &mut next {
                 Ok(Some((_, header, link))) => link.open(*header, id, deadline).await,
-                Ok(None) if id.dst_ip() == self.config.local_address => {
+                Ok(None) if id.dst_ip() == self.config.local_address || self.config.to_exit(id) => {
                     self.connect_server(id).await
                 }
                 Ok(None) => Err(DENIED),
@@ -406,8 +415,21 @@ impl Flows {
         let mut turned = None;
         let client = (id.src_ip(), id.src_port());
         let own = self.config.local_address;
+        let website = id.dst_ip() != own;
+        if website {
+            // Ask Linux which source it would use, without sending anything. A TCP dial to
+            // our own address could reach a locally published port through OUTPUT DNAT.
+            let probe =
+                std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| DENIED)?;
+            probe
+                .connect((id.dst_ip(), id.dst_port()))
+                .map_err(|_| DENIED)?;
+            if probe.local_addr().map_err(|_| DENIED)?.ip() == id.dst_ip() {
+                return Err(DENIED);
+            }
+        }
         let connect = async {
-            let reader = self.reader.as_ref().filter(|_| client.0 != own);
+            let reader = self.reader.as_ref().filter(|_| !website && client.0 != own);
             let Some(reader) = reader else {
                 return TcpStream::connect((id.dst_ip(), id.dst_port())).await;
             };
@@ -964,13 +986,20 @@ mod tests {
     }
 
     async fn node(local: usize) -> (Arc<Flows>, mpsc::UnboundedReceiver<DataplaneToController>) {
+        node_with(local, LocalConfig::default()).await
+    }
+
+    async fn node_with(
+        local: usize,
+        settings: LocalConfig,
+    ) -> (Arc<Flows>, mpsc::UnboundedReceiver<DataplaneToController>) {
         let config = LocalConfig {
             node_id: local,
             local_address: [127, 0, 0, local as u8].into(),
             virtual_base_addr: [127, 0, 0, 0].into(),
             protocol: Protocol::Quic,
             num_packet_processors: 1,
-            ..Default::default()
+            ..settings
         };
         let processors = ProcessorHandle::new(config.clone());
         let (controller, reports) = ControllerInterfaceHandle::test_handle();
@@ -987,7 +1016,7 @@ mod tests {
             forward_mode: RouteForwardingMode::Unicast,
         };
         processors
-            .update_routing_table(vec![route(2, 1), route(1, 2)])
+            .update_routing_table(vec![route(2, 1), route(1, 2), route(3, 1)])
             .await;
         (
             Arc::new(Flows {
@@ -1668,6 +1697,71 @@ mod tests {
             .await
             .unwrap();
         assert!(result.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_exit_refuses_unauthorized_website_openings_on_a_real_quic_link() {
+        let (exit, _reports) = node_with(
+            1,
+            LocalConfig {
+                entry: Some(2),
+                allow_exit: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (link, mut peer) = pair(4096, 4).await;
+        let client = [127, 0, 0, 129].into();
+        let site = [203, 0, 113, 7].into();
+        let mut denied = async |path, source, target| {
+            let mut sender = stream(&link).await;
+            let id = Packet::flow_id_from_parts(source, 1234, target, 443);
+            tcp_max::write_opening(&mut sender, path, STREAM, id)
+                .await
+                .unwrap();
+            let incoming = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+            let task = tokio::spawn(exit.clone().hop(Side::quic(incoming)));
+            assert_eq!(
+                timeout(WAIT, sender.read_u8()).await.unwrap().unwrap(),
+                DENIED
+            );
+            sender.close().await.unwrap();
+            task.await.unwrap();
+        };
+        denied(PATH, client, site).await;
+        exit.processors
+            .set_exits(&nextmini_messages::ExitRoutes {
+                split_tcp: true,
+                private: vec!["10.20.0.0/16".parse().unwrap()],
+                ..Default::default()
+            })
+            .await;
+        denied(
+            Header {
+                source: 3,
+                path: 31,
+                ..PATH
+            },
+            client,
+            site,
+        )
+        .await;
+        denied(PATH, [127, 0, 0, 2].into(), site).await;
+        denied(PATH, client, [169, 254, 169, 254].into()).await;
+        denied(PATH, client, [10, 21, 0, 7].into()).await;
+        exit.processors.set_exits(&Default::default()).await;
+        denied(PATH, client, site).await;
+    }
+
+    #[tokio::test]
+    async fn a_website_on_a_local_address_is_refused_before_tcp_connects() {
+        let (exit, _reports) = node(2).await;
+        let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let result = exit
+            .connect_server(id(service.local_addr().unwrap().port()))
+            .await;
+        assert!(matches!(result, Err(DENIED)));
+        assert!(service.accept().now_or_never().is_none());
     }
 
     #[tokio::test]

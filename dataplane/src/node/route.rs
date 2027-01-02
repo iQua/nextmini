@@ -45,7 +45,7 @@ pub struct RoutingTable {
     /// Local node ID
     pub local_id: NodeId,
 
-    config: LocalConfig,
+    pub(super) config: LocalConfig,
 
     /// Route key (unicast/multicast) -> available route IDs
     available_routes: AHashMap<RouteKey, Vec<usize>>,

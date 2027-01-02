@@ -15,7 +15,7 @@ use tokio_splice::zero_copy_bidirectional;
 use tracing::{debug, error, info, warn};
 
 use nextmini_messages::{
-    GroupDirectoryEntry, GroupRoutingTableEntry, RoutingTableEntry, TokenBucketSpec,
+    ExitRoutes, GroupDirectoryEntry, GroupRoutingTableEntry, RoutingTableEntry, TokenBucketSpec,
 };
 
 use crate::node::config::{CongestionControl, LocalConfig, QuicIdentity};
@@ -39,6 +39,7 @@ const PACKET_BATCH: usize = 64;
 
 pub enum FlowRoute {
     Here,
+    Denied,
     Next(NodeId, Header, watch::Receiver<Option<FlowLink>>),
     None,
 }
@@ -46,6 +47,7 @@ pub enum FlowRoute {
 pub enum ConnectorMessage {
     AddNodeAddress(NodeId, String, String),
     UpdateRoutingTable(Vec<RoutingTableEntry>),
+    SplitExit(ExitRoutes),
     GroupDirectory(Vec<GroupDirectoryEntry>),
     GroupRoutes(usize, NodeId, Vec<GroupRoutingTableEntry>),
     ConnectTcpMaxClient(Box<TcpMaxClient>),
@@ -84,6 +86,7 @@ pub struct Connector {
 
     /// the routing table
     routing_table: RoutingTable,
+    exits: ExitRoutes,
     transfers: Actor,
     relay_writers: Option<[Home; 2]>,
     waiting: VecDeque<(Instant, Opening, NetworkStream, Handle)>,
@@ -133,6 +136,7 @@ impl Connector {
             transfers: Actor::new(config.node_id as u32),
             relay_writers: None,
             routing_table: RoutingTable::new(config),
+            exits: ExitRoutes::default(),
             node_addresses: AHashMap::new(),
             link_addresses: AHashMap::new(),
             flow_links: AHashMap::new(),
@@ -284,6 +288,7 @@ impl Connector {
                     }
                 });
             }
+            ConnectorMessage::SplitExit(exits) => self.exits = exits,
             ConnectorMessage::RouteFlow(flow_id, header, reply) => {
                 let _ = reply.send(self.route_flow(flow_id, header));
             }
@@ -406,6 +411,13 @@ impl Connector {
         let Ok((header, next)) = self.next_hop(flow_id, incoming) else {
             return (FlowRoute::None, None);
         };
+        // matches_inner has already checked the entry and client against the installed path.
+        if next == self.routing_table.local_id
+            && self.routing_table.config.to_exit(flow_id)
+            && (!self.exits.split_tcp || !self.exits.permits(flow_id.dst_ip()))
+        {
+            return (FlowRoute::Denied, None);
+        }
         // Replies use the incoming stream. Look up their route for reporting only.
         let previous = self
             .routing_table
@@ -1101,6 +1113,46 @@ mod tests {
         assert!(matches!(ask(1, 2), FlowRoute::None));
         assert!(matches!(ask(1, 3), FlowRoute::None));
         assert!(matches!(ask(1, 7), FlowRoute::None));
+    }
+
+    #[tokio::test]
+    async fn website_streams_need_controller_permission_even_at_a_willing_exit() {
+        let mut exit = connector_with(LocalConfig {
+            entry: Some(2),
+            allow_exit: true,
+            virtual_base_addr: [10, 0, 0, 0].into(),
+            local_netmask: [255, 255, 0, 0].into(),
+            ..Default::default()
+        });
+        let id =
+            Packet::flow_id_from_parts([10, 0, 128, 1].into(), 1234, [203, 0, 113, 7].into(), 443);
+        let header = Header {
+            source: 2,
+            destination: 1,
+            path: 21,
+            ..crate::node::header::TEST_HEADER
+        };
+        let permitted = |exit: &mut Connector, id| {
+            matches!(exit.route_flow(id, Some(header)).0, FlowRoute::Here)
+        };
+        assert!(!permitted(&mut exit, id));
+        let mut grant = ExitRoutes {
+            split_tcp: true,
+            ..Default::default()
+        };
+        exit.handle_message(ConnectorMessage::SplitExit(grant.clone()));
+        assert!(permitted(&mut exit, id));
+        let private = Packet::flow_id_from_parts(id.src_ip(), 1234, [10, 20, 1, 7].into(), 443);
+        assert!(!permitted(&mut exit, private));
+        grant.private.push("10.20.1.0/24".parse().unwrap());
+        exit.handle_message(ConnectorMessage::SplitExit(grant.clone()));
+        assert!(permitted(&mut exit, private));
+        exit.handle_message(ConnectorMessage::SplitExit(Default::default()));
+        assert!(!permitted(&mut exit, id));
+        assert!(!permitted(&mut exit, private));
+        exit.routing_table.config.allow_exit = false;
+        exit.handle_message(ConnectorMessage::SplitExit(grant));
+        assert!(!permitted(&mut exit, id));
     }
 
     #[tokio::test]

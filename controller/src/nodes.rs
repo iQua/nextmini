@@ -8,7 +8,8 @@ use std::time::Duration;
 use anyhow::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use nextmini_messages::{
-    ControllerToDataplane, ExitDns, ExitRoutes, Protocol, TokenBucketSpec, TunnelPeer, first_client,
+    ControllerToDataplane, ExitDns, ExitRoutes, Protocol, SplitTcp, TokenBucketSpec, TunnelPeer,
+    first_client,
 };
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
@@ -171,6 +172,7 @@ struct Registry {
     topology_ready: bool,
     clients: Option<Clients>,
     exits: Option<ExitTable>,
+    split_entry: bool,
     exit_warned: HashSet<usize>,
     rejoin_until: Option<Instant>,
 }
@@ -182,6 +184,7 @@ impl Registry {
             .map(|&(a, b)| (a.min(b) as usize, a.max(b) as usize))
             .collect();
         let wireguard = config.protocol == Protocol::WireGuard;
+        let entry = config.tailnet.as_ref().and_then(|t| t.entry);
         Self {
             active: BTreeMap::new(),
             linked: neighbors.iter().flat_map(|&(a, b)| [a, b]).collect(),
@@ -199,6 +202,11 @@ impl Registry {
             topology_ready: false,
             clients: None,
             exits: None,
+            split_entry: config
+                .nodes
+                .iter()
+                .find(|n| Some(n.node_id) == entry)
+                .is_some_and(|n| n.split_tcp == SplitTcp::All),
             exit_warned: HashSet::new(),
             rejoin_until: None,
         }
@@ -294,10 +302,13 @@ impl Registry {
             .iter()
             .filter_map(|(&id, p)| p.node.allow_exit.then_some(id))
             .collect();
+        let split =
+            self.split_entry && link.resolver.is_some() && self.active.contains_key(&link.entry);
         let mut evicted = Vec::new();
         for (&id, peer) in &mut self.active {
             let mut exits = ExitRoutes::default();
             if peer.node.allow_exit {
+                exits.split_tcp = split && id != link.entry;
                 exits.private = table
                     .iter()
                     .filter_map(|(dest, ids)| {
@@ -1055,6 +1066,45 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn only_all_at_the_entry_authorizes_website_streams_at_the_exit() {
+        for (id, mode, authorized) in [(2, "all", false), (1, "proxy", false), (1, "all", true)] {
+            let config: Config = toml::from_str(&format!(
+                r#"
+                protocol = "quic"
+                [[nodes]]
+                node_id = {id}
+                split_tcp = "{mode}"
+                [tailnet]
+                entry = 1
+                entry_port = 1
+                entry_user = "alice"
+                listen = "127.0.0.1:0"
+                server_url = "http://127.0.0.1"
+                key_file = "tailnet.key"
+                resolver = "9.9.9.9"
+                [[tailnet.exits]]
+                node = 2
+                to = ["internet"]
+            "#
+            ))
+            .unwrap();
+            let mut nodes = Registry::new(&config);
+            nodes.clients = Some(channels(config.entry().unwrap(), vec![]).0);
+            nodes.exits = Some(BTreeMap::from([("internet".parse().unwrap(), vec![2])]));
+            let mut entry = nodes.register(node(1)).unwrap();
+            let mut remote = nodes.register(exit(2)).unwrap();
+            nodes.sync_exits().unwrap();
+            assert!(!snapshot(&mut entry).unwrap().split_tcp);
+            assert_eq!(snapshot(&mut remote).unwrap().split_tcp, authorized);
+            nodes.leave(&entry.key);
+            nodes.sync_exits().unwrap();
+            if authorized {
+                assert!(!snapshot(&mut remote).unwrap().split_tcp);
+            }
+        }
     }
 
     #[test]

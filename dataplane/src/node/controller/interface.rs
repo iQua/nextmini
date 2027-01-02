@@ -334,7 +334,7 @@ impl ControllerToDataplaneReceiver {
 
             ControllerToDataplane::SetExits { exits } => {
                 if self.config.allow_exit {
-                    self.processors.set_exit_ranges(exits.private.clone());
+                    self.processors.set_exits(&exits).await;
                 }
                 if let Some(tunnel) = &self.tunnel {
                     tunnel.update(Update::Exits(exits)).await;

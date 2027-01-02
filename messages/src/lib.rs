@@ -395,7 +395,7 @@ pub enum SplitTcp {
     Off,
     /// Those of programs that connect through the SOCKS5 proxy.
     Proxy,
-    /// Every connection of the node's own programs to another node.
+    /// Connections to other nodes and, at the entry, clients' connections through remote exits.
     All,
 }
 
@@ -676,6 +676,9 @@ pub struct ExitRoutes {
     pub private: Vec<Destination>,
     #[serde(default)]
     pub dns: Option<ExitDns>,
+    /// A relay can invent a stream. Only an entry configured for splitting needs this at an exit.
+    #[serde(default)]
+    pub split_tcp: bool,
 }
 
 // Compact MessagePack is positional. Omit an empty private list only when
@@ -683,7 +686,9 @@ pub struct ExitRoutes {
 impl Serialize for ExitRoutes {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let fields = if self.dns.is_some() {
+        let fields = if self.split_tcp {
+            5
+        } else if self.dns.is_some() {
             4
         } else {
             2 + usize::from(!self.private.is_empty())
@@ -694,8 +699,11 @@ impl Serialize for ExitRoutes {
         if fields >= 3 {
             s.serialize_field("private", &self.private)?;
         }
-        if let Some(dns) = &self.dns {
-            s.serialize_field("dns", dns)?;
+        if fields >= 4 {
+            s.serialize_field("dns", &self.dns)?;
+        }
+        if self.split_tcp {
+            s.serialize_field("split_tcp", &true)?;
         }
         s.end()
     }
@@ -904,6 +912,27 @@ mod tests {
                 expected["dns"]
             );
             assert_eq!(exits, decoded);
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_split_grant_survives_the_exit_list_round_trip() {
+        for split in [false, true] {
+            let mut list = serde_json::json!({"choices": [], "connected": []});
+            if split {
+                list["split_tcp"] = true.into();
+            }
+            let exits: super::ExitRoutes = serde_json::from_value(list).unwrap();
+            let bytes = rmp_serde::to_vec(&exits).unwrap();
+            let copy: super::ExitRoutes = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(copy, exits);
+            assert_eq!(
+                serde_json::json!(copy)["split_tcp"].as_bool(),
+                split.then_some(true)
+            );
+            if !split {
+                assert_eq!(bytes, [0x92, 0x90, 0x90]);
+            }
         }
     }
 

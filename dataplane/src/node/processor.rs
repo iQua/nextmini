@@ -11,7 +11,7 @@ use tokio::time::{Duration, timeout};
 use tracing::{debug, error, warn};
 
 use nextmini_messages::{
-    Destination, GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, OperatingMode,
+    Destination, ExitRoutes, GroupDirectoryEntry, GroupId, GroupRoutingTableEntry, OperatingMode,
     RoutingTableEntry, TokenBucketSpec,
 };
 
@@ -267,8 +267,14 @@ impl ProcessorHandle {
         self.tell_workers(ProcessorMessage::DisconnectUserSpaceSender(flow_id));
     }
 
-    pub fn set_exit_ranges(&self, ranges: Vec<Destination>) {
-        self.tell_workers(ProcessorMessage::ExitRanges(ranges));
+    pub(crate) async fn set_exits(&self, exits: &ExitRoutes) {
+        self.tell_workers(ProcessorMessage::ExitRanges(exits.private.clone()));
+        if !self.config.is_entry() && self.config.max_server_port != 0 {
+            let _ = self
+                .connector_message_sender
+                .send(ConnectorMessage::SplitExit(exits.clone()))
+                .await;
+        }
     }
 
     pub async fn update_routing_table(&self, routes: Vec<RoutingTableEntry>) {
