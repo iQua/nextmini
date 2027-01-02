@@ -477,6 +477,55 @@ fn check_entry(config: &Config) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ExitDestination {
+    Range(Destination),
+    Name(String),
+}
+
+impl ExitDestination {
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        matches!(self, Self::Range(range) if range.contains(ip))
+    }
+}
+
+impl std::str::FromStr for ExitDestination {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        if text == "internet" || text.contains('/') || text.parse::<Ipv4Addr>().is_ok() {
+            return text.parse().map(Self::Range);
+        }
+        if !text.is_ascii() {
+            return Err(format!("Write {text:?} in its xn-- form."));
+        }
+        let name = text.strip_suffix('.').unwrap_or(text);
+        if name.len() > 253
+            || !name.contains('.')
+            || name.split('.').any(|label| {
+                !(1..=63).contains(&label.len())
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(format!(
+                "Invalid exit name {text:?}. Use a dotted name such as example.org."
+            ));
+        }
+        if name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(format!(
+                "Check the IPv4 address {text:?}. A name cannot end in a numeric label."
+            ));
+        }
+        Ok(Self::Name(name.to_ascii_lowercase()))
+    }
+}
+
 impl Config {
     fn bases(&self) -> [Ipv4Addr; 3] {
         [
@@ -492,7 +541,7 @@ impl Config {
         network: &Network,
         node: usize,
         text: &str,
-    ) -> Result<Destination> {
+    ) -> Result<ExitDestination> {
         // A single node has no edges. The node count doesn't tell us the IDs of other nodes.
         ensure!(
             self.topology.n_nodes.is_some()
@@ -506,16 +555,18 @@ impl Config {
             "Node {node} cannot be an exit with operating_mode = \"max\". Choose another exit or change its mode."
         );
         let dest = text
-            .parse::<Destination>()
+            .parse::<ExitDestination>()
             .map_err(|e| anyhow!("tailnet.exits: node {node}: {e}"))?;
-        ensure!(
-            dest == Destination::INTERNET
-                || !self
-                    .bases()
-                    .iter()
-                    .any(|&base| dest.overlaps(base, self.net_mask)),
-            "tailnet.exits: {text} overlaps a Nextmini network."
-        );
+        if let ExitDestination::Range(range) = dest {
+            ensure!(
+                range == Destination::INTERNET
+                    || !self
+                        .bases()
+                        .iter()
+                        .any(|&base| range.overlaps(base, self.net_mask)),
+                "tailnet.exits: {text} overlaps a Nextmini network."
+            );
+        }
         Ok(dest)
     }
 
@@ -770,6 +821,56 @@ mod tests {
         assert!(load("", "", LINE).unwrap().entry().is_none());
         let config = load("", "entry = 2\npolicy = 'x.json'", LINE).unwrap();
         assert!(config.entry().unwrap().user.is_none());
+    }
+
+    #[test]
+    fn names_can_share_an_exit_with_ranges_but_cannot_cover_the_resolver() {
+        let read = |to: &str| {
+            load(
+                "exit-names",
+                &format!(
+                    r#"
+                [topology]
+                edges = [[1, 4]]
+                [tailnet]
+                listen = "127.0.0.1:0"
+                server_url = "http://localhost"
+                key_file = "tailnet.key"
+                entry = 1
+                entry_user = "alice"
+                resolver = "203.0.113.53"
+                [[tailnet.exits]]
+                node = 4
+                to = [{to}]
+            "#
+                ),
+            )
+            .map_err(|e| e.to_string())
+        };
+        read("'YouTube.COM.', 'a2-b.example.org', 'xn--bcher-kva.de', '203.0.113.0/24'").unwrap();
+        assert!(
+            read("'youtube.com'")
+                .unwrap_err()
+                .contains("tailnet.resolver")
+        );
+        for name in [
+            "intrnet",
+            "test.",
+            "a..com",
+            ".example.org",
+            "example.org..",
+            "abc.123",
+            "12.34.56.789.",
+            "203.0.113.1.",
+            "a*b.com",
+            "_srv.test",
+            &format!("{}.org", "a".repeat(64)),
+            &"a.".repeat(128),
+        ] {
+            assert!(read(&format!("'internet', '{name}'")).is_err(), "{name}");
+        }
+        let error = read("'internet', 'bücher.de'").unwrap_err();
+        assert!(error.contains("xn--"), "{error}");
     }
 
     #[test]

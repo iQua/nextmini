@@ -153,6 +153,38 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn exit_names_are_canonical_after_import_insert_and_update(pool: PgPool) -> Result<()> {
+        let mut config = exit_config();
+        config.tailnet.as_mut().unwrap().exits[0]
+            .to
+            .push("YouTube.CoM.".into());
+        initialize(&pool, &config, false).await?;
+        let node: i32 =
+            sqlx::query_scalar("SELECT node_id FROM exits WHERE destination = 'youtube.com'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(node, 4);
+        let inserted: String = sqlx::query_scalar(
+            "INSERT INTO exits VALUES (2, 'Wiki.Example.ORG.', 3) RETURNING destination",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(inserted, "wiki.example.org");
+        let changed: String = sqlx::query_scalar(
+            "UPDATE exits SET destination = 'News.EXAMPLE.org' WHERE priority = 3 RETURNING destination"
+        ).fetch_one(&pool).await?;
+        assert_eq!(changed, "news.example.org");
+        // Normalization must never turn an invalid destination into a valid address.
+        let typo: String = sqlx::query_scalar(
+            "INSERT INTO exits VALUES (2, '10.0.0.1.', 3) RETURNING destination",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(typo, "10.0.0.1.");
+        Ok(())
+    }
+
+    #[sqlx::test]
     async fn an_upgrade_imports_exits_alongside_existing_routes(pool: PgPool) -> Result<()> {
         let config = exit_config();
         initialize(&pool, &config, false).await?;

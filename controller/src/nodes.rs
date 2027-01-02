@@ -8,8 +8,7 @@ use std::time::Duration;
 use anyhow::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use nextmini_messages::{
-    ControllerToDataplane, Destination, ExitRoutes, Protocol, TokenBucketSpec, TunnelPeer,
-    first_client,
+    ControllerToDataplane, ExitDns, ExitRoutes, Protocol, TokenBucketSpec, TunnelPeer, first_client,
 };
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
@@ -19,7 +18,7 @@ use tracing::{info, warn};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::addr::shares_private_network;
-use crate::config::{Config, LinkRate};
+use crate::config::{Config, ExitDestination, LinkRate};
 use crate::models::Node;
 use crate::tailnet::entry::{ClientList, Clients, EntryNode};
 use crate::tailnet::keys::NodeKey;
@@ -28,7 +27,7 @@ const NODE_QUEUE_CAPACITY: usize = 1024;
 const REJOIN: Duration = Duration::from_secs(10);
 
 /// For each destination, nodes in database priority order.
-pub type ExitTable = BTreeMap<Destination, Vec<usize>>;
+pub type ExitTable = BTreeMap<ExitDestination, Vec<usize>>;
 
 #[derive(Clone)]
 pub struct Nodes(mpsc::Sender<Command>);
@@ -301,8 +300,11 @@ impl Registry {
             if peer.node.allow_exit {
                 exits.private = table
                     .iter()
-                    .filter_map(|(&range, ids)| {
-                        (range.network.is_private() && ids.contains(&id)).then_some(range)
+                    .filter_map(|(dest, ids)| {
+                        let ExitDestination::Range(range) = dest else {
+                            return None;
+                        };
+                        (range.network.is_private() && ids.contains(&id)).then_some(*range)
                     })
                     .collect();
             } else if !self.exit_warned.contains(&id) && table.values().any(|ids| ids.contains(&id))
@@ -315,17 +317,19 @@ impl Registry {
                     continue;
                 }
                 exits.connected.clone_from(&connected);
-                exits.choices = table
-                    .iter()
-                    .map(|(&range, ids)| {
-                        (
-                            range,
-                            ids.iter()
-                                .copied()
-                                .find(|id| connected.binary_search(id).is_ok()),
-                        )
-                    })
-                    .collect();
+                let mut names = Vec::new();
+                for (dest, ids) in table {
+                    let node = ids
+                        .iter()
+                        .copied()
+                        .find(|id| connected.binary_search(id).is_ok());
+                    match dest {
+                        ExitDestination::Range(range) => exits.choices.push((*range, node)),
+                        ExitDestination::Name(name) => names.push((name.clone(), node)),
+                    }
+                }
+                names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+                exits.dns = link.resolver.map(|resolver| ExitDns { resolver, names });
                 exits
                     .choices
                     .sort_by_key(|(range, _)| std::cmp::Reverse(range.mask));
@@ -707,7 +711,7 @@ async fn save_address(pool: &PgPool, mut join: Join) -> (Join, Result<()>) {
 
 #[cfg(test)]
 mod tests {
-    use nextmini_messages::{RelayServer, TailnetClient};
+    use nextmini_messages::{Destination, RelayServer, TailnetClient};
 
     use super::*;
     use crate::tailnet::entry::{Network, channels};
@@ -981,7 +985,7 @@ mod tests {
         let mut registry = Registry::new(&config);
         let (clients, _entry) = channels(config.entry().unwrap(), vec![]);
         registry.clients = Some(clients);
-        registry.exits = Some(BTreeMap::from([(Destination::INTERNET, vec![2])]));
+        registry.exits = Some(BTreeMap::from([("internet".parse().unwrap(), vec![2])]));
         let mut entry = registry.register(keyed(1, 1)).unwrap();
         registry.sync_exits().unwrap();
         // Only the client list may be replaced before the exit has had a chance to rejoin.
@@ -1034,7 +1038,7 @@ mod tests {
             .0,
         );
         nodes.exits = Some(BTreeMap::from([
-            (Destination::INTERNET, vec![3, 2]),
+            ("internet".parse().unwrap(), vec![3, 2]),
             ("10.20.0.0/16".parse().unwrap(), vec![3]),
             ("203.0.113.4".parse().unwrap(), vec![2]),
             ("203.0.113.0/24".parse().unwrap(), vec![3]),
@@ -1051,6 +1055,33 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn a_lost_name_has_only_its_own_substitutes() {
+        let mut nodes = with_exits();
+        let table = nodes.exits.as_mut().unwrap();
+        table.insert("example.org".parse().unwrap(), vec![3, 2]);
+        table.insert("img.example.org".parse().unwrap(), vec![3]);
+        let mut entry = nodes.register(node(1)).unwrap();
+        let mut secondary = nodes.register(exit(2)).unwrap();
+        let primary = nodes.register(exit(3)).unwrap();
+        nodes.sync_exits().unwrap();
+        let dns = |node: &mut Session| serde_json::json!(snapshot(node).unwrap())["dns"].clone();
+        assert_eq!(dns(&mut secondary), serde_json::Value::Null);
+        assert_eq!(
+            dns(&mut entry),
+            serde_json::json!({
+                "resolver": [8,8,8,8],
+                "names": [["img.example.org", 3], ["example.org", 3]]
+            })
+        );
+        nodes.leave(&primary.key);
+        nodes.sync_exits().unwrap();
+        assert_eq!(
+            dns(&mut entry)["names"],
+            serde_json::json!([["img.example.org", null], ["example.org", 2]])
+        );
     }
 
     #[test]
@@ -1129,7 +1160,7 @@ mod tests {
         assert!(snapshot(&mut entry).is_none());
 
         // Removing node 3 ends the wait. A later loss counts immediately.
-        nodes.exits = Some(BTreeMap::from([(Destination::INTERNET, vec![2])]));
+        nodes.exits = Some(BTreeMap::from([("internet".parse().unwrap(), vec![2])]));
         nodes.sync_exits().unwrap();
         assert_eq!(snapshot(&mut entry).unwrap().connected, [2]);
         nodes.leave(&secondary.key);
