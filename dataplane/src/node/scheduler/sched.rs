@@ -269,7 +269,8 @@ pub(super) mod tests {
         let send = async {
             for _ in 0..PACKETS {
                 let mut packet = Packet::from_vec(vec![7; 1000]);
-                packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+                packet.envelope =
+                    crate::node::packet::Envelope::Link(crate::node::header::TEST_HEADER);
                 scheduler.send(packet).await;
                 sent.set(sent.get() + 1);
                 most_waiting.set(most_waiting.get().max(sent.get() - received.get()));
@@ -356,7 +357,7 @@ pub(super) mod tests {
             5000,
             b"old link",
         );
-        packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+        packet.envelope = crate::node::packet::Envelope::Link(crate::node::header::TEST_HEADER);
         framing::write_records(&mut old_peer, std::slice::from_ref(&packet), &mut None)
             .await
             .unwrap();

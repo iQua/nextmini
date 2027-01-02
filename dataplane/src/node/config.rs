@@ -579,17 +579,37 @@ impl LocalConfig {
         }
     }
 
-    /// Attempts to extract node IDs, returning `None` when either IP is outside the configured subnets.
+    pub(crate) fn is_internet(&self, ip: Ipv4Addr) -> bool {
+        nextmini_messages::is_internet(
+            ip,
+            self.local_netmask,
+            [
+                self.virtual_base_addr,
+                self.user_space_base_addr,
+                self.external_base_addr,
+            ],
+        )
+    }
+
+    pub(crate) fn to_internet(&self, id: FlowId) -> bool {
+        self.allow_exit && self.client(id.src_ip()).is_some() && self.is_internet(id.dst_ip())
+    }
+
+    /// At an exit, the same two nodes belong in the path and in the flow report.
     pub fn try_extract_node_ids_from_flow(&self, flow_id: FlowId) -> Option<(NodeId, NodeId)> {
         let src_ip = flow_id.src_ip();
         let dst_ip = flow_id.dst_ip();
         let src_node_id = self.ip_to_node_id(src_ip);
         let dst_node_id = self.ip_to_node_id(dst_ip);
 
-        if src_node_id == INVALID || dst_node_id == INVALID {
-            None
-        } else {
+        if src_node_id != INVALID && dst_node_id != INVALID {
             Some((src_node_id, dst_node_id))
+        } else if self.to_internet(flow_id) {
+            Some((src_node_id, self.node_id))
+        } else if self.allow_exit && self.client(dst_ip).is_some() && self.is_internet(src_ip) {
+            Some((self.node_id, dst_node_id))
+        } else {
+            None
         }
     }
 

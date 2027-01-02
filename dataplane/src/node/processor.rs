@@ -100,7 +100,7 @@ pub struct ProcessorHandle {
 
 fn uses_connector(config: &LocalConfig, packet: &Packet) -> bool {
     config.operating_mode == OperatingMode::Max
-        && packet.envelope.header.is_none()
+        && packet.envelope.header().is_none()
         && config.ip_to_node_id(packet.flow_id.dst_ip()) != config.node_id
 }
 
@@ -815,7 +815,7 @@ impl Processor {
         count: usize,
     ) -> Option<HopBuffer> {
         let local = self.routing_table.local_id;
-        if let Some(header) = &mut envelope.header {
+        if let Envelope::Link(header) = envelope {
             let mut hops = match self.routing_table.follow(*header, flow_id) {
                 Ok(hops) => hops,
                 Err(reason) => {
@@ -832,15 +832,20 @@ impl Processor {
             return (!hops.is_empty()).then_some(hops);
         }
 
-        if self.config.ip_to_node_id(flow_id.dst_ip()) == local {
+        if self.config.ip_to_node_id(flow_id.dst_ip()) == local
+            || *envelope == Envelope::Exit(local)
+        {
             return Some(HopBuffer::from(&[local][..]));
         }
-        match self
-            .routing_table
-            .choose_path(*flow_id, None, self.flowstats_reporter.as_ref())
-        {
+        let choice = match *envelope {
+            Envelope::Exit(exit) => self.routing_table.choose_exit_path(*flow_id, exit),
+            _ => self
+                .routing_table
+                .choose_path(*flow_id, None, self.flowstats_reporter.as_ref()),
+        };
+        match choice {
             Ok((header, hops)) => {
-                envelope.header = Some(header);
+                *envelope = Envelope::Link(header);
                 Some(hops)
             }
             Err(reason) => {
@@ -858,10 +863,11 @@ impl Processor {
         };
         if let [next_hop_id] = hops[..] {
             if next_hop_id == self.routing_table.local_id {
-                if run.flow_id.dst_ip() == self.config.local_address
+                if (run.flow_id.dst_ip() == self.config.local_address
+                    || self.config.to_internet(run.flow_id))
                     && let Some(local_interface) = &mut self.local_interface
                 {
-                    if let Some(header) = run.envelope.header
+                    if let Some(header) = run.envelope.header()
                         && (!self.routing_table.matches_inner(header, run.flow_id)
                             || !run.addresses_match())
                     {
@@ -922,7 +928,7 @@ impl Processor {
     async fn send_packet(&mut self, packet: Packet, next_hop_id: NodeId) {
         let mut packet = packet;
         if next_hop_id == self.routing_table.local_id {
-            if let Some(header) = packet.envelope.header {
+            if let Some(header) = packet.envelope.header() {
                 packet.check_delivery_flow();
                 if !self.routing_table.matches_inner(header, packet.flow_id) {
                     self.drops.add(
@@ -936,7 +942,9 @@ impl Processor {
             }
             // local TUN delivery: use the destination IP address to distinguish between the TUN interface
             // and user-space TCP clients or servers
-            if packet.flow_id.dst_ip() == self.config.local_address {
+            if packet.flow_id.dst_ip() == self.config.local_address
+                || self.config.to_internet(packet.flow_id)
+            {
                 if let Some(ref mut local_interface) = self.local_interface {
                     local_interface.write_packet(packet);
                 } else {
@@ -944,11 +952,16 @@ impl Processor {
                 }
             } else if let Some(client) = self.config.client(packet.flow_id.dst_ip()) {
                 let local = self.routing_table.local_id;
-                packet.envelope.header = Some(Header {
+                let source = match packet.envelope {
+                    Envelope::Link(header) => header.source,
+                    Envelope::Exit(exit) => exit as u32,
+                    Envelope::Local => local as u32,
+                };
+                packet.envelope = Envelope::Link(Header {
                     kind: IPV4,
                     path: 0,
                     hops: 1,
-                    source: local as u32,
+                    source,
                     destination: client as u32,
                     label: 0,
                 });
@@ -978,7 +991,7 @@ impl Processor {
                     self.drops.add(
                         1,
                         "user-space queue full or closed",
-                        packet.envelope.header,
+                        packet.envelope.header(),
                         Some(packet.flow_id),
                     );
                 }
@@ -991,7 +1004,7 @@ impl Processor {
             self.drops.add(
                 1,
                 "no link to the next hop",
-                packet.envelope.header,
+                packet.envelope.header(),
                 Some(packet.flow_id),
             );
         }
@@ -1907,7 +1920,7 @@ mod tests {
 
     fn arriving(header: Header) -> Packet {
         let mut packet = ip(1, 2);
-        packet.envelope.header = Some(header);
+        packet.envelope = Envelope::Link(header);
         packet
     }
 
@@ -2077,7 +2090,7 @@ mod tests {
             .await;
         first.process_packet(packet.clone()).await;
         let chosen = take(&mut a);
-        let header = chosen.envelope.header.unwrap();
+        let header = chosen.envelope.header().unwrap();
         assert_eq!(
             (header.path, header.source, header.destination, header.hops),
             (pinned, 1, 2, MAX_HOPS)
@@ -2086,7 +2099,7 @@ mod tests {
         assert!(b.is_empty());
         let forwarded = take(&mut c);
         assert_eq!(
-            forwarded.envelope.header,
+            forwarded.envelope.header(),
             Some(Header {
                 hops: MAX_HOPS - 1,
                 ..header
@@ -2126,7 +2139,7 @@ mod tests {
                 assert_eq!(run.count(), 9);
                 let packets: Vec<_> = run.into_packets().collect();
                 for packet in &packets {
-                    assert_eq!(packet.envelope.header, Some(Header { hops: 1, ..header }));
+                    assert_eq!(packet.envelope.header(), Some(Header { hops: 1, ..header }));
                 }
                 let mut wire = Vec::new();
                 write_records(&mut wire, &packets, &mut None).await.unwrap();
@@ -2177,7 +2190,7 @@ mod tests {
             relay.process_packet(arriving(bad)).await;
             assert!(output.is_empty(), "{bad:?}");
             relay.process_packet(arriving(TEST_HEADER)).await;
-            assert_eq!(take(&mut output).envelope.header.unwrap().hops, 63);
+            assert_eq!(take(&mut output).envelope.header().unwrap().hops, 63);
         }
         relay.routing_table.install_routes(vec![path(2, &[2])]);
         relay.process_packet(arriving(TEST_HEADER)).await;
@@ -2188,7 +2201,7 @@ mod tests {
                 ..TEST_HEADER
             }))
             .await;
-        assert_eq!(take(&mut output).envelope.header.unwrap().path, 2);
+        assert_eq!(take(&mut output).envelope.header().unwrap().path, 2);
     }
 
     #[tokio::test]
@@ -2203,7 +2216,7 @@ mod tests {
             packet = take(&mut output);
             node = next;
         }
-        assert_eq!(packet.envelope.header.unwrap().hops, 255 - 199);
+        assert_eq!(packet.envelope.header().unwrap().hops, 255 - 199);
         let mut last = worker(2, vec![path(1, &[2])]);
         let mut delivered = sink(&mut last, original.flow_id);
         last.process_packet(packet).await;
@@ -2224,7 +2237,7 @@ mod tests {
                 (&mut a, &mut ba)
             };
             let packet = take(incoming);
-            assert_eq!(packet.envelope.header.unwrap().hops, hops);
+            assert_eq!(packet.envelope.header().unwrap().hops, hops);
             worker.process_packet(packet).await;
         }
         assert!(ab.is_empty() && ba.is_empty());
@@ -2248,12 +2261,46 @@ mod tests {
             assert!(local.try_recv().is_ok());
             if hops == 2 {
                 let copy = take(&mut output);
-                assert_eq!(copy.envelope.header.unwrap().hops, 1);
+                assert_eq!(copy.envelope.header().unwrap().hops, 1);
                 b.process_packet(copy).await;
                 assert!(distant.try_recv().is_ok());
             }
             assert!(output.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn the_entry_keeps_the_return_path_source_for_the_client_filter() {
+        let mut entry = worker(1, vec![]);
+        entry.config.entry = Some(1);
+        entry.config.virtual_base_addr = [10, 0, 0, 0].into();
+        entry.config.local_netmask = [255, 255, 0, 0].into();
+        entry.routing_table = RoutingTable::new(entry.config.clone());
+        entry.routing_table.install_routes(vec![RoutingTableEntry {
+            src_node_id: 2,
+            dst_node_id: 1,
+            ..path(12, &[1])
+        }]);
+        let mut clients = link(&mut entry, 1);
+        let reply = |source| {
+            let mut packet =
+                Packet::build_ipv4_tcp_packet(source, 80, [10, 0, 128, 9].into(), 5000, b"reply");
+            packet.envelope = Envelope::Link(Header {
+                path: 12,
+                source: 2,
+                destination: 1,
+                ..TEST_HEADER
+            });
+            packet
+        };
+        entry.process_packet(reply([172, 16, 0, 1].into())).await;
+        assert!(clients.is_empty());
+        entry.process_packet(reply([203, 0, 113, 4].into())).await;
+        let header = take(&mut clients).envelope.header().unwrap();
+        assert_eq!(
+            (header.path, header.source, header.destination),
+            (0, 2, 32777)
+        );
     }
 
     #[tokio::test]
@@ -2268,7 +2315,7 @@ mod tests {
         last.process_packet(arriving(TEST_HEADER)).await;
         assert!(local.is_empty());
         last.process_packet(ip(1, 2)).await;
-        assert!(local.try_recv().unwrap().envelope.header.is_none());
+        assert!(local.try_recv().unwrap().envelope.header().is_none());
     }
 
     #[tokio::test]
@@ -2288,7 +2335,7 @@ mod tests {
         let bad = sink(&mut last, ip(7, 2).flow_id);
         let mut packets = [ip(1, 2), ip(7, 2), ip(1, 7), ip(1, 2)];
         for packet in &mut packets {
-            packet.envelope.header = Some(TEST_HEADER);
+            packet.envelope = Envelope::Link(TEST_HEADER);
         }
         last.process_packet(packets[1].clone()).await;
         assert!(bad.is_empty());
@@ -2313,7 +2360,7 @@ mod tests {
         let (cx, remote) = mpsc::channel(4);
         let handle = make_handle(config, tx, cx);
         let mut packet = ip(2, 1);
-        packet.envelope.header = Some(TEST_HEADER);
+        packet.envelope = Envelope::Link(TEST_HEADER);
         handle.process_packet(packet).await;
         assert!(local.try_recv().is_ok());
         assert!(remote.is_empty());
@@ -2409,7 +2456,7 @@ mod tests {
         for (path, expected) in [(9_000_001, [3, 0, 3]), (9_000_002, [0, 3, 0])] {
             let mut packet =
                 Packet::build_ipv4_tcp_packet([192, 168, 0, 1].into(), 1, group, 2, b"x");
-            packet.envelope.header = Some(Header {
+            packet.envelope = Envelope::Link(Header {
                 path,
                 destination: 7,
                 ..TEST_HEADER
@@ -2446,7 +2493,7 @@ mod tests {
                 33,
                 b"x",
             );
-            packet.envelope.header = Some(TEST_HEADER);
+            packet.envelope = Envelope::Link(TEST_HEADER);
             packet
         });
         for start in [1, 0] {

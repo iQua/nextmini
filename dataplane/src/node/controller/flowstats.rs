@@ -903,6 +903,29 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_reports_the_real_addresses_and_the_two_nodes_of_an_internet_flow() {
+        let (sender, mut receiver) = unbounded_channel();
+        let config = LocalConfig {
+            node_id: 4,
+            allow_exit: true,
+            entry: Some(1),
+            virtual_base_addr: [10, 0, 0, 0].into(),
+            local_netmask: [255, 255, 0, 0].into(),
+            ..LocalConfig::default()
+        };
+        let handle = FlowStatsReporterHandle { sender, config };
+        let server = [203, 0, 113, 2].into();
+        let client = [10, 0, 128, 1].into();
+        let packet = Packet::build_ipv4_tcp_packet(server, 80, client, 4000, b"body");
+        TunReports::default().report(&handle, &packet, Instant::now());
+        let FlowStatsMessage::AppFlowStart(start) = receiver.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(start.flow_id, packet.flow_id);
+        assert_eq!((start.src_node_id, start.dst_node_id), (4, 1));
+    }
+
+    #[test]
     fn routes_of_client_flows_are_not_reported() {
         let (sender, mut receiver) = unbounded_channel();
         let config = LocalConfig {

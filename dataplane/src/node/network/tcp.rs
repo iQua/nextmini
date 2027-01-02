@@ -108,7 +108,7 @@ impl TcpReader {
             }
             match framing::read_record(&mut self.stream, &mut records).await {
                 Ok(packet) => {
-                    if packet.envelope.header.is_some_and(|h| h.kind == CONTROL) {
+                    if packet.envelope.header().is_some_and(|h| h.kind == CONTROL) {
                         self.handle_probe(packet);
                     } else {
                         self.processors.process_input(packet).await;
@@ -249,7 +249,7 @@ mod tests {
                 5000,
                 data,
             );
-            packet.envelope.header = Some(crate::node::header::TEST_HEADER);
+            packet.envelope = crate::node::packet::Envelope::Link(crate::node::header::TEST_HEADER);
             packet
         };
         let mut frames = Vec::new();

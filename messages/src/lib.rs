@@ -675,7 +675,7 @@ pub struct RelayServer {
 }
 
 /// The nodes that clients with the same rules share a grant with.
-#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
 pub struct Access {
     pub clients: Vec<usize>,
     /// Sorted by number, without overlaps.

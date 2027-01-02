@@ -319,6 +319,15 @@ impl RoutingTable {
         self.source_hops(choice, IPV4)
     }
 
+    pub(crate) fn choose_exit_path(
+        &mut self,
+        flow_id: FlowId,
+        exit: NodeId,
+    ) -> Result<(Header, HopBuffer), String> {
+        let choice = self.select(flow_id, RouteKey::Unicast(self.local_id, exit), None)?;
+        self.source_hops(choice, IPV4)
+    }
+
     pub(crate) fn choose_lossless_path(
         &mut self,
         flow_id: &mut FlowId,
@@ -416,7 +425,15 @@ impl RoutingTable {
             RouteKey::Unicast(..) => None,
             RouteKey::Multicast { tree_id, .. } => tree_id,
         };
-        self.key_for_flow(flow_id, tree) == Some(path.key)
+        if self.key_for_flow(flow_id, tree) == Some(path.key) {
+            return true;
+        }
+        // Only the entry's WireGuard owner knows the selected exit. Preserve
+        // the checked path source for its final decision on a reply.
+        matches!(path.key, RouteKey::Unicast(_, dst) if dst == self.local_id)
+            && self.config.is_entry()
+            && self.config.client(flow_id.dst_ip()).is_some()
+            && self.config.is_internet(flow_id.src_ip())
     }
 
     fn select(
@@ -894,6 +911,66 @@ mod tests {
         for (flow, hop) in choices {
             assert_eq!(table.opening(flow, None, None).unwrap().1, hop);
         }
+    }
+
+    #[test]
+    fn internet_traffic_has_the_entry_and_exit_as_its_path_and_report_endpoints() {
+        let config = LocalConfig {
+            entry: Some(1),
+            virtual_base_addr: [10, 0, 0, 0].into(),
+            local_netmask: [255, 255, 0, 0].into(),
+            ..make_config(5)
+        };
+        let client = [10, 0, 128, 1].into();
+        let server = [203, 0, 113, 7].into();
+        let request = make_flow_id(client, server, 5000, 80);
+        let reply = make_flow_id(server, client, 80, 5000);
+        let bad = make_flow_id(client, [169, 254, 0, 2].into(), 5000, 80);
+        let node = make_flow_id([10, 0, 0, 1].into(), server, 5000, 80);
+        let mut entry = RoutingTable::new(LocalConfig {
+            node_id: 1,
+            ..config.clone()
+        });
+        entry.install_routes(vec![unicast_route(12, vec![2, 3])]);
+        assert!(entry.choose_path(request, None, None).is_err());
+        assert!(entry.choose_exit_path(request, 4).is_err());
+        let chosen = entry.choose_exit_path(request, 5).unwrap();
+        assert_eq!(chosen.0.path, 12);
+        assert_eq!(entry.choose_exit_path(request, 5).unwrap(), chosen);
+        assert!(entry.cache.is_empty());
+        let forward = unicast_route(12, vec![5]);
+        let back = RoutingTableEntry {
+            src_node_id: 5,
+            dst_node_id: 1,
+            ..unicast_route(13, vec![2])
+        };
+        let mut exit = RoutingTable::new(config);
+        exit.install_routes(vec![forward, back]);
+        let header = Header {
+            path: 12,
+            source: 1,
+            destination: 5,
+            ..crate::node::header::TEST_HEADER
+        };
+        assert!(!exit.matches_inner(header, request));
+        assert!(exit.choose_path(reply, None, None).is_err());
+        exit.config.allow_exit = true;
+        assert!(exit.matches_inner(header, request));
+        assert!(!exit.matches_inner(header, reply));
+        assert!(!exit.matches_inner(header, bad));
+        assert!(!exit.matches_inner(header, node));
+        assert_eq!(
+            exit.config.try_extract_node_ids_from_flow(request),
+            Some((1, 5))
+        );
+        assert_eq!(
+            exit.config.try_extract_node_ids_from_flow(reply),
+            Some((5, 1))
+        );
+        let (header, hops) = exit.choose_path(reply, None, None).unwrap();
+        assert_eq!((header.path, header.source, header.destination), (13, 5, 1));
+        assert_eq!(&hops[..], &[2]);
+        assert!(exit.cache.is_empty());
     }
 
     #[test]

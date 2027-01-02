@@ -214,7 +214,7 @@ pub(crate) async fn write_records(
     last: &mut Option<Header>,
 ) -> Result<()> {
     write_prefixed(writer, packets, |packet| {
-        let header = packet.envelope.header.ok_or(ErrorKind::InvalidInput)?;
+        let header = packet.envelope.header().ok_or(ErrorKind::InvalidInput)?;
         let mut prefix = [0; PREFIX];
         let len = if *last == Some(header) {
             REUSE_HEADER | packet.packet_size as u32
@@ -592,7 +592,9 @@ mod tests {
                 2,
                 &[i as u8],
             );
-            packet.envelope.header = Header::parse(if i == 2 { &other } else { &WIRE });
+            packet.envelope = crate::node::packet::Envelope::Link(
+                Header::parse(if i == 2 { &other } else { &WIRE }).unwrap(),
+            );
             packet
         });
         let bytes = [
@@ -833,7 +835,7 @@ mod tests {
             2,
             b"payload",
         );
-        packet.envelope.header = Header::parse(&WIRE);
+        packet.envelope = crate::node::packet::Envelope::Link(Header::parse(&WIRE).unwrap());
         let mut expected = record(WIRE, packet.bytes());
         expected.extend(continuation(packet.bytes()).repeat(31));
         let mut sink = Sink::default();
@@ -874,7 +876,7 @@ mod tests {
         let packet = read_record(&mut input, &mut reader).await.unwrap();
         assert_eq!(reader.drops.count, 6);
         assert_eq!(packet.bytes(), ip.bytes());
-        assert_eq!(packet.envelope.header.unwrap().to_bytes(), WIRE);
+        assert_eq!(packet.envelope.header().unwrap().to_bytes(), WIRE);
         assert_eq!(
             read_record(&mut input, &mut reader)
                 .await
