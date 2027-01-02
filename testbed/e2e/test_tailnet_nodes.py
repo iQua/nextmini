@@ -57,7 +57,10 @@ edges = [[1, 2], [2, 3]]
 protocol = "shortest_path"
 {nodes}
 """
-        port = "entry_port = 5000" if links == "quic" else ""
+        port = ""
+        if links == "quic":
+            with self.host.bind(kind=socket.SOCK_DGRAM) as sock:
+                port = f"entry_port = {sock.getsockname()[1]}"
         self.tailnet_settings = f'entry = 1\nentry_user = "testbed"\n{port}'
 
     def start(self, relay):
@@ -87,6 +90,7 @@ class Network:
     """Nodes 1 - 2 - 3 in a line. Only node 1 can talk to the clients, and only through node 2."""
 
     max_port = 8081
+    node_numbers = (ENTRY, RELAY, FAR)
 
     def __init__(self, lab, links, server=WithEntry):
         self.links = links
@@ -95,11 +99,12 @@ class Network:
         self.control = self.net.control
         self.hosts = {}
         self.nodes = {}
-        for i in (ENTRY, RELAY, FAR):
+        for i in self.node_numbers:
             self.hosts[i] = lab.host(f"nm{i}")
             self.connect(i)
-        self.block(self.hosts[ENTRY], FAR)
-        self.block(self.hosts[FAR], ENTRY)
+        if FAR in self.hosts:
+            self.block(self.hosts[ENTRY], FAR)
+            self.block(self.hosts[FAR], ENTRY)
         for i in self.hosts:
             self.start_node(i)
 
@@ -110,7 +115,7 @@ class Network:
         for i in nodes:
             machine.run("iptables", "-A", "OUTPUT", "-d", f"192.0.2.{100 + i}", "-j", "DROP")
 
-    def start_node(self, i):
+    def start_node(self, i, settings=""):
         machine = self.hosts[i]
         port = machine.port(socket.SOCK_DGRAM)
         config = self.net.lab.path / f"nm{i}.toml"
@@ -121,7 +126,7 @@ private_network_port = "{port}"
 public_network_port = "{port}"
 enable_local_interface = true
 tun_interface_name = "nm0"
-""")
+{settings}""")
         node = self.nodes[i] = machine.start(f"nm{i}", "nextmini", "--config-path", config)
         node.wait_for(lambda: "Local topology ready" in node.logs(), "local topology")
 

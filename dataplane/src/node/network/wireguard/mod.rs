@@ -11,7 +11,7 @@ use gotatun_noise::errors::WireGuardError;
 use gotatun_noise::handshake::parse_handshake_anon;
 use gotatun_noise::{Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter};
 use gotatun_packet::{Decoder, Ipv4, Ipv4Decoder, Ipv4Options, Packet, WgKind};
-use nextmini_messages::{Access, TailnetClient, first_client};
+use nextmini_messages::{Access, Exit, TailnetClient, first_client};
 use tokio::time::Instant;
 use tracing::warn;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -318,6 +318,24 @@ impl Peers {
             // The list comes with every change of any client. UDP flows outlast it.
             if access.as_ref() != peer.rules.as_ref().map(|rules| &rules.access) {
                 peer.rules = access.map(filter::Rules::new);
+            }
+        }
+    }
+
+    fn set_exits(&mut self, exits: &[Exit]) {
+        self.exit = match exits {
+            [exit] if exit.to == ["internet"] && self.config.is_entry() => Some(exit.node),
+            _ => None,
+        };
+        // During a controller restart the app can lose its session while
+        // the entry is absent from the map. A download alone won't reopen it.
+        if self.exit.is_some() {
+            for peer in self
+                .peers
+                .values_mut()
+                .filter(|p| p.client && p.tunnel.is_some())
+            {
+                peer.renew = true;
             }
         }
     }

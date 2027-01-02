@@ -54,7 +54,7 @@ pub(crate) enum Update {
         neighbour: Option<SocketAddr>,
     },
     Routes(Vec<RoutingTableEntry>),
-    Clients(Vec<TailnetClient>, Option<Vec<Access>>, Vec<Exit>),
+    Clients(Vec<TailnetClient>, Option<Vec<Access>>, Option<Vec<Exit>>),
     /// The servers of the relay through which clients without a direct way reach the entry.
     Relay(Vec<RelayServer>),
 }
@@ -396,10 +396,9 @@ impl Owner {
                     .filter_map(|client| public_key(client.disco_key.as_deref()?, "discokey:"));
                 self.disco.set_clients(keys.collect());
                 self.peers.set_clients(clients, access);
-                self.peers.exit = match exits.as_slice() {
-                    [exit] if exit.to == ["internet"] && self.config.is_entry() => Some(exit.node),
-                    _ => None,
-                };
+                if let Some(exits) = exits {
+                    self.peers.set_exits(&exits);
+                }
                 self.next_tick = Instant::now();
                 return;
             }

@@ -83,17 +83,18 @@ def test_clients_reach_each_other_directly(pair):
     b.wait_direct(a, "192.0.2.1")
 
 
-def start_resolver(host):
+def start_resolver(host, *, address="127.0.0.1", answer="192.0.2.42"):
     # Answer one ordinary name and return NXDOMAIN for everything else, including
     # the short name that falls back to this resolver after a rename.
     dns = host.start(f"resolver-{host.ns}", "python3", "-u", "-c", r"""
 import socket
 import struct
+import sys
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind(("127.0.0.1", 0))
+sock.bind(("0.0.0.0", 0))
 print(sock.getsockname()[1])
-answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 0, 4) + socket.inet_aton("192.0.2.42")
+answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 0, 4) + socket.inet_aton(sys.argv[1])
 while True:
     query, src = sock.recvfrom(4096)
     end = query.find(b"\0", 12)
@@ -103,10 +104,11 @@ while True:
     found = question == b"\x03www\x07example\x03org\0\0\x01\0\x01"
     header = query[:2] + struct.pack("!5H", 0x8180 if found else 0x8183, 1, found, 0, 0)
     sock.sendto(header + question + (answer if found else b""), src)
-""")
-    port = dns.wait_for(lambda: dns.logs().strip(), "loopback resolver")
+""", answer)
+    port = dns.wait_for(lambda: dns.logs().strip(), "resolver")
+    chain = "OUTPUT" if address == "127.0.0.1" else "PREROUTING"
     host.run(
-        "iptables", "-t", "nat", "-I", "OUTPUT", "-p", "udp", "-d", "127.0.0.1",
+        "iptables", "-t", "nat", "-I", chain, "-p", "udp", "-d", address,
         "--dport", "53", "-j", "REDIRECT", "--to-ports", port,
     )
 

@@ -165,7 +165,7 @@ struct ControllerToDataplaneReceiver {
     /// links are dialed from here.
     tunnel: Option<Tunnel>,
     /// The controller sends exits before its first client list, and omits an empty list.
-    exits: Vec<Exit>,
+    pending_exits: Option<Vec<Exit>>,
     /// One task for each neighbor that this node has to dial.
     links: HashMap<usize, AbortOnDropHandle<()>>,
     /// Flows start once every node is ready, so the report and the start wait for these links.
@@ -220,7 +220,7 @@ impl ControllerToDataplaneReceiver {
             replayed_groups: HashSet::new(),
             neighbor_addrs: HashMap::new(),
             tunnel: None,
-            exits: Vec::new(),
+            pending_exits: None,
             links: HashMap::new(),
             first_links: FuturesUnordered::new(),
             first_links_deadline: Instant::now(),
@@ -281,7 +281,7 @@ impl ControllerToDataplaneReceiver {
     }
 
     fn new_connection(&mut self) {
-        self.exits.clear();
+        self.pending_exits = Some(Vec::new());
         self.routes_installed = false;
         self.group_directory_installed = false;
         self.local_topology_ready_sent = false;
@@ -322,13 +322,13 @@ impl ControllerToDataplaneReceiver {
             ControllerToDataplane::SetClients { clients, access } => match &self.tunnel {
                 Some(tunnel) => {
                     tunnel
-                        .update(Update::Clients(clients, access, self.exits.clone()))
+                        .update(Update::Clients(clients, access, self.pending_exits.take()))
                         .await
                 }
                 None => error!("Ignored Tailscale clients, because this node is not the entry"),
             },
 
-            ControllerToDataplane::SetExits { exits } => self.exits = exits,
+            ControllerToDataplane::SetExits { exits } => self.pending_exits = Some(exits),
 
             ControllerToDataplane::SetRelay { servers } => match &self.tunnel {
                 Some(tunnel) => tunnel.update(Update::Relay(servers)).await,
@@ -990,9 +990,9 @@ mod tests {
                 exits: exits.clone(),
             })
             .await;
-        assert_eq!(receiver.exits, exits);
+        assert_eq!(receiver.pending_exits, Some(exits));
         receiver.new_connection();
-        assert!(receiver.exits.is_empty());
+        assert_eq!(receiver.pending_exits, Some(vec![]));
     }
 
     #[tokio::test]

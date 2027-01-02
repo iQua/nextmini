@@ -1033,6 +1033,37 @@ fn an_unused_client_gets_no_handshake_and_a_restarted_one_gets_it_at_once() {
 }
 
 #[test]
+fn a_new_exit_advertisement_restores_a_clients_lost_session_during_a_download() {
+    let (mut entry, mut stock) = entry();
+    let exits = [nextmini_messages::Exit {
+        node: 3,
+        to: vec!["internet".into()],
+    }];
+    entry.set_exits(&exits);
+    assert!(tick(&mut entry).is_empty());
+    let init = tick(&mut stock).pop().unwrap();
+    let confirm = confirmation(&mut stock, &mut entry, init);
+    entry.receive(addr(1), None, confirm).unwrap();
+
+    // Ordinary client updates leave this session alone. When the controller
+    // restarts, the app can lose the peer and add it back with the same key.
+    entry.set_clients(vec![client(&stock, "a", Some(addr(0)))], None);
+    assert!(tick(&mut entry).is_empty());
+    let mut again = Peers::new(stock.secret.clone(), vec![number(CLIENT)], 1280, 100);
+    let server = [203, 0, 113, 10].into();
+    again.install(1, entry.public, Some(addr(0)), vec![server]);
+    entry.set_exits(&exits);
+    let init = tick(&mut entry).pop().expect("no new handshake");
+    let confirm = confirmation(&mut entry, &mut again, init);
+    again.receive(addr(1), None, confirm).unwrap();
+    let message = entry.seal(CLIENT, plain(server, number(CLIENT))).unwrap();
+    assert!(arrives(&mut again, message));
+    entry.set_exits(&[]);
+    assert!(entry.exit.is_none());
+    assert!(tick(&mut entry).is_empty());
+}
+
+#[test]
 fn a_client_that_reports_a_new_address_is_followed_unless_a_nat_hides_it() {
     let at = |port| (0, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
     for (learned, kept) in [(at(1), false), (at(9), true)] {
