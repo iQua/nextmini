@@ -117,7 +117,7 @@ One read from the TUN interface can bring 40 packets of one flow. Passing each t
 
 ### From a Tailscale machine to a website
 
-Suppose a laptop at `100.96.128.1` visits `203.0.113.2` through [an Internet exit](/docs/tailscale/internet). These two addresses stay in the IP packet. The path across the experiment runs from the entry, node 1, to the exit, node 4.
+Suppose a laptop at `100.96.128.1` visits `203.0.113.2` through [an Internet exit](/docs/tailscale/internet). In the tunnel these two addresses stay in the IP packet. The path across the experiment runs from the entry, node 1, to the exit, node 4.
 
 1. **At the entry**, the WireGuard task checks the laptop's address and the destination. With a policy, `network/wireguard/filter.rs` checks the user's Internet or private grant. In `network/wireguard/exits.rs` the task remembers the exit for each connection. For a new connection it looks up the most specific destination in the controller's list. If there is no exit, it resets TCP and drops other traffic. Here the task passes `Envelope::Exit(4)` with the packet to a processor. For an IPv6 TCP SYN without extension headers it sends a reset straight back. It drops other IPv6 packets.
 2. **Across the network**, `choose_exit_path` uses the ordinary paths from 1 to 4. For flows to or from a Tailscale machine, the processor repeats the same choice on each packet. It has no way to know when to forget such a flow, so it neither saves nor reports that choice.
@@ -125,6 +125,8 @@ Suppose a laptop at `100.96.128.1` visits `203.0.113.2` through [an Internet exi
 4. **Back at the entry**, the processor keeps the source node of the path. Before sending to the laptop, the WireGuard task checks that the answer came from the exit it remembers for this connection and applies the same access rules to the website's port. It refuses a new TCP connection from the website (SYN without ACK).
 
 If the entry is also the exit, the packets go between its WireGuard task and its own TUN interface through a processor. They need no link. In either case, `app_flows` keeps the laptop and website addresses in the flow ID and uses the entry and exit for the node numbers.
+
+With [split TCP through a remote exit](/docs/tailscale/split-website), the WireGuard task at the entry holds the laptop's SYN. It asks `network/flow_stream.rs` for a stream on the chosen path. Once the exit has connected to the website, the task writes the SYN through TUN to the existing [listener](#without-a-proxy), with the laptop's address and a temporary source port. It restores the website's address and both ports on replies from Linux. The listener expects that laptop and port. No extra forwarding rule is needed.
 
 ## The queue of a link [#packet-runs-and-queue-limits]
 
@@ -208,7 +210,7 @@ All waiting times and limits are in [Settings and limits of the links](/docs/ref
 
 With [split TCP](/docs/links/split-tcp), the node takes the TCP connection of the program itself and sends only its bytes. The code is in `network/flow_stream.rs` and `network/socks5.rs`.
 
-- **The way.** The first node chooses the path and opens a QUIC stream to the next one. Each relay follows the number in the opening and opens another. The last node connects to its own address and answers. Only then does the proxy tell the program that it is connected. Answers run back on the same streams.
+- **The way.** The first node chooses the path and opens a QUIC stream to the next one. Each relay follows the number in the opening and opens another. For a connection to a node, the last node connects to its own address and answers. When a program uses the proxy, the proxy waits for that answer before reporting success. For a laptop visiting a website, the exit checks the [website address](/docs/reference/node#forwarding-for-tailscale-clients) before connecting to it. Answers run back on the same streams.
 - **Connections.** All flows to one neighbor share a QUIC connection beside the link. Only the side that dialed opens streams, 128 at once. QUIC announces free places in batches, so the other side allows 144 streams and 81 MiB in total. Otherwise the last flow could stand still while the other 127 wait.
 - **Waiting travels back.** Each hop has room for 512 KiB in each direction. When the program at the end stops reading, the streams fill one after the other, and the sender stops.
 - **Threads.** Each QUIC socket has its own. The first node runs a flow on the thread of its outgoing socket, all others on that of the incoming one.
@@ -221,7 +223,7 @@ With [split TCP](/docs/links/split-tcp), the node takes the TCP connection of th
 - A dead neighbor is noticed after 30 seconds. Only the side that dialed sends signs of life, which can add 3 seconds.
 - When the controller names a neighbor again, the next flow dials a new connection, even at the same address.
 
-**What is reported.** Source and port in the database are the address of the first node and the port of the client. Both ends report start and end, and each hop the bytes in each direction. For the answers, a node looks up the route back. If the two directions have different routes, or there are several, the stored route and the bytes for each link can be wrong for the answers. Without a route back, they are missing.
+**What is reported.** For programs on the nodes, the database shows the address of the first node and the port of the client. For a laptop visiting a website, it shows the laptop's address and original port. Both ends report start and end, and each hop the bytes in each direction. For the answers, a node looks up the route back. If the two directions have different routes, or there are several, the stored route and the bytes for each link can be wrong for the answers. Without a route back, they are missing.
 
 ### Without a proxy
 

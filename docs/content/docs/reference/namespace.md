@@ -35,7 +35,7 @@ The three `auto_*` settings change the network of the host, so they are off at f
 
 - **Number of nodes.** The [topology](/docs/reference/controller#topology-configuration) must have as many nodes as you start. If one is missing, the experiment never begins.
 - **Node numbers.** Use the numbers from `node_id_offset` + 1 in edges, routes and flows.
-- **Links and modes.** The controller sets `protocol`, max mode and split TCP. See [What works](/docs/run/namespace-mode#what-works).
+- **Links and modes.** The controller sets `protocol`, max mode and split TCP. For [split TCP to a website](/docs/tailscale/split-website), set `split_tcp = "all"` for the entry and keep [forwarding and NAT](/docs/run/namespace-mode#an-internet-exit) on. See [What works](/docs/run/namespace-mode#what-works).
 - **Invites.** With `require_invite = true`, put the same [`invite`](/docs/reference/node#controller-connection) line in the node file. All nodes use it.
 - **Addresses.** The node numbers must fit `net_mask`. The default has room for 65,535 nodes.
 

@@ -109,11 +109,13 @@ bash compare.sh
 52428800 bytes in 2.203210 s  --socks5 127.0.0.1:8081
 ```
 
-Split TCP is **slower**. Why? Each connection between two nodes has at most 512 KiB on its way at a time.
+On this long path without losses, split TCP is **slower**. Why? Each stream has at most 512 KiB on its way at a time on each hop.
 
 **524,288 bytes every 20 milliseconds are 26 MB per second. 52 MB then need 2 seconds.**
 
-An ordinary TCP connection makes its window larger when the way is long. So without losses, there is nothing to gain from splitting.
+An ordinary TCP connection can grow its window beyond 512 KiB. Here the split stream has to wait for room in its window, and there are no losses for the relay to repair.
+
+On a [short link to an exit](/docs/tailscale/split-website#when-does-this-help), the window can free up fast enough to keep sending. There, how much work the nodes do for each packet can decide which way is faster.
 
 ## Lose one packet in a hundred
 
@@ -233,7 +235,8 @@ How does this work? `curl` asks for a connection to `10.0.0.4`. Node 1 keeps thi
 
 With `"all"`:
 
-- **Every TCP connection to another node is split**, near or far. Ping, UDP and connections to [Tailscale machines](/docs/tailscale/reach-nodes) stay in the tunnel.
+- **The node splits every TCP connection its programs open to another node**, near or far. Ping, UDP and connections to [Tailscale machines](/docs/tailscale/reach-nodes) stay in the tunnel.
+- **At a Tailscale entry**, `"all"` also splits [TCP from a laptop to a website](/docs/tailscale/split-website) through a different exit. The website sees the exit's address. Any node could use that exit by sending a stream in the name of the entry and a laptop.
 - **There is no proxy on this node.** A program that is set to `127.0.0.1:8081` can't connect any more.
 - **A lost network ends a connection sooner.** In the tunnel, it can wait for a minute and go on over another route. A split one is reset after about 30 seconds.
 - **The server can see one connection too many.** If its answer comes just after the second, the split connection ends at once, and the one in the tunnel stays.
@@ -249,9 +252,9 @@ As much as split TCP with CUBIC. A QUIC link [repairs losses by itself](/docs/li
 ## What you should know
 
 - **Relays can read these streams**, also with WireGuard links. They travel over QUIC connections beside the links, and each relay opens them.
-- **The server sees node 4 as the client**, not node 1, unless node 4 has `"all"`. The last node makes the connection to the server, and only to its own address in Nextmini's network. Give the proxy an address such as `10.0.0.4`, not a name.
+- **A server on node 4 sees node 4 as the client** unless node 4 has `"all"`. For a connection between nodes, the last node connects only to its own address in Nextmini's network. The proxy accepts a numeric node address such as `10.0.0.4`.
 - **Rates, queues and weights don't apply** to these streams. With `"all"`, this and the line about relays concern all TCP of this node. The controller warns if you have set rates or weights, or use WireGuard links.
-- **128 flows at once** fit between two neighbors. A further one waits up to 10 seconds for a place. With `"all"`, it takes the tunnel after one second.
+- **128 flows at once** fit between two neighbors. A program using the proxy waits up to 10 seconds for a place. A program on a node with `"all"` takes the tunnel after one second. A laptop going through an exit takes the tunnel at once.
 - **Any program on the node** can use the proxy, without a password.
 - A running flow keeps its path when routes change.
 

@@ -73,7 +73,7 @@ Remove `restart_on_disconnect` from old files. It is no longer needed.
 
 ### Forwarding for Tailscale clients
 
-With `allow_exit = true`, **you let the controller send Tailscale clients through this machine to public IPv4 addresses and to private ranges it assigns to this node**. The exit checks the private destination of each packet against its own assignments. A range assigned only to another exit stays closed. The setting `to = ["internet"]` alone includes no private addresses.
+With `allow_exit = true`, **you let the controller send Tailscale clients through this machine to public IPv4 addresses and to private ranges it assigns to this node**. The exit checks each private destination against its own assignments when it forwards a packet or opens a split connection. A range assigned only to another exit stays closed. The setting `to = ["internet"]` alone includes no private addresses.
 
 Several nodes can serve as [exits](/docs/reference/controller#internet-access). Restart a node after changing `allow_exit`. Each exit needs `enable_local_interface = true`, at least one TUN queue and a free, fixed interface name of 1 to 15 characters. Use ASCII letters, digits, `-`, `_` or `.`. The names `.` and `..` are refused.
 
@@ -83,13 +83,17 @@ When the controller names an entry, **every node with `allow_exit = true`** prep
 - It forwards only answers and related packets (`ESTABLISHED`, `RELATED`) back to the clients. It drops client packets for its own addresses outside the TUN network. It also drops client packets when Linux at the exit changes their destination to another machine or container (`DNAT`), as Docker does for published ports.
 - At a normal stop it removes its own rules and restores the old value of `ip_forward`. After a crash, start it again with the same TUN name, `allow_exit = true` and an entry. It first removes the old rules. Their comments, such as `nextmini:exit:utun:0`, give the interface and the old value of `ip_forward`.
 
+With [split TCP at the entry](/docs/tailscale/split-website), the exit can open its own TCP connection to a website. The `FORWARD` rules never see that connection. The exit requires the [controller's permission](/docs/reference/controller#split-tcp-through-an-exit), the entry as source and a client address. It refuses its own addresses, including secondary addresses and ports published there by containers.
+
+To check the address, the exit tries to bind a UDP socket to it on port zero. This sends no packet. Only `EADDRNOTAVAIL` lets the TCP connection proceed. With `net.ipv4.ip_nonlocal_bind = 1` the exit therefore refuses every split connection to a website. A refusal goes straight back to the client.
+
 **The rules protect only addresses in the exit's network namespace.** In [namespace mode](/docs/run/namespace-mode#an-internet-exit) or a container, clients can reach the host at a public address or at a private address in an allowed range. The host's firewall must refuse connections from the bridge or the container network to private services.
 
 The exit puts its `ACCEPT` rule above your existing `FORWARD` rules. Use [grants](/docs/tailscale/node-rules#private-ranges) at the entry to limit which addresses and ports clients can reach.
 
 Other machines see the exit's address. Where a firewall trusts that address, it also lets in every client with a grant for the port. This applies to the controller's port and other nodes' link ports on public addresses. Set [`require_invite = true`](/docs/reference/controller#node-invites) on the controller and use QUIC or encrypted WireGuard for the links.
 
-Use TCP links or WireGuard links with `wireguard_encryption = false` only if you control every machine that can reach the link ports of any node. These links don't check who sends, and each node forwards packets along their path. Anyone who reaches such a port can send packets to the Internet from the exit's address. A modified node can also send packets that look like replies from a website. QUIC checks the neighbor on each link, so you have to trust every node in the network. With encrypted WireGuard the entry checks the exit itself, even through a relay.
+Use TCP links or WireGuard links with `wireguard_encryption = false` only if you control every machine that can reach the link ports of any node. These links don't check who sends, and each node forwards packets along their path. Anyone who reaches such a port can send packets to the Internet from the exit's address. A modified node can also send packets that look like replies from a website. QUIC checks the neighbor on each link, so you have to trust every node in the network. For packets in the encrypted WireGuard tunnel the entry checks the exit itself, even through a relay. Split streams use QUIC between neighbors, so you must trust every node with access to the exit.
 
 ## Processing configuration
 

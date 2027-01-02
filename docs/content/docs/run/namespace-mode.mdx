@@ -169,10 +169,12 @@ auto_enable_ip_forward = true
 auto_add_nat = true
 ```
 
-Linux changes the source address twice (NAT). Suppose node 4 is the exit.
+For a packet in the tunnel, Linux changes the source address twice (NAT). Suppose node 4 is the exit.
 
 1. **Inside the namespace**, `allow_exit` turns on forwarding from the TUN interface. The packet leaves with the address of node 4 on the bridge, `172.16.8.5`. All nodes read the same file, so each sets up its own rules in its own namespace. In this example the entry sends Internet traffic to node 4. With `allow_exit = true` in the shared file, you also let the controller assign private ranges to any of these nodes. Each exit accepts only its own private ranges.
 2. **On the host**, the supervisor turns on IPv4 forwarding and adds a rule for the network of the bridge. The packet leaves with the address of the host's outgoing interface. Linux undoes both changes on the way back.
+
+For [split TCP to a website](/docs/tailscale/split-website), set `split_tcp = "all"` for the entry in the controller's file. Keep the three settings above for traffic in the tunnel. For a split connection, node 4 opens a socket in its namespace using its bridge address `172.16.8.5`. Only the host changes the source address, so the website sees the same visitor either way.
 
 **Protect the host separately.** The exit protects only addresses in its own network namespace. A client can reach the host at its public address or through a private range you have opened. Use the host's firewall to refuse connections from the bridge to services you want to keep private. For an exit in a container, do the same for the container network.
 

@@ -17,8 +17,10 @@ Yes. The controller can be the control server for these apps, beside its work fo
 8. [Rules for nodes](/docs/tailscale/node-rules): two people use one experiment.
 9. [Use the Internet through your network](/docs/tailscale/internet) and see which address a website gets.
 10. [Choose the exit by destination](/docs/tailscale/choose-exit) and change it while the network runs.
-11. [A program between machines: Rex](/docs/tailscale/rex) connects terminals on different machines.
-12. [On your own machines](/docs/tailscale/own-machines) uses a name and a certificate.
-13. [When something restarts](/docs/tailscale/restarts) explains what your machines notice and how many fit.
+11. [Choose the exit by name](/docs/tailscale/choose-exit-by-name) and see who asks for each address.
+12. [Split the way to a website](/docs/tailscale/split-website) and compare two downloads of the same file.
+13. [A program between machines: Rex](/docs/tailscale/rex) connects terminals on different machines.
+14. [On your own machines](/docs/tailscale/own-machines) uses a name and a certificate.
+15. [When something restarts](/docs/tailscale/restarts) explains what your machines notice and how many fit.
 
-If you are in a hurry, read pages 1 and 2, then page 12. Pages 3 to 9, 11 and 13 each begin with the network of page 2, which one command builds again. Page 10 continues where page 9 left off. Keep the containers running between those two pages.
+If you are in a hurry, read pages 1 and 2, then page 14. Pages 3 to 9, 13 and 15 each begin with the network of page 2, which one command builds again. Pages 9 to 12 use the same example. Keep the containers running and the same shell open as you go from one to the next.

@@ -20,7 +20,7 @@ Write these values exactly as they stand here, also their capital letters. In th
 | | `max` | [A connection for each flow](/docs/links/max-mode), with TCP links |
 | [`split_tcp`](/docs/reference/controller#node-specifications) | `off` (default) | No proxy. The node still passes on the flows of others. |
 | | `proxy` | A [SOCKS5 proxy](/docs/links/split-tcp) for the programs on this node, with QUIC or WireGuard links |
-| | `all` | [Every TCP connection](/docs/links/split-tcp#without-a-proxy) of the programs on this node to another node, without a proxy, on Linux |
+| | `all` | [Every TCP connection](/docs/links/split-tcp#without-a-proxy) from programs on this Linux node to another node, without a proxy. At a Tailscale entry, also [TCP through a different exit](/docs/tailscale/split-website). |
 | `type` in [`[topology]`](/docs/reference/controller#topology-configuration) | `full_mesh`, `ring`, `fat_tree`, `torus` | A [ready-made shape](/docs/network/topologies#four-ready-made-shapes) |
 | `protocol` in [`[routing]`](/docs/reference/controller#routing-configuration) | `shortest_path` | A shortest path for each pair of nodes |
 | `login` in [`[tailnet]`](/docs/reference/controller#tailscale-clients) | `off` (default) | Tailscale machines join only with a key |

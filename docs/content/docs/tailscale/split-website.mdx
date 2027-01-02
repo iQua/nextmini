@@ -1,0 +1,151 @@
+---
+title: "Split the way to a website"
+description: "Download the same file through node 5 twice. Add delay and loss between nodes and see where each TCP connection ends."
+---
+
+When a packet goes missing between nodes 1 and 5, who sends it again? For an ordinary download the website does. With [split TCP](/docs/links/split-tcp), the two neighbors on that part of the way repair the loss themselves.
+
+Continue from [Choose the exit by name](/docs/tailscale/choose-exit-by-name) just before cleanup. Keep the same shell. Alice has `nextmini-1` selected on her laptop. Node 5 visits `video.example.org` for her. The laptop needs no proxy.
+
+## Make the middle of the way long and lossy
+
+Give the website a file of 10 MiB. Build a small image with `tc` so you can change the delay inside the containers.
+
+```bash
+cd ~/nextmini/examples
+cd my-internet
+dd if=/dev/zero of=site/file bs=1048576 count=10
+tools=${COMPOSE_PROJECT_NAME:-nextmini-private-network}-tc
+docker build -t "$tools" - <<'DOCKER'
+FROM alpine
+RUN apk add --no-cache iproute2-tc
+DOCKER
+```
+
+Each packet crosses either node 2 or node 3 on its way from 1 to 5 or back. On both middle nodes, hold outgoing packets for 20 ms and drop about one in a hundred. The short links from the laptop to 1 and from 5 to the website stay as they are. The first `tc` command breaks up large batches so the second can drop individual packets.
+
+```bash
+add_loss() {
+  for node in node2 node3; do
+    id=$(docker compose --profile nodes ps -q "$node")
+    docker run --rm --name "$tools-$node" --cap-add NET_ADMIN \
+      --network "container:$id" "$tools" sh -ec '
+        tc qdisc add dev eth0 root handle 1: tbf rate 10gbit burst 2000 limit 200m
+        tc qdisc add dev eth0 parent 1:1 netem delay 20ms loss 1% limit 100000'
+  done
+}
+add_loss
+```
+
+## Who opens the connection?
+
+Count the first packet of a TCP connection, the SYN, at node 5. Linux sees it in `FORWARD` when it comes from the laptop and in `OUTPUT` when a program on node 5 opens the connection. These rules count packets without accepting or dropping them. The function removes them after the download.
+
+```bash
+count_syn() {
+  docker compose exec -T node5 iptables "$@" -d 203.0.113.130 \
+    -p tcp --dport 80 --syn -m comment --comment download
+}
+download() {
+  docker compose exec -T laptop curl -4 -fsS --retry 3 --retry-all-errors \
+    --max-time 8 http://video.example.org/cgi-bin/visitor
+  for chain in FORWARD OUTPUT; do
+    count_syn -I "$chain"
+  done
+  docker compose exec -T laptop curl -4 -fsS --max-time 180 -o /dev/null \
+    -w '%{size_download} bytes in %{time_total} s\n' http://video.example.org/file
+  for chain in FORWARD OUTPUT; do
+    docker compose exec -T node5 iptables -nvxL "$chain" |
+      awk -v chain="$chain" '/download/ && $1 > 0 {print chain, "saw the SYN"}'
+    count_syn -D "$chain"
+  done
+}
+download
+```
+
+```text
+I see 203.0.113.5
+10485760 bytes in 24.797876 s
+FORWARD saw the SYN
+```
+
+The website sees node 5 because Linux changed the source address there. The laptop and the website still have one TCP connection all the way across the experiment.
+
+## Split at the entry
+
+Set `split_tcp = "all"` on node 1 in the controller's file. Give the nodes that send the file over QUIC [BBR](/docs/links/quic#congestion-control) to use on the lossy way back. Restart the controller and replace the five nodes. Turn off the exit on the laptop during the restart so Docker can still answer its questions about `control.lab`. Once the laptop can reach node 5 again, select the same entry. The database keeps the choice of exit by name.
+
+```bash
+cat >> config.toml <<'TOML'
+
+[[nodes]]
+node_id = 1
+split_tcp = "all"
+TOML
+echo 'quic_congestion_control = "bbr"' >> exit.toml
+cat >> docker-compose.override.yml <<'YAML'
+  node2:
+    command: /var/nextmini/nextmini --node-id 2 --quic-congestion-control bbr controller:3000
+  node3:
+    command: /var/nextmini/nextmini --node-id 3 --quic-congestion-control bbr controller:3000
+YAML
+docker compose exec -T laptop tailscale set --exit-node=
+docker compose --profile nodes stop node1 node2 node3 node4 node5
+docker compose restart controller
+docker compose --profile nodes up --detach --wait --wait-timeout 90 \
+  --force-recreate --no-deps node1 node2 node3 node4 node5
+docker compose exec -T laptop timeout 40 sh -c '
+  until ping -c 1 -W 1 100.96.0.5 >/dev/null 2>&1; do :; done'
+docker compose exec -T laptop tailscale set --exit-node=nextmini-1
+add_loss
+download
+```
+
+```text
+I see 203.0.113.5
+10485760 bytes in 1.000243 s
+OUTPUT saw the SYN
+```
+
+The line with `OUTPUT` shows that node 5 opened the connection. The website still sees the same visitor. The laptop has a TCP connection to node 1, the nodes pass the bytes along in QUIC streams, and node 5 has a TCP connection to the website. Each part repairs its own losses.
+
+Times vary. If you see `FORWARD` again, the entry used the tunnel. Check that the nodes can reach each other on UDP port [`max_server_port`](/docs/reference/controller#protocol-settings) (8081 by default). Wait a minute before trying again.
+
+## When does this help?
+
+In a separate test we used one WireGuard link between entry and exit. We alternated between the tunnel and split TCP three times each. The table gives the median for each set of three downloads. On the short path we measured five seconds after a second of warmup. On the long path we timed the whole download, including the connection.
+
+| Between the nodes | Tunnel | Split TCP |
+| --- | ---: | ---: |
+| No added delay or loss, one connection for five seconds | 3.67 Gbit/s | 5.46 Gbit/s |
+| 20 ms and 1% loss each way, 10 MiB | 30.3 s | 1.8 s with BBR |
+
+Why was splitting faster even on the short path? The exit could read up to 64 KiB at a time from the website and send those bytes on one QUIC stream, saving it the work of routing and sealing each TCP packet separately for WireGuard. Together the nodes used 1.87 CPU seconds per GB with split TCP and 2.62 in the tunnel.
+
+On a [long path without losses](/docs/links/split-tcp#download-on-both-ways), the 512 KiB window of each stream can fill before the next acknowledgment arrives. Ordinary TCP can use a larger window and finish sooner. When packets get lost, a nearby relay can send the missing bytes again while the website keeps sending.
+
+## Try a browser
+
+Many large websites offer HTTP/3. It uses QUIC over UDP, so the entry carries it in the tunnel. The little website above speaks only HTTP over TCP. For a test with another site, keep the [name settings](/docs/tailscale/choose-exit-by-name#let-the-entry-see-the-questions) in mind and record your settings so you can restore them afterwards.
+
+- In [Chrome](https://developer.chrome.com/docs/web-platform/chrome-flags) on a computer, open `chrome://flags/#enable-quic`. Set [Experimental QUIC protocol](https://chromium.googlesource.com/chromium/src/+/main/chrome/browser/flag_descriptions.h#4391) to **Disabled** and click **Relaunch**.
+- In [Firefox](https://support.mozilla.org/en-US/kb/about-config-editor-firefox), open `about:config`. If asked, choose **Accept the Risk and Continue**. Find [`network.http.http3.enable`](https://support.mozilla.org/en-US/questions/1408003) and double-click it to set it to `false`. Restart Firefox.
+- [Safari on a Mac has no HTTP/3 switch](https://bugs.webkit.org/show_bug.cgi?id=251952#c1). To test with Safari, use a policy in place of `entry_user`. Give your test user [only TCP ports 80 and 443](/docs/tailscale/node-rules#a-rule-for-the-internet) on public addresses through the exit. Check that no other grant gives that user UDP there. This affects every program that user runs through the exit. The entry still answers DNS questions. [Safari can fall back to TCP](https://developer.apple.com/videos/play/wwdc2021/10094/) if the website offers it. Leave UDP open between the nodes.
+
+## What changes for Alice?
+
+- **The choice stays the same.** The entry checks Alice's grants and chooses the exit by name or address. A running download keeps that exit when the list changes. If the exit disappears, the split connection gets a reset. A refusal by the website reaches the laptop.
+- **Only TCP through a different exit can split.** UDP, connections between the laptop and nodes, queries to port 53 at the entry and connections that leave through the entry itself stay in the tunnel. You need Linux at the entry and exit, QUIC or WireGuard links and `"all"` at the entry. With `"proxy"`, `"off"`, TCP links or max mode the laptop uses the tunnel.
+- **128 flows fit between two neighbors.** Connections from programs on the nodes share these places. When a hop is full the entry takes the tunnel at once. It tries splitting again on the next connection. Rates, queues and weights for packets don't apply to split streams.
+- **After one second** without a split path, the entry sends the first packet through the tunnel to the chosen exit. It does the same if the laptop repeats that packet before Linux at the entry answers. After either failure it uses the tunnel for that address and port for a minute. A slow website can see two attempts.
+- **Relays can read the stream.** Even with WireGuard links, the entry, the exit and every Nextmini relay on the way can read and change the bytes. HTTPS still protects the page between browser and website. The entry sees the names it resolves. The controller [records the addresses and byte counts](/docs/reference/database#metrics).
+- **Another node could use the exit.** Once the controller allows splitting at the entry, a node can send a stream that names the entry and a laptop. The exit checks the path and the client address. It requires `allow_exit = true` and a public destination or a private range assigned to it. It refuses [its own addresses](/docs/reference/node#forwarding-for-tailscale-clients), including ports a container publishes there.
+
+## Clean up
+
+```bash
+docker compose --profile nodes down --volumes
+docker image rm "$tools"
+cd ..
+rm -rf my-internet
+```

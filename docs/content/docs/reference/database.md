@@ -117,7 +117,7 @@ In max mode, a relay [counts nothing](/docs/links/max-mode#what-you-give-up). On
 
 ## app_flows
 
-One row for each TCP connection that starts at the TUN interface of a node, in each direction.
+Each TCP connection that starts at the TUN interface of a node has one row in each direction. For a [connection through an exit](/docs/tailscale/internet), `flow_id` contains the laptop and website addresses and ports. The node numbers are the entry and exit. This holds for both the tunnel and [split TCP](/docs/tailscale/split-website).
 
 | Column | Type | Meaning |
 | --- | --- | --- |

@@ -123,10 +123,13 @@ A connection in [max mode](/docs/links/max-mode), a stream of [split TCP](/docs/
 | `00` | Connected |
 | `01` | Failed |
 | `02` | Denied |
+| `03` | No free stream to a neighbor. Only for a split connection through an exit. |
 | `04` | Unreachable |
 | `05` | Refused |
 
 The source chooses the path and sets 255 hops. A relay checks the path and its two ends, takes one hop away and copies the rest. The last node checks the addresses against the path. Replies use the same connection, also without a route back.
+
+For [split TCP to a website](/docs/tailscale/split-website), the path runs from the entry to the exit. Bytes 30–41 name the laptop and the website, with their original TCP ports. The exit checks the source node, the client address, `allow_exit`, `SetExits` and the [destination](/docs/reference/node#forwarding-for-tailscale-clients). Answer `03` sends the connection through the tunnel immediately. Answers `02` and `05` give the laptop a reset.
 
 ## Lossless transfer streams
 
@@ -219,12 +222,13 @@ Each node has one WebSocket connection to the controller. Each binary frame is o
 
 The first frame must be a `StartUp` of at most 4,096 bytes and arrive within 30 seconds. If the controller refuses a node, it closes the connection with the reason.
 
-`SetExits` carries a complete list. It can arrive independently of `SetClients`, on joining or when the list changes. The entry keeps its previous choices until the controller sends a replacement. In compact MessagePack, `exits` is `[choices, connected, private, dns]`. An absent `dns` is omitted. Only then can an empty `private` also be omitted. An older list without `dns` decodes with no resolver or names.
+`SetExits` carries a complete list. It can arrive independently of `SetClients`, on joining or when the list changes. The entry keeps its previous choices until the controller sends a replacement. In compact MessagePack, `exits` is `[choices, connected, private, dns, split_tcp]`. The encoder omits trailing defaults, first `false` for `split_tcp`, then `nil` for `dns` and then an empty `private`. A list without `dns` has no resolver or names.
 
 - `choices` lists `[destination, node]` pairs in decreasing prefix length. A destination is `[network, mask]`, each an array of four IPv4 octets. Two all-zero addresses mean `internet`. A `nil` node means the destination is unavailable and prevents a match on a wider range.
 - `connected` lists the numbers of connected nodes with `allow_exit` in ascending order. A node can still carry old connections after its row disappears.
 - `private` lists the private destinations this node may forward, including those for which it is a substitute. A separate exit gets empty `choices` and `connected`.
 - Only the entry gets `dns`, a pair `[resolver, names]`. The resolver is an array of four IPv4 octets. Each item in `names` is `[name, node]`, longest names first, lower case without the final dot. A `nil` node prevents fallback to a shorter name or a range.
+- `split_tcp` lets this exit open connections to websites for the entry. Only exits other than the entry receive `true`, with `[]` for an empty `private` and `nil` for `dns`. Missing means `false`.
 
 Without `access` in `SetClients`, all listed clients may reach all nodes and use all configured destinations. Otherwise each group is `[clients, nodes, internet, private]`. The first two fields list the client numbers and their node grants. Each node grant is `[first node, last node, services]`. Each service is `[IP protocol, first port, last port]`.
 

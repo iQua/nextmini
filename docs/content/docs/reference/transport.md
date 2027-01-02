@@ -172,7 +172,7 @@ The proxy answers with these codes:
 
 The server sees the last node as its client. That is a connection on this one machine, so rules of a firewall on the TUN interface don't see it. A flow keeps its path when routes change.
 
-With [`split_tcp = "all"`](/docs/links/split-tcp#without-a-proxy), there is no proxy. The differences:
+With [`split_tcp = "all"`](/docs/links/split-tcp#without-a-proxy), there is no proxy. These limits apply to programs on the nodes.
 
 | What | Value |
 | --- | --- |
@@ -182,3 +182,16 @@ With [`split_tcp = "all"`](/docs/links/split-tcp#without-a-proxy), there is no p
 | After such a failure | 60 seconds in the tunnel for this server, address and port. Not after a refusal. |
 | Connections at once | 4,096 on a node, then the tunnel |
 | The server sees | the client's address and port. A firewall on the TUN interface sees the connection too. |
+
+### TCP from a laptop to a website
+
+With `"all"` at the [entry](/docs/tailscale/split-website), a laptop can use split TCP through a different exit. Its streams share the 128 places per neighbor with programs on the nodes. The exit opens an ordinary TCP connection to the website. The website sees the exit's address.
+
+| What happens | What the entry does |
+| --- | --- |
+| Any hop has used all 128 places | Sends the first packet through the tunnel immediately. Tries splitting the next connection. |
+| No split path after one second, or a repeated SYN before Linux at the entry answers | Uses the tunnel to the chosen exit. Skips splitting for 60 seconds for this IPv4 address and port. |
+| The exit denies the connection or the website refuses it | Returns a TCP reset to the laptop. |
+| The exit disappears | Resets the split connection. |
+
+These connections count toward the [limit of 65,536 at the entry](/docs/reference/controller#when-the-choice-changes). There is no extra listening port or forwarding rule.

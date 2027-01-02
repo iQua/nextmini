@@ -38,6 +38,7 @@ Normally, Tailscale the company runs the control server and the relays. **With N
 | reach the nodes of an experiment | The way leads through [one node](/docs/tailscale/reach-nodes), the entry. |
 | reach the Internet through the experiment | Select the [entry](/docs/tailscale/internet) in the app. It can [choose a different Linux exit](/docs/tailscale/choose-exit) for each IPv4 range. |
 | choose the exit by website name | The entry learns [which names your laptop looked up](/docs/tailscale/choose-exit-by-name) and uses them for new connections to public IPv4 addresses. |
+| download through an exit over a lossy link | [Turn on split TCP at the entry](/docs/tailscale/split-website). The laptop needs no proxy. HTTP/3 uses UDP and stays in the tunnel. |
 | reach private IPv4 addresses through an exit | [Name the ranges and the users](/docs/tailscale/node-rules#private-ranges) who may reach them. |
 
 ## What doesn't work

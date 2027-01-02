@@ -192,7 +192,7 @@ Each `[[nodes]]` changes one node.
 | `node_id` | required | The node |
 | `operating_mode` | `"normal"` | `"max"` gives each flow that starts here [a TCP connection of its own](/docs/links/max-mode). Only with TCP links. |
 | `split_tcp` | `"off"` | `"proxy"` offers programs on this node a [SOCKS5 proxy](/docs/links/split-tcp) at `127.0.0.1`, on `max_server_port`. Only with QUIC or WireGuard links. |
-| | | `"all"` splits [every TCP connection](/docs/links/split-tcp#without-a-proxy) that programs on this node open to another node, without a proxy. Also shows the servers on this node the address of the client. Needs Linux, a TUN interface and `num_tun_queues = 1`, or the node doesn't start. |
+| | | `"all"` splits [every TCP connection](/docs/links/split-tcp#without-a-proxy) that programs on this node open to another node, without a proxy. At the entry it also splits [TCP from Tailscale clients through a different exit](/docs/tailscale/split-website). Servers on this node see the address of the client. Needs Linux, a TUN interface and `num_tun_queues = 1`, or the node doesn't start. |
 
 Relays and receivers can keep the defaults. The proxy takes the address of a node such as `10.0.0.4` and a TCP port. It refuses names and IPv6 addresses, and every program on the machine can use it without a password.
 
@@ -261,13 +261,19 @@ With names in the list, the entry accepts a new DNS connection over TCP only wit
 
 #### When the choice changes
 
-The entry remembers the client and destination addresses, the protocol and both ports. A TCP SYN without ACK always starts a new connection. For ping the entry uses the identifier. For both UDP and ping, the entry forgets the choice after two minutes without a packet in either direction. Fragments without ports follow the current choice.
+The entry remembers the client and destination addresses, the protocol and both ports. A TCP SYN without ACK starts a new connection. When the entry tries to split it, another SYN with the same addresses, ports and sequence number is a retry and keeps the same exit. For ping the entry uses the identifier. For both UDP and ping, the entry forgets the choice after two minutes without a packet in either direction. Fragments without ports follow the current choice.
 
 A change of priority leaves an open connection on its original exit. Only that exit may answer. The entry remembers up to 65,536 connections. It forgets the oldest first and chooses again when the client next sends a packet for a forgotten connection. Taking away a private range at an exit also stops existing traffic there.
 
 When an exit disconnects, the controller sends the entry a new choice. A silent connection to the controller expires after 30 seconds. After a [controller restart](/docs/tailscale/restarts) or a lost connection to the controller, the entry keeps its previous list until all nodes in the `exits` table are connected or 10 seconds have passed since the entry registered again.
 
-Without a matching exit, the entry resets new TCP connections immediately and drops other packets. An existing connection stays with its missing exit. If that exit returns before the client sends again, the connection can continue. Otherwise the next TCP packet from the client gets a reset.
+Without a matching exit, the entry resets new TCP connections immediately and drops other packets. A split connection is reset when its exit disappears. An existing connection in the tunnel stays with its missing exit. If that exit returns before the client sends again, the connection can continue. Otherwise the next TCP packet from the client gets a reset.
+
+#### Split TCP through an exit
+
+With `split_tcp = "all"` at the entry, the same names, ranges and grants apply. The entry tries to [split TCP](/docs/tailscale/split-website) only for a connection through a different exit. Connections to nodes and lookups at the entry's port 53 stay in the tunnel. The exit and relays can leave `split_tcp` off. Neighbors need to reach one another on UDP port [`max_server_port`](#protocol-settings).
+
+**Trust every node to use the exit.** The controller lets other nodes with `allow_exit = true` accept website streams while the entry is connected, has a resolver and uses `"all"`. A node can present a stream in the name of the entry and a client. Relays can read and change the bytes even with encrypted WireGuard links. HTTPS still protects the contents of a page.
 
 #### Who can use an exit
 
