@@ -11,7 +11,8 @@ use tokio::time::Instant;
 
 use super::dns;
 use super::filter::{Kind, Rules, address, exit_packet};
-use crate::node::network::flow_stream::{DENIED, REFUSED};
+use crate::node::local::turn::Failures;
+use crate::node::network::flow_stream::{BUSY, DENIED, REFUSED};
 use crate::node::packet::{Envelope, Packet, PacketBuf};
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
@@ -23,12 +24,14 @@ pub(crate) struct Website {
     pub exit: NodeId,
     pub port: u16,
     pub order: u64,
+    pub start: Instant,
     pub cancel: Option<oneshot::Receiver<()>>,
 }
 
 struct Split {
     port: u16,
     syn: Option<BytesMut>,
+    answered: bool,
     stop: Option<oneshot::Sender<()>>,
 }
 
@@ -37,6 +40,8 @@ struct Pin {
     connected: bool,
     last_active: Option<Instant>,
     order: u64,
+    /// Reusing a tuple starts a new connection. Retransmitting the same SYN does not.
+    sequence: Option<[u8; 4]>,
     split: Option<Box<Split>>,
 }
 
@@ -89,6 +94,7 @@ pub(super) struct Connections {
     listener: Option<(u16, mpsc::Sender<Website>)>,
     // Linux sees one listener instead of many sites. Give each connection its own peer.
     sockets: AHashMap<(Ipv4Addr, u16), FlowId>,
+    failed: Failures,
 }
 
 impl Connections {
@@ -152,9 +158,20 @@ impl Connections {
         if let Entry::Occupied(entry) = &mut slot {
             let pin = entry.get_mut();
             let idle = now.is_some_and(|now| pin.expired(now));
-            if !idle && !matches!(kind, Kind::Connect) {
+            let syn = matches!(kind, Kind::Connect);
+            let retry = syn && pin.sequence.is_some() && pin.sequence == sequence(ip);
+            if !idle && (!syn || retry) {
                 if !pin.accepts(source) {
                     return None;
+                }
+                if retry
+                    && let Some(split) = &pin.split
+                    && !split.answered
+                {
+                    // The stream may have opened, but a firewall can still block the listener.
+                    self.sockets.remove(&(client, split.port));
+                    pin.split = None;
+                    self.failed.remember((server, remote));
                 }
                 pin.last_active = now;
                 return Some(pin.node);
@@ -181,6 +198,7 @@ impl Connections {
             connected: true,
             last_active: now,
             order: self.next,
+            sequence: None,
             split: None,
         });
         if self.oldest.len() > LIMIT
@@ -224,7 +242,11 @@ impl Connections {
             }
             return rewrite_tcp(ip.buf_mut(), 16, own, split.port, *listener);
         }
-        if !matches!(kind, Kind::Connect) || dns::transport(ip).is_none() {
+        if !matches!(kind, Kind::Connect) || pin.sequence.is_some() {
+            return Some(());
+        }
+        pin.sequence = sequence(ip);
+        if pin.sequence.is_none() || self.failed.contains((id.dst_ip(), to)) {
             return Some(());
         }
         let order = pin.order;
@@ -238,6 +260,7 @@ impl Connections {
             exit,
             port,
             order,
+            start: Instant::now(),
             cancel: Some(cancel),
         };
         if requests.try_send(open).is_err() {
@@ -247,6 +270,7 @@ impl Connections {
         pin.split = Some(Box::new(Split {
             port,
             syn: Some(std::mem::take(ip.buf_mut())),
+            answered: false,
             stop: Some(stop),
         }));
         None
@@ -275,10 +299,14 @@ impl Connections {
             self.sockets.remove(&(id.src_ip(), split.port));
             pin.split = None;
             if !allowed {
+                pin.sequence = None;
                 return None;
             }
             if matches!(code, DENIED | REFUSED) {
+                pin.sequence = None;
                 syn = BytesMut::from(&reset(&syn)?[..]);
+            } else if code != BUSY {
+                self.failed.remember((id.dst_ip(), id.dst_port()));
             }
         }
         let mut packet = Packet::new(syn.len(), PacketBuf::from_bytes_mut(syn));
@@ -286,9 +314,17 @@ impl Connections {
         Some(packet)
     }
 
-    pub fn restore(&self, packet: Packet) -> Option<Packet> {
+    pub fn restore(&mut self, packet: Packet) -> Option<Packet> {
         let peer = packet.flow_id;
         let id = self.sockets.get(&(peer.dst_ip(), peer.dst_port()))?;
+        let split = self.pins.get_mut(&(*id | 6))?.split.as_mut()?;
+        if !split.answered {
+            // A reset before SYN-ACK comes from a firewall at the entry, not the website.
+            if split.syn.is_some() || packet.tcp_flags()? & 0x16 != 0x12 {
+                return None;
+            }
+            split.answered = true;
+        }
         let envelope = packet.envelope;
         let mut bytes = packet.into_buffer();
         rewrite_tcp(&mut bytes, 12, id.dst_ip(), id.dst_port(), id.src_port())?;
@@ -296,6 +332,10 @@ impl Connections {
         packet.envelope = envelope;
         Some(packet)
     }
+}
+
+fn sequence(ip: &[u8]) -> Option<[u8; 4]> {
+    ip.get(dns::transport(ip)? + 4..)?.first_chunk().copied()
 }
 
 fn rewrite_tcp(ip: &mut [u8], offset: usize, addr: Ipv4Addr, from: u16, to: u16) -> Option<()> {

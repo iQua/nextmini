@@ -51,6 +51,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 pub(crate) const FAILED: u8 = 1;
 pub(crate) const DENIED: u8 = 2;
+pub(crate) const BUSY: u8 = 3;
 pub(crate) const UNREACHABLE: u8 = 4;
 pub(crate) const REFUSED: u8 = 5;
 
@@ -81,9 +82,20 @@ pub(crate) fn limits(window: u32, local: u64, remote: u64) -> StartResult<Limits
 #[derive(Clone)]
 pub struct FlowLink {
     connection: connection::Handle,
+    websites: mpsc::Sender<oneshot::Sender<Result<BidirectionalStream, u8>>>,
     home: Home,
     /// How long the handshake took: one round trip and the work on both nodes.
     pub(crate) round_trip: Duration,
+}
+
+// A pending opener leaves a wakeup in s2n's queue. The dialer reuses one handle for
+// all websites so a full link can never accumulate a waiter per browser connection.
+fn try_website(handle: &mut connection::Handle) -> Result<BidirectionalStream, u8> {
+    handle
+        .open_bidirectional_stream()
+        .now_or_never()
+        .ok_or(BUSY)?
+        .map_err(|_| UNREACHABLE)
 }
 
 pub(crate) fn dial(
@@ -128,18 +140,31 @@ pub(crate) fn dial_with(
                     Err(error) => return warn!(peer, %address, %error, "Failed to dial a flow peer"),
                 }
             };
+            let mut opener = conn.handle();
+            let (websites, mut requests) = mpsc::channel(MAX_FLOWS as usize);
             let _ = publish.send(Some(FlowLink {
                 connection: conn.handle(),
+                websites,
                 home,
                 round_trip,
             }));
             // Only the client opens streams. Accept therefore wakes on connection loss.
-            tokio::select! {
-                // A lost ACK for the last FIN must leave time for a retransmission.
-                _ = publish.closed() => tokio::time::sleep(FIN_GRACE).await,
-                _ = conn.accept_bidirectional_stream() => {}
+            loop {
+                tokio::select! {
+                    // A lost ACK for the last FIN must leave time for a retransmission.
+                    _ = publish.closed() => {
+                        tokio::time::sleep(FIN_GRACE).await;
+                        break;
+                    }
+                    _ = conn.accept_bidirectional_stream() => break,
+                    Some(reply) = requests.recv() => {
+                        if !reply.is_closed() {
+                            let _ = reply.send(try_website(&mut opener));
+                        }
+                    }
+                }
             }
-            drop((publish, conn));
+            drop((requests, publish, opener, conn));
             // Let the socket send CONNECTION_CLOSE before its runtime exits.
             tokio::time::sleep(CLOSE_GRACE).await;
         });
@@ -311,11 +336,11 @@ impl Flows {
     }
 
     async fn route(self: Arc<Self>, id: FlowId, header: Option<Header>, incoming: Side) {
-        let patience = match incoming.0 {
-            Some(Socket::Held(_)) => TURN_TIMEOUT,
-            _ => OPEN_TIMEOUT,
+        let deadline = match &incoming.0 {
+            Some(Socket::Website(open, ..)) => open.start + TURN_TIMEOUT,
+            Some(Socket::Held(_)) => Instant::now() + TURN_TIMEOUT,
+            _ => Instant::now() + OPEN_TIMEOUT,
         };
-        let deadline = Instant::now() + patience;
         let origin = match &incoming.0 {
             Some(Socket::Website(open, ..)) => Envelope::Exit(open.exit),
             _ => header.map_or(Envelope::Local, Envelope::Link),
@@ -405,7 +430,10 @@ impl Flows {
         }
         let outgoing = async {
             match &mut next {
-                Ok(Some((_, header, link))) => link.open(*header, id, deadline).await,
+                Ok(Some((_, header, link))) => {
+                    link.open(*header, id, deadline, !self.virtual_ip(id.dst_ip()))
+                        .await
+                }
                 Ok(None) if id.dst_ip() == self.config.local_address || self.config.to_exit(id) => {
                     self.connect_server(id).await
                 }
@@ -523,9 +551,25 @@ impl FlowLink {
         }
     }
 
-    async fn open(&mut self, header: Header, id: FlowId, deadline: Instant) -> Result<Side, u8> {
+    async fn open(
+        &mut self,
+        header: Header,
+        id: FlowId,
+        deadline: Instant,
+        website: bool,
+    ) -> Result<Side, u8> {
         let request = async {
-            let stream = self.stream().await.map_err(|_| UNREACHABLE)?;
+            // The entry can still release the SYN. Never queue it for stream credit, even at a relay.
+            let stream = if website {
+                let (reply, stream) = oneshot::channel();
+                self.websites.try_send(reply).map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => BUSY,
+                    mpsc::error::TrySendError::Closed(_) => UNREACHABLE,
+                })?;
+                stream.await.map_err(|_| UNREACHABLE)??
+            } else {
+                self.stream().await.map_err(|_| UNREACHABLE)?
+            };
             let mut side = Side::quic(stream);
             let Some(Socket::Quic(stream)) = &mut side.0 else {
                 unreachable!()
@@ -536,7 +580,7 @@ impl FlowLink {
             let code = stream.read.read_u8().await.map_err(|_| UNREACHABLE)?;
             match code {
                 0 => Ok(side),
-                FAILED | DENIED | UNREACHABLE | REFUSED => {
+                FAILED | DENIED | BUSY | UNREACHABLE | REFUSED if code != BUSY || website => {
                     // The peer may stop reading as soon as it rejects the opening.
                     // A failed FIN cannot change an answer we already received.
                     let _ = stream.write.close().await;
@@ -997,8 +1041,15 @@ mod tests {
     #[tokio::test]
     async fn a_closed_connection_releases_the_dial_sender() {
         let (mut link, peer) = pair(4096, 2).await;
+        let mut stale = link.borrow().clone().unwrap();
         peer.close(1u8.into());
         assert!(timeout(WAIT, link.changed()).await.unwrap().is_err());
+        // The socket stays alive briefly to send CONNECTION_CLOSE. It has no streams to offer.
+        let deadline = Instant::now() + TURN_TIMEOUT;
+        assert!(matches!(
+            stale.open(PATH, id(443), deadline, true).now_or_never(),
+            Some(Err(UNREACHABLE))
+        ));
     }
 
     #[tokio::test]
@@ -1314,7 +1365,7 @@ mod tests {
         };
         let (answer, ()) = timeout(WAIT, async {
             tokio::join!(
-                dialer.open(PATH, id(80), Instant::now() + OPEN_TIMEOUT),
+                dialer.open(PATH, id(80), Instant::now() + OPEN_TIMEOUT, false),
                 reject
             )
         })
@@ -1706,6 +1757,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_link_answers_website_openings_immediately_without_harming_the_held_stream() {
+        let (link, mut peer) = pair(4096, 1).await;
+        let mut first = stream(&link).await;
+        first.write_u8(1).await.unwrap();
+        let mut active = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+        let mut opener = link.borrow().clone().unwrap().connection;
+        for _ in 0..8 {
+            assert!(matches!(try_website(&mut opener), Err(BUSY)));
+        }
+        assert_eq!(active.read_u8().await.unwrap(), 1);
+        active.write_u8(2).await.unwrap();
+        assert_eq!(timeout(WAIT, first.read_u8()).await.unwrap().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn busy_websites_do_not_leave_a_queue_of_abandoned_openers() {
+        let (link, mut peer) = pair(4096, 2).await;
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut tx = stream(&link).await;
+            tx.write_u8(1).await.unwrap();
+            let mut rx = peer.accept_bidirectional_stream().await.unwrap().unwrap();
+            assert_eq!(rx.read_u8().await.unwrap(), 1);
+            held.push((tx, rx));
+        }
+        let website = Packet::flow_id_from_parts(
+            [127, 0, 0, 129].into(),
+            3333,
+            [203, 0, 113, 17].into(),
+            443,
+        );
+        for _ in 0..32 {
+            let mut busy = link.borrow().clone().unwrap();
+            assert!(matches!(
+                busy.open(PATH, website, Instant::now() + TURN_TIMEOUT, true)
+                    .await,
+                Err(BUSY)
+            ));
+        }
+        // The dialer can have one wait position. The next free slot must wake a real waiter.
+        let mut waiter = link.borrow().clone().unwrap();
+        let (ready, registered) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut next = std::pin::pin!(waiter.connection.open_bidirectional_stream());
+            assert!(futures_util::poll!(&mut next).is_pending());
+            ready.send(()).unwrap();
+            next.await
+        });
+        registered.await.unwrap();
+        for (mut tx, mut rx) in held {
+            tx.finish().unwrap();
+            rx.finish().unwrap();
+            assert!(rx.receive().await.unwrap().is_none());
+            assert!(tx.receive().await.unwrap().is_none());
+            tx.close().await.unwrap();
+            rx.close().await.unwrap();
+        }
+        timeout(WAIT, task)
+            .await
+            .expect("stale openers consumed both wakeups")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn excess_streams_wait_for_a_slot_or_fail_after_ten_seconds() {
         let (link, mut peer) = pair(4096, 1).await;
         let mut first = stream(&link).await;
@@ -1714,7 +1830,8 @@ mod tests {
         let mut excess = link.borrow().clone().unwrap();
         tokio::time::pause();
         {
-            let mut late = std::pin::pin!(excess.open(PATH, id(81), Instant::now() + OPEN_TIMEOUT));
+            let mut late =
+                std::pin::pin!(excess.open(PATH, id(81), Instant::now() + OPEN_TIMEOUT, false));
             assert!((&mut late).now_or_never().is_none());
             tokio::time::advance(Duration::from_secs(9)).await;
             assert!((&mut late).now_or_never().is_none());
@@ -1728,7 +1845,7 @@ mod tests {
         let (polled, pending) = tokio::sync::oneshot::channel();
         let waiting = tokio::spawn(async move {
             let mut open =
-                std::pin::pin!(another.open(PATH, id(80), Instant::now() + OPEN_TIMEOUT));
+                std::pin::pin!(another.open(PATH, id(80), Instant::now() + OPEN_TIMEOUT, false));
             assert!(futures_util::poll!(&mut open).is_pending());
             polled.send(()).unwrap();
             open.await

@@ -1331,6 +1331,22 @@ async fn a_website_syn_waits_for_its_exit_and_only_the_matching_socket_gets_the_
     assert_eq!(checksum(0, &opening.bytes()[..20]), [0; 2]);
     assert_eq!(checksum(6 + 21, &opening.bytes()[12..]), [0; 2]);
 
+    let signal = |flags| {
+        let mut bytes = IpPacket::build_ipv4_tcp_packet(REMOTE, 12345, own, request.port, b"")
+            .bytes()
+            .to_vec();
+        bytes[33] = flags;
+        IpPacket::from_vec(bytes)
+    };
+    // A REJECT rule answers before Linux ever sees the SYN.
+    assert!(entry.connections.restore(signal(0x14)).is_none());
+    assert!(entry.connections.restore(signal(0x12)).is_some());
+    // A later reset is real.
+    assert_eq!(
+        entry.connections.restore(signal(4)).unwrap().tcp_flags(),
+        Some(4)
+    );
+
     // The opening isn't affected by the next choice, and another exit can't send an answer.
     entry.exits.choices[0].1 = Some(4);
     entry.exits.connected.push(4);
@@ -1354,6 +1370,12 @@ async fn a_website_syn_waits_for_its_exit_and_only_the_matching_socket_gets_the_
             None
         );
     }
+    let (_, TunnResult::WriteToTunnel(again), _) =
+        entry.receive(addr(1), None, send(server, 2)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(&again[20..22], &request.port.to_be_bytes());
     let (_, TunnResult::WriteToTunnel(data), _) =
         entry.receive(addr(1), None, send(server, 16)).unwrap()
     else {
@@ -1437,4 +1459,71 @@ fn a_revoked_grant_stops_a_held_syn_even_when_the_stream_fails() {
                 .is_none()
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_syn_takes_the_pinned_tunnel_and_expires_only_that_service_after_a_minute() {
+    use crate::node::FlowIdExt;
+    use crate::node::network::flow_stream::{BUSY, DENIED, FAILED, REFUSED};
+    use tokio::time::advance;
+    let own = number(CLIENT);
+    let server = [203, 0, 113, 7].into();
+    let mut flows = exits::Connections::default();
+    let (send, mut requests) = tokio::sync::mpsc::channel(8);
+    flows.listen(12345, send);
+    let mut syn = plain(own, server);
+    syn.buf_mut()[33] = 2;
+    let start = |flows: &mut exits::Connections, mut ip: Packet, exit| {
+        let segment = filter::exit_packet(None, &ip, false).unwrap();
+        let node = flows
+            .route(&internet_exit(Some(exit)), &ip, segment, None)
+            .unwrap();
+        let given = flows.split(&mut ip, REMOTE, node, segment).is_some();
+        (node, given)
+    };
+    assert_eq!(
+        start(&mut flows, Packet::copy_from(&syn[..]), 4),
+        (4, false)
+    );
+    let first = requests.try_recv().unwrap();
+    assert!(
+        flows
+            .answer(first.id, first.order, 0, REMOTE, None)
+            .is_some()
+    );
+
+    // Linux never answered. A changed list must not move this SYN to a different exit.
+    assert_eq!(start(&mut flows, Packet::copy_from(&syn[..]), 5), (4, true));
+    assert!(requests.try_recv().is_err());
+    advance(Duration::from_secs(59)).await;
+    syn.buf_mut()[21] += 1;
+    assert_eq!(start(&mut flows, Packet::copy_from(&syn[..]), 5), (5, true));
+    let mut other = Packet::copy_from(&syn[..]);
+    other.buf_mut()[23] += 1;
+    assert_eq!(start(&mut flows, other, 5), (5, false));
+    let _ = requests.try_recv().unwrap();
+    advance(Duration::from_secs(1)).await;
+
+    for code in [BUSY, DENIED, REFUSED, FAILED] {
+        syn.buf_mut()[21] += 1;
+        assert_eq!(
+            start(&mut flows, Packet::copy_from(&syn[..]), 5),
+            (5, false)
+        );
+        let open = requests.try_recv().unwrap();
+        let released = flows
+            .answer(open.id, open.order, code, REMOTE, None)
+            .unwrap();
+        if matches!(code, REFUSED | DENIED) {
+            assert_eq!(released.flow_id, open.id.reverse());
+            assert_eq!(released.tcp_flags(), Some(0x14));
+        } else {
+            assert_eq!(released.envelope, Envelope::Exit(5));
+            assert_eq!(released.bytes(), &syn[..]);
+        }
+        assert!(flows.answer(open.id, open.order, 0, REMOTE, None).is_none());
+    }
+    syn.buf_mut()[21] += 1;
+    assert_eq!(start(&mut flows, syn, 5), (5, true));
+    assert!(requests.try_recv().is_err());
 }

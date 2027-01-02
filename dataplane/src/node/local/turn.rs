@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::node::FlowIdExt;
 use crate::node::config::LocalConfig;
@@ -17,6 +18,26 @@ const VNET: usize = 10;
 const NEEDS_CSUM: u8 = 1;
 const MAX_CONNECTIONS: usize = 4096;
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// The TUN reader and the entry each remember failures for their own clients.
+#[derive(Default)]
+pub(crate) struct Failures(HashMap<(Ipv4Addr, u16), Instant>);
+
+impl Failures {
+    pub fn contains(&self, server: (Ipv4Addr, u16)) -> bool {
+        self.0
+            .get(&server)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    pub fn remember(&mut self, server: (Ipv4Addr, u16)) {
+        let now = Instant::now();
+        self.0.retain(|_, until| now < *until);
+        if self.0.len() < MAX_CONNECTIONS {
+            self.0.insert(server, now + RETRY_AFTER);
+        }
+    }
+}
 
 const FIN: u8 = 1;
 const SYN: u8 = 2;
@@ -106,7 +127,7 @@ pub struct Turner {
     config: LocalConfig,
     listener: Option<u16>,
     table: HashMap<Key, Entry>,
-    failed: HashMap<(Ipv4Addr, u16), Instant>,
+    failed: Failures,
     next_id: u64,
     asks: mpsc::Sender<Turned>,
     tasks: mpsc::UnboundedSender<Command>,
@@ -146,7 +167,7 @@ impl Turner {
             config: config.clone(),
             listener: None,
             table: HashMap::new(),
-            failed: HashMap::new(),
+            failed: Failures::default(),
             next_id: 0,
             asks,
             tasks,
@@ -214,8 +235,7 @@ impl Turner {
         let outside = difference & self.config.local_netmask.to_bits() != 0;
         // The entry node passes its packets on. It has no socket of this client.
         let client = self.config.client(peer).is_some();
-        let failed = self.failed.get(&(peer, target));
-        if outside || client || failed.is_some_and(|until| Instant::now() < *until) {
+        if outside || client || self.failed.contains((peer, target)) {
             return Verdict::Tunnel;
         }
         let ports = self.listener.map(|listener| (source, listener));
@@ -310,7 +330,7 @@ impl Turner {
             }
             Command::End { key, id, failed } => {
                 if failed {
-                    self.remember_failure((key.1, key.2));
+                    self.failed.remember((key.1, key.2));
                 }
                 let entry = self.table.get_mut(&key).filter(|entry| entry.id == id)?;
                 let held = entry.held.take();
@@ -322,14 +342,6 @@ impl Turner {
             }
         }
         None
-    }
-
-    fn remember_failure(&mut self, server: (Ipv4Addr, u16)) {
-        let now = Instant::now();
-        self.failed.retain(|_, until| now < *until);
-        if self.failed.len() < MAX_CONNECTIONS {
-            self.failed.insert(server, now + RETRY_AFTER);
-        }
     }
 }
 
@@ -542,13 +554,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failed_server_is_tried_again_after_a_minute() {
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_server_is_tried_again_after_a_minute() {
         let (mut turner, _turns) = turner();
-        turner.remember_failure((PEER, 80));
+        turner.failed.remember((PEER, 80));
         assert_eq!(turner.check(&mut syn(5000, 80)), Verdict::Tunnel);
-        let until = turner.failed.get_mut(&(PEER, 80)).unwrap();
-        *until -= RETRY_AFTER;
+        tokio::time::advance(RETRY_AFTER).await;
         assert_eq!(turner.check(&mut syn(5000, 80)), Verdict::Kept);
     }
 
