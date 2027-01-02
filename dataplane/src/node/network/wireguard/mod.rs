@@ -327,16 +327,15 @@ impl Peers {
             [exit] if exit.to == ["internet"] && self.config.is_entry() => Some(exit.node),
             _ => None,
         };
-        // During a controller restart the app can lose its session while
-        // the entry is absent from the map. A download alone won't reopen it.
-        if self.exit.is_some() {
-            for peer in self
-                .peers
-                .values_mut()
-                .filter(|p| p.client && p.tunnel.is_some())
-            {
-                peer.renew = true;
-            }
+        // The first client list after a controller restart brings us here even
+        // without an exit. The app can lose its session while the entry is off
+        // the map, and a download alone won't reopen it.
+        for peer in self
+            .peers
+            .values_mut()
+            .filter(|p| p.client && p.tunnel.is_some())
+        {
+            peer.renew = true;
         }
     }
 

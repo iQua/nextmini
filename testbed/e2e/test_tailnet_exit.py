@@ -397,16 +397,22 @@ def test_only_the_chosen_exit_can_answer_for_an_internet_address(links):
         udp_echo(client, site, wrong_node)
 
 
-def test_an_open_download_continues_across_a_controller_restart():
+@pytest.mark.parametrize("via_exit", [False, True], ids=["node", "internet"])
+def test_an_open_download_continues_across_a_controller_restart(via_exit):
     with Lab() as lab:
-        network = Internet(lab, "wireguard", WithExit)
-        site = internet(lab, network.hosts[FAR])
+        if via_exit:
+            network = Internet(lab, "wireguard", WithExit)
+            target, address = internet(lab, network.hosts[FAR]), SITE
+        else:
+            network = Network(lab, "wireguard")
+            target, address = network.hosts[FAR], node_ip(FAR)
         client = network.client(1)
-        select(client)
-        until(lambda: client.host.ping(SITE), "Internet through exit")
-        with site.bind() as sock:
+        if via_exit:
+            select(client)
+        until(lambda: client.host.ping(address), "download server")
+        with target.bind() as sock:
             port = sock.getsockname()[1]
-        with connection(client.host, site, SITE, port) as (reader, writer), reader.makefile("rb") as stream:
+        with connection(client.host, target, address, port) as (reader, writer), reader.makefile("rb") as stream:
             reader.settimeout(15)
 
             def download(part):
