@@ -78,7 +78,7 @@ Set `allow_exit = true` only on a node that may serve as the [exit](/docs/refere
 When the controller names an entry, **every node with `allow_exit = true`** prepares to forward packets at startup. It needs `iptables` and `CAP_NET_ADMIN`. If forwarding is off, it also needs permission to write `/proc/sys/net/ipv4/ip_forward`. If setup fails, the node stops.
 
 - The node turns on IPv4 forwarding. It forwards packets from clients on the TUN interface to other interfaces. `MASQUERADE` replaces the client's address with the address of the outgoing interface.
-- It forwards only answers and related packets (`ESTABLISHED`, `RELATED`) back to the clients. It drops client packets for its own addresses outside the TUN network. It also drops client packets when Linux changes their destination at the exit (`DNAT`), as when Docker sends them to a container through a published port.
+- It forwards only answers and related packets (`ESTABLISHED`, `RELATED`) back to the clients. It drops client packets for its own addresses outside the TUN network. It also drops client packets when Linux at the exit changes their destination to another machine or container (`DNAT`), as Docker does for published ports.
 - At a normal stop it removes its own rules and restores the old value of `ip_forward`. After a crash, start it again with the same TUN name, `allow_exit = true` and an entry. It first removes the old rules. Their comments, such as `nextmini:exit:utun:0`, give the interface and the old value of `ip_forward`.
 
 **The rules protect only addresses in the exit's network namespace.** In [namespace mode](/docs/run/namespace-mode#an-internet-exit) or a container, clients can reach the host at its public address like any other Internet server. The host's firewall must refuse connections from the bridge or the container network to private services.
@@ -87,7 +87,7 @@ The exit puts its `ACCEPT` rule above your existing `FORWARD` rules. Those rules
 
 Other machines see the exit's address. Where a firewall trusts that address, it also lets in every client with a grant for the port. This applies to the controller's port and other nodes' link ports on public addresses. Set [`require_invite = true`](/docs/reference/controller#node-invites) on the controller and use QUIC or encrypted WireGuard for the links.
 
-Use TCP links or WireGuard links with `wireguard_encryption = false` only if you control every machine that can reach the exit's link ports. These links don't check who sends. Anyone who reaches such a port can send packets to the Internet from the exit's address. A modified node can also send packets that look like replies from a website. QUIC checks the neighbor on each link. With encrypted WireGuard the entry checks the exit itself, even through a relay.
+Use TCP links or WireGuard links with `wireguard_encryption = false` only if you control every machine that can reach the link ports of any node. These links don't check who sends, and each node forwards packets along their path. Anyone who reaches such a port can send packets to the Internet from the exit's address. A modified node can also send packets that look like replies from a website. QUIC checks the neighbor on each link, so you have to trust every node in the network. With encrypted WireGuard the entry checks the exit itself, even through a relay.
 
 ## Processing configuration
 
