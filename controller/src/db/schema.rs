@@ -54,6 +54,7 @@ pub(super) async fn reset_db(conn: &mut PgConnection) -> AnyResult<()> {
             "DROP TABLE IF EXISTS group_members CASCADE",
         ),
         ("groups", "DROP TABLE IF EXISTS groups CASCADE"),
+        ("exits", "DROP TABLE IF EXISTS exits CASCADE"),
         ("routes", "DROP TABLE IF EXISTS routes CASCADE"),
         ("nodes", "DROP TABLE IF EXISTS nodes CASCADE"),
     ] {
@@ -96,6 +97,29 @@ CREATE TABLE IF NOT EXISTS routes (
     dst_node_id INTEGER NOT NULL,
     edges JSONB NOT NULL
 )
+"#,
+    r#"
+CREATE TABLE IF NOT EXISTS exits (
+    node_id INTEGER NOT NULL,
+    destination TEXT NOT NULL,
+    priority INTEGER NOT NULL
+)
+"#,
+    // PostgreSQL folds identical notifications in one transaction into one.
+    r#"
+CREATE OR REPLACE FUNCTION notify_exits_change()
+RETURNS TRIGGER AS $$
+BEGIN
+    NOTIFY auto_sync_exits;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql
+"#,
+    "DROP TRIGGER IF EXISTS exits_change ON exits",
+    r#"
+CREATE TRIGGER exits_change
+AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON exits
+FOR EACH STATEMENT EXECUTE FUNCTION notify_exits_change()
 "#,
     r#"
 CREATE TABLE IF NOT EXISTS flow_routes (
@@ -290,6 +314,31 @@ mod tests {
     async fn apply_schema(pool: &PgPool) -> anyhow::Result<()> {
         let mut conn = pool.acquire().await?;
         super::apply_schema(&mut conn).await
+    }
+
+    #[sqlx::test]
+    async fn exits_notify_once_per_committed_transaction(pool: PgPool) -> anyhow::Result<()> {
+        use sqlx::Executor;
+
+        apply_schema(&pool).await?;
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await?;
+        listener.listen("auto_sync_exits").await?;
+        for change in [
+            "INSERT INTO exits VALUES (4, 'internet', 1), (5, 'internet', 2)",
+            "UPDATE exits SET priority = priority + 1",
+            "DELETE FROM exits WHERE node_id = 4",
+            "TRUNCATE exits",
+            "INSERT INTO exits VALUES (4, 'internet', 1); UPDATE exits SET node_id = 5; DELETE FROM exits",
+        ] {
+            let mut tx = pool.begin().await?;
+            tx.execute(change).await?;
+            // The marker follows this transaction's changes, even if no trigger fired.
+            tx.execute("NOTIFY auto_sync_exits, 'end'").await?;
+            tx.commit().await?;
+            assert_eq!(listener.recv().await?.payload(), "", "{change}");
+            assert_eq!(listener.recv().await?.payload(), "end", "{change}");
+        }
+        Ok(())
     }
 
     #[sqlx::test]

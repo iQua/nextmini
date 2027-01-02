@@ -49,9 +49,11 @@ pub struct TailnetConfig {
 }
 
 fn resolver<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Ipv4Addr>, D::Error> {
-    Ipv4Addr::deserialize(d)
-        .map(Some)
-        .map_err(|_| serde::de::Error::custom("Set tailnet.resolver to a public IPv4 address."))
+    Ipv4Addr::deserialize(d).map(Some).map_err(|_| {
+        serde::de::Error::custom(
+            "Set tailnet.resolver to an IPv4 address covered by tailnet.exits.",
+        )
+    })
 }
 
 impl std::fmt::Debug for TailnetConfig {

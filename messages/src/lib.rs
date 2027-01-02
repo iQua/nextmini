@@ -7,7 +7,10 @@ use clap::ValueEnum;
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 
+mod destination;
 mod ip_ser;
+
+pub use destination::Destination;
 
 /// The first number that belongs to a Tailscale client on a network with an entry node.
 /// It lies in the middle of the subnet. The nodes have the numbers below it.
@@ -18,13 +21,7 @@ pub fn first_client(net_mask: Ipv4Addr) -> usize {
 /// The controller, entry and exit use the same boundary. Documentation addresses
 /// are useful for an isolated experiment, so they count as Internet addresses.
 pub fn is_internet(ip: Ipv4Addr, mask: Ipv4Addr, bases: [Ipv4Addr; 3]) -> bool {
-    !matches!(
-        ip.octets(),
-        [0 | 224.., ..] | [100, 64..=127, ..] | [168, 63, 129, 16] | [192, 0, 0, _]
-    ) && !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !bases.iter().any(|base| ip & mask == *base & mask)
+    Destination::INTERNET.contains(ip) && !bases.iter().any(|base| ip & mask == *base & mask)
 }
 
 /// Report a TOML error without printing a source line, which can contain credentials.
