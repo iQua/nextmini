@@ -62,6 +62,7 @@ fn quoted_flow(ip: &[u8]) -> Option<FlowId> {
 
 #[derive(Default)]
 pub(super) struct Connections {
+    pub dns: super::dns::Dns,
     pins: AHashMap<FlowId, Pin>,
     // Only a new connection touches the age index. A new SYN can reuse any tuple.
     oldest: BTreeMap<u64, FlowId>,
@@ -78,6 +79,7 @@ impl Connections {
 
     /// A new device can receive the same client number.
     pub fn forget(&mut self, client: Ipv4Addr) {
+        self.dns.forget(client);
         self.pins.retain(|key, _| key.src_ip() != client);
         self.oldest.retain(|_, key| key.src_ip() != client);
     }
