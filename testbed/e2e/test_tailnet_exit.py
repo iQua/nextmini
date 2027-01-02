@@ -12,7 +12,7 @@ from testbed import tailscale
 from testbed.e2e.test_namespace_mode import children
 from testbed.e2e.test_tailnet import host, start_resolver
 from testbed.e2e.test_tailnet_nodes import (
-    ENTRY, FAR, RELAY, Network, WithEntry, client_ip, connection, node_ip, opens, transfer, write_rules,
+    ENTRY, FAR, LINKS, RELAY, Network, WithEntry, client_ip, connection, node_ip, opens, transfer, write_rules,
 )
 from testbed.e2e.test_tailnet_relay import route
 from testbed.lab import Lab, run, until
@@ -128,7 +128,7 @@ allow_exit = true
                 assert machine.run("sysctl", "-n", "net.ipv4.ip_forward") == "0"
 
 
-def http_echo(client, site):
+def http_echo(client, site, address=SITE, visitor=OUTSIDE):
     # An actual HTTP request, with a body big enough to cross many TUN batches.
     server = site.start("web", "python3", "-u", "-c", """
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -150,14 +150,14 @@ web.handle_request()
     data = bytes(range(256)) * (3 * 4096)
     with client.host.bind() as sender:
         sender.settimeout(20)
-        sender.connect((SITE, port))
+        sender.connect((address, port))
         sender.sendall(f"POST / HTTP/1.0\r\nContent-Length: {len(data)}\r\n\r\n".encode())
         sender.sendall(data)
         response = http.client.HTTPResponse(sender)
         response.begin()
         assert response.status == 200
         assert response.read() == data
-    assert server.logs().splitlines()[1] == OUTSIDE
+    assert server.logs().splitlines()[1] == visitor
 
 
 def udp_echo(client, site, before_reply=lambda port, sender: None):
@@ -237,7 +237,13 @@ def test_a_relay_only_client_gets_an_immediate_ipv6_reset_and_can_use_ipv4():
         assert "via DERP(lab)" in route(client)
         select(client)
         assert transfer(client.host, site, SITE) == OUTSIDE
-        client.host.run("python3", "-c", """
+        for empty in (False, True):
+            if empty:
+                network.control.query("TRUNCATE exits")
+                entry = network.nodes[ENTRY]
+                entry.wait_for(lambda: "Removed exit destination internet" in entry.logs(), "empty table")
+                refused_at_once(client, site, SITE)
+            client.host.run("python3", "-c", """
 import errno, socket, time
 with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
     s.settimeout(1)
@@ -391,6 +397,9 @@ def test_only_the_chosen_exit_can_answer_for_an_internet_address(links):
         def wrong_node(source, target):
             log = network.nodes[ENTRY].log
             before = log.stat().st_size
+            # Node 2 now takes new connections to this site. It cannot answer for this one.
+            network.control.query("UPDATE exits SET node_id = 2 WHERE destination = 'internet'")
+            until(lambda: "Selected exit 2 for internet" in log.read_bytes()[before:].decode(), "substitute")
             reason = "no matching connection for exit reply"
             with other.bind(SITE, socket.SOCK_DGRAM, port=source) as sock:
                 def refused():
@@ -433,11 +442,339 @@ def test_an_open_download_continues_across_a_controller_restart(via_exit):
             download(3)
 
 
-def test_one_launcher_keeps_each_exit_rule_in_its_own_namespace():
+SECOND, PRIVATE, UNLISTED = "203.0.113.130", "10.20.0.6", "198.51.100.7"
+WIDE, NARROW = "203.0.113.0/24", "203.0.113.128/25"
+
+
+def exit_ip(node):
+    return f"203.0.113.{node}"
+
+
+class WithExits(WithEntry):
+    def __init__(self, endpoint, links, *, rules=False):
+        super().__init__(endpoint, links)
+        self.network_settings = f"""base_addr = "100.96.0.0"
+{LINKS[links]}
+[topology]
+edges = [[1, 2], [2, 4], [2, 5], [2, 6]]
+[routing]
+protocol = "shortest_path"
+"""
+        if rules:
+            self.tailnet_settings = self.tailnet_settings.replace(
+                'entry_user = "testbed"', 'policy = "policy.json"'
+            )
+        self.tailnet_settings += f"""
+resolver = "{DNS}"
+[[tailnet.exits]]
+node = 4
+to = ["{WIDE}"]
+[[tailnet.exits]]
+node = 5
+to = ["{NARROW}", "10.20.0.0/29"]
+[[tailnet.exits]]
+node = 6
+to = ["{WIDE}"]
+"""
+
+
+class SeveralExits(Network):
+    """Only 4, 5 and 6 share the websites' network. Each can reach every address under test."""
+
+    node_numbers = (ENTRY, RELAY, 4, 5, 6)
+
+    def __init__(self, lab, links="wireguard", *, rules=False, second=None):
+        super().__init__(lab, links, partial(WithExits, rules=rules))
+        wan = lab.segment("wan")
+        self.site = lab.host("site")
+        self.second = second or lab.host("second")
+        self.site.connect(wan, f"{SITE}/24")
+        self.second.connect(wan, f"{SECOND}/24")
+        for i in (4, 5, 6):
+            self.hosts[i].connect(wan, f"{exit_ip(i)}/24")
+        for alias in (UNLISTED, PRIVATE, "10.20.0.3", "10.20.0.8"):
+            site, via = (self.site, SITE) if alias == UNLISTED else (self.second, SECOND)
+            site.run("ip", "addr", "add", f"{alias}/32", "dev", "eth0")
+            for i in (4, 5, 6):
+                self.hosts[i].run("ip", "route", "add", alias, "via", via)
+
+    def start_node(self, i):
+        super().start_node(i, ALLOW if i in (4, 5, 6) else "")
+
+    def laptop(self):
+        client = self.client(1)
+        select(client)
+        until(lambda: client.host.ping(SITE), "first website")
+        return client
+
+    def wait_for_choice(self, message, change):
+        entry = self.nodes[ENTRY]
+        offset = entry.log.stat().st_size
+        change()
+        entry.wait_for(lambda: message in entry.log.read_bytes()[offset:].decode(), message)
+
+
+def website_connection(client, site, address):
+    with site.bind() as service:
+        port = service.getsockname()[1]
+    return connection(client.host, site, address, port)
+
+
+def refused_at_once(client, site, address):
+    # A real listener rules out a refusal from the website itself.
+    with site.bind() as server, client.host.bind() as sender:
+        server.listen()
+        sender.settimeout(0.5)
+        with pytest.raises(ConnectionRefusedError):
+            sender.connect((address, server.getsockname()[1]))
+
+
+@pytest.mark.parametrize("links", ["wireguard", "quic", "tcp"])
+def test_each_website_sees_the_exit_for_its_smallest_range(links):
     with Lab() as lab:
-        net = tailscale.Tailnet(lab, lab.segment("lan"), server=partial(WithExit, links="wireguard"))
+        network = SeveralExits(lab, links)
+        client = network.laptop()
+        http_echo(client, network.site, SITE, exit_ip(4))
+        http_echo(client, network.second, SECOND, exit_ip(5))
+        assert transfer(client.host, network.second, PRIVATE) == exit_ip(5)
+        assert network.hosts[4].ping(UNLISTED) and network.hosts[5].ping("10.20.0.8")
+        refused_at_once(client, network.site, UNLISTED)
+        refused_at_once(client, network.second, "10.20.0.8")
+
+
+def test_changing_the_table_moves_only_new_tcp_and_udp_connections():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        site, client = network.site, network.laptop()
+        with (
+            website_connection(client, site, SITE) as (reader, writer),
+            reader.makefile("rb") as stream,
+            site.bind(SITE, socket.SOCK_DGRAM) as server,
+            client.host.bind(kind=socket.SOCK_DGRAM) as old,
+            client.host.bind(kind=socket.SOCK_DGRAM) as new,
+        ):
+            assert writer.getpeername()[0] == exit_ip(4)
+            server.settimeout(3)
+
+            def download(part):
+                body = bytes([part]) * 65536
+                writer.sendall(body)
+                assert stream.read(len(body)) == body
+                reader.sendall(b"k")
+                assert writer.recv(1) == b"k"
+
+            def datagram(sock, node):
+                sock.settimeout(3)
+                sock.sendto(b"hello", server.getsockname())
+                data, visitor = server.recvfrom(32)
+                assert (data, visitor[0]) == (b"hello", exit_ip(node))
+                server.sendto(b"ok", visitor)
+                assert sock.recvfrom(32) == (b"ok", server.getsockname())
+                return visitor
+
+            download(1)
+            first = datagram(old, 4)
+            change = f"UPDATE exits SET node_id = 5 WHERE destination = '{WIDE}' AND node_id = 4"
+            network.wait_for_choice(f"Selected exit 5 for {WIDE}", lambda: network.control.query(change))
+            assert transfer(client.host, site, SITE) == exit_ip(5)
+            datagram(new, 5)
+            assert datagram(old, 4) == first
+            download(2)
+
+
+def test_a_lost_exit_gets_only_its_named_substitute_and_resets_open_connections():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        client = network.laptop()
+        with website_connection(client, network.site, SITE) as (reader, writer):
+            assert writer.getpeername()[0] == exit_ip(4)
+            network.wait_for_choice(f"Selected exit 6 for {WIDE}", lambda: network.nodes[4].stop(kill=True))
+            assert transfer(client.host, network.site, SITE) == exit_ip(6)
+            reader.settimeout(0.5)
+            reader.sendall(b"next")
+            with pytest.raises(ConnectionResetError):
+                reader.recv(1)
+
+        # The broader range has a working exit, but the smaller one has no substitute.
+        with website_connection(client, network.second, SECOND) as (reader, writer):
+            assert writer.getpeername()[0] == exit_ip(5)
+            missing = f"No connected exit for {NARROW}"
+            entry = network.nodes[ENTRY].log
+            offset = entry.stat().st_size
+            network.wait_for_choice(missing, lambda: network.nodes[5].stop(kill=True))
+            for _ in range(3):
+                refused_at_once(client, network.second, SECOND)
+            warnings = entry.read_bytes()[offset:].decode().count(missing)
+            assert warnings == 1
+            network.wait_for_choice(f"Selected exit 5 for {NARROW}", lambda: network.start_node(5))
+            until(lambda: client.host.ping(SECOND), "restarted exit")
+            assert transfer(client.host, network.second, SECOND) == exit_ip(5)
+            # This connection stayed silent until its own exit was back.
+            reader.sendall(b"x")
+            assert writer.recv(1) == b"x"
+
+        network.wait_for_choice(f"No connected exit for {WIDE}", network.nodes[6].stop)
+        refused_at_once(client, network.site, SITE)
+
+
+def test_an_exit_that_rejoins_the_controller_late_still_carries_old_and_new_connections():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        client = network.laptop()
+        with website_connection(client, network.second, SECOND) as (reader, writer):
+            assert writer.getpeername()[0] == exit_ip(5)
+            reader.settimeout(15)
+
+            def traffic():
+                writer.sendall(b"x")
+                assert reader.recv(1) == b"x"
+                assert transfer(client.host, network.second, SECOND) == exit_ip(5)
+
+            # Keep the links up while only node 5 cannot reconnect to the controller.
+            block = (
+                "OUTPUT", "-p", "tcp", "-d", network.net.endpoint.ip,
+                "--dport", str(network.control.port), "-j", "REJECT",
+            )
+            network.control.stop()
+            network.hosts[5].run("iptables", "-I", *block)
+            try:
+                traffic()
+                network.control.start(network.net.relay)
+                server = network.control.server
+                server.wait_for(
+                    lambda: "Dataplane node 1 reports its local topology is ready" in server.log.read_text(),
+                    "entry reconnected",
+                )
+                traffic()
+            finally:
+                network.hosts[5].run("iptables", "-D", *block)
+            server.wait_for(
+                lambda: "Broadcasting topology-ready" in server.log.read_text(), "late exit", timeout=30
+            )
+            traffic()
+
+
+def test_a_private_grant_is_separate_from_internet_and_wildcard_grants():
+    with Lab() as lab:
+        second = lab.host("second")
+        with second.bind() as service, second.bind() as other:
+            port, closed = service.getsockname()[1], other.getsockname()[1]
+        write_rules(
+            lab,
+            ("alice", "10.20.0.4/30", f"tcp:{port}"),
+            ("bob", "autogroup:internet", "*"),
+            ("carol", "*", "*"),
+        )
+        network = SeveralExits(lab, rules=True, second=second)
+        alice, bob, carol = (
+            network.client(i, key=network.control.join_key(name))
+            for i, name in enumerate(("alice", "bob", "carol"), 1)
+        )
+        select(alice)
+        select(bob)
+        until(lambda: opens(alice.host, second, PRIVATE, port), "permitted private service")
+        assert transfer(bob.host, network.site, SITE) == exit_ip(4)
+        assert not opens(bob.host, second, PRIVATE, port)
+        assert not opens(alice.host, second, PRIVATE, closed)
+        # In the exit list, but one address below Alice's grant.
+        assert network.hosts[5].ping("10.20.0.3")
+        assert not opens(alice.host, second, "10.20.0.3", port)
+        until(lambda: carol.host.ping(node_ip(ENTRY)), "wildcard grant for nodes")
+        assert not any(p.get("ExitNodeOption") for p in carol.status()["Peer"].values())
+
+
+def test_the_kept_table_wins_and_an_invalid_row_does_not_hide_valid_exits():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        client = network.laptop()
+        control = network.control
+        assert transfer(client.host, network.site, SITE) == exit_ip(4)
+        invalid = "203.0.113.5/24"
+        log = control.server.log
+        offset = log.stat().st_size
+        change = f"""
+            BEGIN;
+            UPDATE exits SET priority = 11 WHERE node_id = 4;
+            INSERT INTO exits (node_id, destination, priority) VALUES (5, '{invalid}', 1);
+            COMMIT;
+        """
+        network.wait_for_choice(f"Selected exit 6 for {WIDE}", lambda: control.query(change))
+        changed = log.read_bytes()[offset:].decode()
+        assert changed.count("auto_sync_exits") == 1
+        assert invalid in changed
+        assert transfer(client.host, network.site, SITE) == exit_ip(6)
+        network.restart_controller()
+        until(lambda: "Broadcasting topology-ready" in log.read_text(), "controller restart", timeout=30)
+        assert log.read_text().count("Configured exits were not applied") == 1
+        assert invalid in log.read_text()
+        assert transfer(client.host, network.site, SITE) == exit_ip(6)
+        assert transfer(client.host, network.second, SECOND) == exit_ip(5)
+
+        # Keep both sites, but no range covering the resolver.
+        offset = log.stat().st_size
+        control.query(f"UPDATE exits SET destination = '{SITE}' WHERE destination = '{WIDE}'")
+        until(lambda: "resolver" in log.read_bytes()[offset:].decode().lower(), "uncovered resolver warning")
+        assert transfer(client.host, network.site, SITE) == exit_ip(6)
+
+
+@pytest.mark.parametrize("links", ["wireguard", "quic", "tcp"])
+def test_an_exit_drops_a_pinned_packet_when_the_range_belongs_to_another_exit(links):
+    with Lab() as lab:
+        network = SeveralExits(lab, links)
+        client = network.laptop()
+        with (
+            network.second.bind(kind=socket.SOCK_DGRAM) as server,
+            client.host.bind(kind=socket.SOCK_DGRAM) as old,
+            client.host.bind(kind=socket.SOCK_DGRAM) as new,
+        ):
+            server.settimeout(3)
+            port = server.getsockname()[1]
+
+            def expect(body, node):
+                data, visitor = server.recvfrom(32)
+                assert (data, visitor[0]) == (body, exit_ip(node))
+
+            old.sendto(b"original", (PRIVATE, port))
+            expect(b"original", 5)
+            previous = network.nodes[5]
+            offset = previous.log.stat().st_size
+            network.wait_for_choice("Selected exit 4 for 10.20.0.0/29", lambda: network.control.query(
+                "UPDATE exits SET node_id = 4 WHERE destination = '10.20.0.0/29'"))
+            previous.wait_for(lambda: "SetExits" in previous.log.read_bytes()[offset:].decode(), "revoked range")
+            new.sendto(b"moved", (PRIVATE, port))
+            expect(b"moved", 4)
+
+            # The old tuple still takes the path to 5. The same server listens at both addresses.
+            old.sendto(b"forbidden", (PRIVATE, port))
+            old.sendto(b"public", (SECOND, port))
+            expect(b"public", 5)
+
+            # Authorize 5 again as a substitute. The old flow can continue, while 4 stays first.
+            offset = previous.log.stat().st_size
+            network.control.query("INSERT INTO exits VALUES (5, '10.20.0.0/29', 10)")
+            previous.wait_for(lambda: "SetExits" in previous.log.read_bytes()[offset:].decode(), "restored range")
+            old.sendto(b"restored", (PRIVATE, port))
+            expect(b"restored", 5)
+
+
+def test_one_launcher_keeps_each_exit_rule_in_its_own_namespace():
+    class TwoExits(WithExit):
+        def __init__(self, endpoint):
+            super().__init__(endpoint, "wireguard")
+            self.tailnet_settings += f"""
+[[tailnet.exits]]
+node = {RELAY}
+to = ["{SECOND}"]
+"""
+
+    with Lab() as lab:
+        net = tailscale.Tailnet(lab, lab.segment("lan"), server=TwoExits)
         machine = net.control.host
-        site = internet(lab, machine)
+        wan = lab.segment("wan")
+        machine.connect(wan, f"{OUTSIDE}/24")
+        site, second = lab.host("site"), lab.host("second")
+        site.connect(wan, f"{SITE}/24")
+        second.connect(wan, f"{SECOND}/24")
         machine.run("ip", "route", "add", "default", "dev", "eth1")
         # Only the Internet link has launcher NAT. DERP has a return route on the LAN.
         net.relay.host.run("ip", "route", "add", "172.16.8.0/22", "via", net.endpoint.ip)
@@ -463,18 +800,30 @@ allow_exit = true
         client.wait_ready()
         until(lambda: client.host.ping(node_ip(FAR)), "namespace entry")
         select(client)
-        assert transfer(client.host, site, SITE) == OUTSIDE
         supervisor, = children(launcher.process.pid)
-        active = {}
+        namespaces = {}
         for pid in children(supervisor):
             ns = ("nsenter", "-t", pid, "-n")
             ip = run(*ns, "ip", "-o", "-4", "addr", "show", "dev", "nm0").split()[3].split("/")[0]
-            chain = run(*ns, "iptables", "-t", "nat", "-nvxL", "POSTROUTING")
-            rule, = [line for line in chain.splitlines() if "nextmini:exit:nm0:" in line]
-            active[ip] = int(rule.split()[0]) > 0
-        assert active == {node_ip(i): i == FAR for i in (ENTRY, RELAY, FAR)}
+            namespaces[ip] = ns
+
+        def translations():
+            counts = {}
+            for ip, ns in namespaces.items():
+                chain = run(*ns, "iptables", "-t", "nat", "-nvxL", "POSTROUTING")
+                rule, = [line for line in chain.splitlines() if "nextmini:exit:nm0:" in line]
+                counts[ip] = int(rule.split()[0])
+            return counts
+
+        # Both websites see the launcher. Only the chosen namespace translates each new connection.
+        expected = {node_ip(i): 0 for i in (ENTRY, RELAY, FAR)}
+        for website, address, via in ((site, SITE, FAR), (second, SECOND, RELAY)):
+            assert transfer(client.host, website, address) == OUTSIDE
+            expected[node_ip(via)] += 1
+            assert translations() == expected
         assert not rules(machine)
         client.stop()
         launcher.stop()
         assert launcher.process.returncode == 0
         assert machine.run("sysctl", "-n", "net.ipv4.ip_forward") == before
+        assert not rules(machine)
