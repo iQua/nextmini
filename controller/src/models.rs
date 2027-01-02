@@ -11,6 +11,7 @@ pub struct Node {
     pub public_network_addr: String,
     /// Never saved: a node makes a new key at every start. Older nodes send none.
     pub node_key: Option<NodeKey>,
+    pub allow_exit: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -503,6 +503,7 @@ impl Config {
         Some(Network {
             entry,
             user: tailnet.entry_user.clone(),
+            resolver: tailnet.resolver,
             port: tailnet.entry_port.map(NonZeroU16::get),
             base_addr: self.base_addr,
             net_mask: self.net_mask,

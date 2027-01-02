@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use nextmini_messages::{
-    ControllerToDataplane, Protocol, TokenBucketSpec, TunnelPeer, first_client,
+    ControllerToDataplane, Exit, Protocol, TokenBucketSpec, TunnelPeer, first_client,
 };
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot};
@@ -158,6 +158,8 @@ struct Registry {
     rates: Vec<LinkRate>,
     topology_ready: bool,
     clients: Option<Clients>,
+    exits: Vec<Exit>,
+    exit_warned: bool,
 }
 
 impl Registry {
@@ -183,6 +185,12 @@ impl Registry {
             rates: config.link_rates.clone(),
             topology_ready: false,
             clients: None,
+            exits: config
+                .tailnet
+                .as_ref()
+                .map(|t| t.exits.clone())
+                .unwrap_or_default(),
+            exit_warned: false,
         }
     }
 
@@ -356,6 +364,10 @@ impl Registry {
 
     fn register(&mut self, node: Node) -> Result<Session> {
         let id = node.id as usize;
+        if !node.allow_exit && !self.exit_warned && self.exits.iter().any(|exit| exit.node == id) {
+            warn!("Set allow_exit = true on node {id} to let it forward traffic to the Internet.");
+            self.exit_warned = true;
+        }
         let (sender, queue) = mpsc::channel(NODE_QUEUE_CAPACITY);
         let key = Key {
             id,
@@ -409,6 +421,11 @@ impl Registry {
         );
         if let Some(link) = self.clients.as_ref().filter(|link| link.entry == id) {
             let peer = &self.active[&id];
+            if !self.exits.is_empty() {
+                peer.send(encode(&ControllerToDataplane::SetExits {
+                    exits: self.exits.clone(),
+                })?);
+            }
             let servers = link.relay.clone();
             let direct = entry_node(&peer.node, None).is_some_and(|node| node.endpoint.is_some());
             let reachable = direct || !servers.is_empty();
@@ -605,6 +622,7 @@ mod tests {
             private_network_addr: format!("192.0.2.{id}:1"),
             public_network_addr: format!("192.0.2.{id}:2"),
             node_key: None,
+            allow_exit: false,
         }
     }
 
@@ -734,6 +752,7 @@ mod tests {
             Network {
                 entry: 1,
                 user: None,
+                resolver: None,
                 base_addr: config.base_addr,
                 net_mask: config.net_mask,
                 port: None,
@@ -834,6 +853,58 @@ mod tests {
             assert_eq!(queued(&mut entry), sent(6));
             nodes.leave(&entry.key);
         }
+    }
+
+    #[test]
+    fn only_the_entry_gets_exits_and_a_missing_opt_in_is_logged_once() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let config: Config = toml::from_str(
+            r#"
+            [topology]
+            edges = [[1, 2]]
+            [tailnet]
+            entry = 1
+            entry_user = 'alice'
+            listen = '127.0.0.1:0'
+            server_url = 'http://127.0.0.1'
+            key_file = 'tailnet.key'
+            resolver = '9.9.9.9'
+            [[tailnet.exits]]
+            node = 2
+            to = ['internet']
+        "#,
+        )
+        .unwrap();
+        let mut registry = Registry::new(&config);
+        let (clients, _entry) = channels(config.entry().unwrap(), vec![]);
+        registry.clients = Some(clients);
+        let mut entry = registry.register(keyed(1, 1)).unwrap();
+        let exits = config.tailnet.unwrap().exits;
+        assert_eq!(
+            queued(&mut entry),
+            ControllerToDataplane::SetExits { exits }
+        );
+        assert!(matches!(
+            queued(&mut entry),
+            ControllerToDataplane::SetClients { .. }
+        ));
+        for _ in 0..2 {
+            let mut exit = registry.register(keyed(2, 2)).unwrap();
+            assert!(exit.queue.try_recv().is_err());
+            registry.leave(&exit.key);
+        }
+        drop(guard);
+        let log = std::io::read_to_string(reader).unwrap();
+        assert_eq!(
+            log.matches("Set allow_exit = true on node 2").count(),
+            1,
+            "{log}"
+        );
     }
 
     #[test]

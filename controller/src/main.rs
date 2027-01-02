@@ -259,7 +259,7 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         invite,
         node_key,
         reads_refusals,
-        allow_exit: _,
+        allow_exit,
     }) = request
     else {
         return refuse(socket, deadline, unreadable.into()).await;
@@ -302,6 +302,7 @@ async fn handle_connection(mut socket: Socket, context: ConnectionContext) -> An
         private_network_addr,
         public_network_addr,
         node_key,
+        allow_exit,
     };
     let mut session = match timeout_at(deadline, context.nodes.join(node)).await?? {
         Ok(session) => session,

@@ -13,6 +13,8 @@ pub struct Network {
     pub entry: usize,
     /// The one user who may enter. None if the grants of the policy decide.
     pub user: Option<String>,
+    /// Present exactly when the network has an Internet exit.
+    pub resolver: Option<Ipv4Addr>,
     pub port: Option<u16>,
     pub base_addr: Ipv4Addr,
     pub net_mask: Ipv4Addr,
