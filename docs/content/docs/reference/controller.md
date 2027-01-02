@@ -248,7 +248,7 @@ Node 5 gets both of its ranges. Node 4 gets all other public addresses, includin
 
 #### When the choice changes
 
-The entry remembers the client and destination addresses, the protocol and both ports. A TCP SYN without ACK always starts a new connection. Two minutes of silence in both directions end a UDP connection. For ping the entry uses the identifier. Fragments without ports follow the current choice.
+The entry remembers the client and destination addresses, the protocol and both ports. A TCP SYN without ACK always starts a new connection. For ping the entry uses the identifier. For both UDP and ping, the entry forgets the choice after two minutes without a packet in either direction. Fragments without ports follow the current choice.
 
 A change of priority leaves an open connection on its original exit. Only that exit may answer. The entry remembers up to 65,536 connections. It forgets the oldest first and chooses again when the client next sends a packet for a forgotten connection. Taking away a private range at an exit also stops existing traffic there.
 

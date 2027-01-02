@@ -12,12 +12,12 @@ use crate::node::packet::Packet;
 use crate::node::{FlowId, FlowIdExt, NodeId};
 
 const LIMIT: usize = 65_536;
-const UDP_IDLE: Duration = Duration::from_secs(120);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Pin {
     node: NodeId,
     connected: bool,
-    last_udp: Option<Instant>,
+    last_active: Option<Instant>,
     order: u64,
 }
 
@@ -27,7 +27,8 @@ impl Pin {
     }
 
     fn expired(&self, now: Instant) -> bool {
-        self.last_udp.is_some_and(|last| now - last >= UDP_IDLE)
+        self.last_active
+            .is_some_and(|last| now - last >= IDLE_TIMEOUT)
     }
 }
 
@@ -114,7 +115,7 @@ impl Connections {
             return (pin.accepts(source) && !pin.expired(Instant::now())).then_some(pin.node);
         }
         let key = Packet::flow_id_from_parts(client, local, server, remote) | u128::from(ip[9]);
-        let now = matches!(kind, Kind::Udp).then(Instant::now);
+        let now = matches!(kind, Kind::Udp | Kind::Ping | Kind::PingReply).then(Instant::now);
         let mut slot = self.pins.entry(key);
         if let Entry::Occupied(entry) = &mut slot {
             let pin = entry.get_mut();
@@ -123,7 +124,7 @@ impl Connections {
                 if !pin.accepts(source) {
                     return None;
                 }
-                pin.last_udp = now;
+                pin.last_active = now;
                 return Some(pin.node);
             }
             self.oldest.remove(&pin.order);
@@ -139,7 +140,7 @@ impl Connections {
         slot.insert_entry(Pin {
             node,
             connected: true,
-            last_udp: now,
+            last_active: now,
             order: self.next,
         });
         if self.oldest.len() > LIMIT
@@ -367,14 +368,38 @@ mod tests {
         assert_eq!(via(&mut flows, 5, &reply, Some(5)), Some(5));
     }
 
+    fn ping(id: u8, seq: u8, reply: bool) -> [u8; 40] {
+        let mut ip = packet(1, 0, reply);
+        ip[20..28].copy_from_slice(&[if reply { 0 } else { 8 }, 0, 0, seq, 0, id, 0, seq]);
+        ip
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reused_ping_identifier_expires_two_minutes_after_the_last_request_or_reply() {
+        let mut flows = Connections::default();
+        let request = ping(1, 1, false);
+        let reply = ping(1, 1, true);
+        assert_eq!(via(&mut flows, 4, &request, None), Some(4));
+        advance(Duration::from_secs(119)).await;
+        assert_eq!(via(&mut flows, 5, &reply, Some(4)), Some(4));
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(via(&mut flows, 5, &reply, Some(4)), Some(4));
+        advance(Duration::from_secs(120)).await;
+        assert_eq!(via(&mut flows, 5, &reply, Some(4)), None);
+        assert_eq!(via(&mut flows, 5, &request, None), Some(5));
+
+        let mut lost = routes(4);
+        lost.connected = vec![4];
+        flows.update(&lost);
+        advance(Duration::from_secs(119)).await;
+        assert_eq!(via(&mut flows, 4, &request, None), None);
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(via(&mut flows, 4, &request, None), Some(4));
+    }
+
     #[test]
     fn pings_use_the_identifier_and_later_fragments_take_the_current_route() {
         let mut flows = Connections::default();
-        let ping = |id, seq, reply| {
-            let mut ip = packet(1, 0, reply);
-            ip[20..28].copy_from_slice(&[if reply { 0 } else { 8 }, 0, 0, seq, 0, id, 0, seq]);
-            ip
-        };
         assert_eq!(via(&mut flows, 4, &ping(7, 1, false), None), Some(4));
         assert_eq!(via(&mut flows, 5, &ping(7, 2, false), None), Some(4));
         assert_eq!(via(&mut flows, 5, &ping(8, 1, false), None), Some(5));
