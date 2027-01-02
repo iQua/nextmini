@@ -36,18 +36,17 @@ async fn initialize(pool: &PgPool, config: &Config, reset: bool) -> Result<()> {
     if reset {
         reset_db(&mut tx).await?;
     }
-    // A one-node experiment can have no routes or flows, and its owner may have removed every exit.
-    let new_experiment: bool =
-        sqlx::query_scalar("SELECT to_regclass('routes') IS NULL AND to_regclass('exits') IS NULL")
-            .fetch_one(&mut *tx)
-            .await?;
+    // Older databases have routes but no exits table. An existing empty table is deliberate.
+    let seed_exits: bool = sqlx::query_scalar("SELECT to_regclass('exits') IS NULL")
+        .fetch_one(&mut *tx)
+        .await?;
     apply_schema(&mut tx).await?;
     if config.protocol != nextmini_messages::Protocol::Tcp {
         refuse_probes(&mut tx).await?;
     }
     if let Some(tailnet) = &config.tailnet {
         controller::tailnet::store::create_tables(&mut *tx).await?;
-        if new_experiment {
+        if seed_exits {
             for (index, exit) in tailnet.exits.iter().enumerate() {
                 sqlx::query("INSERT INTO exits (node_id, destination, priority) SELECT $1, unnest($2::text[]), $3")
                     .bind(i32::try_from(exit.node)?)
@@ -58,7 +57,7 @@ async fn initialize(pool: &PgPool, config: &Config, reset: bool) -> Result<()> {
             }
         } else if !tailnet.exits.is_empty() {
             warn!(
-                "The database already holds an experiment. Configured exits were not applied. Use --reset-db or a new database to apply them."
+                "Configured exits were not applied. The exits table determines which nodes to use. Add rows with INSERT INTO exits."
             );
         }
     }
@@ -132,9 +131,8 @@ async fn seed_custom_flows(conn: &mut PgConnection, config: &Config) -> Result<(
 mod tests {
     use super::*;
 
-    #[sqlx::test]
-    async fn exits_keep_file_order_only_on_a_new_database_or_reset(pool: PgPool) -> Result<()> {
-        let config: Config = toml::from_str(
+    fn exit_config() -> Config {
+        toml::from_str(
             r#"
             [tailnet]
             listen = "127.0.0.1:0"
@@ -150,7 +148,38 @@ mod tests {
             node = 2
             to = ["internet"]
             "#,
-        )?;
+        )
+        .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn an_upgrade_imports_exits_alongside_existing_routes(pool: PgPool) -> Result<()> {
+        let config = exit_config();
+        initialize(&pool, &config, false).await?;
+        // Recreate the schema of an experiment from before the exits table.
+        sqlx::query("DROP TABLE exits").execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO routes (src_node_id, dst_node_id, edges) VALUES (1, 4, '[[1,4]]')",
+        )
+        .execute(&pool)
+        .await?;
+        initialize(&pool, &config, false).await?;
+        let nodes: Vec<i32> = sqlx::query_scalar(
+            "SELECT node_id FROM exits WHERE destination = 'internet' ORDER BY priority",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(nodes, [4, 2]);
+        let routes: i64 = sqlx::query_scalar("SELECT count(*) FROM routes")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(routes, 1);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn an_existing_exits_table_wins_even_when_empty(pool: PgPool) -> Result<()> {
+        let config = exit_config();
         let rows = || {
             sqlx::query_as::<_, (i32, String, i32)>(
                 "SELECT node_id, destination, priority FROM exits ORDER BY priority, destination",

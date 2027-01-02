@@ -705,7 +705,11 @@ def test_the_kept_table_wins_and_an_invalid_row_does_not_hide_valid_exits():
         assert transfer(client.host, network.site, SITE) == exit_ip(6)
         network.restart_controller()
         until(lambda: "Broadcasting topology-ready" in log.read_text(), "controller restart", timeout=30)
-        assert log.read_text().count("Configured exits were not applied") == 1
+        warnings = [line for line in log.read_text().splitlines() if "Configured exits were not applied" in line]
+        assert len(warnings) == 1
+        warning = warnings[0]
+        assert "exits table" in warning and "INSERT INTO exits" in warning
+        assert "--reset-db" not in warning
         assert invalid in log.read_text()
         assert transfer(client.host, network.site, SITE) == exit_ip(6)
         assert transfer(client.host, network.second, SECOND) == exit_ip(5)
