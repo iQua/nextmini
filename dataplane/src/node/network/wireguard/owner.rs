@@ -21,7 +21,8 @@ use tracing::{debug, error, info, warn};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::{
-    Endpoint, Peers, RELAY, charge, filter, ipv4, node_key, public_key, socket::Socket, well_formed,
+    Endpoint, Peers, RELAY, charge, dns, filter, ipv4, node_key, public_key, socket::Socket,
+    well_formed,
 };
 use crate::node::config::{LocalConfig, WIREGUARD_QUEUE};
 use crate::node::controller::reporter::{ControllerReporterHandle, FlowMetric};
@@ -263,6 +264,25 @@ struct Owner {
     reporter: ControllerReporterHandle,
 }
 
+fn log_choices<T: Eq + std::fmt::Display>(
+    previous: &[(T, Option<NodeId>)],
+    new: &[(T, Option<NodeId>)],
+) {
+    for pair @ (dest, node) in new {
+        if !previous.contains(pair) {
+            match node {
+                Some(id) => info!("Selected exit {id} for {dest}"),
+                None => warn!("No connected exit for {dest}"),
+            }
+        }
+    }
+    for (dest, _) in previous {
+        if !new.iter().any(|(d, _)| d == dest) {
+            warn!("Removed exit destination {dest}");
+        }
+    }
+}
+
 impl Owner {
     async fn run(mut self) {
         // The queue of all clients has the entry's own number, so an idle client needs no task.
@@ -399,20 +419,8 @@ impl Owner {
                 return;
             }
             Update::Exits(exits) => {
-                let previous = &self.peers.exits.choices;
-                for &(range, node) in &exits.choices {
-                    if !previous.contains(&(range, node)) {
-                        match node {
-                            Some(id) => info!("Selected exit {id} for {range}"),
-                            None => warn!("No connected exit for {range}"),
-                        }
-                    }
-                }
-                for (range, _) in previous {
-                    if !exits.choices.iter().any(|(d, _)| d == range) {
-                        warn!("Removed exit destination {range}");
-                    }
-                }
+                log_choices(&self.peers.exits.choices, &exits.choices);
+                log_choices(self.peers.exits.names(), exits.names());
                 for (id, peer) in &mut self.peers.peers {
                     peer.exit = exits.connected.binary_search(id).is_ok();
                 }
@@ -675,21 +683,29 @@ impl Owner {
         }
         let to = header.destination as NodeId;
         let peer = self.peers.peers.get_mut(&to).ok_or("unknown destination")?;
+        let mut answer = false;
         if peer.client && self.config.is_outside(packet.flow_id.src_ip()) {
-            let Some(segment) = filter::exit_packet(peer.rules.as_ref(), packet.bytes(), true)
-            else {
-                filter::record(&mut self.drops, packet.bytes());
-                return Ok(());
-            };
-            self.peers
-                .connections
-                .route(
-                    &self.peers.exits,
-                    packet.bytes(),
-                    segment,
-                    Some(header.source as NodeId),
-                )
-                .ok_or("no matching connection for exit reply")?;
+            let source = header.source as NodeId;
+            let exits = &self.peers.exits;
+            answer = packet.flow_id.src_port() == 53
+                && exits
+                    .dns
+                    .as_ref()
+                    .is_some_and(|d| d.resolver == packet.flow_id.src_ip())
+                && peer.may_resolve()
+                && exits.connected.binary_search(&source).is_ok()
+                && (!peer.confirmed || self.peers.connections.dns.answer(source, packet.bytes()));
+            if !answer {
+                let Some(segment) = filter::exit_packet(peer.rules.as_ref(), packet.bytes(), true)
+                else {
+                    filter::record(&mut self.drops, packet.bytes());
+                    return Ok(());
+                };
+                self.peers
+                    .connections
+                    .route(exits, packet.bytes(), segment, Some(source))
+                    .ok_or("no matching connection for exit reply")?;
+            }
         } else if let Some(rules) = &mut peer.rules
             && !rules.node_sends(self.config.virtual_base_addr, packet.bytes())
         {
@@ -713,7 +729,10 @@ impl Owner {
             label: self.label(packet.flow_id),
             ..header
         });
-        let plain = Packet::from_bytes(packet.into_buffer());
+        let mut plain = Packet::from_bytes(packet.into_buffer());
+        if answer {
+            dns::rewrite(plain.buf_mut(), 12, self.config.local_address);
+        }
         let sealed = self.peers.seal(to, plain).map_err(|_| "session used up")?;
         if probe && let Some(relay) = &self.relay {
             let _ = relay.send(self.peers.peers[&to].key, Packet::copy_from(&sealed[..]));

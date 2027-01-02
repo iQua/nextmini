@@ -213,13 +213,13 @@ The section `[tailnet]` turns on a second listener, for [Tailscale clients](/doc
 | `entry` | none | The node through which machines [reach the nodes](/docs/tailscale/reach-nodes) and the [Internet](#internet-access). Set exactly one of `entry_user` and `policy`. |
 | `entry_user` | none | The user whose machines reach all nodes and may use every destination on the exit list. With `policy`, [rules](/docs/tailscale/node-rules) decide instead. |
 | `entry_port` | the port of the links | UDP port of the entry for clients. [Required with QUIC links](/docs/tailscale/reach-nodes#other-kinds-of-links), refused with WireGuard links. |
-| `resolver` | none | IPv4 address of the DNS server the app asks for ordinary names while the exit is on. Required with exits and refused without them. The list must cover it. |
+| `resolver` | none | IPv4 address of the DNS server the entry asks for ordinary names while the exit is on. Required with exits and refused without them. The list must cover it. |
 
 Without an entry, clients reach only each other.
 
 ### Internet access
 
-To [use the Internet through your network](/docs/tailscale/internet), put `resolver` in `[tailnet]` after the settings for the entry. Add one or more exits. The app always selects the entry. The entry [chooses an exit by IPv4 address](/docs/tailscale/choose-exit) for each new connection.
+To [use the Internet through your network](/docs/tailscale/internet), put `resolver` in `[tailnet]` after the settings for the entry. Add one or more exits. The app always selects the entry. The entry chooses an exit for each new connection [by name](/docs/tailscale/choose-exit-by-name) or [by IPv4 address](/docs/tailscale/choose-exit).
 
 ```toml
 resolver = "9.9.9.9"
@@ -230,21 +230,34 @@ to = ["internet"]
 
 [[tailnet.exits]]
 node = 5
-to = ["203.0.113.0/24", "10.20.0.0/16"]
+to = ["youtube.com", "googlevideo.com", "203.0.113.0/24", "10.20.0.0/16"]
 
 [[tailnet.exits]]
 node = 6
 to = ["internet"]
 ```
 
-Node 5 gets both of its ranges. Node 4 gets all other public addresses, including the resolver. If node 4 goes away, node 6 takes its place for new connections. If node 5 goes away, neither of the other nodes gets its traffic.
+Node 5 gets both ranges and the public addresses the laptop looks up under `youtube.com` and `googlevideo.com`. Node 4 gets other public addresses. If node 4 goes away, node 6 takes its place for new connections. Node 5 has no substitute.
 
 - `node` must belong to the [topology](#topology-configuration). The entry and all exits must run in normal mode. The entry can itself be an exit, even with `n_nodes = 1`. Two different nodes need routes in both directions.
-- `to` lists one or more destinations. Use `"internet"`, a single IPv4 address or a range with its first address and prefix length. For example, `"203.0.113.8"` means `"203.0.113.8/32"` and `"203.0.113.0/24"` covers 256 addresses.
-- The smallest matching range wins. `"internet"` comes last. For the **same** destination, the first connected node in file order that allows forwarding wins. The controller copies the list when it creates the [`exits` table](/docs/reference/database#exits), including on an upgrade. From then on the table decides the order.
+- `to` lists one or more destinations. Use a name, `"internet"`, a single IPv4 address or a range with its first address and prefix length. For example, `"203.0.113.8"` means `"203.0.113.8/32"` and `"203.0.113.0/24"` covers 256 addresses.
+- A name has at least two parts separated by dots. Use 1 to 63 ASCII letters, digits or hyphens per part, up to 253 characters in all. Write other letters in their `xn--` form. The last part must contain something besides digits. Case and a final dot make no difference.
+- `example.org` covers itself and `www.example.org`. It leaves out `myexample.org`. For a public address, the longest matching name comes first, then the smallest matching range and finally `"internet"`. Private addresses use ranges alone. For the **same** destination, the first connected node in file order that allows forwarding wins. The controller copies the list when it creates the [`exits` table](/docs/reference/database#exits), including on an upgrade. From then on the table decides the order.
 - `"internet"` leaves out private addresses. A range that touches `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16` must fit entirely within one of them. Addresses reserved for examples, such as `203.0.113.2`, count as public.
 - No destination may include [Nextmini's three networks](#network-address-configuration), `0.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, Azure's `168.63.129.16`, `169.254.0.0/16`, `192.0.0.0/24` or `224.0.0.0/3`. The entry excludes them from `"internet"` too.
-- A private `resolver` needs a matching private range. The controller warns if you later remove coverage in the table. Allow the app to reach the resolver on UDP and TCP port 53.
+- Cover `resolver` with an address, a range or `"internet"`. A private resolver needs a matching private range. The controller warns if you later remove coverage in the table.
+
+#### How the entry uses DNS
+
+Leave DNS on in the app. While the exit is on, the app sends ordinary questions to the entry. With exits in the list, the entry reserves port 53 on its own address for these questions, so a DNS server you run on that node needs another address or port. The entry always returns an empty `NOERROR` reply for IPv6 address (AAAA) questions. It does the same for HTTPS (type 65) questions only when the list includes names. Otherwise it forwards them to `resolver`.
+
+The entry forwards other questions to `resolver` through the exit for the name. Unlisted names use the exit for the resolver's address. If the resolver is private, all forwarded questions go through its range. A name whose exits are all unavailable gets `SERVFAIL` at once.
+
+The entry remembers each public IPv4 address in the answer under the name the laptop asked for, even across aliases. The last name asked for on that laptop wins, including an unlisted name. The entry keeps up to 65,536 addresses across all laptops, oldest forgotten first. Each lasts for the answer's lifetime or five minutes, whichever is longer. Until the entry sees a lookup, the address ranges apply.
+
+A cut-off UDP answer can still teach the entry addresses. The entry passes DNS over TCP through the resolver's own exit without reading the answers. With only address ranges in the list, a lookup can start over TCP.
+
+With names in the list, the entry accepts a new DNS connection over TCP only within five seconds of a cut-off UDP answer to that laptop. Otherwise it sends a reset to keep the next connection from silently bypassing the name rule. Outside that window, `dig +tcp` through the app still works for ordinary questions because the app also asks over UDP, but answers too long for UDP stay cut off and the entry refuses `dig +tcp` sent directly to its address. If a UDP packet is lost, the program has to ask again. The entry leaves direct queries to other DNS servers alone.
 
 #### When the choice changes
 
@@ -260,7 +273,7 @@ Without a matching exit, the entry resets new TCP connections immediately and dr
 
 - Set [`allow_exit = true`](/docs/reference/node#forwarding-for-tailscale-clients) on each exit. This lets the controller send clients to public addresses and assign private ranges on that machine. The controller warns once about a listed node that registers without consent and skips it.
 - With `policy`, grant `autogroup:internet` for public addresses. Give [private ranges](/docs/tailscale/node-rules#private-ranges) their own grants. `"*"` grants neither. Use user names or `autogroup:member` in `src`.
-- With a public resolver, users limited to private ranges need a second grant with their names in `src` and `{"dst": ["autogroup:internet"], "ip": ["udp:53", "tcp:53"]}`, or names won't resolve while the exit is on.
+- Any exit grant lets the client ask the entry for names. This includes a grant for a private range alone. No separate grant for port 53 is needed.
 - To restrict ports, use a grant at the entry. The exit puts its rule above your own forwarding rules, so those rules don't limit the connections clients open on the Internet.
 - Other machines see the exit's address. A firewall that opens a port to that address also admits every client whose grant allows the port. This applies to the controller's `port` and the link ports of other nodes with public addresses. Set [`require_invite = true`](#node-invites) before the first section of the controller's file and use [QUIC or encrypted WireGuard](#protocol-settings).
 - Reserve TCP links and WireGuard links with `wireguard_encryption = false` for networks where only your own machines can reach the link ports of any node. These links don't check who sends, and each node forwards packets along their path. Anyone who reaches such a port can send packets to the Internet from the exit's address. A modified node can also make packets look like replies from a website. QUIC checks each neighbor but still requires trust in every node in the network.

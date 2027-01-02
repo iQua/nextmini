@@ -97,7 +97,7 @@ async fn sync_exits(pool: &Pool<Postgres>, nodes: &Nodes, config: &Config) -> an
         for (node_id, destination, priority) in rows {
             let id = node_id as usize;
             match config.exit_destination(&network, id, &destination) {
-                Ok(range) => exits.entry(range).or_default().push(id),
+                Ok(dest) => exits.entry(dest).or_default().push(id),
                 Err(error) => {
                     warn!(node_id, %destination, priority, %error, "Ignored invalid exit")
                 }

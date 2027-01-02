@@ -20,6 +20,7 @@ use crate::node::header::WIREGUARD;
 use crate::node::packet::{Envelope, Packet as IpPacket};
 use crate::node::{NodeId, config::LocalConfig};
 
+mod dns;
 mod exits;
 mod filter;
 mod ipv6;
@@ -65,10 +66,14 @@ fn ipv4(packet: &[u8]) -> Option<&Ipv4<Ipv4Options>> {
     decoder.decode_ref(packet).ok()
 }
 
-/// Internet checksum of a header with an even number of bytes.
+/// Internet checksum. A final odd byte is the high half of the last word.
 fn checksum(mut sum: u32, bytes: &[u8]) -> [u8; 2] {
-    for &word in bytes.as_chunks::<2>().0 {
+    let (words, tail) = bytes.as_chunks::<2>();
+    for &word in words {
         sum += u32::from(u16::from_be_bytes(word));
+    }
+    if let [last] = tail {
+        sum += u32::from(*last) << 8;
     }
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -124,6 +129,12 @@ struct Peer {
 }
 
 impl Peer {
+    fn may_resolve(&self) -> bool {
+        self.rules
+            .as_ref()
+            .is_none_or(|r| r.access.internet.is_some())
+    }
+
     fn renew_after_map(&mut self) {
         if self.client && self.tunnel.is_some() {
             self.renew = Some(Instant::now() + Duration::from_millis(500));
@@ -507,12 +518,18 @@ impl Peers {
         if let Some(reply) = reply {
             ip.buf_mut().clear();
             ip.buf_mut().extend_from_slice(&reply);
-            ip.buf_mut().resize(N.next_multiple_of(16), 0);
-            if let Ok(sealed) = self.tunnel(id).encapsulate_with_session(ip) {
-                return TunnResult::WriteToNetwork(sealed.into());
-            }
+            return self.reply(id, ip);
         }
         TunnResult::Done
+    }
+
+    fn reply(&mut self, id: NodeId, mut ip: Packet) -> TunnResult {
+        let len = ip.len().next_multiple_of(16).min(self.mtu);
+        ip.buf_mut().resize(len, 0);
+        match self.tunnel(id).encapsulate_with_session(ip) {
+            Ok(sealed) => TunnResult::WriteToNetwork(sealed.into()),
+            Err(_) => TunnResult::Done,
+        }
     }
 
     fn receive(
@@ -637,6 +654,28 @@ impl Peers {
             .to_bits()
             .wrapping_sub(config.virtual_base_addr.to_bits());
         if (1..first_client(config.local_netmask)).contains(&(number as usize)) {
+            if dst == config.local_address && self.exits.dns.is_some() && dns::is_query(&ip) {
+                let action = peer
+                    .may_resolve()
+                    .then(|| self.connections.dns.query(&self.exits, ip.buf_mut()))
+                    .flatten();
+                return Some(match action {
+                    Some(dns::Action::Forward(exit))
+                        if exit != config.node_id || config.allow_exit =>
+                    {
+                        (id, TunnResult::WriteToTunnel(ip), Envelope::Exit(exit))
+                    }
+                    Some(dns::Action::Reply) => (id, self.reply(id, ip), Envelope::Local),
+                    Some(dns::Action::Reset) => {
+                        let reply = exits::reset(&ip);
+                        (id, self.refuse(id, ip, reply), Envelope::Local)
+                    }
+                    _ => {
+                        filter::record(&mut self.denied, &ip);
+                        (id, TunnResult::Done, Envelope::Local)
+                    }
+                });
+            }
             return Some((id, TunnResult::WriteToTunnel(ip), Envelope::Local));
         }
         if !config.is_entry() || !config.is_outside(dst) {

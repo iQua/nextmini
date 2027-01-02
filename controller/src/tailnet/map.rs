@@ -171,12 +171,14 @@ impl Maps {
     }
 
     fn resolver(&self, user: &str, network: &Network) -> Option<Resolver> {
-        let addr = network.resolver?;
+        network.resolver?;
         let allowed = match &network.user {
             Some(name) => name == user,
             None => self.access.get(user)?.internet.is_some(),
         };
-        allowed.then_some(Resolver { addr })
+        allowed.then_some(Resolver {
+            addr: network.address(network.entry),
+        })
     }
 
     fn publish_clients(&self) {
@@ -779,7 +781,7 @@ mod tests {
             );
             assert_eq!(
                 alice["DNSConfig"]["FallbackResolvers"],
-                json!([{"Addr":"203.0.113.53"}])
+                json!([{"Addr":"100.96.0.2"}])
             );
             assert!(bob["DNSConfig"].get("FallbackResolvers").is_none());
             if entry_user {

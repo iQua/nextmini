@@ -179,8 +179,8 @@ def enable_dns(client):
     until(lambda: "100.100.100.100" in client.host.run("cat", "/etc/resolv.conf"), "Tailscale DNS")
 
 
-def lookup(client):
-    return client.host.run("getent", "ahostsv4", "www.example.org.").split()[0]
+def lookup(client, name="www.example.org"):
+    return client.host.run("getent", "ahostsv4", f"{name}.").split()[0]
 
 
 def through_tunnel(host):
@@ -474,7 +474,7 @@ def exit_ip(node):
 
 
 class WithExits(WithEntry):
-    def __init__(self, endpoint, links, *, rules=False):
+    def __init__(self, endpoint, links, *, rules=False, resolver=DNS):
         super().__init__(endpoint, links)
         self.network_settings = f"""base_addr = "100.96.0.0"
 {LINKS[links]}
@@ -488,7 +488,7 @@ protocol = "shortest_path"
                 'entry_user = "testbed"', 'policy = "policy.json"'
             )
         self.tailnet_settings += f"""
-resolver = "{DNS}"
+resolver = "{resolver}"
 [[tailnet.exits]]
 node = 4
 to = ["{WIDE}"]
@@ -506,8 +506,9 @@ class SeveralExits(Network):
 
     node_numbers = (ENTRY, RELAY, 4, 5, 6)
 
-    def __init__(self, lab, links="wireguard", *, rules=False, second=None):
-        super().__init__(lab, links, partial(WithExits, rules=rules))
+    def __init__(self, lab, links="wireguard", *, rules=False, second=None, resolver=DNS):
+        self.resolver = resolver
+        super().__init__(lab, links, partial(WithExits, rules=rules, resolver=resolver))
         wan = lab.segment("wan")
         self.site = lab.host("site")
         self.second = second or lab.host("second")
@@ -737,6 +738,18 @@ def test_the_kept_table_wins_and_an_invalid_row_does_not_hide_valid_exits():
         assert transfer(client.host, network.site, SITE) == exit_ip(6)
         assert transfer(client.host, network.second, SECOND) == exit_ip(5)
 
+        # With only ranges, DNS can start over TCP. Drop the app's parallel
+        # UDP question so only the TCP answer can satisfy the lookup.
+        dns = start_exit_resolver(network.site)
+        network.site.run("iptables", "-I", "INPUT", "-p", "udp", "-d", DNS, "-j", "DROP")
+        enable_dns(client)
+        name = "edge.example.net"
+        answer = client.host.run(
+            "env", "RES_OPTIONS=use-vc attempts:1 timeout:2", "getent", "ahostsv4", f"{name}."
+        )
+        assert answer.split()[0] == SITE
+        assert dns_visitors(dns, name, "tcp") == [exit_ip(6)]
+
         # Keep both sites, but no range covering the resolver.
         offset = log.stat().st_size
         control.query(f"UPDATE exits SET destination = '{SITE}' WHERE destination = '{WIDE}'")
@@ -785,13 +798,17 @@ def test_an_exit_drops_a_pinned_packet_when_the_range_belongs_to_another_exit(li
 
 
 def test_one_launcher_keeps_each_exit_rule_in_its_own_namespace():
-    class TwoExits(WithExit):
+    class TwoExits(WithEntry):
         def __init__(self, endpoint):
             super().__init__(endpoint, "wireguard")
             self.tailnet_settings += f"""
+resolver = "{DNS}"
+[[tailnet.exits]]
+node = {FAR}
+to = ["internet", "Video.Example.ORG."]
 [[tailnet.exits]]
 node = {RELAY}
-to = ["{SECOND}"]
+to = ["{SECOND}", "example.org"]
 """
 
     with Lab() as lab:
@@ -848,9 +865,333 @@ allow_exit = true
             assert transfer(client.host, website, address) == OUTSIDE
             expected[node_ip(via)] += 1
             assert translations() == expected
+
+        dns = start_exit_resolver(site)
+        enable_dns(client)
+        # The name choices reverse both paths. Check NAT at each step since the
+        # resolver and the websites see only the launcher's outside address.
+        for name, website, address, via in [
+            ("www.example.org", site, SITE, RELAY),
+            ("cdn.video.example.org", second, SECOND, FAR),
+        ]:
+            assert lookup(client, name) == address
+            visits = dns_visitors(dns, name)
+            assert set(visits) == {OUTSIDE}
+            expected[node_ip(via)] += len(visits)
+            assert translations() == expected
+            http_echo(client, website, address)
+            expected[node_ip(via)] += 1
+            assert translations() == expected
         assert not rules(machine)
         client.stop()
         launcher.stop()
         assert launcher.process.returncode == 0
         assert machine.run("sysctl", "-n", "net.ipv4.ip_forward") == before
         assert not rules(machine)
+
+
+def start_exit_resolver(site, address=DNS):
+    if address == DNS:
+        site.run("ip", "addr", "add", f"{address}/32", "dev", "eth0")
+    # The real app may retry over TCP after a truncated UDP answer.
+    dns = site.start("exit-resolver", "python3", "-u", "-c", r"""
+import asyncio
+import socket
+import struct
+import sys
+
+address, first, second, private, unlisted = sys.argv[1:]
+hosts = {
+    "www.example.org": first,
+    "edge.example.net": first,
+    "cdn.video.example.org": second,
+    "same.video.example.org": first,
+    "unlisted.example.net": first,
+    "private.example.org": "10.20.0.8",
+    "allowed.video.example.org": private,
+    "large.example.org": first,
+}
+
+def record(owner, kind, data):
+    return owner + struct.pack("!HHIH", kind, 1, 0, len(data)) + data
+
+def answer(query, transport, visitor):
+    labels = []
+    pos = 12
+    while pos < len(query) and query[pos]:
+        size = query[pos]
+        labels.append(query[pos + 1:pos + 1 + size])
+        pos += 1 + size
+    if pos + 5 > len(query):
+        return b""
+    name = b".".join(labels).decode("ascii", "replace").lower()
+    kind = int.from_bytes(query[pos + 1:pos + 3], "big")
+    print(transport, name, kind, visitor)
+    flags, records = 0x8180, []
+    owner = b"\xc0\x0c"
+    if name not in hosts:
+        flags |= 3  # NXDOMAIN
+    elif kind == 1:
+        if name == "www.example.org":
+            target = b"\x04edge\x07example\x03net\0"
+            records.append(record(owner, 5, target))
+            owner = target
+        if name == "large.example.org" and transport == "udp":
+            flags |= 0x0200  # Cut off after a complete A record.
+        records.append(record(owner, 1, socket.inet_aton(hosts[name])))
+        if name == "large.example.org" and transport == "tcp":
+            records.append(record(owner, 1, socket.inet_aton(unlisted)))
+    elif kind == 28:
+        records.append(record(owner, 28, socket.inet_pton(socket.AF_INET6, "2001:db8::1")))
+    elif kind == 16:
+        records.append(record(owner, 16, b"\x02ok"))
+    header = query[:2] + struct.pack("!5H", flags, 1, len(records), 0, 0)
+    return header + query[12:pos + 5] + b"".join(records)
+
+async def tcp(reader, writer):
+    try:
+        async with asyncio.timeout(3):
+            size = int.from_bytes(await reader.readexactly(2), "big")
+            data = answer(await reader.readexactly(size), "tcp", writer.get_extra_info("peername")[0])
+            writer.write(len(data).to_bytes(2, "big") + data)
+            await writer.drain()
+    except (OSError, asyncio.IncompleteReadError):
+        pass  # A simultaneous UDP answer can end the app's TCP attempt.
+    finally:
+        writer.close()
+
+async def serve():
+    loop = asyncio.get_running_loop()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.bind((address, 0))
+        udp.setblocking(False)
+        async with await asyncio.start_server(tcp, address, 0) as server:
+            print(udp.getsockname()[1], server.sockets[0].getsockname()[1])
+            while True:
+                data, visitor = await loop.sock_recvfrom(udp, 4096)
+                await loop.sock_sendto(udp, answer(data, "udp", visitor[0]), visitor)
+
+asyncio.run(serve())
+""", address, SITE, SECOND, PRIVATE, UNLISTED)
+    ports = dns.wait_for(lambda: dns.logs().strip(), "UDP and TCP resolver ports").split()
+    for protocol, port in zip(("udp", "tcp"), ports, strict=True):
+        site.run(
+            "iptables", "-t", "nat", "-I", "PREROUTING", "-p", protocol, "-d", address,
+            "--dport", "53", "-j", "DNAT", "--to-destination", f"{address}:{port}",
+        )
+    return dns
+
+
+def dns_visitors(dns, name, protocol="udp", kind=1):
+    prefix = f"{protocol} {name} {kind} "
+    return [line.removeprefix(prefix) for line in dns.logs().splitlines() if line.startswith(prefix)]
+
+
+def named_exits(network):
+    network.wait_for_choice("Selected exit 5 for example.org", lambda: network.control.query(
+        "INSERT INTO exits VALUES (5, 'Example.ORG.', 1), (4, 'video.example.org', 2)"
+    ))
+    site = network.site if network.resolver == DNS else network.second
+    return start_exit_resolver(site, network.resolver)
+
+
+@pytest.mark.parametrize("links", ["wireguard", "quic", "tcp"])
+def test_names_choose_the_exit_for_both_the_lookup_and_the_website(links):
+    with Lab() as lab:
+        network = SeveralExits(lab, links)
+        dns = named_exits(network)
+        client = network.client(1)
+        enable_dns(client)
+        assert lookup(client) == "192.0.2.42"
+        assert not dns_visitors(dns, "www.example.org")
+
+        select(client)
+        until(lambda: client.host.ping(SITE), "first website")
+        # Both names override their address ranges. The CNAME target has no name rule.
+        for name, website, expected, node in [
+            ("www.example.org", network.site, SITE, 5),
+            ("cdn.video.example.org", network.second, SECOND, 4),
+        ]:
+            address = lookup(client, name)
+            assert address == expected
+            assert set(dns_visitors(dns, name)) == {exit_ip(node)}
+            http_echo(client, website, address, exit_ip(node))
+
+        client.cli("set", "--exit-node=")
+        until(lambda: "default dev tailscale0" not in client.host.run("ip", "route", "show", "table", "52"), "exit off")
+        before = dns_visitors(dns, "www.example.org")
+        assert lookup(client) == "192.0.2.42"
+        assert dns_visitors(dns, "www.example.org") == before
+
+
+def dns_question(number, name, kind=1):
+    labels = b"".join(bytes([len(part)]) + part.encode() for part in name.split("."))
+    header = number.to_bytes(2, "big") + b"\x01\x00\x00\x01" + bytes(6)
+    return header + labels + b"\x00" + kind.to_bytes(2, "big") + b"\x00\x01"
+
+
+def ask(client, name, kind=1, address="100.100.100.100"):
+    question = dns_question(7, name, kind)
+    with client.host.bind(kind=socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1)
+        sock.sendto(question, (address, 53))
+        answer, source = sock.recvfrom(4096)
+    assert source == (address, 53)
+    assert answer[:2] == question[:2] and answer[2] & 128
+    return answer
+
+
+def test_two_questions_from_one_port_can_take_different_exits():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        dns = named_exits(network)
+        client = network.laptop()
+        entry = (node_ip(ENTRY), 53)
+        with client.host.bind(kind=socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2)
+            sock.sendto(dns_question(7, "www.example.org"), entry)
+            sock.sendto(dns_question(8, "cdn.video.example.org"), entry)
+            replies = {}
+            for _ in range(2):
+                answer, source = sock.recvfrom(4096)
+                assert source == entry
+                replies[int.from_bytes(answer[:2], "big")] = socket.inet_ntoa(answer[-4:])
+        assert replies == {7: SITE, 8: SECOND}
+        assert dns_visitors(dns, "www.example.org") == [exit_ip(5)]
+        assert dns_visitors(dns, "cdn.video.example.org") == [exit_ip(4)]
+
+
+def test_only_a_truncated_answer_needs_tcp_and_aaaa_is_empty():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        dns = named_exits(network)
+        client = network.laptop()
+        enable_dns(client)
+        for kind in (28, 65):  # AAAA and HTTPS
+            answer = ask(client, "www.example.org", kind)
+            assert answer[3] & 15 == 0 and answer[6:8] == b"\0\0"
+            assert not dns_visitors(dns, "www.example.org", kind=kind)
+            assert not dns_visitors(dns, "www.example.org", "tcp", kind)
+        assert ask(client, "www.example.org", 16).endswith(b"\x02ok")
+        assert set(dns_visitors(dns, "www.example.org", kind=16)) == {exit_ip(5)}
+        name = "large.example.org"
+        addresses = client.host.run("getent", "ahostsv4", f"{name}.").splitlines()
+        assert {line.split()[0] for line in addresses} == {SITE, UNLISTED}
+        assert set(dns_visitors(dns, name)) == {exit_ip(5)}
+        assert set(dns_visitors(dns, name, "tcp")) == {exit_ip(4)}
+        # Only the address in the cut-off UDP answer gets a name.
+        assert transfer(client.host, network.site, SITE) == exit_ip(5)
+        refused_at_once(client, network.site, UNLISTED)
+
+
+def test_a_lost_name_fails_at_once_and_uses_only_its_substitute():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        dns = named_exits(network)
+        client = network.laptop()
+        enable_dns(client)
+        assert lookup(client) == SITE
+        network.wait_for_choice("No connected exit for example.org", lambda: network.nodes[5].stop(kill=True))
+        assert ask(client, "www.example.org")[3] & 15 == 2
+        assert set(dns_visitors(dns, "www.example.org")) == {exit_ip(5)}
+        assert not dns_visitors(dns, "www.example.org", "tcp")
+        refused_at_once(client, network.site, SITE)
+        network.wait_for_choice("Selected exit 6 for example.org", lambda: network.control.query(
+            "INSERT INTO exits VALUES (6, 'example.org', 2)"
+        ))
+        assert transfer(client.host, network.site, SITE) == exit_ip(6)
+        assert lookup(client) == SITE
+        assert dns_visitors(dns, "www.example.org")[-1] == exit_ip(6)
+
+
+def test_the_last_name_for_a_shared_address_belongs_to_one_laptop():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        dns = named_exits(network)
+        first, second = network.laptop(), network.client(2)
+        select(second)
+        until(lambda: second.host.ping(SITE), "second laptop")
+        for client in [first, second]:
+            enable_dns(client)
+            assert lookup(client) == SITE
+            assert transfer(client.host, network.site, SITE) == exit_ip(5)
+        for client, name in [(first, "same.video.example.org"), (second, "unlisted.example.net")]:
+            assert lookup(client, name) == SITE
+            assert set(dns_visitors(dns, name)) == {exit_ip(4)}
+            assert transfer(client.host, network.site, SITE) == exit_ip(4)
+            other = second if client is first else first
+            assert transfer(other.host, network.site, SITE) == exit_ip(5)
+            assert lookup(client) == SITE
+            assert transfer(client.host, network.site, SITE) == exit_ip(5)
+
+
+def test_changing_the_name_moves_only_the_next_connection_without_another_lookup():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        dns = named_exits(network)
+        client = network.laptop()
+        enable_dns(client)
+        assert lookup(client) == SITE
+        before = dns_visitors(dns, "www.example.org")
+        assert set(before) == {exit_ip(5)}
+        with website_connection(client, network.site, SITE) as (reader, writer), reader.makefile("rb") as stream:
+            assert writer.getpeername()[0] == exit_ip(5)
+
+            def download(part):
+                chunk = bytes([part]) * 65536
+                writer.sendall(chunk)
+                assert stream.read(len(chunk)) == chunk
+
+            download(1)
+            network.wait_for_choice("Selected exit 6 for example.org", lambda: network.control.query(
+                "UPDATE exits SET node_id = 6 WHERE destination = 'example.org'"
+            ))
+            assert transfer(client.host, network.site, SITE) == exit_ip(6)
+            download(2)
+            assert dns_visitors(dns, "www.example.org") == before
+
+
+def test_a_private_answer_opens_nothing_and_direct_questions_do_not_choose_an_exit():
+    with Lab() as lab:
+        network = SeveralExits(lab)
+        dns = named_exits(network)
+        client = network.laptop()
+        enable_dns(client)
+        assert ask(client, "www.example.org", address=DNS).endswith(socket.inet_aton(SITE))
+        assert set(dns_visitors(dns, "www.example.org")) == {exit_ip(4)}
+        assert transfer(client.host, network.site, SITE) == exit_ip(4)
+        assert lookup(client, "private.example.org") == "10.20.0.8"
+        assert network.hosts[5].ping("10.20.0.8")
+        refused_at_once(client, network.second, "10.20.0.8")
+        assert lookup(client, "allowed.video.example.org") == PRIVATE
+        assert set(dns_visitors(dns, "allowed.video.example.org")) == {exit_ip(4)}
+        assert transfer(client.host, network.second, PRIVATE) == exit_ip(5)
+
+
+def test_a_private_grant_alone_includes_dns_at_the_entry():
+    with Lab() as lab:
+        second = lab.host("second")
+        with second.bind() as service:
+            port = service.getsockname()[1]
+        write_rules(lab, ("alice", "10.20.0.4/30", f"tcp:{port}"))
+        network = SeveralExits(lab, rules=True, second=second)
+        dns = named_exits(network)
+        client = network.client(1, key=network.control.join_key("alice"))
+        enable_dns(client)
+        select(client)
+        until(lambda: opens(client.host, second, PRIVATE, port), "permitted private service")
+        assert lookup(client) == SITE
+        assert set(dns_visitors(dns, "www.example.org")) == {exit_ip(5)}
+        assert not opens(client.host, network.site, SITE, port)
+
+
+def test_a_private_resolver_uses_only_its_own_range():
+    with Lab() as lab:
+        network = SeveralExits(lab, resolver=PRIVATE)
+        dns = named_exits(network)
+        client = network.laptop()
+        enable_dns(client)
+        name = "cdn.video.example.org"
+        assert lookup(client, name) == SECOND
+        assert set(dns_visitors(dns, name)) == {exit_ip(5)}
+        assert transfer(client.host, network.second, SECOND) == exit_ip(4)

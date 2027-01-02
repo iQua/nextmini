@@ -62,6 +62,7 @@ fn quoted_flow(ip: &[u8]) -> Option<FlowId> {
 
 #[derive(Default)]
 pub(super) struct Connections {
+    pub dns: super::dns::Dns,
     pins: AHashMap<FlowId, Pin>,
     // Only a new connection touches the age index. A new SYN can reuse any tuple.
     oldest: BTreeMap<u64, FlowId>,
@@ -78,6 +79,7 @@ impl Connections {
 
     /// A new device can receive the same client number.
     pub fn forget(&mut self, client: Ipv4Addr) {
+        self.dns.forget(client);
         self.pins.retain(|key, _| key.src_ip() != client);
         self.oldest.retain(|_, key| key.src_ip() != client);
     }
@@ -96,8 +98,9 @@ impl Connections {
             (address(ip, 12), from, address(ip, 16), to)
         };
         if matches!(kind, Kind::Fragment) {
-            return exits
-                .choice(server)
+            return self
+                .dns
+                .choice(exits, client, server)
                 .filter(|&id| source.is_none_or(|s| s == id));
         }
         if matches!(kind, Kind::IcmpError) {
@@ -129,7 +132,11 @@ impl Connections {
             }
             self.oldest.remove(&pin.order);
         }
-        let Some(node) = exits.choice(server).filter(|_| source.is_none()) else {
+        let Some(node) = self
+            .dns
+            .choice(exits, client, server)
+            .filter(|_| source.is_none())
+        else {
             if let Entry::Occupied(entry) = slot {
                 entry.remove();
             }

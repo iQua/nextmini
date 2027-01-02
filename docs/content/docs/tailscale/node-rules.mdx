@@ -131,10 +131,12 @@ Bob sees the entry, because he needs it, even if no grant names node 1. But he g
 With [an exit](/docs/tailscale/internet) in the controller's file, you can add this grant to the list above. It lets Alice open web pages and look up their names.
 
 ```json
-{"src": ["alice"], "dst": ["autogroup:internet"], "ip": ["tcp:80", "tcp:443", "udp:53", "tcp:53"]}
+{"src": ["alice"], "dst": ["autogroup:internet"], "ip": ["tcp:80", "tcp:443"]}
 ```
 
-Only `dst` can name `"autogroup:internet"`. In `src`, give user names or `"autogroup:member"` for everyone. The same ports open on **every** public address. Here that includes port 53 for DNS over UDP and TCP. As with a node, any grant also lets Alice ping. To open all ports, use `"ip": ["*"]`.
+Only `dst` can name `"autogroup:internet"`. In `src`, give user names or `"autogroup:member"` for everyone. The same ports open on **every** public address. As with a node, any grant also lets Alice ping. To open all ports, use `"ip": ["*"]`.
+
+Anyone with an exit grant can ask the entry for names, even with access to only one private address. No grant for port 53 is needed for this. A program that contacts a DNS server directly needs permission like any other program.
 
 The entry checks the port at the Internet end of each connection in both directions. If you take a port away, even an open TCP connection to it stops as soon as the entry gets the new rules.
 
@@ -149,8 +151,8 @@ This grant lets Alice use TCP port 443 and ping at just four addresses, from `10
 ```
 
 - Use a single address or a range in `dst`. It must fit entirely within one private range in the controller's file. Use the same `ip` values as for nodes. In `src`, use user names or `"autogroup:member"`.
-- Neither `"*"` nor `"autogroup:internet"` in `dst` grants access to these addresses. If your resolver is private, grant UDP and TCP port 53 at its address too.
-- With a public resolver, users limited to private ranges need a second grant with their names in `src` and `{"dst": ["autogroup:internet"], "ip": ["udp:53", "tcp:53"]}`, or names won't resolve while the exit is on.
+- Neither `"*"` nor `"autogroup:internet"` in `dst` grants access to these addresses.
+- A [name](/docs/tailscale/choose-exit-by-name) that resolves to a private address gives no extra access. The entry chooses the exit by the private range alone.
 - A grant for even one address behind an exit lets the user choose the entry in the app. With `entry_user` in place of a policy, that user's machines can use the whole list.
 
 ## Find out why something doesn't work

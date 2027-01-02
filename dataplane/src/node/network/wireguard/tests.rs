@@ -831,6 +831,62 @@ fn internet_exit(node: Option<usize>) -> ExitRoutes {
 }
 
 #[test]
+fn the_entry_takes_only_proper_questions_from_clients_with_exit_access() {
+    let (mut entry, mut stock) = entry();
+    let init = tick(&mut stock).pop().unwrap();
+    let confirm = confirmation(&mut stock, &mut entry, init);
+    entry.receive(addr(1), None, confirm).unwrap();
+    let resolver = Ipv4Addr::new(203, 0, 113, 53);
+    entry.exits = internet_exit(Some(4));
+    entry.exits.connected.push(5);
+    entry.exits.dns = Some(nextmini_messages::ExitDns {
+        resolver,
+        names: vec![("example.org".into(), Some(5))],
+    });
+    let mut question = |to: Ipv4Addr, count| {
+        let mut ip = [0; 57];
+        ip[..10].copy_from_slice(&[0x45, 0, 0, 57, 0, 0, 0, 0, 64, 17]);
+        ip[12..16].copy_from_slice(&number(CLIENT).octets());
+        ip[16..20].copy_from_slice(&to.octets());
+        ip[20..28].copy_from_slice(&[12, 34, 0, 53, 0, 37, 0, 0]);
+        ip[33] = count;
+        ip[40..].copy_from_slice(b"\x07example\x03org\0\0\x01\0\x01");
+        stock.seal(1, Packet::copy_from(&ip[..])).unwrap()
+    };
+    // A node's own DNS service and a directly addressed resolver stay ordinary traffic.
+    for (to, envelope) in [(LOCAL, Envelope::Local), (resolver, Envelope::Exit(4))] {
+        let (_, TunnResult::WriteToTunnel(ip), via) =
+            entry.receive(addr(1), None, question(to, 1)).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(via, envelope);
+        assert_eq!(filter::address(&ip, 16), to);
+    }
+    for (internet, count) in [(None, 1), (Some(vec![]), 2), (Some(vec![]), 1)] {
+        let allowed = internet.is_some() && count == 1;
+        let grant = Access {
+            internet,
+            ..Default::default()
+        };
+        entry.peers.get_mut(&CLIENT).unwrap().rules = Some(filter::Rules::new(Arc::new(grant)));
+        let (_, result, via) = entry
+            .receive(addr(1), None, question(REMOTE, count))
+            .unwrap();
+        if allowed {
+            assert_eq!(via, Envelope::Exit(5));
+            let TunnResult::WriteToTunnel(ip) = result else {
+                panic!()
+            };
+            assert_eq!(filter::address(&ip, 16), resolver);
+        } else {
+            assert!(matches!(result, TunnResult::Done));
+        }
+    }
+    assert_eq!(entry.denied.count, 2);
+}
+
+#[test]
 fn an_exit_accepts_only_the_private_destinations_it_receives_from_the_controller() {
     let mut here = Peers::new(StaticSecret::random(), vec![number(4)], 1280, 100);
     on_network(&mut here, 4);

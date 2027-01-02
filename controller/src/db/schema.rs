@@ -105,6 +105,24 @@ CREATE TABLE IF NOT EXISTS exits (
     priority INTEGER NOT NULL
 )
 "#,
+    // File imports and direct SQL writes must store the same spelling. Leave
+    // numeric endings alone, including a mistyped address with a final dot.
+    r#"
+CREATE OR REPLACE FUNCTION normalize_exit_name()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.destination COLLATE "C" ~ '[.][a-zA-Z0-9-]*[a-zA-Z-][a-zA-Z0-9-]*[.]?$' THEN
+        NEW.destination := lower(rtrim(NEW.destination, '.') COLLATE "C");
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql
+"#,
+    "DROP TRIGGER IF EXISTS exit_name ON exits",
+    r#"
+CREATE TRIGGER exit_name BEFORE INSERT OR UPDATE OF destination ON exits
+FOR EACH ROW EXECUTE FUNCTION normalize_exit_name()
+"#,
     // PostgreSQL folds identical notifications in one transaction into one.
     r#"
 CREATE OR REPLACE FUNCTION notify_exits_change()

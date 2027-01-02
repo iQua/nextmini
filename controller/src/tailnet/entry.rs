@@ -81,6 +81,7 @@ pub struct ClientList {
 /// The end of the node registry.
 pub struct Clients {
     pub entry: usize,
+    pub resolver: Option<Ipv4Addr>,
     pub port: Option<u16>,
     pub relay: Vec<RelayServer>,
     pub node: watch::Sender<Option<EntryNode>>,
@@ -100,6 +101,7 @@ pub fn channels(network: Network, relay: Vec<RelayServer>) -> (Clients, Entry) {
     (
         Clients {
             entry: network.entry,
+            resolver: network.resolver,
             port: network.port,
             relay,
             node,

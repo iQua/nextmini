@@ -658,19 +658,81 @@ pub struct Exit {
     pub to: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+pub struct ExitDns {
+    #[serde(with = "ip_ser")]
+    pub resolver: Ipv4Addr,
+    /// Longest suffix first, in lower case without the final dot.
+    pub names: Vec<(String, Option<usize>)>,
+}
+
+#[derive(Deserialize, PartialEq, Debug, Clone, Default)]
 pub struct ExitRoutes {
     /// Most specific first. A missing node blocks fallback to a wider prefix.
     pub choices: Vec<(Destination, Option<usize>)>,
     /// Includes exits still carrying older connections after a table edit.
     pub connected: Vec<usize>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub private: Vec<Destination>,
+    #[serde(default)]
+    pub dns: Option<ExitDns>,
+}
+
+// Compact MessagePack is positional. Omit an empty private list only when
+// nothing follows it, so older lists keep their original encoding.
+impl Serialize for ExitRoutes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let fields = if self.dns.is_some() {
+            4
+        } else {
+            2 + usize::from(!self.private.is_empty())
+        };
+        let mut s = serializer.serialize_struct("ExitRoutes", fields)?;
+        s.serialize_field("choices", &self.choices)?;
+        s.serialize_field("connected", &self.connected)?;
+        if fields >= 3 {
+            s.serialize_field("private", &self.private)?;
+        }
+        if let Some(dns) = &self.dns {
+            s.serialize_field("dns", dns)?;
+        }
+        s.end()
+    }
 }
 
 impl ExitRoutes {
     pub fn choice(&self, ip: Ipv4Addr) -> Option<usize> {
         self.choices.iter().find(|(range, _)| range.contains(ip))?.1
+    }
+
+    pub fn names(&self) -> &[(String, Option<usize>)] {
+        self.dns.as_ref().map_or(&[], |dns| &dns.names)
+    }
+
+    fn matching_name(&self, name: &str) -> Option<&(String, Option<usize>)> {
+        self.names().iter().find(|(suffix, _)| {
+            name.strip_suffix(suffix.as_str())
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        })
+    }
+
+    pub fn named_choice(&self, ip: Ipv4Addr, name: &str) -> Option<usize> {
+        if Destination::INTERNET.contains(ip)
+            && let Some((_, node)) = self.matching_name(name)
+        {
+            return *node;
+        }
+        self.choice(ip)
+    }
+
+    pub fn resolver_choice(&self, name: &str) -> Option<usize> {
+        let resolver = self.dns.as_ref()?.resolver;
+        match self.matching_name(name) {
+            Some((_, None)) => None,
+            Some((_, node)) if !resolver.is_private() => *node,
+            _ => self.choice(resolver),
+        }
     }
 
     pub fn permits(&self, ip: Ipv4Addr) -> bool {
@@ -818,6 +880,62 @@ mod tests {
         let bytes = rmp_serde::to_vec(&message).unwrap();
         let decoded: ControllerToDataplane = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn the_entry_receives_names_even_without_private_routes() {
+        let mut expected = serde_json::json!({
+            "choices": [], "connected": [4],
+            "dns": {
+                "resolver": [203, 0, 113, 53],
+                "names": [["www.example.org", null], ["example.org", 4]]
+            }
+        });
+        for private in [false, true] {
+            if private {
+                expected["private"] =
+                    serde_json::json!([{"network":[10,20,0,0], "mask":[255,255,0,0]}]);
+            }
+            let exits: super::ExitRoutes = serde_json::from_value(expected.clone()).unwrap();
+            let bytes = rmp_serde::to_vec(&exits).unwrap();
+            let decoded: super::ExitRoutes = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap()["dns"],
+                expected["dns"]
+            );
+            assert_eq!(exits, decoded);
+        }
+    }
+
+    #[test]
+    fn names_win_on_whole_labels_only_for_public_addresses() {
+        let exits: super::ExitRoutes = serde_json::from_value(serde_json::json!({
+            "choices": [
+                [{"network":[203,0,113,1], "mask":[255,255,255,255]}, 4],
+                [{"network":[10,20,0,0], "mask":[255,255,0,0]}, 7],
+                [{"network":[0,0,0,0], "mask":[0,0,0,0]}, 3]
+            ],
+            "connected": [3,4,5,6,7],
+            "dns": {"resolver": [203,0,113,53], "names": [
+                ["lost.example.org", null], ["img.example.org", 6], ["example.org", 5]
+            ]}
+        }))
+        .unwrap();
+        let public = [203, 0, 113, 1].into();
+        for (name, node) in [
+            ("example.org", Some(5)),
+            ("www.example.org", Some(5)),
+            ("myexample.org", Some(4)),
+            ("example.org.uk", Some(4)),
+            ("a.img.example.org", Some(6)),
+            ("lost.example.org", None),
+            ("a.lost.example.org", None),
+        ] {
+            assert_eq!(exits.named_choice(public, name), node, "{name}");
+            assert_eq!(exits.named_choice([10, 20, 1, 1].into(), name), Some(7));
+            assert_eq!(exits.named_choice([10, 21, 1, 1].into(), name), None);
+            assert_eq!(exits.named_choice([169, 254, 169, 254].into(), name), None);
+        }
     }
 
     #[test]
